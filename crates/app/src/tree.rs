@@ -1,0 +1,489 @@
+//! The folders and files of an archive, or of one folder on disk, prepared for browsing.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::windows::fs::MetadataExt;
+use std::path::Path;
+
+use dz_engine::{names, ArchiveInfo};
+
+use crate::icons::FAMILIES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Folder,
+    Image,
+    Archive,
+    /// An archive as well, but one to be read.
+    Book,
+    /// To be read as well, but without anything inside: a text or a PDF file.
+    Paper,
+    /// To be watched.
+    Video,
+    Program,
+    Other,
+}
+
+pub struct Node {
+    pub name: String,
+    pub parent: u32,
+    pub kind: Kind,
+    /// Position in `ArchiveInfo::items`. Folders may only exist as part of other paths.
+    /// On disk it numbers the files.
+    pub item: Option<u32>,
+    /// For folders the sum of everything inside, unless that is unknown.
+    pub size: Option<u64>,
+    pub modified: Option<u64>,
+    pub encrypted: bool,
+    /// Number of files below a folder.
+    pub files: u32,
+    /// Folders first, then files, each in Explorer's order.
+    pub children: Vec<u32>,
+    /// Position among its siblings in that order.
+    pub rank: u32,
+}
+
+impl Node {
+    pub fn is_dir(&self) -> bool {
+        self.kind == Kind::Folder
+    }
+}
+
+/// The folders below each folder, by their names.
+type Folders = HashMap<u32, HashMap<String, u32>>;
+
+/// Node 0 is the archive or folder itself.
+pub struct Tree {
+    pub nodes: Vec<Node>,
+}
+
+const IMAGES: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "dib", "tif", "tiff", "avif", "heic", "heif", "jxl", "jxr", "wdp", "ico",
+    "svg", "svgz", "psd", "psb", "tga", "dds", "exr", "hdr", "qoi", "jp2", "ppm", "pgm", "pbm", "xcf", "cr2", "cr3", "nef", "arw", "dng",
+    "orf", "rw2", "raf",
+];
+
+/// Everything that can run something, or lead somewhere else, when it is opened.
+const PROGRAMS: &[&str] = &[
+    "exe", "com", "scr", "pif", "cpl", "msi", "msp", "mst", "msix", "msixbundle", "appx", "appxbundle", "appinstaller", "application",
+    "appref-ms", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "sct", "hta", "py", "pyw", "msc", "reg", "inf",
+    "chm", "hlp", "lnk", "url", "website", "scf", "library-ms", "search-ms", "searchconnector-ms", "settingcontent-ms", "theme", "themepack",
+    "diagcab", "rdp", "xll", "vhd", "vhdx",
+];
+
+/// Not every one of them can be played by Windows, but something can be done about that.
+pub const VIDEOS: [&str; 14] = ["mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "ts", "m2ts", "flv", "mpg", "mpeg", "3gp", "ogv"];
+
+/// Files that are read here without being archives.
+pub const PAPERS: [&str; 2] = ["txt", "pdf"];
+
+pub fn kind_of(name: &str) -> Kind {
+    let extension = names::extension(name);
+    let is = |list: &[&str]| list.contains(&extension.as_str());
+    if is(IMAGES) {
+        Kind::Image
+    } else if let Some(family) = FAMILIES.iter().find(|f| is(f.extensions)) {
+        if family.key == "book" { Kind::Book } else { Kind::Archive }
+    } else if is(&PAPERS) {
+        Kind::Paper
+    } else if is(&VIDEOS) {
+        Kind::Video
+    } else if is(PROGRAMS) {
+        Kind::Program
+    } else {
+        Kind::Other
+    }
+}
+
+/// The same for a file whose size is known. Programmers have small ".ts" files that are no films.
+pub fn kind_of_file(name: &str, size: u64) -> Kind {
+    match kind_of(name) {
+        Kind::Video if size < 1 << 20 && names::extension(name) == "ts" => Kind::Other,
+        kind => kind,
+    }
+}
+
+impl Tree {
+    pub fn build(info: &ArchiveInfo) -> Tree {
+        let mut tree = Tree { nodes: vec![Tree::folder(String::new(), 0)] };
+        let mut folders = Folders::new();
+        for (position, item) in info.items.iter().enumerate() {
+            let path: String = item.path.split('/').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+            if path.is_empty() {
+                continue;
+            }
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
+            if item.is_dir {
+                let node = tree.ensure(&mut folders, &path);
+                let node = &mut tree.nodes[node as usize];
+                node.item = Some(position as u32);
+                node.modified = item.modified;
+                continue;
+            }
+            let parent = tree.ensure(&mut folders, parent);
+            tree.add(Node {
+                name: name.to_string(),
+                parent,
+                kind: kind_of_file(name, item.size.unwrap_or(u64::MAX)),
+                item: Some(position as u32),
+                size: item.size,
+                modified: item.modified,
+                encrypted: item.encrypted,
+                files: 0,
+                children: Vec::new(),
+                rank: 0,
+            });
+        }
+        tree.sum_up();
+        tree.sort();
+        tree
+    }
+
+    /// The entries of a folder on disk, without looking into its subfolders.
+    pub fn read_folder(path: &Path) -> io::Result<Tree> {
+        const FOLDER: u32 = 0x10;
+        const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+        let mut tree = Tree { nodes: vec![Tree::folder(String::new(), 0)] };
+        let mut files = 0;
+        for entry in std::fs::read_dir(path)? {
+            let Ok(entry) = entry else { continue };
+            // On Windows this comes with the listing, without looking at the file itself.
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.file_attributes() & HIDDEN_OR_SYSTEM != 0 {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let modified = Some(meta.last_write_time());
+            if meta.file_attributes() & FOLDER != 0 {
+                tree.add(Node { modified, size: None, ..Tree::folder(name, 0) });
+            } else {
+                let kind = kind_of_file(&name, meta.len());
+                tree.add(Node { kind, item: Some(files), modified, size: Some(meta.len()), ..Tree::folder(name, 0) });
+                files += 1;
+            }
+        }
+        tree.sum_up();
+        tree.sort();
+        Ok(tree)
+    }
+
+    fn folder(name: String, parent: u32) -> Node {
+        Node {
+            name,
+            parent,
+            kind: Kind::Folder,
+            item: None,
+            size: Some(0),
+            modified: None,
+            encrypted: false,
+            files: 0,
+            children: Vec::new(),
+            rank: 0,
+        }
+    }
+
+    fn add(&mut self, node: Node) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.nodes[node.parent as usize].children.push(id);
+        self.nodes.push(node);
+        id
+    }
+
+    /// Finds a folder by its path and creates it with its parents when it is new. An archive can nest them deeper than
+    /// the stack would last for.
+    fn ensure(&mut self, folders: &mut Folders, path: &str) -> u32 {
+        path.split('/').filter(|p| !p.is_empty()).fold(0, |parent, name| {
+            if let Some(id) = folders.get(&parent).and_then(|names| names.get(name)) {
+                return *id;
+            }
+            let id = self.add(Tree::folder(name.to_string(), parent));
+            folders.entry(parent).or_default().insert(name.to_string(), id);
+            id
+        })
+    }
+
+    fn sum_up(&mut self) {
+        // Parents are always created before their children.
+        for i in (1..self.nodes.len()).rev() {
+            let node = &self.nodes[i];
+            let (size, files, parent) = (node.size.unwrap_or(0), if node.is_dir() { node.files } else { 1 }, node.parent as usize);
+            let parent = &mut self.nodes[parent];
+            parent.size = Some(parent.size.unwrap_or(0).saturating_add(size));
+            parent.files += files;
+        }
+    }
+
+    fn sort(&mut self) {
+        for i in 0..self.nodes.len() {
+            let mut children = std::mem::take(&mut self.nodes[i].children);
+            children.sort_by_cached_key(|c| (!self.get(*c).is_dir(), names::sort_key(&self.get(*c).name)));
+            for (rank, child) in children.iter().enumerate() {
+                self.nodes[*child as usize].rank = rank as u32;
+            }
+            self.nodes[i].children = children;
+        }
+    }
+
+    pub fn get(&self, id: u32) -> &Node {
+        &self.nodes[id as usize]
+    }
+
+    /// Same entries with the same sizes and dates.
+    pub fn is_like(&self, other: &Tree) -> bool {
+        let same = |a: &Node, b: &Node| a.name == b.name && a.size == b.size && a.modified == b.modified && a.kind == b.kind && a.parent == b.parent;
+        self.nodes.len() == other.nodes.len() && self.nodes.iter().zip(&other.nodes).all(|(a, b)| same(a, b))
+    }
+
+    /// Deepest folder on this path that exists.
+    pub fn nearest(&self, path: &str) -> u32 {
+        let mut path = path;
+        loop {
+            match (self.find(path), path.rsplit_once('/')) {
+                (Some(folder), _) => return folder,
+                (None, Some((parent, _))) => path = parent,
+                (None, None) => return 0,
+            }
+        }
+    }
+
+    /// "photos/2024", empty for the archive itself.
+    pub fn path(&self, mut id: u32) -> String {
+        let mut parts = Vec::new();
+        while id != 0 {
+            let node = self.get(id);
+            parts.push(node.name.as_str());
+            id = node.parent;
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+
+    pub fn find(&self, path: &str) -> Option<u32> {
+        path.split('/').filter(|p| !p.is_empty()).try_fold(0, |at, part| {
+            self.get(at).children.iter().copied().find(|c| self.get(*c).is_dir() && self.get(*c).name == part)
+        })
+    }
+
+    /// The node and everything below it, parents first.
+    pub fn with_descendants(&self, id: u32) -> Vec<u32> {
+        let mut all = vec![id];
+        let mut at = 0;
+        while at < all.len() {
+            all.extend(&self.get(all[at]).children);
+            at += 1;
+        }
+        all
+    }
+
+    /// All images in the order someone would page through them: folder by folder.
+    pub fn images_below(&self, id: u32) -> Vec<u32> {
+        self.below(id, |node| node.kind == Kind::Image)
+    }
+
+    /// All films in the order someone would watch them.
+    pub fn videos_below(&self, id: u32) -> Vec<u32> {
+        self.below(id, |node| node.kind == Kind::Video)
+    }
+
+    /// Whatever is wanted below a folder, folder by folder.
+    fn below(&self, id: u32, is_wanted: impl Fn(&Node) -> bool) -> Vec<u32> {
+        let mut found = Vec::new();
+        let mut stack = vec![id];
+        while let Some(folder) = stack.pop() {
+            let children = &self.get(folder).children;
+            found.extend(children.iter().copied().filter(|c| is_wanted(self.get(*c))));
+            stack.extend(children.iter().rev().copied().filter(|c| self.get(*c).is_dir()));
+        }
+        found
+    }
+
+    /// First picture inside of a folder, as its cover.
+    pub fn cover(&self, folder: u32) -> Option<u32> {
+        self.first(folder, Kind::Image)
+    }
+
+    /// The film that comes first when a folder is watched.
+    pub fn first_video(&self, folder: u32) -> Option<u32> {
+        self.first(folder, Kind::Video)
+    }
+
+    /// The first one of these below a folder, without looking for all of them.
+    fn first(&self, folder: u32, kind: Kind) -> Option<u32> {
+        let mut stack = vec![folder];
+        while let Some(folder) = stack.pop() {
+            let children = &self.get(folder).children;
+            if let Some(found) = children.iter().find(|c| self.get(**c).kind == kind) {
+                return Some(*found);
+            }
+            stack.extend(children.iter().rev().filter(|c| self.get(**c).is_dir()));
+        }
+        None
+    }
+
+    /// Everything below a folder whose name matches, folder by folder.
+    pub fn search(&self, id: u32, matcher: &Matcher) -> Vec<u32> {
+        self.below(id, |node| matcher.matches(&node.name))
+    }
+
+    /// Deepest folder that contains all of these entries.
+    pub fn common_folder(&self, nodes: &[u32]) -> u32 {
+        let way = |mut id: u32| {
+            let mut way = vec![id];
+            while id != 0 {
+                id = self.get(id).parent;
+                way.push(id);
+            }
+            way.reverse();
+            way
+        };
+        let mut parents = nodes.iter().map(|n| self.get(*n).parent);
+        let Some(first) = parents.next() else { return 0 };
+        let mut common = way(first);
+        let mut last = first;
+        for parent in parents.filter(|p| std::mem::replace(&mut last, *p) != *p) {
+            let same = common.iter().zip(way(parent)).take_while(|(a, b)| **a == *b).count();
+            common.truncate(same);
+        }
+        common.last().copied().unwrap_or(0)
+    }
+
+    /// Positions in `ArchiveInfo::items` of some nodes and everything below them.
+    pub fn items(&self, nodes: &[u32]) -> Vec<u32> {
+        nodes.iter().flat_map(|n| self.with_descendants(*n)).filter_map(|n| self.get(n).item).collect()
+    }
+}
+
+/// Case-insensitive search that also finds "도봉산" by its first consonants "ㄷㅂㅅ".
+pub struct Matcher {
+    query: String,
+    initials: bool,
+}
+
+impl Matcher {
+    pub fn new(query: &str) -> Matcher {
+        let query = query.trim().to_lowercase();
+        let initials = !query.is_empty() && query.chars().all(|c| INITIALS.contains(&c) || c == ' ');
+        Matcher { query, initials }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        name.to_lowercase().contains(&self.query) || self.initials && name.chars().map(initial).collect::<String>().contains(&self.query)
+    }
+}
+
+const INITIALS: [char; 19] = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+
+fn initial(c: char) -> char {
+    match c {
+        '가'..='힣' => INITIALS[(c as usize - '가' as usize) / 588],
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dz_engine::create::{create, CreateOptions, Kind as Format};
+    use dz_engine::{Archive, OpenOptions};
+
+    #[test]
+    fn folders_come_first_and_sizes_add_up() {
+        let root = std::env::temp_dir().join(format!("dz-tree-{}", dz_engine::util::unique_id()));
+        let source = root.join("사진");
+        std::fs::create_dir_all(source.join("여름/바다")).unwrap();
+        for (name, size) in [("10.jpg", 10), ("2.jpg", 2), ("여름/a.txt", 5), ("여름/바다/b.PNG", 7)] {
+            std::fs::write(source.join(name), vec![1u8; size]).unwrap();
+        }
+        let zip = root.join("t.zip");
+        create(&[source], &CreateOptions::new(zip.clone(), Format::Zip), &Default::default()).unwrap();
+        let archive = Archive::open(&zip, &OpenOptions::default()).unwrap();
+        let tree = Tree::build(&archive.info);
+
+        let photos = tree.find("사진").unwrap();
+        let names: Vec<_> = tree.get(photos).children.iter().map(|c| tree.get(*c).name.as_str()).collect();
+        assert_eq!(names, ["여름", "2.jpg", "10.jpg"]);
+        assert_eq!((tree.get(photos).size, tree.get(photos).files), (Some(24), 4));
+        let summer = tree.find("사진/여름").unwrap();
+        assert_eq!((tree.get(summer).size, tree.get(summer).files), (Some(12), 2));
+        let images: Vec<_> = tree.images_below(0).iter().map(|i| tree.path(*i)).collect();
+        assert_eq!(images, ["사진/2.jpg", "사진/10.jpg", "사진/여름/바다/b.PNG"]);
+        assert_eq!(tree.with_descendants(photos).len(), 7);
+        assert!(tree.find("사진/겨울").is_none());
+        drop(archive);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A tree of files with these paths and sizes, as an archive may list them.
+    fn tree_of(files: &[(&str, u64)]) -> Tree {
+        let mut tree = Tree { nodes: vec![Tree::folder(String::new(), 0)] };
+        let mut folders = Folders::new();
+        for (path, size) in files {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let parent = tree.ensure(&mut folders, parent);
+            tree.add(Node { kind: kind_of(name), size: Some(*size), ..Tree::folder(name.to_string(), parent) });
+        }
+        tree.sum_up();
+        tree.sort();
+        tree
+    }
+
+    #[test]
+    fn folders_can_be_nested_very_deeply() {
+        let deep = "a/".repeat(5000);
+        // Less room than the program itself has.
+        let work = move || {
+            let tree = tree_of(&[(&format!("{deep}1.jpg"), 1), (&format!("{deep}b/2.jpg"), 2), ("a/a/3.jpg", 4)]);
+            assert_eq!(tree.nodes.len(), 1 + 5000 + 1 + 3);
+            assert_eq!((tree.get(0).size, tree.get(0).files), (Some(7), 3));
+            assert_eq!(tree.path(tree.find(&deep).unwrap()), deep.trim_end_matches('/'));
+            assert_eq!(tree.images_below(0).len(), 3);
+        };
+        std::thread::Builder::new().stack_size(256 << 10).spawn(work).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn the_first_film_of_a_folder_is_the_one_that_comes_first() {
+        let tree = tree_of(&[("b/2.mp4", 1), ("b/10.mp4", 1), ("b/a/1.mkv", 1), ("a/x/c.avi", 1), ("a/1.jpg", 1), ("c/1.txt", 1)]);
+        for folder in ["", "a", "b", "b/a", "c"] {
+            let folder = tree.find(folder).unwrap();
+            assert_eq!(tree.first_video(folder), tree.videos_below(folder).first().copied());
+        }
+        let first = |folder: &str| tree.first_video(tree.find(folder).unwrap()).map(|film| tree.path(film));
+        assert_eq!((first("b").as_deref(), first("a").as_deref(), first("c")), (Some("b/2.mp4"), Some("a/x/c.avi"), None));
+    }
+
+    #[test]
+    fn absurd_sizes_do_not_start_over() {
+        let tree = tree_of(&[("a/1.bin", u64::MAX), ("a/2.bin", u64::MAX), ("3.bin", 5)]);
+        assert_eq!((tree.get(0).size, tree.get(0).files), (Some(u64::MAX), 3));
+        let content = crate::content::Content::new(std::sync::Arc::new(tree), 0);
+        assert_eq!(content.all.bytes, u64::MAX);
+    }
+
+    #[test]
+    fn programs_are_told_from_documents() {
+        for name in ["setup.EXE", "a.url", "b.pdf.lnk", "c.wsf", "d.application", "e.settingcontent-ms"] {
+            assert_eq!(kind_of(name), Kind::Program, "{name}");
+        }
+        for name in ["a.log", "c.docx", "d.mp3", "url", "ts"] {
+            assert_eq!(kind_of(name), Kind::Other, "{name}");
+        }
+        assert_eq!((kind_of("a.jpg"), kind_of("b.CBZ"), kind_of("c.Epub")), (Kind::Image, Kind::Archive, Kind::Book));
+        assert_eq!((kind_of("a.TXT"), kind_of("b.exe.pdf"), kind_of("c.txt.exe")), (Kind::Paper, Kind::Paper, Kind::Program));
+        assert_eq!((kind_of("a.mp4"), kind_of("도봉산.MKV"), kind_of("c.mp4.exe")), (Kind::Video, Kind::Video, Kind::Program));
+        // Whatever Windows opens with this program has to be known here.
+        assert!(crate::setup::PICTURES.iter().all(|e| kind_of(&format!("a.{e}")) == Kind::Image));
+    }
+
+    #[test]
+    fn searching_by_first_consonants() {
+        assert!(Matcher::new("ㄷㅂㅅ").matches("2024 도봉산 등산.jpg"));
+        assert!(Matcher::new("도봉").matches("도봉산.JPG"));
+        assert!(Matcher::new("jpg").matches("도봉산.JPG"));
+        assert!(!Matcher::new("ㄱㄴ").matches("도봉산.jpg"));
+    }
+}

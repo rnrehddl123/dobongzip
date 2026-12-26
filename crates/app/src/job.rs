@@ -1,0 +1,1288 @@
+//! Work that runs behind a progress window: extracting, compressing, testing and viewing.
+
+use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use dz_engine::archive::{Archive, OpenOptions};
+use dz_engine::create::{create, test, verify_and_hold, CreateOptions};
+use dz_engine::error::{Error, Result};
+use dz_engine::extract::{extract, find_conflicts, Conflict, ExtractOptions, Layout, Problem, Progress, Selection};
+use dz_engine::identity::{FileId, Identity, Protected};
+use dz_engine::lang::tr;
+use dz_engine::trf;
+use dz_engine::names::VolumeSet;
+use dz_engine::originals;
+use dz_engine::streams::lock;
+use dz_engine::{util, ArchiveInfo, Control};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, ReleaseMutex, SetPriorityClass, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+};
+
+use crate::config::{Config, NewFolder, SameNames};
+use crate::opening::{open_with, Desk, Passwords};
+use crate::place;
+use crate::tree::{kind_of, Kind};
+use crate::window::Waker;
+
+#[derive(Clone)]
+pub struct ExtractRequest {
+    pub archive: PathBuf,
+    /// `None` leaves this to the settings, and the same is true for the next three.
+    pub destination: Option<PathBuf>,
+    pub layout: Option<Layout>,
+    pub same_names: Option<SameNames>,
+    pub without_junk: Option<bool>,
+    pub selection: Option<Selection>,
+    /// The list that this was decided with. Another archive under the same name is not touched then, because the numbers in
+    /// `selection` would mean something else in there.
+    pub seen: Option<Arc<ArchiveInfo>>,
+    pub code_page: Option<u32>,
+    pub password: Option<String>,
+    pub delete: bool,
+}
+
+impl ExtractRequest {
+    pub fn new(archive: PathBuf, delete: bool) -> ExtractRequest {
+        ExtractRequest {
+            archive,
+            destination: None,
+            layout: None,
+            same_names: None,
+            without_junk: None,
+            selection: None,
+            seen: None,
+            code_page: None,
+            password: None,
+            delete,
+        }
+    }
+}
+
+/// What is set for extracting, in the words of the engine.
+pub fn extract_options(config: &Config, destination: &Path) -> ExtractOptions {
+    ExtractOptions {
+        layout: match config.new_folder {
+            NewFolder::Smart => Layout::Smart,
+            NewFolder::Always => Layout::Folder,
+            NewFolder::Never => Layout::Flat,
+        },
+        unwrap_single: config.unwrap_single,
+        conflict: match config.same_names {
+            // Without an answer nothing gets lost.
+            SameNames::Ask | SameNames::KeepBoth => Conflict::KeepBoth,
+            SameNames::Overwrite => Conflict::Overwrite,
+            SameNames::OverwriteOlder => Conflict::OverwriteOlder,
+            SameNames::Skip => Conflict::Skip,
+        },
+        without_junk: config.without_junk,
+        keep_times: config.keep_times,
+        marks: config.marks,
+        ..ExtractOptions::smart(destination)
+    }
+}
+
+pub struct CreateRequest {
+    pub sources: Vec<PathBuf>,
+    pub options: CreateOptions,
+    /// Reads the archive once more. That happens in any case before something is deleted.
+    pub verify: bool,
+    pub delete_sources: bool,
+}
+
+pub enum Request {
+    Extract(ExtractRequest),
+    Create(CreateRequest),
+    Test(PathBuf),
+}
+
+impl Request {
+    pub fn purpose(&self) -> Purpose {
+        match self {
+            Request::Extract(_) => Purpose::Extract,
+            Request::Create(_) => Purpose::Create,
+            Request::Test(_) => Purpose::Test,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Request::Extract(e) => &e.archive,
+            Request::Create(c) => &c.options.output,
+            Request::Test(p) => p,
+        }
+    }
+
+    /// Share of the whole queue, so that one large archive among small ones moves the display accordingly.
+    fn weight(&self) -> f64 {
+        match self {
+            Request::Create(_) => 1.0,
+            _ => VolumeSet::find(self.path()).total_size().max(64 << 10) as f64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    /// Another window is using the same hard disk.
+    Waiting,
+    Opening,
+    Extracting,
+    Compressing,
+    Checking,
+    Deleting,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Question {
+    Password { wrong: bool },
+    /// Number of files that exist already, and one of them.
+    Conflict { count: usize, example: String },
+}
+
+pub enum Answer {
+    Password { text: String, remember: bool },
+    Conflict(Conflict),
+}
+
+/// What happened to the archive (or the compressed originals).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Original {
+    Untouched,
+    Recycled,
+    Erased,
+    /// It should have been deleted, but was not, or not all of it. This says so, and why.
+    Kept(String),
+}
+
+/// `why` ends in the middle of the sentence.
+fn kept(why: &str) -> Original {
+    Original::Kept(trf!("{why} 원본을 지우지 않았습니다.", "Nothing was deleted because {why}."))
+}
+
+/// Something about the whole archive that does not concern a single file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Warning {
+    /// More files may have been in there than those that are in the list. This says why.
+    Damaged(String),
+    /// Somebody did not want to wait until the new archive was read back.
+    Unchecked,
+}
+
+#[derive(Clone, Debug)]
+pub struct Finished {
+    pub output: PathBuf,
+    pub files: u64,
+    pub bytes: u64,
+    pub problems: Vec<Problem>,
+    /// Is there whether something should be deleted or not.
+    pub warning: Option<Warning>,
+    pub original: Original,
+    /// First picture in the output, for the viewer.
+    pub picture: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    Extract,
+    Create,
+    Test,
+}
+
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub purpose: Purpose,
+    pub archive: PathBuf,
+    pub result: Result<Finished>,
+    /// What stays of an extraction that was given up.
+    pub left: Vec<Problem>,
+}
+
+impl Report {
+    pub fn name(&self) -> String {
+        self.archive.file_name().unwrap_or(self.archive.as_os_str()).to_string_lossy().into_owned()
+    }
+
+    pub fn is_good(&self) -> bool {
+        self.result.as_ref().is_ok_and(|f| f.problems.is_empty() && f.warning.is_none() && !matches!(f.original, Original::Kept(_)))
+    }
+}
+
+#[derive(Clone)]
+pub struct State {
+    pub name: String,
+    pub phase: Phase,
+    /// Counted from zero.
+    pub number: usize,
+    pub count: usize,
+    /// Part of the whole queue that the current step covers.
+    share: (f64, f64),
+    pub reports: Vec<Report>,
+    pub finished: bool,
+    pub seconds: f64,
+}
+
+pub type Notify = Box<dyn Fn(&Report) + Send>;
+
+/// The archives of the whole queue as they were when it began. Nothing that comes out of one of them may take the place of
+/// another one, and a file that has come there in the meantime is not what somebody has chosen.
+struct Inputs {
+    protected: Protected,
+    /// For every request. `None` if nobody can tell.
+    ids: Vec<Option<FileId>>,
+}
+
+impl Inputs {
+    fn of(requests: &[Request]) -> Inputs {
+        let mut inputs = Inputs { protected: Protected::default(), ids: Vec::new() };
+        for request in requests {
+            let id = match request {
+                Request::Create(_) => None,
+                Request::Extract(_) | Request::Test(_) => {
+                    VolumeSet::find(request.path()).parts.iter().chain([&request.path().to_path_buf()]).for_each(|part| inputs.protected.add(part));
+                    Identity::of(request.path()).ok().map(|identity| identity.id)
+                }
+            };
+            inputs.ids.push(id);
+        }
+        inputs
+    }
+
+    fn check(&self, number: usize, path: &Path) -> Result<()> {
+        let is_other = self.ids[number].is_some_and(|id| Identity::of(path).is_ok_and(|now| now.id != id));
+        if is_other { Err(Error::Other(tr("작업을 시작한 뒤에 다른 파일로 바뀌어서 열지 않았습니다. 확인하고 다시 시도하세요.", "It was replaced by another file after the task had started, so it was not opened. Please check it and try again.").into())) } else { Ok(()) }
+    }
+}
+
+pub struct Job {
+    pub progress: Arc<Progress>,
+    state: Mutex<State>,
+    pub desk: Desk<Question, Answer>,
+    waker: Waker,
+    config: Config,
+}
+
+impl Job {
+    /// Starts working right away. `notify` is called on the worker thread after every request.
+    pub fn start(requests: Vec<Request>, config: Config, waker: Waker, notify: Option<Notify>) -> Arc<Job> {
+        let name = requests.first().map(|r| file_name(r.path())).unwrap_or_default();
+        let phase = if matches!(requests.first(), Some(Request::Create(_))) { Phase::Compressing } else { Phase::Opening };
+        let job = Arc::new(Job {
+            progress: Arc::default(),
+            state: Mutex::new(State {
+                name,
+                phase,
+                number: 0,
+                count: requests.len(),
+                share: (0.0, 0.0),
+                reports: Vec::new(),
+                finished: false,
+                seconds: 0.0,
+            }),
+            desk: Desk::new(waker),
+            waker,
+            config,
+        });
+        let own = job.clone();
+        std::thread::spawn(move || {
+            let _gentle = own.config.gentle.then(Gentle::new);
+            let begun = Instant::now();
+            own.work(requests, notify);
+            own.change(|s| {
+                s.finished = true;
+                s.seconds = begun.elapsed().as_secs_f64();
+            });
+        });
+        job
+    }
+
+    pub fn state(&self) -> State {
+        lock(&self.state).clone()
+    }
+
+    /// 0 to 1 for the whole queue.
+    pub fn fraction(&self) -> f64 {
+        let (from, to) = lock(&self.state).share;
+        from + (to - from) * self.progress.fraction()
+    }
+
+    pub fn control(&self) -> &Arc<Control> {
+        &self.progress.control
+    }
+
+    pub fn cancel(&self) {
+        self.control().cancel();
+        self.desk.close();
+    }
+
+    fn change(&self, edit: impl FnOnce(&mut State)) {
+        edit(&mut lock(&self.state));
+        self.waker.wake();
+    }
+
+    fn phase(&self, phase: Phase) {
+        self.change(|s| s.phase = phase);
+    }
+
+    fn work(&self, requests: Vec<Request>, notify: Option<Notify>) {
+        let weights: Vec<f64> = requests.iter().map(Request::weight).collect();
+        let total: f64 = weights.iter().sum();
+        let mut passed = 0.0;
+        let mut passwords = Passwords::default();
+        let inputs = Inputs::of(&requests);
+        for (number, (request, weight)) in requests.iter().zip(&weights).enumerate() {
+            let share = (passed / total, (passed + weight) / total);
+            passed += weight;
+            self.progress.start(0, 0);
+            self.progress.set_current("");
+            self.change(|s| {
+                s.number = number;
+                s.name = file_name(request.path());
+                s.share = share;
+            });
+            // A crash in one archive must not leave the window waiting forever.
+            let result = catch_unwind(AssertUnwindSafe(|| self.perform(number, request, share, &mut passwords, &inputs)))
+                .unwrap_or_else(|_| Err(Error::Other(tr("예상하지 못한 오류가 발생했습니다. 압축파일은 그대로 두었습니다.", "An unexpected error occurred. The archive was left as it is.").into())));
+            let cancelled = matches!(result, Err(Error::Cancelled));
+            let left = std::mem::take(&mut *lock(&self.progress.left));
+            let report = Report { purpose: request.purpose(), archive: request.path().to_path_buf(), result, left };
+            if let Some(notify) = &notify {
+                notify(&report);
+            }
+            self.change(|s| s.reports.push(report));
+            if cancelled || self.control().is_cancelled() {
+                break;
+            }
+        }
+    }
+
+    fn perform(&self, number: usize, request: &Request, share: (f64, f64), passwords: &mut Passwords, inputs: &Inputs) -> Result<Finished> {
+        match request {
+            Request::Extract(request) => self.extract(request, passwords, inputs, number),
+            Request::Create(request) => self.create(request, share),
+            Request::Test(path) => {
+                let _turn = self.wait_for_disks(&[path])?;
+                inputs.check(number, path)?;
+                let archive = self.open(path, None, None, passwords, |i| i.encrypted)?;
+                self.phase(Phase::Checking);
+                let problems = test(&archive, &self.progress)?;
+                // Only what can be read. The rest is among the problems.
+                let bad: HashSet<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+                let good = || archive.info.items.iter().filter(|i| !i.is_dir && !bad.contains(i.path.as_str()));
+                Ok(Finished {
+                    output: path.clone(),
+                    files: good().count() as u64,
+                    bytes: good().filter_map(|i| i.size).fold(0, u64::saturating_add),
+                    problems,
+                    // That is among the problems already.
+                    warning: None,
+                    original: Original::Untouched,
+                    picture: None,
+                })
+            }
+        }
+    }
+
+    fn extract(&self, request: &ExtractRequest, passwords: &mut Passwords, inputs: &Inputs, number: usize) -> Result<Finished> {
+        let home = request.archive.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let destination = request.destination.clone().or_else(|| self.config.extract_to.clone()).unwrap_or(home);
+        let _turn = self.wait_for_disks(&[&request.archive, &destination])?;
+
+        self.phase(Phase::Opening);
+        inputs.check(number, &request.archive)?;
+        let seen = request.seen.as_deref();
+        // Before anybody is asked for the password of another archive.
+        if seen.is_some_and(place::was_replaced) {
+            return Err(Error::Changed);
+        }
+        let selected = |info: &ArchiveInfo| match &request.selection {
+            Some(s) => info.items.iter().any(|i| i.encrypted && s.indices.contains(&i.index)),
+            None => info.encrypted,
+        };
+        // The same names have to come out of it as in that list.
+        let code_page = request.code_page.or(seen.and_then(|seen| seen.code_page));
+        let archive = self.open(&request.archive, code_page, request.password.as_deref(), passwords, selected)?;
+        if seen.is_some_and(|seen| !place::is_same_archive(seen, &archive.info)) {
+            return Err(Error::Changed);
+        }
+        // What was decided for this archive comes before the settings.
+        let config = Config {
+            same_names: request.same_names.unwrap_or(self.config.same_names),
+            without_junk: request.without_junk.unwrap_or(self.config.without_junk),
+            ..self.config.clone()
+        };
+        let mut options = ExtractOptions { selection: request.selection.clone(), ..extract_options(&config, &destination) };
+        options.layout = request.layout.unwrap_or(options.layout);
+        options.protected = inputs.protected.clone();
+        if config.same_names == SameNames::Ask {
+            let conflicts = find_conflicts(&archive.info, &options);
+            if let Some(first) = conflicts.first() {
+                match self.desk.ask(Question::Conflict { count: conflicts.len(), example: file_name(first) }) {
+                    Some(Answer::Conflict(choice)) => options.conflict = choice,
+                    _ => return Err(Error::Cancelled),
+                }
+            }
+        }
+        self.phase(Phase::Extracting);
+        let outcome = extract(&archive, &options, &self.progress)?;
+        let info = archive.info.clone();
+        drop(archive);
+        // Existing files that were kept are no problem, because the user asked for exactly that.
+        let mut problems = [outcome.failures.as_slice(), &outcome.skipped, &outcome.unsure].concat();
+
+        let original = if !request.delete {
+            Original::Untouched
+        } else if request.selection.is_some() {
+            kept(tr("일부 파일만 풀어서", "only some of the files were extracted"))
+        } else if !outcome.failures.is_empty() {
+            kept(tr("풀지 못한 파일이 있어서", "some files could not be extracted"))
+        } else if outcome.left_out {
+            kept(tr("빼고 푼 폴더에 다른 파일이 들어 있어서", "other files are in a folder that was left out"))
+        } else if !outcome.is_complete() {
+            kept(tr("풀지 않은 파일이 있어서", "some files were not extracted"))
+        } else if outcome.files == 0 {
+            kept(tr("압축파일이 비어 있어서", "the archive is empty"))
+        } else if info.damaged || info.missing_volume.is_some() {
+            // Everything that is listed came out, but more may have been in there.
+            kept(tr("압축파일이 손상되어 있어서", "the archive is damaged"))
+        } else if info.volumes_unsure {
+            kept(tr("분할 파일이 모두 이 압축파일의 것인지 확실하지 않아서", "it is not certain that all volumes belong to this archive"))
+        } else {
+            // Until the archive is gone, what came out of it has to stay as it is.
+            match outcome.hold() {
+                Ok(_held) => {
+                    let for_good = self.config.delete_for_good;
+                    self.delete(for_good, tr("압축을 푸는 동안 압축파일이 바뀌어서", "the archive changed while it was being extracted"), |owner| originals::delete_same(&info.known_volumes(), for_good, owner))
+                }
+                Err(changed) => {
+                    problems.extend(changed);
+                    kept(tr("풀어 놓은 파일이 그동안 바뀌어서", "the extracted files have changed in the meantime"))
+                }
+            }
+        };
+        let picture = first_picture(&outcome.output);
+        let warning = info.defects().into_iter().next().map(|defect| Warning::Damaged(defect.reason));
+        Ok(Finished { output: outcome.output, files: outcome.files, bytes: outcome.bytes, problems, warning, original, picture })
+    }
+
+    /// `changed` is the reason if something is not any more what it was when it was read.
+    fn delete(&self, for_good: bool, changed: &str, delete: impl FnOnce(Option<isize>) -> Result<()>) -> Original {
+        // Whoever cancels before this keeps the originals. Whoever does it later only stops what comes after them.
+        let Some(_sealed) = self.control().seal() else { return kept(tr("취소해서", "the task was cancelled")) };
+        self.phase(Phase::Deleting);
+        match delete(self.waker.owner()) {
+            Ok(()) if for_good => Original::Erased,
+            Ok(()) => Original::Recycled,
+            Err(Error::Cancelled) => kept(tr("삭제를 취소해서", "deleting was cancelled")),
+            Err(Error::Changed) => kept(changed),
+            Err(e) => Original::Kept(trf!("원본을 다 지우지는 못했습니다. {e}", "Not everything could be deleted. {e}")),
+        }
+    }
+
+    fn create(&self, request: &CreateRequest, share: (f64, f64)) -> Result<Finished> {
+        let sources: Vec<&Path> = request.sources.iter().map(PathBuf::as_path).chain(request.options.output.parent()).collect();
+        let _turn = self.wait_for_disks(&sources)?;
+        // Reading the finished archive back takes a fraction of the time that compressing took.
+        let middle = share.0 + (share.1 - share.0) * if request.verify || request.delete_sources { 0.8 } else { 1.0 };
+        self.change(|s| {
+            s.phase = Phase::Compressing;
+            s.share = (share.0, middle);
+        });
+        let created = create(&request.sources, &request.options, &self.progress)?;
+        self.change(|s| s.name = file_name(&created.output));
+        let bytes = created.volumes.iter().filter_map(|v| v.metadata().ok()).map(|m| m.len()).fold(0, u64::saturating_add);
+
+        let mut problems = created.failures.clone();
+        // Why the originals have to stay.
+        let mut doubt = if !problems.is_empty() {
+            Some(tr("넣지 못한 파일이 있어서", "some files could not be added").to_string())
+        } else if created.left_out {
+            Some(tr("빼고 압축한 파일이 있어서", "some files were left out").to_string())
+        } else if created.volumes.iter().any(|volume| request.sources.iter().any(|source| is_within(volume, source))) {
+            // It would be deleted together with them.
+            Some(tr("압축파일이 원본 폴더 안에 있어서", "the archive is inside the original folder").to_string())
+        } else {
+            None
+        };
+        let mut warning = None;
+        // As long as this is there, the archive stays as it was when it was checked.
+        let mut held = None;
+        if request.verify || request.delete_sources && doubt.is_none() {
+            self.progress.start(0, 0);
+            self.change(|s| {
+                s.phase = Phase::Checking;
+                s.share = (middle, share.1);
+            });
+            let mut report = |path: String, reason: &str| problems.push(Problem { path, reason: trf!("압축한 뒤 검사해 보니: {reason}", "Check after compressing: {reason}") });
+            let found = match verify_and_hold(&created, request.options.password.clone(), &self.progress) {
+                Ok((bad, hold)) if bad.is_empty() => {
+                    held = Some(hold);
+                    None
+                }
+                Ok((bad, _)) => {
+                    bad.into_iter().for_each(|p| report(p.path, &p.reason));
+                    Some(tr("만든 압축파일을 다시 읽어 보니 오류가 있어서", "reading the new archive again showed errors").to_string())
+                }
+                Err(Error::Cancelled) => {
+                    warning = Some(Warning::Unchecked);
+                    Some(tr("검사를 취소해서", "the check was cancelled").to_string())
+                }
+                Err(e) => {
+                    report(file_name(&created.output), &e.to_string());
+                    Some(tr("만든 압축파일을 검사하지 못해서", "the new archive could not be checked").to_string())
+                }
+            };
+            doubt = doubt.or(found);
+        }
+        let original = match doubt {
+            _ if !request.delete_sources => Original::Untouched,
+            Some(why) => kept(&why),
+            None => {
+                let for_good = self.config.delete_sources_for_good;
+                self.delete(for_good, tr("압축하는 동안 원본이 바뀌어서", "the originals changed while they were being compressed"), |owner| created.originals.delete(for_good, owner))
+            }
+        };
+        drop(held);
+        Ok(Finished { output: created.output, files: created.files, bytes, problems, warning, original, picture: None })
+    }
+
+    /// Opens an archive and makes sure that a needed password is right.
+    fn open(
+        &self,
+        path: &Path,
+        code_page: Option<u32>,
+        password: Option<&str>,
+        passwords: &mut Passwords,
+        needs_password: impl Fn(&ArchiveInfo) -> bool,
+    ) -> Result<Archive> {
+        let progress = self.progress.clone();
+        let options = OpenOptions {
+            code_page,
+            usual_code_page: Some(self.config.code_page).filter(|page| *page != 0),
+            control: self.control().clone(),
+            on_progress: Some(Arc::new(move |done, total| {
+                use std::sync::atomic::Ordering::Relaxed;
+                progress.total.store(total.max(1) * 3, Relaxed);
+                progress.done.store(done, Relaxed);
+            })),
+            ..Default::default()
+        };
+        let archive = open_with(path, &options, password, passwords, &needs_password, &mut |wrong| {
+            match self.desk.ask(Question::Password { wrong }) {
+                Some(Answer::Password { text, remember }) => Some((text, remember)),
+                _ => None,
+            }
+        });
+        self.progress.start(0, 0);
+        archive
+    }
+
+    /// Two jobs on one spinning disk would slow each other down to a crawl, so they take turns.
+    fn wait_for_disks(&self, paths: &[&Path]) -> Result<Vec<Turn>> {
+        let mut disks: Vec<u32> = places(paths).iter().map(|p| util::disk_info(p)).filter(|d| d.rotational).filter_map(|d| d.number).collect();
+        // Always in the same order, so that two jobs cannot wait for each other.
+        disks.sort_unstable();
+        disks.dedup();
+        let mut turns = Vec::new();
+        for disk in disks {
+            let Some(mut turn) = Turn::new(disk) else { continue };
+            if !turn.wait(0) {
+                self.phase(Phase::Waiting);
+                while !turn.wait(100) {
+                    if self.control().is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                }
+            }
+            turns.push(turn);
+        }
+        Ok(turns)
+    }
+}
+
+/// Where to ask for the disk of all these paths. Asking takes a while, and thousands of files in one folder are on one disk.
+/// Links may lead to another one, so they are asked themselves.
+fn places<'a>(paths: &[&'a Path]) -> HashSet<&'a Path> {
+    let place = |path: &'a Path| match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(path),
+        _ => path,
+    };
+    paths.iter().map(|path| place(path)).collect()
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// Whether a path is this folder or file, or lies somewhere in it. However they are written: with other letters, as a
+/// short name or by way of a link.
+fn is_within(path: &Path, folder: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<String> {
+        // What cannot be opened can at least be compared by its name.
+        let full = path.canonicalize().or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf());
+        let text = full.to_string_lossy().to_lowercase();
+        let text = match text.strip_prefix(r"\\?\unc\") {
+            Some(share) => format!(r"\\{share}"),
+            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+        };
+        text.split(['\\', '/']).filter(|part| !part.is_empty()).map(str::to_string).collect()
+    };
+    parts(path).starts_with(&parts(folder))
+}
+
+/// The first picture someone would look at in a freshly extracted folder.
+fn first_picture(output: &Path) -> Option<PathBuf> {
+    if output.is_file() {
+        return (kind_of(&file_name(output)) == Kind::Image).then(|| output.to_path_buf());
+    }
+    let mut folders = vec![output.to_path_buf()];
+    let mut looked_at = 0;
+    while let Some(folder) = folders.pop() {
+        // One folder that cannot be read does not end the search.
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        let mut entries: Vec<(String, bool)> =
+            entries.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir()))).collect();
+        looked_at += entries.len();
+        entries.sort_by_cached_key(|(name, _)| dz_engine::names::sort_key(name));
+        if let Some((name, _)) = entries.iter().find(|(name, dir)| !dir && kind_of(name) == Kind::Image) {
+            return Some(folder.join(name));
+        }
+        if looked_at > 20_000 {
+            return None;
+        }
+        folders.extend(entries.iter().rev().filter(|(_, dir)| *dir).map(|(name, _)| folder.join(name)));
+    }
+    None
+}
+
+/// As long as one of these exists, other programs go first.
+struct Gentle;
+
+static GENTLE: Mutex<usize> = Mutex::new(0);
+
+impl Gentle {
+    fn new() -> Gentle {
+        Gentle::count(|n| n + 1);
+        Gentle
+    }
+
+    fn count(change: impl FnOnce(usize) -> usize) {
+        let mut count = lock(&GENTLE);
+        *count = change(*count);
+        let class = if *count > 0 { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+        let _ = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+    }
+}
+
+impl Drop for Gentle {
+    fn drop(&mut self) {
+        Gentle::count(|n| n - 1);
+    }
+}
+
+/// Right to use a hard disk, shared by all DobongZip processes.
+struct Turn {
+    mutex: HANDLE,
+    owned: bool,
+}
+
+impl Turn {
+    fn new(disk: u32) -> Option<Turn> {
+        let name = HSTRING::from(format!("Local\\DobongZip-disk-{disk}"));
+        let mutex = unsafe { CreateMutexW(None, false, &name) }.ok()?;
+        Some(Turn { mutex, owned: false })
+    }
+
+    fn wait(&mut self, milliseconds: u32) -> bool {
+        // "Abandoned" means that the other process crashed; the disk is free then as well.
+        self.owned = matches!(unsafe { WaitForSingleObject(self.mutex, milliseconds) }, WAIT_OBJECT_0 | WAIT_ABANDONED);
+        self.owned
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        unsafe {
+            if self.owned {
+                let _ = ReleaseMutex(self.mutex);
+            }
+            let _ = CloseHandle(self.mutex);
+        }
+    }
+}
+
+// Without a window there is nobody to wake, which only debug builds allow for.
+#[cfg(all(test, debug_assertions))]
+pub mod tests {
+    use super::*;
+    use dz_engine::create::Kind as Format;
+    use std::fs;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Folder {
+            let root = std::env::temp_dir().join(format!("dz-job-{}", util::unique_id()));
+            fs::create_dir_all(&root).unwrap();
+            Folder(root)
+        }
+
+        fn write(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.0.join(name)).unwrap_or_default()
+        }
+
+        fn names(&self, folder: &str) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(self.0.join(folder)).unwrap().map(|e| file_name(&e.unwrap().path())).collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Does the work, giving this answer to every question.
+    fn run(request: Request, config: &Config, answer: Option<Conflict>) -> (Finished, usize) {
+        let job = Job::start(vec![request], config.clone(), Waker::none(), None);
+        let mut questions = 0;
+        while !job.state().finished {
+            if job.desk.question().is_some() {
+                questions += 1;
+                job.desk.reply(Answer::Conflict(answer.unwrap()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        (job.state().reports.remove(0).result.unwrap(), questions)
+    }
+
+    #[test]
+    fn nothing_is_different_at_first() {
+        let (options, usual) = (extract_options(&Config::default(), Path::new("a")), ExtractOptions::smart(Path::new("a")));
+        assert_eq!(format!("{options:?}"), format!("{usual:?}"));
+    }
+
+    #[test]
+    fn originals_stay_when_the_archive_does_not_hold_all_of_them() {
+        let dir = Folder::new();
+        dir.write("일/a.txt", "a");
+        dir.write("일/b.tmp", "b");
+        let config = Config { delete_sources_for_good: true, ..Config::default() };
+        let create = |name: &str, leave_out: &[&str]| {
+            let leave_out = leave_out.iter().map(|n| n.to_string()).collect();
+            let options = CreateOptions { leave_out, ..CreateOptions::new(dir.0.join(name), Format::Zip) };
+            run(Request::Create(CreateRequest { sources: vec![dir.0.join("일")], options, verify: true, delete_sources: true }), &config, None).0
+        };
+        let first = create("a.zip", &["*.tmp"]);
+        assert!(matches!(first.original, Original::Kept(_)) && first.problems.is_empty(), "{first:?}");
+        assert_eq!((first.files, dir.names("일").len()), (1, 2));
+        // Nobody misses these.
+        let second = create("b.zip", &["Thumbs.db"]);
+        assert_eq!((second.files, &second.original), (2, &Original::Erased));
+        assert_eq!(dir.names("."), ["a.zip", "b.zip"]);
+    }
+
+    #[test]
+    fn a_new_archive_is_not_deleted_with_its_originals() {
+        let dir = Folder::new();
+        let config = Config { delete_sources_for_good: true, ..Config::default() };
+        let create = |output: &str, volume_size| {
+            let options = CreateOptions { volume_size, ..CreateOptions::new(dir.0.join(output), Format::Zip) };
+            // The folder may be written differently.
+            let sources = vec![dir.0.join("Album")];
+            run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: true }), &config, None).0
+        };
+        dir.write("album/a.txt", "a");
+        dir.write("album/sub/b.txt", "b");
+        for (output, volume_size) in [("album/album.zip", None), ("ALBUM/sub/x.zip", None), ("album/parts.zip", Some(100))] {
+            let done = create(output, volume_size);
+            assert!(matches!(&done.original, Original::Kept(why) if why.contains("원본 폴더 안")), "{done:?}");
+            assert!(done.problems.is_empty() && done.output.exists(), "{done:?}");
+            assert_eq!((dir.read("album/a.txt"), dir.read("album/sub/b.txt")), ("a".into(), "b".into()));
+        }
+        // Next to the folder is fine, even with a similar name.
+        let done = create("album.zip", None);
+        assert_eq!((&done.original, dir.names(".")), (&Original::Erased, vec!["album.zip".to_string()]));
+    }
+
+    #[test]
+    fn paths_are_compared_like_windows_does() {
+        let dir = Folder::new();
+        let file = dir.write("Album/Sub/a.txt", "a");
+        let album = dir.0.join("album");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", album.display()));
+        for folder in [&album, &verbatim, &album.join("sub"), &album.join("sub").join("..").join("SUB"), &file] {
+            assert!(is_within(&file, folder), "{}", folder.display());
+        }
+        dir.write("Album 2/a.txt", "a");
+        for other in ["Album 2", "Alb", "Album/Sub/a", "Album/a.txt"] {
+            assert!(!is_within(&file, &dir.0.join(other)), "{other}");
+        }
+        assert!(!is_within(&album, &file));
+        // Nothing of this exists.
+        assert!(is_within(Path::new(r"\\?\Q:\A\b.zip"), Path::new(r"q:\a\")) && !is_within(Path::new(r"Q:\ab.zip"), Path::new(r"Q:\a")));
+    }
+
+    #[test]
+    fn an_archive_stays_when_only_a_part_was_extracted() {
+        let dir = Folder::new();
+        let sources = vec![dir.write("a.txt", "a"), dir.write("b.txt", "b")];
+        let archive = dir.0.join("c.zip");
+        let options = CreateOptions::new(archive.clone(), Format::Zip);
+        run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false }), &Config::default(), None);
+        let config = Config { delete_for_good: true, ..Config::default() };
+        let extract = |selection| {
+            let request = ExtractRequest { selection, destination: Some(dir.0.join("out")), ..ExtractRequest::new(archive.clone(), true) };
+            run(Request::Extract(request), &config, None).0
+        };
+        let part = extract(Some(Selection { indices: [0].into(), base: String::new() }));
+        assert_eq!((part.files, part.problems.len()), (1, 0));
+        assert!(matches!(&part.original, Original::Kept(why) if why.contains("일부")) && archive.exists(), "{part:?}");
+        let whole = extract(None);
+        assert_eq!((whole.files, whole.original, archive.exists()), (2, Original::Erased, false));
+    }
+
+    /// The numbers of a selection only mean something in the archive that they were chosen in.
+    #[test]
+    fn a_selection_is_not_used_on_another_archive() {
+        let dir = Folder::new();
+        let path = pack(&dir, &[dir.write("in/a.txt", "a"), dir.write("in/b.txt", "b")], "x.zip");
+        let seen = Archive::open(&path, &OpenOptions::default()).unwrap().info.clone();
+        let extract = |selection: Option<Selection>, delete: bool| {
+            let destination = Some(dir.0.join("out"));
+            let request = ExtractRequest { selection, seen: Some(seen.clone()), destination, ..ExtractRequest::new(path.clone(), delete) };
+            let config = Config { delete_for_good: true, ..Config::default() };
+            let job = Job::start(vec![Request::Extract(request)], config, Waker::none(), None);
+            while !job.state().finished {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            job.state().reports.remove(0).result
+        };
+        let second = || Some(Selection { indices: [1].into(), base: String::new() });
+        assert_eq!(extract(second(), false).unwrap().files, 1);
+        fs::remove_dir_all(dir.0.join("out")).unwrap();
+        // Another program saved another one under the same name.
+        let other = pack(&dir, &[dir.write("in/c.txt", "c"), dir.write("in/d.txt", "d")], "y.zip");
+        fs::rename(other, &path).unwrap();
+        for (selection, delete) in [(second(), false), (None, true)] {
+            let result = extract(selection, delete);
+            assert!(matches!(result, Err(Error::Changed)), "{result:?}");
+            assert!(!dir.0.join("out").exists() && path.exists());
+        }
+    }
+
+    #[test]
+    fn a_disk_is_asked_for_once() {
+        let dir = Folder::new();
+        let files: Vec<PathBuf> = (0..50).map(|n| dir.write(&format!("in/{n}.txt"), "x")).collect();
+        let (folder, missing) = (dir.0.join("in"), dir.0.join("nowhere/x"));
+        let mut paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        assert_eq!(places(&paths), [folder.as_path()].into());
+        paths.extend([folder.as_path(), missing.as_path(), dir.0.as_path()]);
+        assert_eq!(places(&paths), [folder.as_path(), &missing, &dir.0].into());
+        assert_eq!(places(&[Path::new("nowhere.txt")]), [Path::new("nowhere.txt")].into());
+    }
+
+    /// One file or link in a tar, with 512 bytes for the header and as many as needed for the contents.
+    pub fn tar_entry(name: &str, kind: u8, target: &str, data: &[u8]) -> Vec<u8> {
+        let mut block = vec![0u8; 512];
+        let mut put = |at: usize, text: &[u8]| block[at..at + text.len()].copy_from_slice(text);
+        put(0, name.as_bytes());
+        put(100, b"0000644\0");
+        put(124, format!("{:011o}\0", data.len()).as_bytes());
+        put(136, b"00000000000\0");
+        put(148, b"        ");
+        put(156, &[kind]);
+        put(157, target.as_bytes());
+        put(257, b"ustar\x0000");
+        let sum: u32 = block.iter().map(|b| *b as u32).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        block.extend(data);
+        block.resize(block.len().next_multiple_of(512), 0);
+        block
+    }
+
+    /// All that can still be seen in it comes out without any problem, and yet it is not everything.
+    #[test]
+    fn a_damaged_archive_is_never_deleted() {
+        let dir = Folder::new();
+        let whole = [tar_entry("a.txt", b'0', "", b"a"), tar_entry("b.txt", b'0', "", b"b"), vec![0; 1024]].concat();
+        let config = Config { delete_for_good: true, ..Config::default() };
+        let extract = |name: &str, data: &[u8]| {
+            let archive = dir.0.join(name);
+            fs::write(&archive, data).unwrap();
+            let request = ExtractRequest { destination: Some(dir.0.join("out")), ..ExtractRequest::new(archive.clone(), true) };
+            (run(Request::Extract(request), &config, None).0, archive.exists())
+        };
+        // The first file is complete. Of the second there is only half a header.
+        let (cut, exists) = extract("cut.tar", &whole[..1024 + 256]);
+        assert_eq!((cut.files, cut.problems.len(), exists), (1, 0, true), "{cut:?}");
+        assert!(matches!(&cut.original, Original::Kept(why) if why.contains("손상")), "{cut:?}");
+        // The warning does not depend on whether it should be deleted.
+        let keep = |name: &str, data: &[u8]| {
+            fs::write(dir.0.join(name), data).unwrap();
+            run(Request::Extract(ExtractRequest { destination: Some(dir.0.join("out")), ..ExtractRequest::new(dir.0.join(name), false) }), &config, None).0
+        };
+        let damaged = keep("cut.tar", &whole[..1024 + 256]);
+        assert!(matches!(&damaged.warning, Some(Warning::Damaged(why)) if why.contains("손상")) && damaged.warning == cut.warning, "{damaged:?}");
+        assert_eq!((damaged.files, damaged.original), (1, Original::Untouched));
+        assert_eq!(keep("whole.tar", &whole).warning, None);
+        let (good, exists) = extract("good.tar", &whole);
+        assert_eq!((good.files, good.original, exists), (2, Original::Erased, false));
+    }
+
+    /// Only existing files are left out on purpose. Links that lead nowhere are a problem, whatever is set.
+    #[test]
+    fn broken_links_are_reported_even_when_existing_files_are_skipped() {
+        let dir = Folder::new();
+        let tar = |name: &str, link: &str| {
+            let path = dir.0.join(name);
+            let data = [tar_entry("a.txt", b'0', "", b"new"), tar_entry("link.txt", b'2', link, b""), vec![0; 1024]].concat();
+            fs::write(&path, data).unwrap();
+            path
+        };
+        dir.write("out/a.txt", "old");
+        let config = Config { new_folder: NewFolder::Never, delete_for_good: true, ..Config::default() };
+        for same_names in [SameNames::Skip, SameNames::OverwriteOlder] {
+            let request = ExtractRequest {
+                destination: Some(dir.0.join("out")),
+                same_names: Some(same_names),
+                ..ExtractRequest::new(tar("broken.tar", "nowhere.txt"), true)
+            };
+            let done = run(Request::Extract(request), &config, None).0;
+            assert_eq!(done.problems.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["link.txt"], "{done:?}");
+            assert!(matches!(done.original, Original::Kept(_)), "{done:?}");
+            assert_eq!((dir.names("out"), dir.read("out/a.txt")), (vec!["a.txt".to_string()], "old".into()));
+        }
+    }
+
+    #[test]
+    fn settings_decide_how_archives_are_extracted() {
+        let dir = Folder::new();
+        let sources = vec![dir.write("일/a.txt", "new"), dir.write("일/b.txt", "b"), dir.write("일/Thumbs.db", "x")];
+        let archive = dir.0.join("일.zip");
+        let options = CreateOptions::new(archive.clone(), Format::Zip);
+        run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false }), &Config::default(), None);
+        dir.write("모음/a.txt", "old");
+
+        let config = Config {
+            extract_to: Some(dir.0.join("모음")),
+            new_folder: NewFolder::Never,
+            same_names: SameNames::Skip,
+            without_junk: true,
+            gentle: true,
+            ..Config::default()
+        };
+        let extract = |same_names, config: &Config, answer| {
+            run(Request::Extract(ExtractRequest { same_names, ..ExtractRequest::new(archive.clone(), true) }), config, answer)
+        };
+        let (skipped, questions) = extract(None, &config, None);
+        // The archive stays, because it holds something that is nowhere else.
+        assert!(matches!(skipped.original, Original::Kept(_)) && skipped.problems.is_empty(), "{skipped:?}");
+        assert_eq!((questions, dir.names("모음"), dir.read("모음/a.txt")), (0, vec!["a.txt".into(), "b.txt".into()], "old".into()));
+
+        // What was decided for this archive counts more than what is usual.
+        let keep = Config { delete_for_good: true, ..config };
+        let (both, questions) = extract(Some(SameNames::Ask), &keep, Some(Conflict::KeepBoth));
+        assert_eq!((questions, both.original, both.files), (1, Original::Erased, 2));
+        assert_eq!(dir.names("모음"), ["a (2).txt", "a.txt", "b (2).txt", "b.txt"]);
+        assert_eq!((dir.read("모음/a (2).txt"), archive.exists()), ("new".into(), false));
+    }
+
+    #[test]
+    fn review_guard_flat_overwrite_keeps_its_own_input() {
+        let dir = Folder::new();
+        let pack = |source: PathBuf, name: &str| {
+            let options = CreateOptions::new(dir.0.join(name), Format::Zip);
+            create(&[source], &options, &Arc::default()).unwrap().output
+        };
+        let inner = pack(dir.write("in/note.txt", "abc"), "in/album.zip");
+        let outer = pack(inner.clone(), "album.zip");
+        let before = fs::read(&outer).unwrap();
+        let cfg = Config { same_names: SameNames::Overwrite, ..Config::default() };
+        let req = ExtractRequest { layout: Some(Layout::Flat), ..ExtractRequest::new(outer.clone(), false) };
+        let (done, _) = run(Request::Extract(req), &cfg, None);
+        assert!(done.problems.is_empty());
+        assert_ne!(done.output, outer);
+        assert_eq!(fs::read(outer).unwrap(), before);
+        assert_eq!(fs::read(done.output).unwrap(), fs::read(inner).unwrap());
+    }
+
+    /// Does all of them one after the other. `meanwhile` happens while the question about names that exist is open.
+    fn run_all(requests: Vec<Request>, config: &Config, meanwhile: &dyn Fn()) -> Vec<Finished> {
+        let job = Job::start(requests, config.clone(), Waker::none(), None);
+        while !job.state().finished {
+            if job.desk.question().is_some() {
+                meanwhile();
+                job.desk.reply(Answer::Conflict(Conflict::Overwrite));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let reports = job.state().reports;
+        reports.into_iter().map(|report| report.result.unwrap()).collect()
+    }
+
+    fn pack(dir: &Folder, sources: &[PathBuf], name: &str) -> PathBuf {
+        create(sources, &CreateOptions::new(dir.0.join(name), Format::Zip), &Arc::default()).unwrap().output
+    }
+
+    #[test]
+    fn an_archive_does_not_overwrite_the_ones_after_it() {
+        let dir = Folder::new();
+        let second = pack(&dir, &[dir.write("in/second.txt", "second")], "second.zip");
+        // Another name for the third one.
+        let third = pack(&dir, &[dir.write("in/third.txt", "third")], "third.zip");
+        fs::hard_link(&third, dir.0.join("또 다른 이름.zip")).unwrap();
+        let first = pack(&dir, &[dir.write("in/second.zip", "x"), dir.write("in/또 다른 이름.zip", "y")], "first.zip");
+        let before = [&second, &third].map(|path| fs::read(path).unwrap());
+        let config = Config { same_names: SameNames::Overwrite, delete_for_good: true, ..Config::default() };
+        let extract = |path: &PathBuf| Request::Extract(ExtractRequest { layout: Some(Layout::Flat), ..ExtractRequest::new(path.clone(), false) });
+        let done = run_all(vec![extract(&first), extract(&second), extract(&third)], &config, &|| ());
+        assert!(done.iter().all(|d| d.problems.is_empty()), "{done:?}");
+        assert_eq!([&second, &third].map(|path| fs::read(path).unwrap()), before);
+        assert_eq!((dir.read("second.txt"), dir.read("third.txt")), ("second".into(), "third".into()));
+        assert_eq!((dir.read("second (2).zip"), dir.read("또 다른 이름 (2).zip")), ("x".into(), "y".into()));
+    }
+
+    /// There is a lot of time for that while a question is waiting for its answer.
+    #[test]
+    fn a_file_that_came_in_place_of_the_archive_stays() {
+        let dir = Folder::new();
+        let archive = pack(&dir, &[dir.write("in/a.txt", "new")], "x.zip");
+        dir.write("a.txt", "old");
+        let config = Config { same_names: SameNames::Ask, delete_for_good: true, ..Config::default() };
+        let request = || Request::Extract(ExtractRequest { layout: Some(Layout::Flat), ..ExtractRequest::new(archive.clone(), true) });
+        let done = run_all(vec![request()], &config, &|| {
+            fs::rename(&archive, dir.0.join("moved.zip")).unwrap();
+            fs::write(&archive, "something else").unwrap();
+        });
+        assert!(matches!(&done[0].original, Original::Kept(why) if why.contains("바뀌어서")), "{done:?}");
+        assert_eq!((fs::read_to_string(&archive).unwrap(), dir.0.join("moved.zip").exists(), dir.read("a.txt")), ("something else".into(), true, "new".into()));
+
+        // If nothing happens, it is deleted.
+        fs::rename(dir.0.join("moved.zip"), &archive).unwrap();
+        assert_eq!((run_all(vec![request()], &config, &|| ())[0].original.clone(), archive.exists()), (Original::Erased, false));
+    }
+
+    /// An archive that was exchanged for another one before its turn came is not opened.
+    #[test]
+    fn a_queue_only_takes_what_was_put_into_it() {
+        let dir = Folder::new();
+        let first = pack(&dir, &[dir.write("in/a.txt", "a")], "first.zip");
+        let second = pack(&dir, &[dir.write("in/b.txt", "b")], "second.zip");
+        let inputs = Inputs::of(&[Request::Test(first.clone()), Request::Test(second.clone())]);
+        assert!(inputs.check(0, &first).is_ok() && inputs.check(1, &second).is_ok());
+        fs::rename(&second, dir.0.join("moved.zip")).unwrap();
+        fs::copy(&first, &second).unwrap();
+        assert!(inputs.check(0, &first).is_ok() && inputs.check(1, &second).is_err());
+    }
+
+    /// Everything has been read long before everything is written.
+    #[test]
+    fn whoever_cancels_keeps_the_archive() {
+        let dir = Folder::new();
+        let sources: Vec<PathBuf> = (0..240).map(|n| dir.write(&format!("in/{n:03}.txt"), "original")).collect();
+        let archive = pack(&dir, &sources, "x.zip");
+        let config = Config { delete_for_good: true, ..Config::default() };
+        for round in 0..12u64 {
+            let request = ExtractRequest { destination: Some(dir.0.join("out")), ..ExtractRequest::new(archive.clone(), true) };
+            let job = Job::start(vec![Request::Extract(request)], config.clone(), Waker::none(), None);
+            // Each time a little later.
+            while !job.state().finished && job.progress.files_done.load(std::sync::atomic::Ordering::Relaxed) < round * 15 {
+                std::hint::spin_loop();
+            }
+            job.cancel();
+            let was_late = !job.control().is_cancelled() || job.state().phase == Phase::Deleting;
+            while !job.state().finished {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            match job.state().reports.remove(0) {
+                Report { result: Err(Error::Cancelled), left, .. } => assert!(left.is_empty() && archive.exists() && !dir.0.join("out").exists(), "{left:?}"),
+                Report { result: Ok(done), .. } if matches!(done.original, Original::Kept(_)) => {
+                    assert!(archive.exists() && done.files == 240, "{done:?}");
+                    fs::remove_dir_all(dir.0.join("out")).unwrap();
+                }
+                // It was being deleted already, and that is what the window said.
+                report => {
+                    assert!(was_late && report.is_good(), "{report:?}");
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_deleted_after_cancelling() {
+        let job = |cancel: bool| {
+            let job = Job::start(Vec::new(), Config::default(), Waker::none(), None);
+            if cancel {
+                job.cancel();
+            }
+            job
+        };
+        let deleted = std::cell::Cell::new(0);
+        let delete = |job: &Job| {
+            job.delete(true, "바뀌어서", |_| {
+                deleted.set(deleted.get() + 1);
+                // Too late for this one, and it does not stop half way.
+                job.cancel();
+                assert!(!job.control().is_cancelled() && job.control().is_cancel_wanted());
+                Ok(())
+            })
+        };
+        assert!(matches!(delete(&job(true)), Original::Kept(why) if why.contains("취소해서")) && deleted.get() == 0);
+        let running = job(false);
+        assert_eq!((delete(&running), deleted.get()), (Original::Erased, 1));
+        // From now on it counts.
+        assert!(running.control().is_cancelled() && matches!(delete(&running), Original::Kept(_)) && deleted.get() == 1);
+    }
+
+    #[test]
+    fn parts_that_do_not_belong_to_an_archive_stay() {
+        let dir = Folder::new();
+        let config = Config { delete_for_good: true, ..Config::default() };
+        let extract = |path: PathBuf| {
+            let request = ExtractRequest { destination: Some(dir.0.join("out")), ..ExtractRequest::new(path, true) };
+            let job = Job::start(vec![Request::Extract(request)], config.clone(), Waker::none(), None);
+            while !job.state().finished {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            job.state().reports.remove(0).result
+        };
+        let zip = |text: &str| fs::read(pack(&dir, &[dir.write(&format!("in/{text}.txt"), text)], &format!("{text}.zip"))).unwrap();
+        // Two archives of their own, with a gap between them.
+        for (name, text) in [("clip.zip.001", "one"), ("clip.zip.003", "three")] {
+            fs::write(dir.0.join(name), zip(text)).unwrap();
+        }
+        assert_eq!(extract(dir.0.join("clip.zip.003")).unwrap_err(), Error::MissingVolume("clip.zip.002".into()));
+        assert!(dir.0.join("clip.zip.001").exists() && dir.0.join("clip.zip.003").exists() && !dir.0.join("out").exists());
+
+        fs::write(dir.0.join("film.zip.001"), zip("film")).unwrap();
+        dir.write("film.zip.002", "a letter to somebody");
+        let done = extract(dir.0.join("film.zip.001")).unwrap();
+        assert!(matches!(&done.original, Original::Kept(why) if why.contains("분할")) && done.files == 1, "{done:?}");
+        assert!(dir.0.join("film.zip.001").exists() && dir.0.join("film.zip.002").exists());
+
+        // Real volumes go together, whichever of them was picked.
+        let sources = [dir.write("in/long.txt", &"abc".repeat(200))];
+        let options = CreateOptions { volume_size: Some(300), level: dz_engine::create::Level::Store, ..CreateOptions::new(dir.0.join("whole.zip"), Format::Zip) };
+        let volumes = create(&sources, &options, &Arc::default()).unwrap().volumes;
+        let done = extract(volumes[1].clone()).unwrap();
+        assert!(volumes.len() > 2 && done.original == Original::Erased && volumes.iter().all(|v| !v.exists()), "{done:?}");
+    }
+
+    #[test]
+    fn a_new_archive_that_was_not_checked_says_so() {
+        let dir = Folder::new();
+        let source = dir.write("in/a.bin", "");
+        fs::File::options().write(true).open(&source).unwrap().set_len(16 << 20).unwrap();
+        let config = Config { delete_sources_for_good: true, ..Config::default() };
+        // Somebody cancels as soon as the archive is there. Now and then it has been checked by then.
+        let cancelled = |delete_sources: bool| {
+            let options = CreateOptions { level: dz_engine::create::Level::Store, ..CreateOptions::new(dir.0.join("x.zip"), Format::Zip) };
+            let request = CreateRequest { sources: vec![source.clone()], options, verify: true, delete_sources };
+            let job = Job::start(Vec::new(), config.clone(), Waker::none(), None);
+            let done = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !matches!(job.state().phase, Phase::Checking | Phase::Deleting) {
+                        std::hint::spin_loop();
+                    }
+                    job.cancel();
+                });
+                job.create(&request, (0.0, 1.0)).unwrap()
+            });
+            fs::remove_file(&done.output).unwrap();
+            if done.original == Original::Erased {
+                fs::File::create(&source).unwrap().set_len(16 << 20).unwrap();
+            }
+            done
+        };
+        for delete_sources in [false, true] {
+            let done = (0..30).map(|_| cancelled(delete_sources)).find(|done| done.warning.is_some()).expect("too late every time");
+            assert_eq!((&done.warning, source.exists()), (&Some(Warning::Unchecked), true));
+            assert_eq!(matches!(&done.original, Original::Kept(why) if why.contains("취소해서")), delete_sources, "{done:?}");
+            let report = Report { purpose: Purpose::Create, archive: done.output.clone(), result: Ok(done), left: Vec::new() };
+            assert!(!report.is_good());
+        }
+    }
+    #[test]
+    fn review_guard_excluded_subfolder_keeps_source_documents() {
+        let dir = Folder::new();
+        let notes = dir.write("project/._draft/notes.txt", "draft");
+        dir.write("project/final.txt", "final");
+        let cfg = Config { delete_sources_for_good: true, pack_junk: false, ..Config::default() };
+        let options = CreateOptions {
+            leave_out: crate::compress::left_out(&cfg),
+            ..CreateOptions::new(dir.0.join("project.zip"), Format::Zip)
+        };
+        let request = CreateRequest {
+            sources: vec![dir.0.join("project")], options, verify: true, delete_sources: true,
+        };
+        let (done, _) = run(Request::Create(request), &cfg, None);
+        assert!(matches!(done.original, Original::Kept(_)), "{done:?}");
+        assert_eq!(fs::read_to_string(notes).unwrap(), "draft");
+    }
+
+    #[test]
+    fn review_guard_stale_selection_cannot_drop_a_new_entry() {
+        use dz_engine::create::modify;
+        let dir = Folder::new();
+        let options = CreateOptions::new(dir.0.join("docs.zip"), Format::Zip);
+        let sources = [dir.write("a.txt", "a"), dir.write("b.txt", "b")];
+        let path = create(&sources, &options, &Arc::default()).unwrap().output;
+        let open = || Archive::open(&path, &OpenOptions::default()).unwrap();
+        let old = open().info.clone();
+        let id = old.items.iter().find(|i| i.path == "a.txt").unwrap().index;
+        let reopen = || Archive::reopen(&old, None, &Arc::default());
+        let add = [dir.write("c.txt", "c")];
+        let added = modify(reopen().unwrap(), &Default::default(), &add, "", &[], &Arc::default());
+        assert!(added.unwrap().is_empty());
+        assert!(open().info.items.iter().any(|i| i.path == "c.txt"));
+        let before = fs::read(&path).unwrap();
+        let result = reopen().and_then(|zip| modify(zip, &[id].into(), &[], "", &[], &Arc::default()));
+        assert!(open().info.items.iter().any(|i| i.path == "c.txt"), "{result:?}");
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn review_guard_test_reports_a_truncated_tar_header() {
+        let dir = Folder::new();
+        let tar = [
+            tar_entry("a.txt", b'0', "", b"a"),
+            tar_entry("b.txt", b'0', "", b"b"),
+            vec![0; 1024],
+        ].concat();
+        let path = dir.0.join("cut.tar");
+        fs::write(&path, &tar[..1280]).unwrap();
+        let archive = Archive::open(&path, &OpenOptions::default()).unwrap();
+        assert!(archive.info.damaged);
+        assert!(!matches!(test(&archive, &Arc::default()), Ok(issues) if issues.is_empty()));
+    }
+
+    #[test]
+    fn other_programs_may_go_first() {
+        use windows::Win32::System::Threading::GetPriorityClass;
+        let now = || unsafe { GetPriorityClass(GetCurrentProcess()) };
+        let (one, two) = (Gentle::new(), Gentle::new());
+        drop(one);
+        assert_eq!(now(), BELOW_NORMAL_PRIORITY_CLASS.0);
+        drop(two);
+        // Another test may be doing its work gently at the same moment.
+        let is_usual = || now() == NORMAL_PRIORITY_CLASS.0;
+        assert!((0..500).any(|_| is_usual() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
+    }
+}

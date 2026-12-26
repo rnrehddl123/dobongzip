@@ -1,0 +1,2135 @@
+//! The main window: ways between folders, archives and pictures, and everything that happens on top of them.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dz_engine::create::modify;
+use dz_engine::error::{os_message, Error, Result};
+use dz_engine::extract::{extract, ExtractOptions, Layout, Problem, Progress, Selection};
+use dz_engine::lang::{many, tr, Text};
+use dz_engine::trf;
+use dz_engine::streams::lock;
+use dz_engine::{recycle, Archive, ArchiveInfo};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+use crate::chrome;
+use crate::comic;
+use crate::compress::{left_out, CompressForm};
+use crate::config::{self, Config, WindowSize};
+use crate::dragdrop::{Outgoing, Prepare};
+use crate::epub::{is_book_file, Fault};
+use crate::fontform::FontForm;
+use crate::forms::Dialog;
+use crate::gfx::{Align, Color, Rect};
+use crate::home::Home;
+use crate::icons::Icons;
+use crate::job::{Original, Purpose, Report, Request};
+use crate::jobview;
+use crate::media;
+use crate::mountain::emblem;
+use crate::opening::Opening;
+use crate::paper::{self, Paper, Reading};
+use crate::place::{is_same_archive, outputs, Bundle, Folder, Inside, Place};
+use crate::player::{Films, Player};
+use crate::reader::{self, Reader, Volume};
+use crate::session::{Session, StayAlive, WindowSession};
+use crate::settings::Tab;
+use crate::setup::{self, Offer};
+use crate::setupform::SetupForm;
+use crate::shelf::{is_ours, Memory, Shelf};
+use crate::shell;
+use crate::start;
+use crate::task::Task;
+use crate::theme::{icon, Theme, BODY, DARK, SMALL, STRONG, TITLE};
+use crate::tree::{kind_of, kind_of_file, Kind, Tree};
+use crate::typeface;
+use crate::ui::{id, Look, Ui};
+use crate::update::{self, Release};
+use crate::updateform::UpdateForm;
+use crate::viewer::{self, Album, Begin, Flight, Leave, Origin, Show};
+use crate::window::{self, View, Waker};
+
+/// Height of the title bar.
+pub const BAR: f32 = 46.0;
+
+/// What all pages share.
+pub struct Common {
+    pub waker: Waker,
+    pub config: Config,
+    pub icons: Icons,
+    /// Whether the arrows in the title bar lead anywhere.
+    back: bool,
+    forward: bool,
+    outbox: Sender<Go>,
+}
+
+impl Common {
+    /// Runs a dialog of Windows after this frame and continues with its result.
+    pub fn ask_outside(&self, ui: &mut Ui, dialog: impl FnOnce(HWND) -> Option<Go> + 'static) {
+        let (outbox, waker) = (self.outbox.clone(), self.waker);
+        ui.later(move |hwnd| {
+            if let Some(go) = dialog(hwnd) {
+                let _ = outbox.send(go);
+                waker.wake();
+            }
+        });
+    }
+}
+
+/// Part of the path in the title bar.
+#[derive(Clone)]
+pub enum Step {
+    Home,
+    Path(PathBuf),
+    Place(Place),
+    Inside(u32),
+}
+
+/// What to do with entries that were taken out of an archive.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Then {
+    Document,
+    Program,
+    Archive,
+    /// A text or a PDF file, which is read here.
+    Paper,
+    Clipboard,
+}
+
+/// Everything a page can ask the window to do.
+pub enum Go {
+    Home,
+    Back,
+    Forward,
+    /// Back, or close the window if there is nothing to go back to.
+    Leave,
+    /// File or folder on disk.
+    Path(PathBuf),
+    Place(Place),
+    /// Folder of the archive that is being shown.
+    Inside(u32),
+    /// Pictures of the current place; none means all of them.
+    Look { nodes: Vec<u32>, begin: Begin },
+    /// Films of the current place, and which of them to begin with.
+    Watch { nodes: Vec<u32>, at: usize },
+    /// The current place is a book, made of text or of pictures.
+    Read(Begin),
+    CloseViewer,
+    Reload,
+    Encoding(Option<u32>),
+    /// Asks for the password and then continues.
+    Unlock(Option<Box<Go>>),
+    Fetch(Vec<u32>, Then),
+    Drag(Vec<u32>),
+    Add(Vec<PathBuf>),
+    Remove(Vec<u32>),
+    Jobs(Vec<Request>),
+    Compress(Vec<PathBuf>),
+    CopyFiles(Vec<PathBuf>),
+    Recycle(Vec<PathBuf>),
+    Launch(PathBuf),
+    /// Opens something in a window of its own that keeps no record of it.
+    Private(PathBuf),
+    Reveal(PathBuf),
+    PickFile,
+    PickAdditions,
+    Ask(Dialog),
+    /// Tells something in passing.
+    Say(String),
+}
+
+impl Go {
+    /// Leads straight past the listing.
+    fn is_for_viewer(&self) -> bool {
+        matches!(self, Go::Look { .. } | Go::Watch { .. } | Go::Read(_))
+    }
+
+    /// Speaks of entries in the list by their numbers, or of the folder that is shown. In another list these are others.
+    fn is_about_the_list(&self) -> bool {
+        match self {
+            Go::Look { nodes, .. } => !nodes.is_empty(),
+            Go::Watch { .. } | Go::Fetch(..) | Go::Drag(_) | Go::Remove(_) | Go::Add(_) => true,
+            Go::Unlock(then) => then.as_ref().is_some_and(|go| go.is_about_the_list()),
+            _ => false,
+        }
+    }
+}
+
+impl From<Step> for Go {
+    fn from(step: Step) -> Go {
+        match step {
+            Step::Home => Go::Home,
+            Step::Path(path) => Go::Path(path),
+            Step::Place(place) => Go::Place(place),
+            Step::Inside(folder) => Go::Inside(folder),
+        }
+    }
+}
+
+/// Something the user was looking at.
+#[derive(Clone, Default)]
+struct Spot {
+    /// `None` is the start page.
+    place: Option<Place>,
+    folder: u32,
+    memory: Memory,
+}
+
+/// What a path on disk turned out to be.
+enum Found {
+    Folder(Folder),
+    Pictures(Album, usize),
+    Films(Films, usize),
+    Paper(PathBuf),
+    Archive(PathBuf),
+}
+
+const NO_FILMS: Text = Text("이 Windows에는 동영상을 재생하는 기능이 없습니다.\nWindows 설정의 선택적 기능에서 ‘미디어 기능 팩’을 설치하면 볼 수 있습니다.", "This copy of Windows cannot play videos.\nInstall the ‘Media Feature Pack’ under optional features in Windows Settings to watch them.");
+
+fn find(path: &Path, config: &Config) -> std::result::Result<Found, String> {
+    let failed = |e: std::io::Error| format!("{}\n{}", path.display(), os_message(&e));
+    let there = std::fs::metadata(path).map_err(failed)?;
+    if there.is_dir() {
+        return Folder::read(path).map(Found::Folder).map_err(failed);
+    }
+    match kind_of_file(&path.to_string_lossy(), there.len()) {
+        Kind::Image => Album::around(path, config).map(|(album, start)| Found::Pictures(album, start)).map_err(failed),
+        Kind::Video if !media::is_there() => Err(NO_FILMS.get().into()),
+        Kind::Video => Films::around(path).map(|(films, at)| Found::Films(films, at)).map_err(failed),
+        Kind::Paper => Ok(Found::Paper(path.to_path_buf())),
+        _ => Ok(Found::Archive(path.to_path_buf())),
+    }
+}
+
+enum Coming {
+    Path(Task<std::result::Result<Found, String>>),
+    Archive(Box<Opening>),
+    Paper(Box<Paper>),
+}
+
+/// What happens to the current page when a place has been loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum How {
+    /// It goes into the history.
+    #[default]
+    Visit,
+    /// It has become meaningless.
+    Replace,
+    /// It shows an older version of the same place.
+    Update,
+    /// The same, but nobody asked for it, so errors do not matter.
+    Quietly,
+}
+
+#[derive(Default)]
+struct Arrival {
+    how: How,
+    memory: Memory,
+    code_page: Option<u32>,
+    inside: Option<Rc<Inside>>,
+    /// How to continue there.
+    then: Option<Go>,
+}
+
+struct Loading {
+    what: Coming,
+    arrival: Arrival,
+    since: f64,
+}
+
+/// What came out of an archive for something else than extracting it.
+struct Fetched {
+    /// A file to go on with in this window.
+    inner: Option<(Session, PathBuf)>,
+    /// Links that lead nowhere, and why nothing came of them.
+    missing: Vec<Problem>,
+}
+
+/// How a drag has ended.
+#[derive(Default)]
+struct Ending {
+    is_over: AtomicBool,
+    trouble: Mutex<Option<String>>,
+    /// The archive is not the one any more that the list is of.
+    has_changed: AtomicBool,
+}
+
+enum Doing {
+    Fetch(Task<Result<Fetched>>, Then),
+    /// With what to say when it is done.
+    Change(Task<Result<Vec<Problem>>>, String),
+    Recycle(Task<Result<()>>, usize),
+    Drag(Arc<Ending>),
+}
+
+/// Work that belongs to this window and is shown at its lower edge.
+struct Work {
+    label: &'static str,
+    progress: Arc<Progress>,
+    doing: Doing,
+    since: f64,
+}
+
+struct Toast {
+    text: String,
+    action: Option<(String, Go)>,
+    /// This is a question, and a second button says no to it. It stays until somebody has answered.
+    no: Option<&'static str>,
+    until: f64,
+}
+
+/// What dropped files are meant for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Open,
+    Add,
+}
+
+/// What the window starts with.
+pub enum Start {
+    Home,
+    Path(PathBuf),
+    /// Pictures right away, also those of an archive or folder.
+    Look(PathBuf),
+    Settings,
+    Install,
+    Welcome,
+    /// Replaces the installed version, which has asked already.
+    Update,
+    Updated,
+    Uninstall,
+}
+
+impl Start {
+    /// The viewer comes up without anything before it.
+    fn is_for_pictures(&self) -> bool {
+        match self {
+            Start::Path(path) => kind_of(&path.to_string_lossy()) == Kind::Image || comic::is_comic_file(path) || paper::is_pdf(path),
+            Start::Look(_) => true,
+            _ => false,
+        }
+    }
+
+    fn book(&self) -> Option<&Path> {
+        let (Start::Path(path) | Start::Look(path)) = self else { return None };
+        Some(path.as_path()).filter(|p| is_book_file(p) || paper::is_text(p))
+    }
+
+    /// The colors of the viewer, if that is what comes up.
+    fn ground(&self, config: &Config) -> Option<(Color, Theme)> {
+        match self {
+            _ if self.book().is_some() => Some(reader::backdrop(config)),
+            Start::Path(path) | Start::Look(path) if kind_of(&path.to_string_lossy()) == Kind::Video => Some((Color::BLACK, DARK)),
+            _ => self.is_for_pictures().then(|| (viewer::backdrop(config), DARK)),
+        }
+    }
+
+    fn window_size(&self, config: &Config) -> WindowSize {
+        let (Start::Path(path) | Start::Look(path)) = self else { return WindowSize::AsBefore };
+        if self.book().is_some() {
+            return config.book_window;
+        }
+        if !self.is_for_pictures() {
+            return WindowSize::AsBefore;
+        }
+        if config.photo_window == config.comic_window {
+            // Without a look at the disk.
+            return config.photo_window;
+        }
+        let is_picture = kind_of(&path.to_string_lossy()) == Kind::Image;
+        let origin = match path.parent() {
+            Some(folder) if is_picture => Origin::Folder(folder.to_path_buf()),
+            _ if path.is_dir() => Origin::Folder(path.clone()),
+            _ => Origin::Archive(path.clone()),
+        };
+        size_for(&origin, config)
+    }
+}
+
+/// How large the window is for the pictures of one place.
+fn size_for(origin: &Origin, config: &Config) -> WindowSize {
+    if viewer::is_book(origin, config) { config.comic_window } else { config.photo_window }
+}
+
+/// What lies above the pages of the window.
+enum Front {
+    Show(Box<Show>),
+    Reader(Box<Reader>),
+    Player(Box<Player>),
+}
+
+impl Front {
+    #[cfg(debug_assertions)]
+    fn is_loading(&self) -> bool {
+        match self {
+            Front::Show(show) => show.is_loading(),
+            Front::Reader(reader) => reader.is_loading(),
+            Front::Player(player) => player.is_loading(),
+        }
+    }
+
+    /// Keeps the place for next time.
+    fn remember(&mut self) {
+        match self {
+            Front::Show(show) => show.remember(),
+            Front::Reader(reader) => reader.remember(),
+            Front::Player(player) => player.remember(),
+        }
+    }
+
+    /// Files were deleted, so listings are out of date.
+    fn has_changed(&self) -> bool {
+        matches!(self, Front::Show(show) if show.changed)
+    }
+
+    /// The text, PDF file or film that is open, if it lies in a folder of its own accord.
+    fn paper(&self) -> Option<&Path> {
+        match self {
+            Front::Show(show) => show.paper(),
+            Front::Reader(reader) => reader.paper(),
+            Front::Player(player) => player.path(),
+        }
+    }
+
+    fn came_full(&self) -> bool {
+        match self {
+            Front::Show(show) => show.came_full,
+            Front::Reader(reader) => reader.came_full,
+            Front::Player(player) => player.came_full,
+        }
+    }
+
+    fn backdrop(&self) -> (Color, Theme) {
+        match self {
+            Front::Show(show) => (show.backdrop(), DARK),
+            Front::Reader(reader) => reader.backdrop(),
+            Front::Player(player) => player.backdrop(),
+        }
+    }
+
+    fn adopt(&mut self, ui: &mut Ui, config: &Config) {
+        match self {
+            Front::Show(show) => show.adopt(ui, config),
+            Front::Reader(reader) => reader.adopt(ui, config),
+            Front::Player(player) => player.adopt(ui, config),
+        }
+    }
+
+    fn title(&self) -> Option<String> {
+        match self {
+            Front::Show(show) => show.album.origin.path().file_name().map(|n| n.to_string_lossy().into_owned()),
+            Front::Reader(reader) => Some(reader.title()),
+            Front::Player(player) => Some(player.title()),
+        }
+    }
+}
+
+/// Fails with the reason, for the user.
+fn open_book(bundle: &Bundle) -> std::result::Result<Reading, &'static str> {
+    match &bundle.book {
+        Some(Ok(volume)) => Ok(match volume.book.only_pictures() {
+            Some(pictures) => Reading::Pictures(Album::of_book(bundle, &pictures, volume.book.right_to_left)),
+            None => Reading::Text(volume.clone()),
+        }),
+        Some(Err(Fault::Protected)) => Err(tr("복사 방지(DRM)가 걸려 있어서 이 책을 산 곳의 앱에서만 읽을 수 있습니다.", "This book is copy-protected (DRM) and can only be read in the app of the shop it came from.")),
+        Some(Err(Fault::Empty)) | None => Err(tr("읽을 수 있는 내용을 찾지 못했습니다.\n파일이 망가졌거나 전자책이 아닐 수 있습니다.", "Nothing readable was found.\nThe file may be damaged, or it may not be a book.")),
+    }
+}
+
+pub struct App {
+    common: Common,
+    inbox: Receiver<Go>,
+    reports: (Sender<Report>, Receiver<Report>),
+    /// The start page. Missing as long as a window that was opened for something shows nothing yet.
+    home: Option<Home>,
+    /// Lies above the start page.
+    shelf: Option<Box<Shelf>>,
+    /// Lies above both.
+    front: Option<Front>,
+    /// The viewer is coming (true) or going. With the time it started, after its first frame.
+    flight: Option<(Option<f64>, bool)>,
+    /// Nobody has asked for the page below the viewer, so the way back skips it.
+    passing: bool,
+    before: Vec<Spot>,
+    after: Vec<Spot>,
+    loading: Option<Loading>,
+    work: Option<Work>,
+    launching: Vec<Task<Option<String>>>,
+    /// The installed program is starting in place of this one, or this says why not.
+    replacement: Option<Task<Option<String>>>,
+    dialog: Option<Dialog>,
+    toast: Option<Toast>,
+    /// This window has looked for a new version, or it was not the time to do so.
+    has_looked: bool,
+    /// The better font is to be offered, as soon as somebody knows that. Something else may come in between, and then the
+    /// question comes back.
+    offers_font: Option<bool>,
+    news: Option<Task<std::result::Result<Option<Release>, String>>>,
+    /// Waits until the viewer is closed.
+    next: Option<(PathBuf, Arrival)>,
+    /// Names of what the running jobs have produced in this folder.
+    produced: Vec<String>,
+    dropped: Option<(Vec<PathBuf>, (f32, f32))>,
+    outgoing: Option<Outgoing>,
+    start: Option<Start>,
+    /// What the window looks like until there is something in it. One that was opened for a picture does not begin with a
+    /// bright surface.
+    ground: Option<(Color, Theme)>,
+    /// The folder may have changed.
+    stale: bool,
+    was_active: bool,
+    title: String,
+}
+
+pub fn open(start: Start) {
+    let config = Config::load();
+    let options = window::Options {
+        title: tr("도봉집", "DobongZip").into(),
+        width: 1040.0,
+        height: 700.0,
+        min: (640.0, 470.0),
+        resizable: true,
+        place: config::load_place("Window"),
+        on_place: Some(|rect, zoomed| config::save_place("Window", rect, zoomed)),
+        size: start.window_size(&config),
+        over: None,
+    };
+    let _ = window::open(options, |waker| Box::new(App::new(start, config, waker)));
+}
+
+impl App {
+    pub fn new(start: Start, config: Config, waker: Waker) -> App {
+        let (outbox, inbox) = channel();
+        let ground = start.ground(&config);
+        let home = (!matches!(start, Start::Path(_) | Start::Look(_))).then(Home::new);
+        App {
+            common: Common { waker, config, icons: Icons::new(waker), back: false, forward: false, outbox },
+            inbox,
+            reports: channel(),
+            home,
+            shelf: None,
+            front: None,
+            flight: None,
+            passing: false,
+            before: Vec::new(),
+            after: Vec::new(),
+            loading: None,
+            work: None,
+            launching: Vec::new(),
+            replacement: None,
+            dialog: None,
+            toast: None,
+            has_looked: false,
+            offers_font: None,
+            news: None,
+            next: None,
+            produced: Vec::new(),
+            dropped: None,
+            outgoing: None,
+            start: Some(start),
+            ground,
+            stale: false,
+            was_active: true,
+            title: String::new(),
+        }
+    }
+
+    /// Nothing is on its way any more. For drawing samples.
+    #[cfg(debug_assertions)]
+    pub fn is_calm(&self) -> bool {
+        let busy = self.start.is_some() || self.replacement.is_some() || self.loading.is_some() || self.work.is_some() || self.flight.is_some();
+        // What nobody sees does not go on.
+        let covered = self.front.is_some();
+        !busy
+            && !self.shelf.as_ref().is_some_and(|s| !covered && s.is_loading())
+            && !self.front.as_ref().is_some_and(Front::is_loading)
+            && !self.common.icons.is_loading()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn pretend_recent(&mut self, recent: Vec<PathBuf>) {
+        if let Some(home) = &mut self.home {
+            home.pretend(recent);
+        }
+    }
+
+    /// Asks about the font in the next frame, whether it is there or not.
+    #[cfg(debug_assertions)]
+    pub fn pretend_no_font(&mut self) {
+        self.offers_font = Some(true);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn ask(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+    }
+
+    /// There is a page to return to from the viewer.
+    fn has_page(&self) -> bool {
+        self.shelf.is_some() || self.home.is_some()
+    }
+
+    fn say(&mut self, ui: &mut Ui, text: impl Into<String>, action: Option<(String, Go)>) {
+        let seconds = if action.is_some() { 7.0 } else { 2.4 };
+        self.toast = Some(Toast { text: text.into(), action, no: None, until: ui.s.time + seconds });
+        ui.reset_motion(id("message"));
+        ui.s.animating = true;
+    }
+
+    fn fail(&mut self, title: &str, text: &str) {
+        self.dialog = Some(Dialog::notice(title, text));
+        self.ground = None;
+        // Something has to be there below the message.
+        if !self.has_page() && self.front.is_none() {
+            self.home = Some(Home::new());
+        }
+    }
+
+    // ---- going places ----
+
+    fn here(&self, ui: &Ui) -> Option<Spot> {
+        match &self.shelf {
+            Some(s) => Some(Spot { place: Some(s.place.clone()), folder: s.content.folder, memory: s.memory(ui) }),
+            None => self.home.is_some().then(Spot::default),
+        }
+    }
+
+    fn visit(&mut self, ui: &mut Ui, spot: Spot) {
+        if let Some(here) = self.here(ui) {
+            self.before.push(here);
+        }
+        if self.before.len() > 100 {
+            self.before.remove(0);
+        }
+        self.after.clear();
+        self.arrive(ui, spot);
+    }
+
+    /// Shows a place that is loaded already.
+    fn arrive(&mut self, ui: &mut Ui, spot: Spot) {
+        ui.s.focus = None;
+        ui.s.animating = true;
+        self.ground = None;
+        let Some(place) = spot.place else {
+            self.shelf = None;
+            self.home = Some(Home::new());
+            return;
+        };
+        self.home = None;
+        match self.shelf.as_mut().filter(|s| s.place.is_same(&place)) {
+            Some(shelf) => shelf.enter(spot.folder),
+            None => self.shelf = Some(Box::new(Shelf::new(place, spot.folder, self.common.waker))),
+        }
+        if let Some(shelf) = &mut self.shelf {
+            shelf.restore(ui, &spot.memory);
+        }
+    }
+
+    fn travel(&mut self, ui: &mut Ui, back: bool) {
+        let here = self.here(ui);
+        let (from, to) = if back { (&mut self.before, &mut self.after) } else { (&mut self.after, &mut self.before) };
+        let Some(spot) = from.pop() else { return };
+        to.extend(here);
+        self.arrive(ui, spot);
+        if let Some(shelf) = self.shelf.as_mut().filter(|_| back) {
+            shelf.came_back();
+        }
+        self.stale = true;
+    }
+
+    fn load(&mut self, ui: &Ui, what: Coming, arrival: Arrival) {
+        self.loading = Some(Loading { what, arrival, since: ui.s.time });
+    }
+
+    fn open_path(&mut self, ui: &Ui, path: PathBuf, arrival: Arrival) {
+        let config = self.common.config.clone();
+        let task = Task::start(self.common.waker, move || find(&path, &config));
+        self.load(ui, Coming::Path(task), arrival);
+    }
+
+    /// Reads the current place again.
+    fn reload(&mut self, ui: &Ui, how: How) {
+        match self.shelf.as_ref().map(|s| s.place.clone()) {
+            Some(Place::Folder(folder)) => self.open_path(ui, folder.path.clone(), Arrival { how, ..Default::default() }),
+            Some(Place::Archive(bundle)) if how != How::Quietly => self.reopen(ui, bundle.code_page, false, None),
+            _ => {}
+        }
+    }
+
+    /// Opens the current archive anew: with other names, with its password or after changes.
+    fn reopen(&mut self, ui: &Ui, code_page: Option<u32>, unlock: bool, then: Option<Go>) {
+        let Some(Place::Archive(bundle)) = self.shelf.as_ref().map(|s| s.place.clone()) else { return };
+        let opening = Opening::start(&bundle.info.path, code_page, bundle.password.clone(), unlock, self.common.waker);
+        let arrival = Arrival { how: How::Update, code_page, inside: bundle.inside.clone(), then, ..Default::default() };
+        self.load(ui, Coming::Archive(Box::new(opening)), arrival);
+    }
+
+    fn loaded(&mut self, ui: &mut Ui, place: Place, mut arrival: Arrival) {
+        if let (How::Replace, Some(Go::Look { begin, .. } | Go::Read(begin))) = (arrival.how, &arrival.then) {
+            return self.next_volume(ui, place, *begin);
+        }
+        let looks = arrival.then.as_ref().is_some_and(Go::is_for_viewer);
+        let arrives = matches!(arrival.how, How::Visit | How::Replace);
+        if arrives && (looks || arrival.then.is_none()) {
+            // Something else was dropped onto the viewer.
+            self.drop_front();
+        }
+        let tree = place.tree().clone();
+        match (&mut self.shelf, arrival.how) {
+            (Some(shelf), How::Update | How::Quietly) => {
+                let old = shelf.place.clone();
+                if arrival.how == How::Quietly && old.tree().is_like(&tree) {
+                    return;
+                }
+                if is_out_of_date(&old, &place, &mut arrival.then, &mut self.dialog) {
+                    let text = tr("그동안 다른 곳에서 바뀌어서 목록을 새로 읽었습니다.\n확인하고 다시 고르세요.", "Something else changed it in the meantime, so the list was read again.\nPlease check it and choose again.");
+                    self.dialog = Some(Dialog::notice(tr("압축파일이 바뀌었습니다", "The archive has changed"), text));
+                }
+                let same_folder = |folder: u32| tree.nearest(&old.tree().path(folder));
+                // Other stops in the same place continue with the new version as well.
+                for spot in self.before.iter_mut().chain(&mut self.after) {
+                    if spot.place.as_ref().is_some_and(|p| p.is_same(&old)) {
+                        spot.folder = same_folder(spot.folder);
+                        spot.place = Some(place.clone());
+                    }
+                }
+                let folder = same_folder(shelf.content.folder);
+                shelf.refresh(place, folder);
+                if !arrival.memory.selected.is_empty() {
+                    shelf.point_out(&arrival.memory.selected);
+                }
+                ui.s.animating = true;
+            }
+            (_, how) => {
+                let spot = Spot { place: Some(place), folder: 0, memory: arrival.memory };
+                if how == How::Replace {
+                    self.arrive(ui, spot);
+                } else {
+                    self.visit(ui, spot);
+                }
+            }
+        }
+        if let Some(go) = arrival.then {
+            self.perform(ui, go);
+        }
+        if arrives && looks && self.front.is_some() {
+            self.passing = true;
+            self.flight = None;
+        }
+    }
+
+    fn begin(&mut self, ui: &mut Ui, start: Start) {
+        match start {
+            Start::Home => {
+                // Samples and trial runs are not to be installed.
+                if let Some(offer) = setup::offer().filter(|_| cfg!(not(debug_assertions))) {
+                    self.dialog = Some(Dialog::Setup(SetupForm::offer(offer)));
+                }
+            }
+            Start::Settings => self.dialog = Some(Dialog::settings(Tab::General)),
+            Start::Install => self.dialog = Some(Dialog::Setup(SetupForm::offer(setup::offer().unwrap_or(Offer::Install)))),
+            Start::Update => match (setup::offer(), setup::installed()) {
+                (Some(offer), _) => self.dialog = Some(Dialog::Setup(SetupForm::at_once(offer))),
+                // Another window was faster. This program is only a download and must not be what the user goes on with.
+                (None, Some(there)) => {
+                    // A virus scanner may have a look at it first.
+                    self.replacement = Some(Task::start(self.common.waker, move || {
+                        let error = setup::launch(&there.exe, "--updated").err()?;
+                        Some(trf!("{} 버전이 이미 설치되어 있습니다. 시작 메뉴에서 열어 주세요.\n{}", "Version {} is already installed. Open it from the Start menu.\n{}", there.version, os_message(&error)))
+                    }));
+                }
+                // It was removed in the meantime.
+                (None, None) => self.dialog = Some(Dialog::Setup(SetupForm::offer(Offer::Install))),
+            },
+            Start::Updated => self.say(ui, trf!("{} 버전으로 바꿨습니다", "Updated to version {}", setup::VERSION), None),
+            Start::Welcome => self.dialog = Some(Dialog::Setup(SetupForm::welcome())),
+            Start::Uninstall => self.dialog = Some(Dialog::Setup(SetupForm::remove())),
+            Start::Path(path) => self.open_path(ui, path, Arrival::default()),
+            Start::Look(path) => {
+                let then = reads(&path).unwrap_or(Go::Look { nodes: Vec::new(), begin: Begin::Resume });
+                self.open_path(ui, path, Arrival { then: Some(then), ..Default::default() });
+            }
+        }
+    }
+
+    /// Everything that arrived from elsewhere since the last frame.
+    fn receive(&mut self, ui: &mut Ui) {
+        if let Some(start) = self.start.take() {
+            self.begin(ui, start);
+        }
+        while let Ok(go) = self.inbox.try_recv() {
+            self.perform(ui, go);
+        }
+        while let Ok(report) = self.reports.1.try_recv() {
+            self.reported(ui, report);
+        }
+        if let Some((files, at)) = self.dropped.take() {
+            self.take_drop(ui, files, at);
+        }
+        for i in (0..self.launching.len()).rev() {
+            if let Some(result) = self.launching[i].poll() {
+                self.launching.remove(i);
+                if let Ok(Some(text)) = result {
+                    self.fail(tr("열지 못했습니다", "Could not open it"), &text);
+                }
+            }
+        }
+        if let Some(result) = self.replacement.as_ref().and_then(Task::poll) {
+            self.replacement = None;
+            match result.unwrap_or_else(|_| Some(tr("이미 설치되어 있습니다. 시작 메뉴에서 열어 주세요.", "It is already installed. Open it from the Start menu.").into())) {
+                Some(text) => self.dialog = Some(Dialog::notice(tr("바꿀 것이 없습니다", "Nothing to update"), &text)),
+                None => ui.s.close = true,
+            }
+        }
+        if self.front.is_none() {
+            if let Some((path, arrival)) = self.next.take() {
+                self.open_path(ui, path, arrival);
+            }
+        }
+        // Other programs may have changed the folder while this window was in the background.
+        self.stale |= ui.s.active_window && !self.was_active;
+        self.was_active = ui.s.active_window;
+        if self.stale && self.loading.is_none() && self.front.is_none() {
+            self.stale = false;
+            if let Some(shelf) = &mut self.shelf {
+                // Another window may have been read in.
+                shelf.look_up_progress();
+            }
+            self.reload(ui, How::Quietly);
+        }
+
+        let Some(Loading { what: Coming::Path(task), .. }) = &self.loading else { return };
+        let Some(found) = task.poll() else { return };
+        let Loading { mut arrival, .. } = self.loading.take().unwrap();
+        match found.unwrap_or_else(|_| Err(tr("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.").into())) {
+            Ok(Found::Folder(folder)) => self.loaded(ui, Place::Folder(Rc::new(folder)), arrival),
+            Ok(Found::Pictures(album, start)) => self.look(ui, album, Begin::At(start)),
+            Ok(Found::Films(films, at)) => self.watch(ui, films, at),
+            Ok(Found::Paper(path)) => self.load(ui, Coming::Paper(Box::new(Paper::start(&path, None, self.common.waker))), arrival),
+            Ok(Found::Archive(path)) => {
+                if arrival.how == How::Visit && arrival.then.is_none() {
+                    arrival.then = reads(&path);
+                }
+                let looks = arrival.then.as_ref().is_some_and(Go::is_for_viewer);
+                let opening = Opening::start(&path, None, None, looks, self.common.waker);
+                self.load(ui, Coming::Archive(Box::new(opening)), arrival);
+            }
+            Err(_) if arrival.how == How::Quietly => {}
+            Err(text) => self.fail(tr("열지 못했습니다", "Could not open it"), &text),
+        }
+    }
+
+    /// Asks whether the font that everything was designed with is to be brought here.
+    fn offer_font(&mut self, ui: &mut Ui) {
+        let text = trf!("Pretendard 글꼴을 받으면 더 보기 좋습니다 ({})", "Get the Pretendard font for a better look ({})", update::font_size());
+        self.say(ui, text, Some((tr("받기", "Get it").into(), Go::Ask(Dialog::Font(FontForm::new())))));
+        if let Some(toast) = &mut self.toast {
+            (toast.no, toast.until) = (Some(tr("괜찮아요", "No thanks")), f64::INFINITY);
+        }
+    }
+
+    /// Tells about a new version while nothing else is going on. Whoever looks at pictures is left alone.
+    fn look_for_news(&mut self, ui: &mut Ui) {
+        if self.front.is_some() || !self.has_page() || self.loading.is_some() || self.work.is_some() || self.dialog.is_some() || self.toast.is_some() {
+            return;
+        }
+        if *self.offers_font.get_or_insert_with(typeface::is_to_be_offered) {
+            return self.offer_font(ui);
+        }
+        if !std::mem::replace(&mut self.has_looked, true) && update::is_due(&self.common.config) {
+            self.news = Some(Task::start(self.common.waker, update::look));
+        }
+        let Some(found) = self.news.as_ref().and_then(Task::poll) else { return };
+        self.news = None;
+        // Nobody has asked, so nobody hears about what goes wrong. It is tried again with the next window then.
+        let Ok(Ok(found)) = found else { return };
+        update::is_done();
+        if let Some(release) = found {
+            let text = trf!("도봉집 {} 버전이 나왔습니다", "DobongZip {} is available", release.version);
+            self.say(ui, text, Some((tr("보기", "View").into(), Go::Ask(Dialog::Update(UpdateForm::found(release))))));
+            // It comes only once a day, so there is time to read it.
+            if let Some(toast) = &mut self.toast {
+                toast.until += 13.0;
+            }
+        }
+    }
+
+    /// Shows password prompts and takes over the archive once it is open.
+    fn opening_frame(&mut self, ui: &mut Ui) {
+        let Some(Loading { what: Coming::Archive(opening), .. }) = &mut self.loading else { return };
+        let Some(result) = opening.frame(ui) else { return };
+        let path = opening.path.clone();
+        let Loading { arrival, .. } = self.loading.take().unwrap();
+        ui.s.animating = true;
+        match result {
+            Ok(opened) => {
+                if arrival.inside.is_none() {
+                    config::add_recent(&path);
+                }
+                let bundle = Bundle::new(opened, arrival.code_page, arrival.inside.clone());
+                self.loaded(ui, Place::Archive(Rc::new(bundle)), arrival);
+            }
+            Err(Error::Cancelled) => self.give_up(ui),
+            Err(e) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.fail(tr("열지 못했습니다", "Could not open it"), &format!("{name}\n{e}"));
+            }
+        }
+    }
+
+    /// The same for a text or a PDF file, which only ever lies above another page.
+    fn paper_frame(&mut self, ui: &mut Ui) {
+        let Some(Loading { what: Coming::Paper(paper), .. }) = &mut self.loading else { return };
+        let Some(result) = paper.frame(ui) else { return };
+        let (path, is_inside) = (paper.path.clone(), paper.is_inside);
+        let Loading { arrival, .. } = self.loading.take().unwrap();
+        ui.s.animating = true;
+        let begin = match arrival.then {
+            Some(Go::Look { begin, .. } | Go::Read(begin)) => begin,
+            _ => Begin::Resume,
+        };
+        match result {
+            Ok(reading) => {
+                if !is_inside {
+                    config::add_recent(&path);
+                }
+                match reading {
+                    Reading::Pictures(album) => self.look(ui, album, begin),
+                    Reading::Text(volume) => self.read(ui, &path, volume, begin),
+                }
+            }
+            Err(Error::Cancelled) => self.give_up(ui),
+            Err(e) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.fail(tr("열지 못했습니다", "Could not open it"), &format!("{name}\n{e}"));
+            }
+        }
+    }
+
+    /// The user does not want to wait or does not know the password.
+    fn give_up(&mut self, ui: &mut Ui) {
+        self.loading = None;
+        // The window was opened for exactly this.
+        ui.s.close |= !self.has_page() && self.front.is_none();
+        ui.s.animating = true;
+    }
+
+    // ---- the viewer ----
+
+    fn look(&mut self, ui: &mut Ui, album: Album, begin: Begin) {
+        if album.entries.is_empty() {
+            return;
+        }
+        if let Origin::Folder(folder) = &album.origin {
+            config::add_recent(folder);
+        }
+        self.common.config = Config::load();
+        let (is_first, came_full) = (self.front.is_none(), self.front.as_ref().is_some_and(Front::came_full));
+        let manner = match self.front.take() {
+            Some(Front::Show(finished)) if is_volume(begin) => {
+                self.flight = None;
+                self.stale |= finished.changed;
+                Some(finished.into_manner(ui))
+            }
+            other => {
+                self.front = other;
+                self.make_way(is_volume(begin));
+                None
+            }
+        };
+        let config = &self.common.config;
+        let mut show = Box::new(Show::new(album, begin, manner, config, self.common.waker));
+        show.came_full |= came_full;
+        if is_first {
+            let size = if show.album.is_book { config.comic_window } else { size_for(&show.album.origin, config) };
+            show.came_full |= make_room(ui, size);
+        }
+        if let Some(shelf) = &mut self.shelf {
+            let node = shelf.node_of(&show.album, show.current());
+            if let Some(preview) = node.and_then(|n| shelf.preview_of(n)) {
+                show.start_with(preview);
+            }
+        }
+        self.put_in_front(ui, Front::Show(show));
+    }
+
+    /// Opens a book with text.
+    fn read(&mut self, ui: &mut Ui, path: &Path, volume: Volume, begin: Begin) {
+        self.common.config = Config::load();
+        let (is_first, came_full) = (self.front.is_none(), self.front.as_ref().is_some_and(Front::came_full));
+        let before = match &self.front {
+            Some(Front::Reader(reader)) if is_volume(begin) => Some(&**reader),
+            _ => None,
+        };
+        let mut reader = Box::new(Reader::new(path, volume, begin, before, &self.common.config, self.common.waker));
+        reader.came_full |= came_full;
+        self.make_way(is_volume(begin));
+        if is_first {
+            reader.came_full |= make_room(ui, self.common.config.book_window);
+        }
+        self.put_in_front(ui, Front::Reader(reader));
+    }
+
+    /// Plays films. The window stays as large as it is.
+    fn watch(&mut self, ui: &mut Ui, films: Films, at: usize) {
+        self.common.config = Config::load();
+        let came_full = self.front.as_ref().is_some_and(Front::came_full);
+        self.make_way(false);
+        let mut player = Box::new(Player::new(films, at, &self.common.config, self.common.waker));
+        player.came_full = came_full;
+        self.put_in_front(ui, Front::Player(player));
+    }
+
+    fn put_in_front(&mut self, ui: &mut Ui, front: Front) {
+        self.front = Some(front);
+        self.toast = None;
+        self.ground = None;
+        ui.s.focus = None;
+        ui.s.animating = true;
+    }
+
+    /// Goes on with the pictures or the text of another place while the viewer stays open.
+    fn next_volume(&mut self, ui: &mut Ui, place: Place, begin: Begin) {
+        let next = match &place {
+            Place::Archive(bundle) if bundle.book.is_some() => open_book(bundle),
+            _ => Ok(Reading::Pictures(Album::all(&place, &self.common.config))),
+        };
+        let next = match next {
+            Err(why) => return self.fail(tr("책을 열지 못했습니다", "Could not open the book"), why),
+            Ok(next) => next,
+        };
+        if let (Some(Front::Show(show)), Reading::Pictures(album)) = (&mut self.front, &next) {
+            if album.entries.is_empty() {
+                return show.say(ui, tr("볼 수 있는 사진이 없습니다", "There are no pictures to show"));
+            }
+        }
+        let path = place.path().to_path_buf();
+        // Where there was no page below, there still is none.
+        if self.has_page() {
+            self.arrive(ui, Spot { place: Some(place), ..Default::default() });
+        }
+        match next {
+            Reading::Pictures(album) => self.look(ui, album, begin),
+            Reading::Text(volume) => self.read(ui, &path, volume, begin),
+        }
+    }
+
+    /// Closes the viewer at once, because something else takes its place.
+    fn drop_front(&mut self) {
+        if let Some(mut front) = self.front.take() {
+            front.remember();
+            self.stale |= front.has_changed();
+        }
+        self.flight = None;
+        self.passing = false;
+    }
+
+    /// The same, for something that comes into the viewer next.
+    fn make_way(&mut self, is_volume: bool) {
+        let (goes_on, passing) = (is_volume && self.front.is_some(), self.passing);
+        self.drop_front();
+        if goes_on {
+            self.passing = passing;
+        } else {
+            // Straight from Explorer there is no page that it could come out of.
+            self.flight = self.has_page().then_some((None, true));
+        }
+    }
+
+    fn leave_viewer(&mut self, ui: &mut Ui, leave: Leave) {
+        if leave == Leave::Settings {
+            let tab = match &self.front {
+                Some(Front::Reader(_)) => Tab::Books,
+                Some(Front::Player(_)) => Tab::Videos,
+                Some(Front::Show(show)) if show.is_book() => Tab::Comics,
+                _ => Tab::Viewer,
+            };
+            return self.dialog = Some(Dialog::settings(tab));
+        }
+        if let Leave::Elsewhere(node) = leave {
+            let place = self.shelf.as_ref().map(|s| s.place.clone());
+            let node = self.film_in_list().filter(|own| *own == node);
+            self.leave_viewer(ui, Leave::Back);
+            match (place, node) {
+                (Some(Place::Archive(bundle)), Some(node)) => self.fetch(ui, &bundle, vec![node], Then::Document),
+                (Some(Place::Archive(_)), None) => self.fail(tr("꺼내지 못했습니다", "Could not take it out"), &Error::Changed.to_string()),
+                _ => {}
+            }
+            return;
+        }
+        if let Leave::Volume { path, forward } = leave {
+            let begin = if forward { Begin::First } else { Begin::Last };
+            let then = Some(if is_book_file(&path) { Go::Read(begin) } else { Go::Look { nodes: Vec::new(), begin } });
+            return self.open_path(ui, path, Arrival { how: How::Replace, then, ..Default::default() });
+        }
+        if let Some(front) = &mut self.front {
+            front.remember();
+        }
+        if std::mem::take(&mut self.passing) && leave == Leave::Back {
+            if self.before.is_empty() {
+                ui.s.close = true;
+                return;
+            }
+            let read = self.shelf.as_ref().map(|s| s.place.path().to_path_buf());
+            self.travel(ui, true);
+            if let (Some(shelf), Some(read)) = (&mut self.shelf, read) {
+                // Maybe not the volume that was opened, but one that came after it.
+                if read.parent() == Some(shelf.place.path()) {
+                    shelf.point_out(&[read.file_name().unwrap_or_default().to_string_lossy().into_owned()]);
+                }
+                shelf.appear_at_once();
+            }
+            return self.close_viewer(ui);
+        }
+        if let Some(paper) = self.front.as_ref().and_then(Front::paper).map(Path::to_path_buf) {
+            let name = paper.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let folder = paper.parent().unwrap_or(Path::new(".")).to_path_buf();
+            if let Some(shelf) = self.shelf.as_mut().filter(|s| s.place.path() == folder) {
+                // Maybe not the volume that was opened, but one that came after it.
+                shelf.point_out(&[name]);
+            } else if leave == Leave::Overview {
+                // Comes back here once the folder is there.
+                let memory = Memory { selected: vec![name], find: true, ..Default::default() };
+                return self.open_path(ui, folder, Arrival { memory, then: Some(Go::CloseViewer), ..Default::default() });
+            }
+        }
+        let (album, film) = match &self.front {
+            Some(Front::Show(show)) => (Some((&show.album, show.current())), None),
+            Some(Front::Player(_)) => (None, self.film_in_list()),
+            Some(Front::Reader(_)) => (None, None),
+            None => return,
+        };
+        let shelf = self.shelf.as_ref();
+        let node = shelf.and_then(|shelf| film.or_else(|| album.and_then(|(album, picture)| shelf.node_of(album, picture))));
+        if let Some(node) = node {
+            // Go to where the picture is, so that it can shrink back into its thumbnail.
+            let shelf = self.shelf.as_ref().unwrap();
+            if shelf.content.position(node).is_none() {
+                let place = shelf.place.clone();
+                let folder = place.tree().get(node).parent;
+                self.visit(ui, Spot { place: Some(place), folder, memory: Memory::default() });
+            }
+            let shelf = self.shelf.as_mut().unwrap();
+            shelf.appear_at_once();
+            shelf.reveal(node);
+            if leave == Leave::Overview && film.is_none() {
+                shelf.show_pictures();
+            }
+        } else if let (Leave::Overview, Some(Origin::Folder(folder))) = (leave, album.map(|(album, _)| &album.origin)) {
+            // Comes back here once the folder is there.
+            let memory = Memory { gallery: Some(true), ..Default::default() };
+            let arrival = Arrival { memory, then: Some(Go::CloseViewer), ..Default::default() };
+            return self.open_path(ui, folder.clone(), arrival);
+        } else if !self.has_page() {
+            ui.s.close = true;
+            return;
+        }
+        self.close_viewer(ui);
+    }
+
+    /// The film that is running, as an entry of the list below. The list may have been read anew since it began.
+    fn film_in_list(&self) -> Option<u32> {
+        let (Some(Front::Player(player)), Some(shelf)) = (&self.front, &self.shelf) else { return None };
+        player.node().filter(|node| is_called(&shelf.content.tree, *node, &player.title()))
+    }
+
+    fn close_viewer(&mut self, ui: &mut Ui) {
+        if let Some(shelf) = &mut self.shelf {
+            shelf.look_up_progress();
+        }
+        if ui.s.fullscreen {
+            ui.s.set_fullscreen = Some(false);
+        }
+        ui.s.lend = Some(false);
+        self.flight = Some((None, false));
+        ui.s.animating = true;
+    }
+
+    /// How much of the viewer is there, from 0 to 1.
+    fn advance_flight(&mut self, ui: &mut Ui) -> f32 {
+        const SECONDS: f64 = 0.30;
+        let Some((start, coming)) = &mut self.flight else { return 1.0 };
+        let coming = *coming;
+        let start = *start.get_or_insert(ui.s.time);
+        let passed = ((ui.s.time - start) / SECONDS).clamp(0.0, 1.0) as f32;
+        let eased = 1.0 - (1.0 - passed).powi(3);
+        ui.s.animating = true;
+        if passed >= 1.0 {
+            self.flight = None;
+            if !coming {
+                self.stale |= self.front.take().is_some_and(|f| f.has_changed());
+                if let Some(toast) = &mut self.toast {
+                    toast.until = toast.until.max(ui.s.time + 4.0);
+                }
+                return 0.0;
+            }
+        }
+        if coming {
+            eased
+        } else {
+            1.0 - eased
+        }
+    }
+
+    // ---- actions ----
+
+    fn perform(&mut self, ui: &mut Ui, go: Go) {
+        let waker = self.common.waker;
+        let place = self.shelf.as_ref().map(|s| s.place.clone());
+        match go {
+            Go::Home => self.visit(ui, Spot::default()),
+            Go::Back => self.travel(ui, true),
+            Go::Forward => self.travel(ui, false),
+            Go::Leave if self.before.is_empty() => ui.s.close = true,
+            Go::Leave => self.travel(ui, true),
+            Go::Path(path) => self.open_path(ui, path, Arrival::default()),
+            Go::Place(place) => self.visit(ui, Spot { place: Some(place), ..Default::default() }),
+            Go::Inside(folder) => self.visit(ui, Spot { place, folder, memory: Memory::default() }),
+            Go::CloseViewer => self.leave_viewer(ui, Leave::Back),
+            Go::Reload => self.reload(ui, How::Update),
+            Go::Encoding(code_page) => self.reopen(ui, code_page, false, None),
+            Go::Unlock(then) => {
+                if let Some(Place::Archive(bundle)) = place {
+                    self.reopen(ui, bundle.code_page, true, then.map(|t| *t));
+                }
+            }
+            Go::Ask(dialog) => self.dialog = Some(dialog),
+            Go::Say(text) => self.say(ui, text, None),
+
+            Go::Look { nodes, begin } => {
+                let Some(place) = place else { return };
+                let album = if nodes.is_empty() { Album::all(&place, &self.common.config) } else { Album::of(&place, &nodes) };
+                if album.entries.is_empty() {
+                    return self.say(ui, tr("볼 수 있는 사진이 없습니다", "There are no pictures to show"), None);
+                }
+                if matches!(&place, Place::Archive(bundle) if bundle.is_locked()) {
+                    return self.perform(ui, Go::Unlock(Some(Box::new(Go::Look { nodes, begin }))));
+                }
+                self.look(ui, album, begin);
+            }
+            Go::Watch { nodes, at } => {
+                let Some(place) = place else { return };
+                if !media::is_there() {
+                    return self.fail(tr("열지 못했습니다", "Could not open it"), NO_FILMS.get());
+                }
+                let Some((nodes, at)) = films_among(place.tree(), &nodes, at) else {
+                    return self.say(ui, tr("재생할 수 있는 동영상이 없습니다", "There are no videos to play"), None);
+                };
+                if matches!(&place, Place::Archive(bundle) if bundle.is_locked()) {
+                    return self.perform(ui, Go::Unlock(Some(Box::new(Go::Watch { nodes, at }))));
+                }
+                self.watch(ui, Films::of(&place, &nodes), at);
+            }
+            Go::Read(begin) => {
+                let Some(Place::Archive(bundle)) = place else { return };
+                if bundle.is_locked() {
+                    return self.perform(ui, Go::Unlock(Some(Box::new(Go::Read(begin)))));
+                }
+                match open_book(&bundle) {
+                    Ok(Reading::Pictures(album)) => self.look(ui, album, begin),
+                    Ok(Reading::Text(volume)) => self.read(ui, &bundle.info.path, volume, begin),
+                    Err(why) => self.fail(tr("책을 열지 못했습니다", "Could not open the book"), why),
+                }
+            }
+
+            Go::Fetch(nodes, then) => match place {
+                Some(Place::Archive(bundle)) if bundle.is_locked() => {
+                    self.perform(ui, Go::Unlock(Some(Box::new(Go::Fetch(nodes, then)))));
+                }
+                Some(Place::Archive(bundle)) => self.fetch(ui, &bundle, nodes, then),
+                _ => {}
+            },
+            Go::Drag(nodes) => self.drag(ui, nodes),
+            Go::Add(files) => self.change(ui, Vec::new(), files),
+            Go::Remove(nodes) => self.change(ui, nodes, Vec::new()),
+
+            Go::Jobs(requests) => {
+                self.produced.clear();
+                let reports = self.reports.0.clone();
+                let notify = move |report: &Report| {
+                    let _ = reports.send(report.clone());
+                    waker.wake();
+                };
+                ui.later(move |_| jobview::open(requests, waker.owner(), Some(Box::new(notify))));
+            }
+            Go::Compress(sources) => self.dialog = Some(Dialog::Compress(Box::new(CompressForm::new(sources)))),
+            Go::CopyFiles(paths) => {
+                let count = paths.len();
+                ui.later(move |_| {
+                    let _ = shell::copy_files(waker.owner(), &paths);
+                });
+                self.say(ui, trf!("{count}개 복사했습니다"; "Copied {}", many(count as u64, "item")), None);
+            }
+            Go::Recycle(paths) => {
+                if self.is_busy(ui) {
+                    return;
+                }
+                let (count, alive) = (paths.len(), StayAlive::new());
+                let task = Task::start(waker, move || {
+                    let _alive = alive;
+                    recycle::recycle(&paths, waker.owner())
+                });
+                self.work(ui, tr("휴지통으로 보내는 중", "Moving to the Recycle Bin"), Arc::default(), Doing::Recycle(task, count));
+            }
+            Go::Launch(path) => self.launching.push(Task::start(waker, move || match shell::open(&path) {
+                Err(e) if e.code() != ERROR_CANCELLED.to_hresult() => {
+                    Some(format!("{}\n{}", path.file_name().unwrap_or_default().to_string_lossy(), e.message()))
+                }
+                _ => None,
+            })),
+            Go::Private(path) => {
+                // Another process, because this one goes on writing down what it opens.
+                let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(start::PRIVATE).arg(path).spawn());
+                if let Err(e) = started {
+                    self.fail(tr("열지 못했습니다", "Could not open it"), &os_message(&e));
+                }
+            }
+            Go::Reveal(path) => shell::show_in_explorer(&path),
+            Go::PickFile => self.common.ask_outside(ui, |hwnd| shell::pick_files(hwnd, tr("열기", "Open"), true, None).pop().map(Go::Path)),
+            Go::PickAdditions => self.common.ask_outside(ui, |hwnd| {
+                let files = shell::pick_files(hwnd, tr("압축파일에 넣을 파일 고르기", "Choose files to add to the archive"), false, None);
+                (!files.is_empty()).then_some(Go::Add(files))
+            }),
+        }
+    }
+
+    fn work(&mut self, ui: &Ui, label: &'static str, progress: Arc<Progress>, doing: Doing) {
+        self.toast = None;
+        self.work = Some(Work { label, progress, doing, since: ui.s.time });
+    }
+
+    /// Only one thing at a time; says so if there is something already.
+    fn is_busy(&mut self, ui: &mut Ui) -> bool {
+        let busy = self.work.is_some();
+        if busy {
+            self.say(ui, tr("하던 작업이 끝나면 다시 해 주세요", "Please try again when the current task is done"), None);
+        }
+        busy
+    }
+
+    fn fetch(&mut self, ui: &mut Ui, bundle: &Rc<Bundle>, nodes: Vec<u32>, then: Then) {
+        if self.is_busy(ui) {
+            return;
+        }
+        let waker = self.common.waker;
+        // A program may need the files around it.
+        let whole = then == Then::Program;
+        let base = if whole { 0 } else { bundle.tree.common_folder(&nodes) };
+        let selection = (!whole).then(|| bundle.selection(&nodes, base));
+        let (info, tree, password) = (bundle.info.clone(), bundle.tree.clone(), bundle.password.clone());
+        let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
+        let own = progress.clone();
+        let task = Task::start(waker, move || {
+            let _alive = alive;
+            let session = Session::new().map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &std::env::temp_dir(), &e))?;
+            let (mut paths, missing) = pull(&info, &tree, password, selection, &session.root, &nodes, base, &own)?;
+            match then {
+                Then::Archive | Then::Paper => return Ok(Fetched { inner: Some((session, paths.remove(0))), missing: Vec::new() }),
+                Then::Clipboard => {
+                    shell::copy_files(waker.owner(), &paths).map_err(|e| Error::Other(trf!("복사하지 못했습니다. {}", "Could not copy. {}", e.message())))?;
+                    session.keep();
+                    return Ok(Fetched { inner: None, missing });
+                }
+                Then::Document | Then::Program => launch(session, &paths[0], then == Then::Document)?,
+            }
+            Ok(Fetched { inner: None, missing: Vec::new() })
+        });
+        self.work(ui, tr("꺼내는 중", "Taking files out"), progress, Doing::Fetch(task, then));
+    }
+
+    fn drag(&mut self, ui: &mut Ui, nodes: Vec<u32>) {
+        match self.shelf.as_ref().map(|s| s.place.clone()) {
+            Some(Place::Folder(folder)) => {
+                let paths = folder.paths(&nodes);
+                self.outgoing = Some(Outgoing { paths, prepare: None, may_move: true });
+                self.stale = true;
+            }
+            Some(Place::Archive(bundle)) if bundle.is_locked() => self.perform(ui, Go::Unlock(None)),
+            Some(Place::Archive(bundle)) => {
+                if self.is_busy(ui) {
+                    return;
+                }
+                let Ok(session) = Session::new() else { return };
+                let base = bundle.tree.common_folder(&nodes);
+                let paths = bundle.likely_outputs(&session.root, &nodes, base);
+                let (info, tree, password, selection) =
+                    (bundle.info.clone(), bundle.tree.clone(), bundle.password.clone(), bundle.selection(&nodes, base));
+                let (progress, ending) = (Arc::<Progress>::default(), Arc::<Ending>::default());
+                self.work(ui, tr("꺼내는 중", "Taking files out"), progress.clone(), Doing::Drag(ending.clone()));
+                let done = Over(ending, self.common.waker);
+                let prepare: Prepare = Box::new(move || {
+                    let done = done;
+                    let (paths, trouble) = match pull(&info, &tree, password, Some(selection), &session.root, &nodes, base, &progress) {
+                        Ok((paths, missing)) => {
+                            // The target may read the files long after the drop.
+                            session.keep();
+                            (Some(paths), tell_missing(&missing))
+                        }
+                        Err(Error::Cancelled) => (None, None),
+                        Err(e) => {
+                            done.0.has_changed.store(e == Error::Changed, Ordering::Relaxed);
+                            (None, Some(e.to_string()))
+                        }
+                    };
+                    *lock(&done.0.trouble) = trouble;
+                    paths
+                });
+                self.outgoing = Some(Outgoing { paths, prepare: Some(prepare), may_move: false });
+            }
+            None => {}
+        }
+    }
+
+    /// Adds files to the archive or removes entries.
+    fn change(&mut self, ui: &mut Ui, remove: Vec<u32>, add: Vec<PathBuf>) {
+        let Some(shelf) = &self.shelf else { return };
+        let Place::Archive(bundle) = shelf.place.clone() else { return };
+        let folder = bundle.tree.path(shelf.content.folder);
+        if !bundle.can_change() {
+            let why = tr("ZIP과 7z 파일에만 넣거나 뺄 수 있습니다.\n나뉜 파일과 다른 압축파일 안에 든 파일도 바꿀 수 없습니다.", "Only ZIP and 7z files can be changed.\nSplit archives and archives inside other archives cannot be changed either.");
+            return self.fail(tr("바꿀 수 없는 압축파일입니다", "This archive cannot be changed"), why);
+        }
+        if bundle.is_locked() {
+            // New files must get the same password as the others.
+            let then = if add.is_empty() { Go::Remove(remove) } else { Go::Add(add) };
+            return self.perform(ui, Go::Unlock(Some(Box::new(then))));
+        }
+        if self.is_busy(ui) {
+            return;
+        }
+        if let Some(shelf) = &mut self.shelf {
+            shelf.release();
+        }
+        let gone: HashSet<u32> = bundle.selection(&remove, 0).indices;
+        let (label, done) = if add.is_empty() {
+            (tr("빼는 중", "Removing"), trf!("{}개 삭제했습니다", remove.len(); "Deleted {}", many(remove.len() as u64, "item")))
+        } else {
+            (tr("넣는 중", "Adding"), trf!("{}개 넣었습니다", add.len(); "Added {}", many(add.len() as u64, "item")))
+        };
+        let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
+        let (own, info, password, leave_out) = (progress.clone(), bundle.info.clone(), bundle.password.clone(), left_out(&self.common.config));
+        let task = Task::start(self.common.waker, move || {
+            let _alive = alive;
+            let archive = Archive::reopen(&info, password, &own.control)?;
+            modify(archive, &gone, &add, &folder, &leave_out, &own)
+        });
+        self.work(ui, label, progress, Doing::Change(task, done));
+    }
+
+    /// Looks after the work of this window.
+    fn supervise(&mut self, ui: &mut Ui) {
+        const CRASHED: Text = Text("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.");
+        let Some(work) = &self.work else { return };
+        match &work.doing {
+            Doing::Fetch(task, then) => {
+                let Some(result) = task.poll() else { return };
+                let then = *then;
+                self.work = None;
+                match result.unwrap_or_else(|_| Err(Error::Other(CRASHED.get().into()))) {
+                    Ok(Fetched { inner: Some((session, path)), .. }) if then == Then::Paper => {
+                        let paper = Paper::start(&path, Some(session), self.common.waker);
+                        self.load(ui, Coming::Paper(Box::new(paper)), Arrival::default());
+                    }
+                    Ok(Fetched { inner: Some((session, path)), .. }) => self.open_inner(ui, session, path),
+                    Ok(Fetched { missing, .. }) if then == Then::Clipboard => match tell_missing(&missing) {
+                        Some(text) => self.fail(tr("나머지만 복사했습니다", "Copied only the rest"), &text),
+                        None => self.say(ui, tr("복사했습니다. 원하는 곳에 붙여 넣으세요", "Copied. Paste it wherever you like"), None),
+                    },
+                    Ok(_) | Err(Error::Cancelled) => {}
+                    Err(e) => {
+                        self.fail(tr("꺼내지 못했습니다", "Could not take it out"), &e.to_string());
+                        if e == Error::Changed {
+                            // The list is that of a file that is not there any more.
+                            self.reload(ui, How::Update);
+                        }
+                    }
+                }
+            }
+            Doing::Change(task, done) => {
+                let Some(result) = task.poll() else { return };
+                let done = done.clone();
+                self.work = None;
+                match result.unwrap_or_else(|_| Err(Error::Other(CRASHED.get().into()))) {
+                    Ok(problems) => match problems.first() {
+                        Some(p) => self.fail(tr("일부 파일을 넣지 못했습니다", "Some files could not be added"), &format!("{}\n{}", p.path, p.reason)),
+                        None => self.say(ui, done, None),
+                    },
+                    Err(Error::Cancelled) => {}
+                    Err(e) => self.fail(tr("압축파일을 바꾸지 못했습니다", "Could not change the archive"), &e.to_string()),
+                }
+                self.reload(ui, How::Update);
+            }
+            Doing::Recycle(task, count) => {
+                let Some(result) = task.poll() else { return };
+                let count = *count;
+                self.work = None;
+                match result.unwrap_or_else(|_| Err(Error::Other(CRASHED.get().into()))) {
+                    Ok(()) => self.say(ui, trf!("{count}개를 휴지통으로 보냈습니다"; "Moved {} to the Recycle Bin", many(count as u64, "item")), None),
+                    Err(Error::Cancelled) => {}
+                    Err(e) => self.fail(tr("삭제하지 못했습니다", "Could not delete"), &e.to_string()),
+                }
+                self.reload(ui, How::Update);
+            }
+            Doing::Drag(ending) => {
+                if ending.is_over.load(Ordering::Acquire) {
+                    let (trouble, has_changed) = (lock(&ending.trouble).take(), ending.has_changed.load(Ordering::Relaxed));
+                    self.work = None;
+                    if let Some(text) = trouble {
+                        self.fail(tr("꺼내지 못한 파일이 있습니다", "Some files could not be taken out"), &text);
+                    }
+                    if has_changed {
+                        self.reload(ui, How::Update);
+                    }
+                }
+            }
+        }
+    }
+
+    /// An archive inside of the current one.
+    fn open_inner(&mut self, ui: &mut Ui, session: Session, path: PathBuf) {
+        let Some(Place::Archive(outer)) = self.shelf.as_ref().map(|s| s.place.clone()) else { return };
+        let then = reads(&path);
+        let opening = Opening::start(&path, None, outer.password.clone(), then.is_some(), self.common.waker);
+        let inside = Some(Rc::new(Inside { outer, session: WindowSession::new(session) }));
+        self.load(ui, Coming::Archive(Box::new(opening)), Arrival { inside, then, ..Default::default() });
+    }
+
+    /// A job in another window has finished with one archive.
+    fn reported(&mut self, ui: &mut Ui, report: Report) {
+        let is_shown = |shelf: &Shelf| matches!(&shelf.place, Place::Archive(bundle) if bundle.info.path == report.archive);
+        if matches!(report.result, Err(Error::Changed)) && self.front.is_none() && self.loading.is_none() && self.shelf.as_deref().is_some_and(is_shown) {
+            // The other window has said so. This one still has the list from before.
+            return self.reload(ui, How::Update);
+        }
+        let Ok(done) = &report.result else { return };
+        if report.purpose == Purpose::Test {
+            return;
+        }
+        let output = done.output.clone();
+        let name = output.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let gone = report.purpose == Purpose::Extract && matches!(done.original, Original::Recycled | Original::Erased);
+        if gone {
+            config::forget_recent(&report.archive);
+            let is_it = |s: &Spot| matches!(&s.place, Some(Place::Archive(b)) if b.info.path == report.archive);
+            self.before.retain(|s| !is_it(s));
+            self.after.retain(|s| !is_it(s));
+        }
+        match self.shelf.as_ref().map(|s| s.place.clone()) {
+            Some(Place::Archive(bundle)) if gone && bundle.info.path == report.archive => {
+                // The archive is history, so continue with what came out of it.
+                let inside = output.is_dir();
+                let folder = if inside { output } else { output.parent().unwrap_or(Path::new(".")).to_path_buf() };
+                let selected = if inside { Vec::new() } else { vec![name] };
+                let memory = Memory { selected, find: true, ..Default::default() };
+                self.next = Some((folder, Arrival { how: How::Replace, memory, ..Default::default() }));
+                ui.s.animating = true;
+            }
+            Some(Place::Folder(folder)) if output.parent() == Some(&folder.path) || folder.path == output => {
+                self.produced.push(name);
+                let memory = Memory { selected: self.produced.clone(), ..Default::default() };
+                self.open_path(ui, folder.path.clone(), Arrival { how: How::Update, memory, ..Default::default() });
+            }
+            _ => {
+                let created = report.purpose == Purpose::Create;
+                let text = if created { trf!("‘{name}’ 파일을 만들었습니다", "Created ‘{name}’") } else { trf!("‘{name}’에 풀었습니다", "Extracted to ‘{name}’") };
+                self.say(ui, text, Some((tr("열어 보기", "Open").into(), Go::Path(output))));
+            }
+        }
+    }
+
+    // ---- dropping files ----
+
+    fn zones(&self, window: Rect) -> Vec<(Zone, Rect)> {
+        let area = window.inset(14.0);
+        let changeable = matches!(self.shelf.as_ref().map(|s| &s.place), Some(Place::Archive(b)) if b.can_change());
+        if !changeable || self.front.is_some() {
+            return vec![(Zone::Open, area)];
+        }
+        let half = (area.w - 12.0) / 2.0;
+        vec![(Zone::Add, Rect { w: half, ..area }), (Zone::Open, Rect { x: area.x + half + 12.0, w: half, ..area })]
+    }
+
+    fn take_drop(&mut self, ui: &mut Ui, mut files: Vec<PathBuf>, at: (f32, f32)) {
+        if let Some(Front::Player(player)) = &mut self.front {
+            match player.take(files) {
+                Some(others) => files = others,
+                None => return,
+            }
+        }
+        let zone = self.zones(ui.window()).into_iter().find(|(_, rect)| rect.contains(at)).map_or(Zone::Open, |(z, _)| z);
+        let archives = files.iter().all(|f| kind_of(&f.to_string_lossy()) == Kind::Archive && !f.is_dir());
+        let go = match files.as_slice() {
+            [] => return,
+            _ if zone == Zone::Add => Go::Add(files),
+            [one] if is_ours(one, &Config::load()) => Go::Path(one.clone()),
+            _ if archives => Go::Ask(Dialog::Archives(files)),
+            _ => Go::Compress(files),
+        };
+        self.perform(ui, go);
+    }
+
+    fn draw_zones(&self, ui: &mut Ui) {
+        let window = ui.window();
+        let shown = ui.glide(id("drop"), ui.s.input.dragging as u8 as f32, 0.14);
+        if shown < 0.01 {
+            return;
+        }
+        let (c, t) = (ui.c, ui.t);
+        c.fill(window, 0.0, t.base.alpha(shown));
+        let is_film = matches!(self.front, Some(Front::Player(_)));
+        for (zone, rect) in self.zones(window) {
+            let over = rect.contains(ui.s.input.mouse);
+            let lit = ui.glide(id(("zone", zone as u8)), over as u8 as f32, 0.14);
+            c.fill(rect, 16.0, t.tint.fade(shown * (0.35 + 0.65 * lit)));
+            c.border(rect, 16.0, t.accent.fade(shown * (0.30 + 0.70 * lit)), 2.0);
+            let (glyph, title, detail) = match zone {
+                Zone::Add => (icon::ADD, tr("이 압축파일에 넣기", "Add to this archive"), tr("지금 보고 있는 폴더에 들어갑니다", "Goes into the folder you are looking at")),
+                Zone::Open if is_film => (icon::FOLDER_OPEN, tr("열기", "Open"), tr("자막은 이 동영상에 보이고, 다른 파일은 새로 엽니다. 동영상과 자막을 함께 놓아도 됩니다", "Subtitles are shown with this video, and other files are opened. You can drop a video together with its subtitles")),
+                Zone::Open => (icon::FOLDER_OPEN, tr("열기", "Open"), tr("압축파일·사진·동영상·전자책·PDF·폴더는 열고, 다른 파일은 압축합니다", "Archives, pictures, videos, books, PDFs and folders are opened. Other files are compressed")),
+            };
+            let width = rect.w - 28.0;
+            let height = 84.0 + c.paragraph_height(width, detail, SMALL, 18.0, 2);
+            let mut rows = rect.center(width, height).moved(0.0, 6.0 * (1.0 - lit));
+            c.icon(rows.cut_top(46.0, 8.0), glyph, 34.0, t.accent.fade(shown));
+            c.text(rows.cut_top(28.0, 2.0), title, TITLE, Align::Center, t.text.fade(shown));
+            c.paragraph(rows, detail, SMALL, Align::Center, t.dim.fade(shown), 18.0, 2);
+        }
+    }
+
+    // ---- small things on top ----
+
+    /// Progress and messages at the lower edge. Returns the action of a message.
+    fn pills(&mut self, ui: &mut Ui) -> Option<Go> {
+        const H: f32 = 42.0;
+        let (c, t, window) = (ui.c, ui.t, ui.window());
+        let mut bottom = window.bottom() - 80.0;
+        let mut go = None;
+        // The folders of the start page must not be covered for as long as it takes somebody to answer.
+        if self.shelf.is_none() && self.toast.as_ref().is_some_and(|t| t.no.is_some()) {
+            bottom -= 62.0;
+        }
+        let card = |bottom: f32, width: f32, shown: f32| {
+            let rect = Rect::new(c.snap(window.cx() - width / 2.0), bottom - H + 10.0 * (1.0 - shown), width, H);
+            c.shadow(rect.moved(0.0, 4.0), 13.0, 16.0, 0.26 * shown);
+            c.fill(rect, 13.0, t.popup.fade(shown));
+            c.border(rect, 13.0, t.popup_line.fade(shown), 1.0);
+            rect
+        };
+        if let Some(work) = &self.work {
+            // Short work is over before anyone could read about it.
+            const PATIENCE: f64 = 0.35;
+            let passed = ui.s.time - work.since;
+            let done = work.progress.fraction();
+            if passed < PATIENCE {
+                ui.wake_in(PATIENCE - passed);
+            } else if !matches!(work.doing, Doing::Drag(..)) || done > 0.0 {
+                let label = if done > 0.0 { format!("{}… {}%", work.label, (done * 100.0) as u32) } else { format!("{}…", work.label) };
+                let can_stop = !matches!(work.doing, Doing::Recycle(..));
+                let width = c.text_width(&label, BODY.tabular()).ceil() + 62.0 + if can_stop { 58.0 } else { 0.0 };
+                let rect = card(bottom, width, 1.0);
+                ui.no_drag(rect);
+                let mut row = Rect { x: rect.x + 16.0, w: rect.w - 24.0, ..rect };
+                let spin = row.cut_left(18.0, 11.0);
+                ui.spinner((spin.cx(), spin.cy()), 7.5);
+                if can_stop {
+                    let stop = row.cut_right(52.0, 6.0);
+                    if ui.button("stop", stop.center(52.0, 28.0), None, tr("취소", "Cancel"), Look::Quiet) {
+                        work.progress.control.cancel();
+                    }
+                }
+                c.text(row, &label, BODY.tabular(), Align::Left, t.text);
+                bottom -= H + 8.0;
+            }
+        }
+        if let Some(toast) = &mut self.toast {
+            let left = toast.until - ui.s.time;
+            let shown = ui.glide_from(id("message"), 0.0, (left > 0.0) as u8 as f32, 0.16);
+            let button = toast.action.as_ref().map_or(0.0, |(label, _)| c.text_width(label, STRONG).ceil() + 26.0);
+            let gap = if button > 0.0 { 16.0 } else { 0.0 };
+            let refusal = toast.no.map_or(0.0, |label| c.text_width(label, STRONG).ceil() + 26.0);
+            let mut answered = false;
+            let width = (c.text_width(&toast.text, BODY).ceil() + 36.0 + gap + button + refusal).min(window.w - 40.0);
+            let rect = card(bottom, width, shown);
+            ui.no_drag(rect);
+            let mut row = Rect { x: rect.x + 18.0, w: rect.w - if button > 0.0 { 25.0 } else { 34.0 }, ..rect };
+            if let Some((label, _)) = &toast.action {
+                let mut place = row.cut_right(button + refusal, gap);
+                if let Some(no) = toast.no {
+                    answered = ui.button("toast-no", place.cut_right(refusal, 0.0).center(refusal, 29.0), None, no, Look::Quiet);
+                }
+                if ui.button("toast-action", place.center(button, 29.0), None, label, Look::Primary) {
+                    go = toast.action.take().map(|(_, go)| go);
+                }
+            }
+            if toast.no.is_some() && (answered || go.is_some()) {
+                self.offers_font = Some(false);
+            }
+            c.text(row, &toast.text, BODY, Align::Left, t.text.fade(shown));
+            if left > 0.0 && left.is_finite() {
+                ui.wake_in(left);
+            }
+            if left <= 0.0 && shown < 0.02 || go.is_some() || answered {
+                self.toast = None;
+                ui.reset_motion(id("message"));
+            }
+        }
+        go
+    }
+
+    /// Something takes longer than a blink: say so and offer to stop.
+    fn draw_loading(&mut self, ui: &mut Ui) {
+        const PATIENCE: f64 = 0.25;
+        let Some(loading) = self.loading.as_ref().filter(|l| l.arrival.how != How::Quietly) else { return };
+        let fraction = match &loading.what {
+            Coming::Archive(opening) if opening.is_asking() => return,
+            Coming::Paper(paper) if paper.is_asking() => return,
+            Coming::Archive(opening) => opening.fraction(),
+            Coming::Path(_) | Coming::Paper(_) => 0.0,
+        };
+        let passed = ui.s.time - loading.since;
+        let mut stop = ui.key(VK_ESCAPE);
+        if passed < PATIENCE {
+            ui.wake_in(PATIENCE - passed);
+        } else {
+            let (c, t) = (ui.c, ui.t);
+            let label = if fraction > 0.0 { trf!("여는 중… {}%", "Opening… {}%", (fraction * 100.0) as u32) } else { tr("여는 중…", "Opening…").to_string() };
+            let card = ui.window().center(168.0, 142.0);
+            let shown = ui.glide_from(id(("loading", loading.since.to_bits())), 0.0, 1.0, 0.15);
+            c.layer(card.inset(-40.0), 0.0, shown, || {
+                c.shadow(card.moved(0.0, 6.0), 14.0, 22.0, 0.26);
+                c.fill(card, 14.0, t.popup);
+                c.border(card, 14.0, t.popup_line, 1.0);
+                ui.spinner((card.cx(), card.y + 38.0), 13.0);
+                c.text(Rect::new(card.x, card.y + 62.0, card.w, 22.0), &label, BODY.tabular(), Align::Center, t.dim);
+                stop |= ui.button("stop-loading", Rect::new(card.cx() - 36.0, card.y + 96.0, 72.0, 32.0), None, tr("취소", "Cancel"), Look::Normal);
+            });
+        }
+        if stop {
+            self.give_up(ui);
+        }
+    }
+
+    fn keep_title(&mut self, ui: &mut Ui) {
+        let name = match (&self.front, &self.shelf) {
+            (Some(front), _) => front.title(),
+            (None, Some(shelf)) => Some(shelf.place.name()),
+            (None, None) => None,
+        };
+        let own = if config::is_private() { tr("도봉집 (기록 안 함)", "DobongZip (no history)") } else { tr("도봉집", "DobongZip") };
+        let title = name.map_or(own.to_string(), |n| format!("{n} - {own}"));
+        if self.title != title {
+            self.title.clone_from(&title);
+            ui.later(move |hwnd| window::set_title(hwnd, &title));
+        }
+    }
+}
+
+/// Whether something that was to come next, or that is being asked about, meant entries of a list that is another one now.
+/// It does not happen then: a number in the old list could be anything in the new one.
+fn is_out_of_date(old: &Place, new: &Place, then: &mut Option<Go>, dialog: &mut Option<Dialog>) -> bool {
+    let (Place::Archive(old), Place::Archive(new)) = (old, new) else { return false };
+    if is_same_archive(&old.info, &new.info) {
+        return false;
+    }
+    let was_next = then.take_if(|go| go.is_about_the_list()).is_some();
+    let was_asked = dialog.take_if(|d| matches!(d, Dialog::Confirm { go: Some(go), .. } if go.is_about_the_list())).is_some();
+    was_next || was_asked
+}
+
+/// Those of the entries that are really there and are files, and which of them to begin with. `None` if there are none.
+fn films_among(tree: &Tree, nodes: &[u32], at: usize) -> Option<(Vec<u32>, usize)> {
+    let is_file = |node: &u32| tree.nodes.get(*node as usize).is_some_and(|n| !n.is_dir());
+    let films: Vec<u32> = nodes.iter().copied().filter(is_file).collect();
+    let at = nodes.get(at).and_then(|wanted| films.iter().position(|film| film == wanted)).unwrap_or(0);
+    (!films.is_empty()).then_some((films, at))
+}
+
+fn is_called(tree: &Tree, node: u32, name: &str) -> bool {
+    tree.nodes.get(node as usize).is_some_and(|n| n.name == name)
+}
+
+/// Comics and books are opened to be read, not to look at the list of files in them.
+fn reads(archive: &Path) -> Option<Go> {
+    if is_book_file(archive) {
+        return Some(Go::Read(Begin::Resume));
+    }
+    comic::is_comic_file(archive).then_some(Go::Look { nodes: Vec::new(), begin: Begin::Resume })
+}
+
+/// The viewer goes on with the volume after the one that is open, or before it.
+fn is_volume(begin: Begin) -> bool {
+    matches!(begin, Begin::First | Begin::Last)
+}
+
+/// Gives the window the size that is set for what comes into it. It may have been opened for something else than what
+/// was found in the file. True if it fills the screen now.
+fn make_room(ui: &mut Ui, size: WindowSize) -> bool {
+    let is_full = size == WindowSize::FullScreen;
+    if !is_full {
+        ui.s.lend = Some(size == WindowSize::Maximized);
+    }
+    if is_full || ui.s.fullscreen {
+        ui.s.set_fullscreen = Some(is_full);
+    }
+    is_full
+}
+
+/// Sets the flag when the drag is over, however it ends.
+struct Over(Arc<Ending>, Waker);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.is_over.store(true, Ordering::Release);
+        self.1.wake();
+    }
+}
+
+/// Extracts straight into a folder. Anything that goes wrong is an error, except for links that lead nowhere or not clearly: those are
+/// returned with the reasons, next to where the chosen entries really are. At least one of them is there.
+#[allow(clippy::too_many_arguments)]
+fn pull(
+    info: &Arc<ArchiveInfo>,
+    tree: &Tree,
+    password: Option<String>,
+    selection: Option<Selection>,
+    folder: &Path,
+    nodes: &[u32],
+    base: u32,
+    progress: &Arc<Progress>,
+) -> Result<(Vec<PathBuf>, Vec<Problem>)> {
+    let archive = Archive::reopen(info, password, &progress.control)?;
+    let options = ExtractOptions { layout: Layout::Flat, selection, ..ExtractOptions::smart(folder) };
+    let done = extract(&archive, &options, progress)?;
+    if let Some(p) = done.failures.first() {
+        return Err(Error::Other(format!("{}\n{}", p.path, p.reason)));
+    }
+    let paths = outputs(tree, info, folder, nodes, base, &done.placed);
+    let missing = [done.skipped, done.unsure].concat();
+    if paths.is_empty() {
+        return Err(Error::Other(tell_missing(&missing).unwrap_or_else(|| tr("꺼낼 수 있는 파일이 없습니다.", "There are no files that can be taken out.").into())));
+    }
+    Ok((paths, missing))
+}
+
+/// The first one with its reason, and how many more there are.
+fn tell_missing(missing: &[Problem]) -> Option<String> {
+    let first = missing.first()?;
+    let more = if missing.len() > 1 { trf!("\n이런 파일이 {}개 더 있습니다.", "\nAnd {} more like it.", missing.len() - 1) } else { String::new() };
+    Some(format!("{}\n{}{more}", first.path, first.reason))
+}
+
+/// Opens a file from a temporary folder, which goes away with the program that shows the file.
+fn launch(session: Session, file: &Path, protect: bool) -> Result<()> {
+    if protect {
+        // Changes would be lost, so let the other program say that this is a copy.
+        if let Ok(mut permissions) = file.metadata().map(|m| m.permissions()) {
+            permissions.set_readonly(true);
+            let _ = std::fs::set_permissions(file, permissions);
+        }
+    }
+    let begun = Instant::now();
+    match shell::open(file) {
+        Ok(Some(running)) => {
+            std::thread::spawn(move || {
+                running.wait();
+                // Many programs hand the file to a window that is open already and end at once.
+                if begun.elapsed() < Duration::from_secs(10) {
+                    session.keep();
+                }
+            });
+        }
+        Ok(None) => session.keep(),
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {}
+        Err(e) => return Err(Error::Other(trf!("파일을 열지 못했습니다. {}", "Could not open the file. {}", e.message()))),
+    }
+    Ok(())
+}
+
+/// Title bar with arrows, the way to the current place, settings and the buttons of the window.
+pub fn title_bar(ui: &mut Ui, common: &Common, crumbs: &[(String, Step)], go: &mut Option<Go>) {
+    let (c, t, window) = (ui.c, ui.t, ui.window());
+    ui.drag_area(Rect { h: BAR, ..window });
+    let taken = ui.caption_buttons(BAR, true, true);
+    let mut row = Rect::new(10.0, 6.0, window.w - taken - 16.0, 34.0);
+    let settings = row.cut_right(36.0, 10.0);
+    ui.no_drag(settings);
+    if ui.icon_button("settings", settings, icon::SETTINGS, tr("설정", "Settings"), true) {
+        *go = Some(Go::Ask(Dialog::settings(Tab::General)));
+    }
+    if common.config.is_secret() {
+        let sign = row.cut_right(24.0, 2.0);
+        ui.no_drag(sign);
+        c.icon(sign, icon::EYE_OFF, 14.0, t.dim);
+        let tip = if config::is_private() { chrome::PRIVATE.get() } else { tr("무엇을 열었는지 기록하지 않습니다 (설정)", "What you open is not recorded (Settings)") };
+        ui.tip(id("no-records"), sign, ui.is_over(sign), tip);
+    }
+    if crumbs.is_empty() && !common.back && !common.forward {
+        emblem(c, Rect::new(18.0, 13.0, 20.0, 20.0));
+        c.text(Rect::new(47.0, 6.0, 200.0, 34.0), tr("도봉집", "DobongZip"), STRONG, Align::Left, t.text);
+        return;
+    }
+    let arrows = [("back", icon::BACK, tr("뒤로 (Alt+←)", "Back (Alt+←)"), common.back), ("forward", icon::FORWARD, tr("앞으로 (Alt+→)", "Forward (Alt+→)"), common.forward)];
+    for (key, glyph, tip, enabled) in arrows {
+        let rect = row.cut_left(34.0, 1.0);
+        ui.no_drag(rect);
+        if ui.icon_button(key, rect, glyph, tip, enabled) {
+            *go = Some(if key == "back" { Go::Back } else { Go::Forward });
+        }
+    }
+    row.cut_left(5.0, 0.0);
+    let home = row.cut_left(34.0, 0.0);
+    let Some(last) = crumbs.len().checked_sub(1) else {
+        emblem(c, home.center(20.0, 20.0));
+        c.text(Rect { x: row.x + 4.0, ..row }, tr("도봉집", "DobongZip"), STRONG, Align::Left, t.text);
+        return;
+    };
+    ui.no_drag(home);
+    let touch = ui.touch(id("home"), home);
+    let hover = ui.glide(id("home"), touch.hovered as u8 as f32, 0.14);
+    c.fill(home, 8.0, t.hover.fade(hover));
+    emblem(c, home.center(20.0, 20.0));
+    ui.tip(id("home"), home, touch.hovered, tr("처음 화면", "Home"));
+    if touch.clicked {
+        *go = Some(Go::Home);
+    }
+
+    // As many steps as fit, counted from the end. The first one is the start page.
+    const ARROW: f32 = 15.0;
+    let width = |i: usize| c.text_width(&crumbs[i].0, if i == last { STRONG } else { BODY }).min(280.0).ceil() + 15.0;
+    let mut first = last;
+    let mut room = row.w - ARROW - width(last);
+    while first > 1 {
+        let more = width(first - 1) + ARROW + if first > 2 { 28.0 + ARROW } else { 0.0 };
+        if room < more {
+            break;
+        }
+        first -= 1;
+        room -= width(first) + ARROW;
+    }
+    let arrow = |row: &mut Rect| c.icon(row.cut_left(ARROW, 0.0), icon::CHEVRON, 8.5, t.faint);
+    if first > 1 {
+        arrow(&mut row);
+        let dots = row.cut_left(28.0, 0.0);
+        ui.no_drag(dots);
+        if ui.icon_button("more-crumbs", dots, icon::MORE, &crumbs[first - 1].0, true) {
+            *go = Some(crumbs[first - 1].1.clone().into());
+        }
+    }
+    for (i, (label, step)) in crumbs.iter().enumerate().skip(first) {
+        arrow(&mut row);
+        let rect = row.cut_left(width(i).min(row.w), 0.0);
+        if i == last {
+            c.text(rect.inset_xy(7.0, 0.0), label, STRONG, Align::Left, t.text);
+            continue;
+        }
+        let id = id(("crumb", i));
+        ui.no_drag(rect);
+        let touch = ui.touch(id, rect);
+        let hover = ui.glide(id, touch.hovered as u8 as f32, 0.14);
+        c.fill(rect.inset_xy(0.0, 2.0), 7.0, t.hover.fade(hover));
+        c.text(rect.inset_xy(7.0, 0.0), label, BODY, Align::Left, t.dim.mix(t.text, hover));
+        if touch.clicked {
+            *go = Some(step.clone().into());
+        }
+    }
+}
+
+impl View for App {
+    fn frame(&mut self, ui: &mut Ui) {
+        self.receive(ui);
+        self.supervise(ui);
+        self.look_for_news(ui);
+        self.common.back = !self.before.is_empty();
+        self.common.forward = !self.after.is_empty();
+        let shown = self.advance_flight(ui);
+        let covered = self.front.is_some() && shown >= 1.0;
+        let waiting = self.loading.as_ref().is_some_and(|l| l.arrival.how != How::Quietly);
+        let modal = self.dialog.is_some() || waiting;
+        let mut go = None;
+
+        ui.block(modal || self.front.is_some());
+        if !covered {
+            match (&mut self.shelf, &mut self.home) {
+                (Some(shelf), _) => go = shelf.frame(ui, &mut self.common),
+                (None, Some(home)) => go = home.frame(ui, &mut self.common),
+                (None, None) => {
+                    ui.drag_area(Rect { h: BAR, ..ui.window() });
+                    let in_window = !ui.s.fullscreen;
+                    ui.caption_buttons(BAR, in_window, in_window);
+                }
+            }
+        }
+        ui.block(modal);
+        let below = if self.passing { !self.before.is_empty() } else { self.has_page() };
+        let leave = match &mut self.front {
+            Some(Front::Show(show)) => {
+                let shelf = self.shelf.as_ref().filter(|_| shown < 1.0);
+                let cell = shelf.and_then(|s| s.cell_of(s.node_of(&show.album, show.current())?));
+                show.frame(ui, Flight { shown, cell }, below)
+            }
+            Some(Front::Reader(reader)) => reader.frame(ui, shown, below),
+            Some(Front::Player(player)) => player.frame(ui, shown, below),
+            None => {
+                go = self.pills(ui).or(go);
+                None
+            }
+        };
+        if let Some(leave) = leave {
+            self.leave_viewer(ui, leave);
+        }
+        ui.block(false);
+        self.draw_zones(ui);
+        self.draw_loading(ui);
+        self.opening_frame(ui);
+        self.paper_frame(ui);
+        if let Some(dialog) = &mut self.dialog {
+            let result = dialog.frame(ui, &mut self.common);
+            if let (Dialog::Settings(_), Some(front)) = (&*dialog, &mut self.front) {
+                // What is being changed can be seen right behind it.
+                front.adopt(ui, &self.common.config);
+            }
+            if let Some(result) = result {
+                if let Some(Dialog::Settings(_)) = self.dialog.take() {
+                    // Records may have been cleared there.
+                    if let Some(shelf) = &mut self.shelf {
+                        shelf.look_ahead();
+                        shelf.look_up_progress();
+                    }
+                    if let Some(home) = &mut self.home {
+                        home.look_up_recent();
+                    }
+                }
+                ui.s.focus = None;
+                go = result;
+                ui.s.animating = true;
+            }
+        }
+        if let Some(go) = go {
+            self.perform(ui, go);
+            ui.s.animating = true;
+        }
+        if self.front.is_none() && self.loading.is_none() && self.start.is_none() {
+            // Only pictures and books fill the screen.
+            if ui.s.fullscreen {
+                ui.s.set_fullscreen = Some(false);
+            }
+            ui.s.lend = Some(false);
+        }
+        self.keep_title(ui);
+    }
+
+    fn closing(&mut self) -> bool {
+        // An archive is only replaced once its new version is complete, so stopping halfway is safe.
+        if let Some(work) = &self.work {
+            work.progress.control.cancel();
+        }
+        if let Some(front) = &mut self.front {
+            front.remember();
+        }
+        true
+    }
+
+    fn accepts_drop(&self) -> bool {
+        self.dialog.is_none() && self.loading.is_none()
+    }
+
+    fn dropped(&mut self, files: Vec<PathBuf>, at: (f32, f32)) {
+        self.dropped = Some((files, at));
+    }
+
+    fn backdrop(&self) -> Option<(Color, Theme)> {
+        match &self.front {
+            Some(front) if self.flight.is_none() => Some(front.backdrop()),
+            _ => self.ground.filter(|_| !self.has_page()),
+        }
+    }
+
+    fn take_drag(&mut self) -> Option<Outgoing> {
+        self.outgoing.take()
+    }
+}
+
+// Without a window there is nobody to wake, which only debug builds allow for.
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use crate::stream::tests::Folder as Temp;
+    use dz_engine::create::Kind as Format;
+    use dz_engine::OpenOptions;
+
+    fn open_place(path: &Path) -> Place {
+        let info = Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
+        let (tree, store) = (Arc::new(Tree::build(&info)), Arc::new(Store::files(Vec::new())));
+        Place::Archive(Rc::new(Bundle { info, tree, store, password: None, code_page: None, way: Vec::new(), inside: None, book: None }))
+    }
+
+    /// Everything that comes after the password was asked for, or after a question about it.
+    #[test]
+    fn nothing_is_done_with_entries_of_an_archive_that_was_replaced() {
+        let dir = Temp::new("replaced");
+        let pack = |names: &[&str], archive: &str| {
+            let files: Vec<PathBuf> = names.iter().map(|name| dir.write(name, "x")).collect();
+            dir.pack(&files, archive, Format::Zip, |_| {})
+        };
+        let path = pack(&["a.mp4", "b.mp4"], "x.zip");
+        let old = open_place(&path);
+        let film = || Go::Watch { nodes: vec![1], at: 0 };
+        let all = || -> Vec<Go> {
+            vec![
+                Go::Remove(vec![1]),
+                Go::Fetch(vec![1], Then::Document),
+                Go::Look { nodes: vec![1], begin: Begin::At(0) },
+                film(),
+                Go::Add(vec![PathBuf::from("c")]),
+                Go::Unlock(Some(Box::new(film()))),
+            ]
+        };
+        // The same archive, opened again with its password.
+        for go in all() {
+            let (mut then, mut dialog) = (Some(go), Some(Dialog::confirm("", "", "", true, film())));
+            assert!(!is_out_of_date(&old, &open_place(&path), &mut then, &mut dialog));
+            assert!(then.is_some() && dialog.is_some());
+        }
+        std::fs::rename(pack(&["c.mp4", "d.mp4"], "y.zip"), &path).unwrap();
+        let new = open_place(&path);
+        for go in all() {
+            let (mut then, mut dialog) = (Some(go), None);
+            assert!(is_out_of_date(&old, &new, &mut then, &mut dialog) && then.is_none());
+        }
+        let (mut then, mut dialog) = (None, Some(Dialog::confirm("", "", "", true, Go::Remove(vec![1]))));
+        assert!(is_out_of_date(&old, &new, &mut then, &mut dialog) && dialog.is_none());
+        // What means all of it, or something else, goes on.
+        let others = [Go::Look { nodes: Vec::new(), begin: Begin::Resume }, Go::Read(Begin::Resume), Go::Reload, Go::Unlock(None)];
+        for go in others {
+            let (mut then, mut dialog) = (Some(go), Some(Dialog::notice("", "")));
+            assert!(!is_out_of_date(&old, &new, &mut then, &mut dialog));
+            assert!(then.is_some() && dialog.is_some());
+        }
+    }
+
+    #[test]
+    fn only_films_that_are_there_are_played() {
+        let dir = Temp::new("among");
+        let files = [dir.write("모음/a.mp4", "x"), dir.write("모음/b.mp4", "x")];
+        let place = open_place(&dir.pack(&[files[0].parent().unwrap().to_path_buf()], "x.zip", Format::Zip, |_| {}));
+        let tree = place.tree();
+        let films = tree.videos_below(0);
+        let (folder, [a, b]) = (tree.find("모음").unwrap(), [films[0], films[1]]);
+        assert_eq!(films_among(tree, &films, 1), Some((films.clone(), 1)));
+        // It stays the same film when others are missing, and never leads past the end.
+        assert_eq!(films_among(tree, &[999, folder, a, b], 3), Some((films.clone(), 1)));
+        assert_eq!(films_among(tree, &films, 7), Some((films.clone(), 0)));
+        assert_eq!(films_among(tree, &[999, b], 0), Some((vec![b], 0)));
+        for nodes in [&[][..], &[999], &[folder]] {
+            assert_eq!(films_among(tree, nodes, 0), None);
+        }
+        assert!(is_called(tree, a, "a.mp4") && !is_called(tree, b, "a.mp4") && !is_called(tree, 999, "a.mp4"));
+    }
+}

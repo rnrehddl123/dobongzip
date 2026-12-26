@@ -1,0 +1,47 @@
+# 개발 안내
+
+## 빌드와 테스트
+
+Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
+
+```powershell
+.\scripts\check.ps1 -Tests all                 # 빌드하고 모든 테스트를 돌림
+.\scripts\check.ps1 -Tests app -Filter 이름    # 이름에 맞는 앱 테스트만
+.\scripts\check.ps1 -Tests none comic:dark     # 화면을 그림으로 저장(target\shots)
+.\scripts\release.ps1                          # dist\DobongZip.exe
+```
+
+- 동영상 테스트의 일부는 FFmpeg로 견본을 만듭니다. 없으면 그 부분은 건너뛰고 통과합니다. `-Films`를 주면 건너뛰지 않고 실패합니다.
+- `setup::tests::the_copy_that_sweeps_takes_itself_away`는 제 exe를 임시 폴더에 복사해 실행하고 지웁니다. 백신이 막으면 `-Skip the_copy_that_sweeps_takes_itself_away`로 뺍니다.
+- 디버그 빌드는 설정을 `HKCU\Software\DobongZip-Trial`에, 배포 빌드는 `HKCU\Software\DobongZip`에 둡니다.
+- 실제 창은 `scripts\dev\hidden.ps1`로 보이지 않는 데스크톱에서 시험합니다. 쓰는 방법은 `scripts\dev`의 각 파일 맨 위에 있습니다.
+
+## 구조
+
+- `crates\engine`: 내장한 `7z.dll`을 COM으로 부릅니다. 풀기, 만들기, 파일 이름 인코딩, 휴지통을 맡습니다.
+- `crates\app`: Direct2D로 직접 그리는 UI입니다.
+  - 바탕: `window.rs`, `gfx.rs`, `ui.rs`
+  - 창과 목록: `app.rs`, `shelf.rs`
+  - 사진과 만화책: `viewer.rs`, `comic.rs`, `pairs.rs`, `flip.rs`, `loader.rs`, `decode.rs`
+  - 전자책: `epub.rs`, `markup.rs`, `styles.rs`가 읽고, `typeset.rs`, `pages.rs`, `printer.rs`가 조판하고, `reader.rs`가 보여 줍니다. TXT는 `novel.rs`, PDF는 `pdf.rs`입니다.
+  - 동영상: `player.rs`(화면), `playback.rs`(재생 방법 고르기), `media.rs`(Media Foundation), `ffmpeg.rs`, `subtitle.rs`
+  - 작업, 설정, 설치: `job.rs`, `config.rs`, `settings.rs`, `setup.rs`, `update.rs`
+
+## 지킬 것
+
+- **문구**는 한국어와 영어를 나란히 적습니다: `tr("한국어", "English")`. 영어가 빠지면 `crates\engine\tests\lang.rs`가 실패합니다.
+- **원본을 지우는 코드**는 경로만 보고 지우지 않습니다. 처음 읽은 그 파일인지 `identity.rs`로 다시 확인합니다.
+- **무엇을 열었는지 적는 코드**는 `Config::is_secret()`을 먼저 봅니다.
+- **고르는 옵션**은 순서가 레지스트리에 저장되므로 새 항목은 목록 끝에 더합니다. 파일 아이콘의 순서도 같습니다.
+- **테스트**에서 `Config::update`나 `save`를 부르지 않습니다. 개발하는 사람의 설정이 바뀝니다.
+- **외부 크레이트**는 되도록 더하지 않습니다.
+
+## 새 버전 내기
+
+업데이트는 서명된 `latest.txt`를 GitHub Releases에서 읽습니다. 서명 키는 만든 사람만 가지고 있습니다.
+
+1. `Cargo.toml`의 버전을 올리고 커밋해서 푸시합니다.
+2. `.\scripts\publish.ps1 -Notes '달라진 점', '또 하나'`를 실행합니다. 테스트, 빌드, 서명을 하고 `dist\release`에 올릴 파일을 만듭니다. [GitHub CLI](https://cli.github.com)가 있으면 릴리스까지 만듭니다.
+3. GitHub CLI가 없으면 안내에 나온 주소에서 파일 두 개를 직접 올린 뒤 `.\scripts\publish.ps1 -Check`로 확인합니다.
+
+고쳐서 따로 배포하려면 `update.rs`의 `RELEASES`와 `AUTHOR`를 자신의 것으로 바꿔야 합니다. 그대로 두면 원래 프로그램으로 업데이트됩니다.

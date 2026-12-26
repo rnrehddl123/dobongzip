@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/app"]
+
+[workspace.package]
+version = "1.6.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/rnrehddl123/dobongzip"
+
+[workspace.dependencies]
+windows = "0.101"
+windows-core = "0.101"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

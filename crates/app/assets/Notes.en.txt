@@ -1,0 +1,33 @@
+DobongZip exists thanks to the following works.
+
+■ 7-Zip 26.06 (Igor Pavlov, www.7-zip.org)
+  Extracting and creating archives is done by the 7z.dll of 7-Zip.
+  It is included unchanged and is under the GNU LGPL.
+  The source code is available at www.7-zip.org.
+  The code that extracts RAR has the unRAR restriction: it may not be used
+  to develop a program that creates RAR archives.
+  You can use a modified or newer 7z.dll (64-bit) instead. Create a string
+  value named Engine in the registry under HKEY_CURRENT_USER\Software\DobongZip
+  and enter the full path of the file, for example D:\7-Zip\7z.dll
+  Network paths that begin like \\computer\folder are not used.
+
+■ FFmpeg (ffmpeg.org)
+  A program that helps to play videos Windows does not know, under the GNU GPL 3.
+  It is not needed for videos that Windows knows.
+  It is not part of DobongZip. Only if you agree, the Windows build of gyan.dev,
+  which ffmpeg.org points to, is downloaded unchanged.
+  It is placed in %LOCALAPPDATA%\DobongZip\tools together with its license.
+  Source code and other builds: https://ffmpeg.org/download.html
+
+■ Pretendard (Kil Hyung-jin), SIL Open Font License 1.1
+  The font that DobongZip is shown in. Without it, another font is used.
+  It is not part of DobongZip. Only if you agree, it is downloaded from the
+  place that its author points to.
+  It is placed in %LOCALAPPDATA%\DobongZip\fonts together with its license
+  and is not installed in Windows.
+
+■ The Rust standard library and windows-rs, MIT License
+
+
+────────────────────────────────────────
+

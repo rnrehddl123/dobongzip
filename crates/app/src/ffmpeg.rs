@@ -1,0 +1,1186 @@
+//! Films that Windows cannot play by itself. If ffmpeg is on this computer, it turns them into something that Windows can
+//! play, while they are running. This program does not bring it along: it is several times as large as everything else.
+
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use dz_engine::streams::lock;
+use dz_engine::util;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::JobObjects::*;
+
+use crate::containers::{Mender, SILENCE};
+use crate::loopback::Server;
+use crate::stream::{stopped, Source, HEARS_AFTER};
+use crate::window::Waker;
+
+const NAME: &str = "ffmpeg.exe";
+
+/// Where it lies after this program has brought it here.
+pub fn own_place() -> PathBuf {
+    util::app_data_dir().join("tools").join(NAME)
+}
+
+/// The place that the user has chosen comes first.
+pub fn find(chosen: Option<&Path>) -> Option<PathBuf> {
+    let known = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    places(chosen, &own_place(), &path, &known).into_iter().find(|p| p.is_file())
+}
+
+/// Wherever it may be, the best place first.
+fn places(chosen: Option<&Path>, own: &Path, path: &OsStr, known: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    // Either the program itself or a folder with it.
+    if let Some(chosen) = chosen.filter(|c| c.is_absolute()) {
+        all.extend([chosen.to_path_buf(), chosen.join(NAME), chosen.join("bin").join(NAME)]);
+        if chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            all.truncate(1);
+        }
+    }
+    all.push(own.to_path_buf());
+    // Never the folder that somebody happens to be in.
+    all.extend(std::env::split_paths(path).filter(|folder| folder.is_absolute()).map(|folder| folder.join(NAME)));
+    if let Some(local) = known("LOCALAPPDATA") {
+        let winget = local.join(r"Microsoft\WinGet");
+        all.push(winget.join("Links").join(NAME));
+        let inside = |folder: PathBuf| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+        for package in inside(winget.join("Packages")).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains("FFmpeg"))) {
+            all.extend(inside(package).map(|version| version.join("bin").join(NAME)));
+        }
+    }
+    if let Some(programs) = known("ProgramFiles") {
+        all.extend([programs.join(r"WinGet\Links").join(NAME), programs.join(r"ffmpeg\bin").join(NAME)]);
+    }
+    let scoop = [known("SCOOP"), known("USERPROFILE").map(|p| p.join("scoop")), known("SCOOP_GLOBAL"), known("ProgramData").map(|p| p.join("scoop"))];
+    all.extend(scoop.into_iter().flatten().map(|folder| folder.join(r"apps\ffmpeg\current\bin").join(NAME)));
+    if let Some(data) = known("ProgramData") {
+        all.push(data.join(r"chocolatey\bin").join(NAME));
+    }
+    all
+}
+
+/// What ffmpeg reads from. It never opens a file by its name: there may be another one in its place by now, and Windows goes
+/// on with the one that was opened at first.
+#[derive(Clone)]
+pub enum Input {
+    #[cfg(test)]
+    File(PathBuf),
+    Served(Arc<Server>),
+}
+
+impl Input {
+    fn argument(&self) -> OsString {
+        match self {
+            // Otherwise a part of the name could be mistaken for the kind of an address.
+            #[cfg(test)]
+            Input::File(path) => [OsStr::new("file:"), path.as_os_str()].into_iter().collect(),
+            Input::Served(server) => server.address().into(),
+        }
+    }
+
+    /// Nothing that is written in a film leads to any other place than this.
+    fn protocols(&self) -> &'static str {
+        match self {
+            #[cfg(test)]
+            Input::File(_) => "file,pipe",
+            Input::Served(_) => "http,tcp,pipe",
+        }
+    }
+
+    /// See [`Server::failures`].
+    fn failures(&self) -> u64 {
+        match self {
+            #[cfg(test)]
+            Input::File(_) => 0,
+            Input::Served(server) => server.failures(),
+        }
+    }
+}
+
+/// Kinds of files that are films. Some files are only lists of others, anywhere in the world, and are not to be followed.
+const FILMS: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,mpeg,mpegts,mpegvideo,ogg,h264,hevc,rm";
+
+/// Reads the film from about `from` seconds on.
+fn command(tool: &Path, input: &Input, from: f64) -> Command {
+    let mut command = Command::new(tool);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // The film is on this computer, and nothing about it is to be written down.
+    for name in ["http_proxy", "https_proxy", "all_proxy", "FFREPORT"] {
+        command.env_remove(name);
+    }
+    command.args(["-hide_banner", "-nostdin"]);
+    if from > 0.0 {
+        command.args(["-ss", &format!("{from:.3}")]);
+    }
+    command.args(["-protocol_whitelist", input.protocols(), "-format_whitelist", FILMS, "-i"]).arg(input.argument());
+    command
+}
+
+/// A program that ends when nobody needs it any more, even if this one is ended by force. What is called ffmpeg may only be a
+/// small program that starts the real one, so everything that it has started ends as well.
+struct Worker {
+    child: Child,
+    /// Whatever belongs to it ends when this is closed.
+    job: Job,
+}
+
+struct Job(HANDLE);
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+unsafe impl Send for Worker {}
+
+impl Worker {
+    /// Fails if nobody could be sure that it ends.
+    fn start(mut command: Command) -> io::Result<Worker> {
+        let job = unsafe {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let job = Job(CreateJobObjectW(None, None)?);
+            SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &limits as *const _ as _, size_of_val(&limits) as u32)?;
+            job
+        };
+        let mut worker = Worker { child: command.spawn()?, job };
+        let assigned = unsafe { AssignProcessToJobObject(worker.job.0, HANDLE(worker.child.as_raw_handle())) };
+        // One that is over already does not have to be watched.
+        if assigned.is_err() && matches!(worker.child.try_wait(), Ok(None)) {
+            assigned?;
+        }
+        Ok(worker)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // The others first: they may hold on to what this one was writing into.
+        let _ = unsafe { TerminateJobObject(self.job.0, 1) };
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---- what there is in a film ----
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    format: String,
+    /// In seconds.
+    pub duration: Option<f64>,
+    /// What the clock of the film says at its beginning.
+    start: f64,
+    pub video: Option<Video>,
+    /// The best track for sound.
+    pub audio: Option<Audio>,
+    pub subtitles: Vec<Embedded>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Video {
+    index: u32,
+    codec: String,
+    /// "yuv420p10le"
+    pixels: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Audio {
+    index: u32,
+    channels: u32,
+}
+
+/// Subtitles that lie in the film itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Embedded {
+    /// Counts only subtitles.
+    pub number: u32,
+    /// Three letters, or none.
+    pub language: String,
+    pub title: String,
+    pub is_default: bool,
+}
+
+/// A question to ffmpeg. Perhaps nobody wants to hear the answer any more before it is there.
+#[derive(Default)]
+pub struct Inquiry(Mutex<(bool, Option<Worker>)>);
+
+impl Inquiry {
+    /// Ends ffmpeg, now or as soon as it begins.
+    pub fn stop(&self) {
+        let mut state = lock(&self.0);
+        state.0 = true;
+        let worker = state.1.take();
+        drop(state);
+        drop(worker);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        lock(&self.0).0
+    }
+}
+
+/// Nobody has more to say about a film.
+const MOST_SAID: u64 = 256 << 10;
+
+/// Asks ffmpeg. May have to wait until enough of the film is there. `None` if that is no film, or if nobody waits any more.
+pub fn inquire(tool: &Path, input: &Input, inquiry: &Inquiry) -> Option<About> {
+    let mut command = command(tool, input, 0.0);
+    command.stderr(Stdio::piped());
+    let mut worker = Worker::start(command).ok()?;
+    let complaints = worker.child.stderr.take()?;
+    let mut state = lock(&inquiry.0);
+    if state.0 {
+        return None;
+    }
+    state.1 = Some(worker);
+    drop(state);
+    // It complains that nothing is to be done with the film, but not before it has told everything. So what it says about
+    // itself in the end does not mean anything here.
+    let mut said = Vec::new();
+    let read = complaints.take(MOST_SAID).read_to_end(&mut said);
+    let worker = lock(&inquiry.0).1.take();
+    drop(worker);
+    if read.is_err() || inquiry.is_stopped() {
+        return None;
+    }
+    Some(read_about(&String::from_utf8_lossy(&said))).filter(|about| about.video.is_some() || about.audio.is_some())
+}
+
+#[cfg(test)]
+pub fn look_into(tool: &Path, input: &Input) -> Option<About> {
+    inquire(tool, input, &Inquiry::default())
+}
+
+fn seconds(text: &str) -> Option<f64> {
+    text.trim().split(':').try_fold(0.0, |sum, part| Some(sum * 60.0 + part.parse::<f64>().ok()?))
+}
+
+fn read_about(text: &str) -> About {
+    /// Letters can be read out of these, but not out of pictures.
+    const LETTERS: [&str; 8] = ["subrip", "ass", "ssa", "mov_text", "webvtt", "text", "srt", "sami"];
+    let mut about = About::default();
+    let (mut subtitles, mut in_subtitle, mut has_default_audio) = (0, false, false);
+    // How far the track is indented that was named last. Whatever belongs to it is further in.
+    let mut indent = 0;
+    for line in text.lines() {
+        let own_indent = line.len() - line.trim_start().len();
+        let line = line.trim();
+        in_subtitle &= line.is_empty() || own_indent > indent;
+        if line.starts_with("Output #") {
+            // What follows is not about the film any more.
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("Input #0, ") {
+            about.format = rest.split(", from ").next().unwrap_or_default().to_string();
+        } else if let Some(rest) = line.strip_prefix("Duration: ") {
+            for (at, part) in rest.split(", ").enumerate() {
+                if at == 0 {
+                    about.duration = seconds(part).filter(|d| *d > 0.0);
+                } else if let Some(start) = part.strip_prefix("start: ") {
+                    about.start = start.parse().unwrap_or(0.0);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Stream #0:") {
+            indent = own_indent;
+            // "1[0x2](kor): Audio: aac (LC), 48000 Hz (default)"
+            let Some((place, what)) = rest.split_once(": ") else { continue };
+            let digits = place.len() - place.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let Ok(index) = place[..digits].parse::<u32>() else { continue };
+            let is_default = what.contains("(default)");
+            if let Some(video) = what.strip_prefix("Video: ") {
+                // The cover of an album is a track with one picture.
+                if about.video.is_none() && !video.contains("(attached pic)") {
+                    about.video = Some(read_video(index, video));
+                }
+            } else if let Some(audio) = what.strip_prefix("Audio: ") {
+                if about.audio.is_none() || is_default && !has_default_audio {
+                    about.audio = Some(Audio { index, channels: channels(audio) });
+                    has_default_audio |= is_default;
+                }
+            } else if let Some(kind) = what.strip_prefix("Subtitle: ") {
+                let kind = kind.split([' ', ',']).next().unwrap_or_default();
+                if LETTERS.contains(&kind) {
+                    in_subtitle = true;
+                    let language = place.split_once('(').and_then(|(_, l)| l.strip_suffix(')')).filter(|l| *l != "und");
+                    let language = language.unwrap_or_default().to_string();
+                    about.subtitles.push(Embedded { number: subtitles, language, is_default, title: String::new() });
+                }
+                subtitles += 1;
+            }
+        } else if let (true, Some((name, value))) = (in_subtitle, line.split_once(':')) {
+            if name.trim() == "title" {
+                about.subtitles.last_mut().unwrap().title = value.trim().to_string();
+            }
+        }
+    }
+    about
+}
+
+/// "h264 (High) (avc1 / 0x31637661), yuv420p(tv, progressive), 1280x720 [SAR 1:1 DAR 16:9], 30 fps"
+fn read_video(index: u32, text: &str) -> Video {
+    let mut video = Video { index, codec: text.split([' ', ',']).next().unwrap_or_default().to_string(), ..Default::default() };
+    // Commas in brackets do not count.
+    let (mut depth, mut parts) = (0u32, vec![String::new()]);
+    for letter in text.chars() {
+        match letter {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => parts.push(String::new()),
+            _ if depth == 0 => parts.last_mut().unwrap().push(letter),
+            _ => {}
+        }
+    }
+    for part in parts.iter().skip(1).map(|p| p.trim()) {
+        let size = part.split(' ').next().unwrap_or_default().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+        if let Some((width, height)) = size {
+            (video.width, video.height) = (width, height);
+            break;
+        }
+        if video.pixels.is_empty() {
+            video.pixels = part.to_string();
+        }
+    }
+    video
+}
+
+/// "dts (DCA) (DTS-HD MA), 48000 Hz, 5.1(side), s32p (24 bit)"
+fn channels(text: &str) -> u32 {
+    let layout = text.split(", ").skip_while(|part| !part.ends_with(" Hz")).nth(1).unwrap_or_default();
+    match layout.split('(').next().unwrap_or_default() {
+        "mono" => 1,
+        "stereo" | "downmix" | "binaural" => 2,
+        "quad" => 4,
+        "hexagonal" => 6,
+        "octagonal" | "cube" => 8,
+        // "7.1", "5.1.4", "3 channels"
+        numbers => numbers.split(['.', ' ']).map_while(|n| n.parse::<u32>().ok()).sum::<u32>().max(1),
+    }
+}
+
+impl About {
+    /// Whether the pictures can go into the new film as they are.
+    pub fn can_be_copied(&self) -> bool {
+        self.video.as_ref().is_some_and(Video::may_be_copied)
+    }
+
+    /// More than two of them come out as six. Windows does not know anything else.
+    fn has_many_channels(&self) -> bool {
+        self.audio.is_some_and(|audio| audio.channels > 2)
+    }
+}
+
+impl Video {
+    /// Windows knows what is in it, or at least may do so. Then only the box around it has to be changed.
+    fn may_be_copied(&self) -> bool {
+        match self.codec.as_str() {
+            "h264" => matches!(self.pixels.as_str(), "yuv420p" | "yuvj420p" | "nv12"),
+            "hevc" | "av1" => self.pixels.starts_with("yuv420p"),
+            _ => false,
+        }
+    }
+
+    /// Graphics cards refuse tiny films, and that says nothing about the next one.
+    fn is_usual(&self) -> bool {
+        self.width.min(self.height) >= 240
+    }
+}
+
+// ---- turning it into something else ----
+
+/// How the pictures get into the new film.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Copy,
+    /// One of [`ENCODERS`].
+    Encode(usize),
+}
+
+/// The first three need a graphics card of their maker. They are asked for good pictures instead of a fixed size.
+const ENCODERS: [&[&str]; 4] = [
+    &["h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+    &["h264_qsv", "-preset", "veryfast", "-global_quality", "22"],
+    &["h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23"],
+    &["libx264", "-preset", "ultrafast", "-crf", "20"],
+];
+/// Takes the work of the processor alone, which is not up to pictures of any size.
+const SOFTWARE: usize = ENCODERS.len() - 1;
+
+/// The one that has worked last.
+static GOOD: AtomicUsize = AtomicUsize::new(0);
+
+fn ways(about: &About, may_copy: bool) -> Vec<Way> {
+    let Some(video) = &about.video else { return vec![Way::Copy] };
+    let good = GOOD.load(Ordering::Relaxed);
+    let encoders = std::iter::once(good).chain((0..ENCODERS.len()).filter(|i| *i != good)).map(Way::Encode);
+    (may_copy && video.may_be_copied()).then_some(Way::Copy).into_iter().chain(encoders).collect()
+}
+
+/// Where ffmpeg has to begin, so that everything is there at `from`.
+fn begins_at(about: &About, from: f64) -> f64 {
+    // These files have no list of the places where pictures begin. ffmpeg takes the next one instead of the one before.
+    let is_without_list = matches!(about.format.as_str(), "mpegts" | "mpeg");
+    if from < 0.5 { 0.0 } else { (from - if is_without_list { 4.0 } else { 0.0 }).max(0.0) }
+}
+
+/// What comes after the film. The new one keeps the times of the old one: pictures that are
+/// copied begin where they can, and that is not where the sound begins.
+fn arguments(about: &About, way: Way) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    let mut add = |words: &[&str]| all.extend(words.iter().map(|w| w.to_string()));
+    if let Some(video) = &about.video {
+        add(&["-map", &format!("0:{}", video.index), "-c:v"]);
+        match way {
+            Way::Copy => add(&["copy"]),
+            Way::Encode(encoder) => {
+                add(ENCODERS[encoder]);
+                add(&["-pix_fmt", "yuv420p", "-g", "60"]);
+                // Encoders need even sizes.
+                let (w, h) = (video.width, video.height);
+                if encoder == SOFTWARE && w.max(h) > 1920 {
+                    add(&["-vf", if w >= h { "scale=1920:-2" } else { "scale=-2:1920" }]);
+                } else if w % 2 + h % 2 > 0 {
+                    add(&["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
+                }
+            }
+        }
+        // Windows only knows this name for it.
+        if way == Way::Copy && video.codec == "hevc" {
+            add(&["-tag:v", "hvc1"]);
+        }
+    }
+    if let Some(audio) = about.audio {
+        let (count, rate) = if about.has_many_channels() { ("6", "384k") } else { ("2", "192k") };
+        add(&["-map", &format!("0:{}", audio.index), "-c:a", "aac", "-b:a", rate, "-ar", "48000", "-ac", count]);
+    }
+    add(&["-map_metadata", "-1", "-map_chapters", "-1", "-copyts", "-avoid_negative_ts", "disabled", "-use_editlist", "0"]);
+    add(&["-frag_duration", "1000000", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof+frag_discont", "pipe:1"]);
+    all
+}
+
+/// The new film while it is being made. It has no size until it is complete.
+pub struct Bridge(Arc<Shared>);
+
+struct Shared {
+    buffer: Mutex<Buffer>,
+    /// More is there, or there is room for more.
+    changed: Condvar,
+    worker: Mutex<Option<Worker>>,
+    /// Where in the old film somebody wants to be.
+    wanted: f64,
+    /// What the clock of the old film says at its beginning.
+    start: f64,
+    has_pictures: bool,
+    silence: &'static [u8],
+    waker: Waker,
+}
+
+#[derive(Default)]
+struct Buffer {
+    /// With where each of them begins.
+    parts: VecDeque<(u64, Vec<u8>)>,
+    end: u64,
+    /// Everything until there has been read.
+    read: u64,
+    mender: Mender,
+    is_over: bool,
+    is_closed: bool,
+    /// Nobody wants to have more than what is there.
+    is_enough: bool,
+    /// Nothing has come out, and this is why.
+    trouble: Option<String>,
+    /// How it has ended, if nobody has stopped it.
+    how: Option<End>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// Everything until the end of the film is there.
+    Whole,
+    /// Something has come out, but it broke off somewhere.
+    Broken,
+}
+
+impl Buffer {
+    fn is_wanted_no_more(&self) -> bool {
+        self.is_closed || self.is_enough
+    }
+
+    /// Somebody who waits for the beginning has to look again.
+    fn has_begun(&self) -> (bool, bool) {
+        (self.mender.base().is_some(), self.mender.pictures_from.is_some())
+    }
+}
+
+/// Only so much is made before anybody needs it, and so much is kept for whoever wants to go back a little.
+const AHEAD: u64 = 48 << 20;
+const BEHIND: u64 = 16 << 20;
+
+impl Bridge {
+    /// Goes on from `from` seconds, or a little before. Without `may_copy`, pictures are always made anew.
+    pub fn start(tool: &Path, input: &Input, about: &About, from: f64, may_copy: bool, waker: Waker) -> Bridge {
+        let silence = SILENCE[about.has_many_channels() as usize];
+        let shared = Arc::new(Shared {
+            buffer: Mutex::default(),
+            changed: Condvar::new(),
+            worker: Mutex::default(),
+            wanted: from,
+            start: about.start,
+            has_pictures: about.video.is_some(),
+            silence,
+            waker,
+        });
+        let (own, tool, input, about) = (shared.clone(), tool.to_path_buf(), input.clone(), about.clone());
+        std::thread::spawn(move || own.run(&tool, &input, &about, from, may_copy));
+        Bridge(shared)
+    }
+
+    /// Where in the old film the new one begins, in seconds, and where in the new one the wanted place is. `None` as long as
+    /// that is not known.
+    pub fn begins(&self) -> Option<(f64, f64)> {
+        let buffer = lock(&self.0.buffer);
+        let begins = buffer.mender.base()? - self.0.start;
+        let pictures = match buffer.mender.pictures_from {
+            None if self.0.has_pictures && !buffer.is_over => return None,
+            pictures => pictures.unwrap_or(0.0),
+        };
+        // Windows does not find a place before the first picture, and goes on to the end then. The first pictures of all are
+        // there without looking for them.
+        let place = (self.0.wanted - begins).max(pictures) + 0.002;
+        Some((begins, if place < 0.12 { 0.0 } else { place }))
+    }
+
+    /// Until where in the old film the new one has been made. That says nothing about how long it will be.
+    pub fn made_until(&self) -> Option<f64> {
+        let buffer = lock(&self.0.buffer);
+        Some(buffer.mender.base()? - self.0.start + buffer.mender.until)
+    }
+
+    /// The end of the film is there, and nothing more will follow.
+    pub fn is_whole(&self) -> bool {
+        lock(&self.0.buffer).how == Some(End::Whole)
+    }
+
+    /// Something is there, but it ends where the film does not.
+    pub fn is_broken(&self) -> bool {
+        lock(&self.0.buffer).how == Some(End::Broken)
+    }
+
+    /// Nothing comes out of it, for this reason.
+    pub fn trouble(&self) -> Option<String> {
+        lock(&self.0.buffer).trouble.clone()
+    }
+
+    pub fn source(&self) -> Arc<dyn Source> {
+        self.0.clone()
+    }
+
+    /// Ends ffmpeg. What there is already can still be read.
+    pub fn stop(&self) {
+        let mut buffer = lock(&self.0.buffer);
+        buffer.is_enough = true;
+        drop(buffer);
+        self.0.changed.notify_all();
+        drop(lock(&self.0.worker).take());
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        lock(&self.0.buffer).is_closed = true;
+        self.0.changed.notify_all();
+        drop(lock(&self.0.worker).take());
+    }
+}
+
+impl Shared {
+    fn run(&self, tool: &Path, input: &Input, about: &About, from: f64, may_copy: bool) {
+        let (mut trouble, mut how) = (String::new(), None);
+        for way in ways(about, may_copy) {
+            let failures = input.failures();
+            let mut command = command(tool, input, begins_at(about, from));
+            command.args(["-loglevel", "error"]).args(arguments(about, way)).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut worker = match Worker::start(command) {
+                Ok(worker) => worker,
+                Err(e) => {
+                    trouble = dz_engine::error::os_message(&e);
+                    break;
+                }
+            };
+            let (output, complaints) = (worker.child.stdout.take(), worker.child.stderr.take());
+            *lock(&self.worker) = Some(worker);
+            if lock(&self.buffer).is_wanted_no_more() {
+                // Nobody has seen it when it was looked for.
+                drop(lock(&self.worker).take());
+            }
+            // It would stand still if nobody listened to it.
+            let listener = std::thread::spawn(move || {
+                let (mut said, mut part) = (Vec::new(), [0; 1024]);
+                let Some(mut complaints) = complaints else { return said };
+                while let Some(n) = complaints.read(&mut part).ok().filter(|n| *n > 0) {
+                    let room = 4096usize.saturating_sub(said.len());
+                    said.extend_from_slice(&part[..n.min(room)]);
+                }
+                said
+            });
+            let (has_come, is_at_end) = output.map_or((false, false), |output| self.take(output));
+            let is_whole = is_at_end && self.has_ended_well() && input.failures() == failures;
+            // Has nobody to talk to any more in any case.
+            drop(lock(&self.worker).take());
+            let said = listener.join().unwrap_or_default();
+            if has_come {
+                if !lock(&self.buffer).is_wanted_no_more() {
+                    how = Some(if is_whole { End::Whole } else { End::Broken });
+                }
+                if let (Way::Encode(encoder), true) = (way, how != Some(End::Broken) && about.video.as_ref().is_some_and(Video::is_usual)) {
+                    GOOD.store(encoder, Ordering::Relaxed);
+                }
+                trouble.clear();
+                break;
+            }
+            if lock(&self.buffer).is_wanted_no_more() {
+                break;
+            }
+            trouble = String::from_utf8_lossy(&said).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("nothing came out of it").to_string();
+        }
+        let mut buffer = lock(&self.buffer);
+        (buffer.is_over, buffer.how) = (true, how);
+        buffer.trouble = Some(trouble).filter(|t| !t.is_empty());
+        drop(buffer);
+        self.changed.notify_all();
+        self.waker.wake();
+    }
+
+    /// What ffmpeg says itself about how it went. Nothing more comes out of it, so it is about to end.
+    fn has_ended_well(&self) -> bool {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            let Some(status) = lock(&self.worker).as_mut().map(|worker| worker.child.try_wait()) else { return false };
+            match status {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// Keeps what comes out of ffmpeg. Says whether there was a piece of a film at all, and whether it has gone on until ffmpeg
+    /// had nothing more to say.
+    fn take(&self, mut output: ChildStdout) -> (bool, bool) {
+        {
+            // Whatever an encoder has left behind that does not work.
+            let mut buffer = lock(&self.buffer);
+            let (is_closed, is_enough) = (buffer.is_closed, buffer.is_enough);
+            *buffer = Buffer { is_closed, is_enough, mender: Mender::new(self.silence), ..Default::default() };
+        }
+        let mut part = vec![0; 128 << 10];
+        let is_at_end = loop {
+            let n = match output.read(&mut part) {
+                Ok(0) => break true,
+                Err(_) => break false,
+                Ok(n) => n,
+            };
+            let mut buffer = lock(&self.buffer);
+            let (mut out, was_begun) = (Vec::new(), buffer.has_begun());
+            if buffer.is_wanted_no_more() || !buffer.mender.feed(&part[..n], &mut out) {
+                break false;
+            }
+            let at = buffer.end;
+            buffer.end += out.len() as u64;
+            if !out.is_empty() {
+                buffer.parts.push_back((at, out));
+            }
+            if was_begun != buffer.has_begun() {
+                self.waker.wake();
+            }
+            self.changed.notify_all();
+            while buffer.end > buffer.read + AHEAD && !buffer.is_wanted_no_more() {
+                buffer = self.changed.wait(buffer).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        (lock(&self.buffer).mender.base().is_some(), is_at_end)
+    }
+}
+
+impl Source for Shared {
+    fn size(&self) -> Option<u64> {
+        let buffer = lock(&self.buffer);
+        buffer.is_over.then_some(buffer.end)
+    }
+
+    fn read_at(&self, target: &mut [u8], at: u64, stop: &AtomicBool) -> io::Result<usize> {
+        let mut buffer = lock(&self.buffer);
+        let wanted = at.saturating_add(target.len() as u64);
+        // Whoever waits for something far away must not wait forever.
+        while !buffer.is_over && !buffer.is_closed && buffer.end < wanted {
+            if stop.load(Ordering::Acquire) {
+                return Err(stopped());
+            }
+            if buffer.read < at.min(buffer.end) {
+                buffer.read = at.min(buffer.end);
+                self.changed.notify_all();
+            }
+            buffer = self.changed.wait_timeout(buffer, HEARS_AFTER).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        if buffer.is_closed {
+            return Err(stopped());
+        }
+        let end = wanted.min(buffer.end);
+        if at >= end {
+            return Ok(0);
+        }
+        let first = buffer.parts.partition_point(|(from, part)| from + part.len() as u64 <= at);
+        if buffer.parts.get(first).is_none_or(|(from, _)| *from > at) {
+            // It was too far back.
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut done = 0;
+        for (from, part) in buffer.parts.range(first..) {
+            let here = at + done as u64;
+            if here < *from {
+                // The parts between the very beginning and this one are gone.
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let skip = (here - from) as usize;
+            let n = (part.len() - skip).min((end - at) as usize - done);
+            target[done..done + n].copy_from_slice(&part[skip..skip + n]);
+            done += n;
+            if at + done as u64 == end {
+                break;
+            }
+        }
+        if end > buffer.read {
+            buffer.read = end;
+            // The very beginning says what kind of film it is, and is read more than once.
+            while buffer.parts.len() > 2 && buffer.parts[1].0 + (buffer.parts[1].1.len() as u64) + BEHIND < end {
+                buffer.parts.remove(1);
+            }
+            self.changed.notify_all();
+        }
+        Ok(done)
+    }
+}
+
+// ---- subtitles that lie in the film ----
+
+/// How much of these subtitles is complete. An empty line lies between them, however the lines end.
+fn complete(text: &[u8]) -> usize {
+    let last = |empty: &[u8]| text.windows(empty.len()).rposition(|w| w == empty);
+    last(b"\n\n").max(last(b"\r\n\r\n")).unwrap_or(0)
+}
+
+/// Reads them out of the film, which has to be read to its end for that. What is there already can be used.
+pub struct Extraction {
+    text: Arc<Mutex<(Vec<u8>, bool)>>,
+    _worker: Worker,
+}
+
+impl Extraction {
+    pub fn start(tool: &Path, input: &Input, number: u32, waker: Waker) -> io::Result<Extraction> {
+        let mut command = command(tool, input, 0.0);
+        command.args(["-loglevel", "error", "-map", &format!("0:s:{number}"), "-f", "srt", "-flush_packets", "1", "pipe:1"]);
+        command.stdout(Stdio::piped());
+        let mut worker = Worker::start(command)?;
+        let text = Arc::<Mutex<(Vec<u8>, bool)>>::default();
+        if let Some(mut output) = worker.child.stdout.take() {
+            let own = text.clone();
+            std::thread::spawn(move || {
+                let mut part = vec![0; 16 << 10];
+                // Nobody can read more than this.
+                while let Some(n) = output.read(&mut part).ok().filter(|n| *n > 0 && lock(&own).0.len() < 16 << 20) {
+                    lock(&own).0.extend_from_slice(&part[..n]);
+                    waker.wake();
+                }
+                lock(&own).1 = true;
+                waker.wake();
+            });
+        }
+        Ok(Extraction { text, _worker: worker })
+    }
+
+    pub fn len(&self) -> usize {
+        lock(&self.text).0.len()
+    }
+
+    pub fn is_over(&self) -> bool {
+        lock(&self.text).1
+    }
+
+    /// Without what has come only halfway.
+    pub fn text(&self) -> String {
+        let text = lock(&self.text);
+        let end = if text.1 { text.0.len() } else { complete(&text.0) };
+        String::from_utf8_lossy(&text.0[..end]).into_owned()
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+pub mod tests {
+    use super::*;
+
+    use crate::media::tests::TINY;
+    use crate::stream::PATIENT;
+
+    /// `None` if this ffmpeg does not know how.
+    pub fn made_with(tool: &Path, from: &Path, how: &[&str], to: &Path) -> Option<PathBuf> {
+        let mut command = command(tool, &Input::File(from.to_path_buf()), 0.0);
+        let status = command.args(how).arg(to).status().unwrap();
+        status.success().then(|| to.to_path_buf())
+    }
+
+    #[test]
+    fn it_is_found_wherever_it_was_installed() {
+        let dir = crate::stream::tests::Folder::new("tools");
+        let at = |name: &str| dir.0.join(name);
+        let known = |name: &str| ["LOCALAPPDATA", "ProgramFiles", "USERPROFILE", "ProgramData"].contains(&name).then(|| at(name));
+        let path = std::env::join_paths([at("one"), PathBuf::from("."), PathBuf::from(r"relative\folder"), at("two")]).unwrap();
+        let first = |chosen: Option<&Path>| places(chosen, &at("own.exe"), &path, &known).into_iter().find(|p| p.is_file());
+        assert_eq!(first(None), None);
+        // From the last resort to the best place.
+        for name in [
+            r"ProgramData\chocolatey\bin\ffmpeg.exe",
+            r"USERPROFILE\scoop\apps\ffmpeg\current\bin\ffmpeg.exe",
+            r"LOCALAPPDATA\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.0-full_build\bin\ffmpeg.exe",
+            r"LOCALAPPDATA\Microsoft\WinGet\Links\ffmpeg.exe",
+            r"two\ffmpeg.exe",
+            r"one\ffmpeg.exe",
+            "own.exe",
+        ] {
+            dir.write(name, "");
+            assert_eq!(first(None), Some(at(name)));
+        }
+        dir.write(r"mine\bin\ffmpeg.exe", "");
+        assert_eq!(first(Some(&at("mine"))), Some(at(r"mine\bin\ffmpeg.exe")));
+        assert_eq!(first(Some(&at(r"mine\bin"))), Some(at(r"mine\bin\ffmpeg.exe")));
+        assert_eq!(first(Some(&at(r"mine\bin\ffmpeg.exe"))), Some(at(r"mine\bin\ffmpeg.exe")));
+        // What was chosen may be gone.
+        assert_eq!(first(Some(&at(r"other\ffmpeg.exe"))), Some(at("own.exe")));
+        assert!(places(Some(Path::new("ffmpeg.exe")), &at("own.exe"), &path, &known).iter().all(|p| p.is_absolute()));
+    }
+
+    #[test]
+    fn whatever_was_started_ends_with_the_film() {
+        // One program starts another one, and both write into the same pipe. It only ends when none of them is left.
+        let mut command = Command::new("cmd.exe");
+        command.creation_flags(0x0800_0000).args(["/c", "ping", "-n", "60", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut worker = Worker::start(command).unwrap();
+        let mut output = worker.child.stdout.take().unwrap();
+        // The second one is at work.
+        assert!(output.read(&mut [0; 100]).unwrap() > 0);
+        let began = Instant::now();
+        drop(worker);
+        output.read_to_end(&mut Vec::new()).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    const MATROSKA: &str = r"
+Input #0, matroska,webm, from 'C:\한글\subs.mkv':
+  Metadata:
+    title           : Stream #0:7: Video: not a stream
+  Duration: 01:02:03.50, start: 0.000000, bitrate: 3024 kb/s
+  Stream #0:0: Video: mjpeg (Baseline), yuvj420p(pc, bt470bg/unknown/unknown), 600x900 [SAR 1:1 DAR 2:3], 90k tbr (attached pic)
+  Stream #0:1: Video: h264 (High 10), yuv420p10le(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 23.98 fps, 23.98 tbr, 1k tbn
+    Metadata:
+      title           : Main, Feature
+  Stream #0:2(eng): Audio: dts (DCA) (DTS-HD MA), 48000 Hz, 5.1(side), s32p (24 bit)
+  Stream #0:3(kor): Audio: ac3, 48000 Hz, stereo, fltp, 192 kb/s (default)
+  Stream #0:4(eng): Subtitle: hdmv_pgs_subtitle (pgssub), 1920x1080
+  Stream #0:5(kor): Subtitle: subrip (srt) (default)
+    Metadata:
+      title           : 한국어: 완전판
+      DURATION        : 00:00:29.500000000
+  Stream #0:6(und): Subtitle: ass (ssa)
+At least one output file must be specified
+";
+
+    #[test]
+    fn it_tells_what_there_is_in_a_film() {
+        let about = read_about(MATROSKA);
+        assert_eq!((about.format.as_str(), about.duration, about.start), ("matroska,webm", Some(3723.5), 0.0));
+        assert_eq!(about.audio, Some(Audio { index: 3, channels: 2 }));
+        let video = about.video.clone().unwrap();
+        assert_eq!((video.index, video.codec.as_str(), video.pixels.as_str(), video.width, video.height), (1, "h264", "yuv420p10le", 1920, 1080));
+        assert!(!video.may_be_copied());
+        let subtitle = |number, language: &str, title: &str, is_default| Embedded { number, language: language.into(), title: title.into(), is_default };
+        assert_eq!(about.subtitles, [subtitle(1, "kor", "한국어: 완전판", true), subtitle(2, "", "", false)]);
+
+        // With numbers in brackets, a clock that does not begin at zero, and sizes in all their shapes.
+        let stream = "Input #0, mpegts, from 'http://127.0.0.1:5/a/film.ts':\r\n  Duration: N/A, start: 1.445333, bitrate: N/A\r\n    Stream #0:0[0x100]: Video: h264 (High) ([27][0][0][0] / 0x001B), yuv420p(progressive), 1280x720 [SAR 1:1 DAR 16:9], 30 fps, 90k tbn, start 1.466667\r\n    Stream #0:1[0x101](und): Audio: aac (LC) ([15][0][0][0] / 0x000F), 48000 Hz, mono, fltp\r\n";
+        let about = read_about(stream);
+        assert_eq!((about.format.as_str(), about.duration, about.start), ("mpegts", None, 1.445333));
+        assert_eq!(about.audio, Some(Audio { index: 1, channels: 1 }));
+        let sounds = ["ac3, 48000 Hz, 5.1(side), fltp, 640 kb/s", "truehd (mlpa / 0x61706C6D), 48000 Hz, 7.1, s32 (24 bit)", "aac (LC), 44100 Hz, 3 channels, fltp", "wmav2 (a[1][0][0] / 0x0161), 48000 Hz, 1 channels, fltp", "none"];
+        assert_eq!(sounds.map(channels), [6, 8, 3, 1, 1]);
+        assert!(about.video.unwrap().may_be_copied());
+        let video = read_video(0, "wmv2 (WMV2 / 0x32564D57), yuv420p, 1280x720, SAR 1:1 DAR 16:9, 30 fps");
+        assert_eq!((video.codec.as_str(), video.pixels.as_str(), video.width, video.height, video.may_be_copied()), ("wmv2", "yuv420p", 1280, 720, false));
+        // Files that are something else.
+        assert_eq!(read_about("[in#0 @ 00] Error opening input: Invalid data found when processing input"), About::default());
+    }
+
+    #[test]
+    fn odd_answers_are_read_as_well_as_possible() {
+        // A bracket that was never opened does not hide everything behind it.
+        let video = read_video(0, "h264) (High], yuv420p(tv), 640x360, 30 fps");
+        assert_eq!((video.codec.as_str(), video.pixels.as_str(), video.width, video.height), ("h264)", "yuv420p", 640, 360));
+        // Titles of other parts are not the title of the subtitles in front of them.
+        let more = "\n  Chapters:\n    title : of a chapter\nOutput #0, null, to 'x':\n  Stream #0:9: Subtitle: subrip\n    Metadata:\n      title : of something new\n";
+        for more in [more, "\nInput #1, srt, from 'b.srt':\n    title : of another file"] {
+            let about = read_about(&format!("Input #0, matroska,webm, from 'a':\n  Stream #0:0(eng): Subtitle: ass\n    Metadata:\n      title : Signs{more}"));
+            assert_eq!(about.subtitles.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Signs"], "{more}");
+        }
+    }
+
+    #[test]
+    fn subtitles_that_have_come_halfway_have_to_wait() {
+        let unix = "1\n00:00:01,000 --> 00:00:02,000\n안녕하세요\n두 줄입니다\n\n2\n00:00:03,000 --> 00:00:04,000\nHello\n\n";
+        for all in [unix.to_string(), unix.replace('\n', "\r\n")] {
+            let text = Arc::new(Mutex::new((Vec::new(), false)));
+            let mut command = Command::new("cmd.exe");
+            command.creation_flags(0x0800_0000).args(["/c", "exit"]).stdin(Stdio::null()).stdout(Stdio::null());
+            let extraction = Extraction { text: text.clone(), _worker: Worker::start(command).unwrap() };
+            // However much of it has come, there are only whole ones.
+            let (first, second) = (all.find("\n2").unwrap() + 1, all.len());
+            for n in 0..=all.len() {
+                text.lock().unwrap().0 = all.as_bytes()[..n].to_vec();
+                let expected = if n < first { 0 } else if n < second { 1 } else { 2 };
+                let said = extraction.text();
+                assert_eq!(said.matches("-->").count(), expected, "{n}: {said:?}");
+                assert!(said.contains("두 줄입니다") == (expected > 0) && said.contains("Hello") == (expected > 1), "{n}: {said:?}");
+            }
+            // The last one does not need an empty line behind it.
+            *text.lock().unwrap() = (all.trim_end().as_bytes().to_vec(), true);
+            assert_eq!(extraction.text(), all.trim_end());
+        }
+    }
+
+    #[test]
+    fn it_is_known_how_ffmpeg_has_ended() {
+        let shared = |words: &[&str]| {
+            let mut command = Command::new("cmd.exe");
+            command.creation_flags(0x0800_0000).args(["/c"]).args(words).stdin(Stdio::null()).stdout(Stdio::null());
+            Shared { worker: Mutex::new(Some(Worker::start(command).unwrap())), ..empty_bridge() }
+        };
+        assert!(shared(&["exit", "0"]).has_ended_well());
+        assert!(!shared(&["exit", "3"]).has_ended_well());
+        // Somebody has ended it, or it does not end at all.
+        assert!(!empty_bridge().has_ended_well());
+        let began = Instant::now();
+        assert!(!shared(&["ping", "-n", "60", "127.0.0.1"]).has_ended_well() && began.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The film as somebody reads it who cannot get at everything.
+    struct Torn {
+        film: Vec<u8>,
+        /// From there on, nothing can be read, or somebody has to wait.
+        from: u64,
+        is_waiting: bool,
+    }
+
+    impl Source for Torn {
+        fn size(&self) -> Option<u64> {
+            Some(self.film.len() as u64)
+        }
+
+        fn read_at(&self, buffer: &mut [u8], at: u64, stop: &AtomicBool) -> io::Result<usize> {
+            // Small pieces, so that everything in front of it gets there.
+            while at + buffer.len() as u64 > self.from {
+                if at < self.from {
+                    let there = (self.from - at) as usize;
+                    return self.film.read_at(&mut buffer[..there], at, stop);
+                }
+                if !self.is_waiting {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if stop.load(Ordering::Acquire) {
+                    return Err(stopped());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.film.read_at(buffer, at, stop)
+        }
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn nobody_has_to_wait_for_an_answer() {
+        let Some(tool) = find(None) else { return };
+        let source = Arc::new(Torn { film: TINY.to_vec(), from: 0, is_waiting: true });
+        let input = Input::Served(Arc::new(Server::start(source, "a.mkv").unwrap()));
+        let inquiry = Arc::<Inquiry>::default();
+        let (own, theirs, program) = (inquiry.clone(), input.clone(), tool.clone());
+        let asking = std::thread::spawn(move || inquire(&program, &theirs, &own));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!asking.is_finished());
+        let began = Instant::now();
+        inquiry.stop();
+        assert_eq!(asking.join().unwrap(), None);
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        // Not even begun.
+        assert!(inquire(&tool, &input, &inquiry).is_none() && inquiry.is_stopped());
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn a_film_that_breaks_off_is_not_whole() {
+        let Some(tool) = find(None) else { return };
+        let dir = crate::stream::tests::Folder::new("torn");
+        // The pictures come one after the other in this kind of file, and nothing that is needed lies at its end.
+        let tiny = dir.write("tiny.mp4", TINY);
+        let film = std::fs::read(made_with(&tool, &tiny, &["-c:v", "ffv1", "-c:a", "copy"], &dir.0.join("film.mkv")).unwrap()).unwrap();
+        for is_torn in [false, true] {
+            let from = if is_torn { film.len() as u64 * 2 / 3 } else { u64::MAX };
+            let source = Arc::new(Torn { film: film.clone(), from, is_waiting: false });
+            let input = Input::Served(Arc::new(Server::start(source, "a.mkv").unwrap()));
+            let about = look_into(&tool, &input).unwrap();
+            let bridge = Bridge::start(&tool, &input, &about, 0.0, false, Waker::none());
+            let began = Instant::now();
+            while bridge.source().size().is_none() {
+                assert!(began.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((bridge.is_whole(), bridge.is_broken(), bridge.trouble()), (!is_torn, is_torn, None));
+            let until = bridge.made_until().unwrap();
+            assert!(if is_torn { (1.0..2.7).contains(&until) } else { (2.8..3.2).contains(&until) }, "{is_torn}: {until}");
+        }
+    }
+
+    #[test]
+    fn pictures_are_only_made_anew_if_they_have_to_be() {
+        let mut about = read_about(MATROSKA);
+        let encoders = [Way::Encode(0), Way::Encode(1), Way::Encode(2), Way::Encode(3)];
+        let is_like = |ways: Vec<Way>, all: &[Way]| ways.len() == all.len() && all.iter().all(|w| ways.contains(w));
+        assert!(is_like(ways(&about, true), &encoders));
+        about.video.as_mut().unwrap().pixels = "yuv420p".into();
+        let all = ways(&about, true);
+        assert!(all[0] == Way::Copy && is_like(all[1..].to_vec(), &encoders) && is_like(ways(&about, false), &encoders));
+
+        let line = |about: &About, way| arguments(about, way).join(" ");
+        let copy = line(&about, Way::Copy);
+        let sound = "-c:a aac -b:a 192k -ar 48000 -ac 2 ";
+        assert!(copy.starts_with(&format!("-map 0:1 -c:v copy -map 0:3 {sound}")), "{copy}");
+        assert!(copy.ends_with("-f mp4 -movflags frag_keyframe+empty_moov+default_base_moof+frag_discont pipe:1"), "{copy}");
+        assert!(line(&about, Way::Encode(0)).starts_with("-map 0:1 -c:v h264_nvenc ") && line(&about, Way::Encode(0)).contains(" -pix_fmt yuv420p "));
+        assert!(!line(&about, Way::Encode(3)).contains("-vf"));
+        // The processor alone does not have to work on more than it can do.
+        (about.video.as_mut().unwrap().width, about.video.as_mut().unwrap().height) = (3840, 2160);
+        assert!(line(&about, Way::Encode(3)).contains("-vf scale=1920:-2") && !line(&about, Way::Encode(0)).contains("-vf"));
+        (about.video.as_mut().unwrap().width, about.video.as_mut().unwrap().height) = (641, 480);
+        assert!(line(&about, Way::Encode(0)).contains("-vf scale=trunc"));
+        // Only sound.
+        (about.video, about.audio) = (None, Some(Audio { index: 0, channels: 8 }));
+        let sound = "-c:a aac -b:a 384k -ar 48000 -ac 6 ";
+        assert!(ways(&about, true) == [Way::Copy] && line(&about, Way::Copy).starts_with(&format!("-map 0:0 {sound}")));
+
+        about.format = "mpegts".into();
+        assert_eq!((begins_at(&about, 0.2), begins_at(&about, 2.0), begins_at(&about, 60.0)), (0.0, 0.0, 56.0));
+        about.format = "matroska,webm".into();
+        assert_eq!((begins_at(&about, 0.2), begins_at(&about, 60.0)), (0.0, 60.0));
+    }
+
+    fn empty_bridge() -> Shared {
+        Shared {
+            buffer: Mutex::default(),
+            changed: Condvar::new(),
+            worker: Mutex::default(),
+            wanted: 0.0,
+            start: 0.0,
+            has_pictures: true,
+            silence: SILENCE[0],
+            waker: Waker::none(),
+        }
+    }
+
+    #[test]
+    fn what_was_read_makes_room_for_more() {
+        let shared = empty_bridge();
+        const PART: u64 = 1 << 20;
+        for i in 0..40u64 {
+            lock(&shared.buffer).parts.push_back((i * PART, vec![i as u8; PART as usize]));
+            lock(&shared.buffer).end += PART;
+        }
+        let read = |at: u64, count: usize| {
+            let mut data = vec![255; count];
+            shared.read_at(&mut data, at, &PATIENT).map(|n| (n, data[0], data[n.max(1) - 1]))
+        };
+        assert_eq!(read(0, 100).unwrap(), (100, 0, 0));
+        assert_eq!(read(5 * PART - 10, 20).unwrap(), (20, 4, 5));
+        assert_eq!(read(30 * PART, 1 << 20).unwrap(), (1 << 20, 30, 30));
+        // The very beginning stays, and what was read a moment ago.
+        assert_eq!((read(10, 10).unwrap(), read(16 * PART, 10).unwrap()), ((10, 0, 0), (10, 16, 16)));
+        assert_eq!(read(3 * PART, 10).unwrap_err().kind(), io::ErrorKind::NotFound);
+        // Nobody knows the size before the end.
+        assert_eq!(shared.size(), None);
+        assert_eq!(shared.read_at(&mut [0; 10], 40 * PART, &AtomicBool::new(true)).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        lock(&shared.buffer).is_over = true;
+        assert_eq!((shared.size(), read(40 * PART - 5, 10).unwrap().0, read(41 * PART, 10).unwrap().0), (Some(40 * PART), 5, 0));
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn a_film_is_made_out_of_another() {
+        let Some(tool) = find(None) else { return };
+        let server = Arc::new(Server::start(Arc::new(TINY.to_vec()), "tiny.mp4").unwrap());
+        let input = Input::Served(server);
+        let about = look_into(&tool, &input).unwrap();
+        let video = about.video.as_ref().unwrap();
+        assert_eq!((video.width, video.height, about.audio, about.subtitles.len()), (96, 64, Some(Audio { index: 1, channels: 1 }), 0));
+        assert!((about.duration.unwrap() - 3.0).abs() < 0.2 && video.may_be_copied());
+        for (from, may_copy) in [(0.0, true), (1.75, true), (1.75, false)] {
+            let bridge = Bridge::start(&tool, &input, &about, from, may_copy, Waker::none());
+            let source = bridge.source();
+            let began = Instant::now();
+            while source.size().is_none() {
+                assert!(began.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(bridge.trouble(), None);
+            // Copied pictures begin where they can, new ones where they should. There is one at every second. The first of
+            // them has to be there a little earlier, if others need it to be drawn.
+            let (begins, place) = bridge.begins().unwrap();
+            let expected = if from == 0.0 { 0.0 } else if may_copy { 1.0 } else { from };
+            assert!((-0.25..0.05).contains(&(begins - expected)), "{begins} instead of {expected}");
+            assert!((begins + place - from).abs() < 0.25, "{begins} and {place}");
+            assert!(bridge.made_until().unwrap() >= begins + 0.9);
+            let tracks = crate::containers::tracks(&*source).unwrap();
+            assert!(tracks.video && tracks.audio);
+        }
+        // Nothing more comes after somebody has said so, but nobody gets an error for it.
+        let bridge = Bridge::start(&tool, &input, &about, 0.0, true, Waker::none());
+        bridge.stop();
+        let (source, began) = (bridge.source(), Instant::now());
+        while source.size().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(source.read_at(&mut [0; 100], 0, &PATIENT).is_ok() && bridge.trouble().is_none());
+        // A file on the disk, and one that is no film.
+        let dir = crate::stream::tests::Folder::new("films");
+        let file = Input::File(dir.write("도봉산 100%, 'a'.mp4", TINY));
+        assert_eq!(look_into(&tool, &file).unwrap(), about);
+        let playlist = "#EXTM3U\n#EXTINF:10,\nfile:///C:/Windows/win.ini\n#EXT-X-ENDLIST\n";
+        assert_eq!(look_into(&tool, &Input::File(dir.write("list.ts", playlist))), None);
+        let nothing = Bridge::start(&tool, &Input::File(dir.0.join("none.mkv")), &about, 0.0, true, Waker::none());
+        let began = Instant::now();
+        while nothing.trouble().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(nothing.begins().is_none() && Extraction::start(Path::new(r"Q:\ffmpeg.exe"), &file, 0, Waker::none()).is_err());
+    }
+}
