@@ -54,7 +54,7 @@ cargo build --release      # target\release\DobongZip.exe
 | --- | --- | --- |
 | [7-Zip](https://www.7-zip.org) 26.06의 `7z.dll` | [GNU LGPL, 일부 BSD, unRAR 제한](crates/engine/assets/7-Zip-License.txt) | 고치지 않고 exe에 넣음 |
 | [windows-rs](https://github.com/microsoft/windows-rs), Rust 표준 라이브러리 | [MIT](crates/app/assets/Rust-License.txt) | exe에 들어감 |
-| [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) | [Zlib](crates/app/assets/Zlib-rs-License.txt) | Full에 있는 `dz-codec.dll`에 들어감 |
+| [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) | [Zlib](crates/app/assets/Zlib-rs-License.txt) | `dz-codec.dll`에 들어감. 이 파일은 Full에 들어 있거나, 사용자가 고르면 받음 |
 | [Pretendard](https://github.com/orioncactus/pretendard) | [SIL OFL 1.1](crates/app/assets/Pretendard-License.txt) | Full에 들어 있거나, 사용자가 고르면 받음 |
 | [FFmpeg](https://ffmpeg.org) | GNU GPL 3 | 사용자가 고르면 gyan.dev의 빌드를 받음 |
 | [libarchive](https://github.com/libarchive/libarchive)의 시험용 RAR 파일 | [BSD 2-Clause](crates/engine/tests/data/README.txt) | 테스트에만 씀 |

@@ -77,9 +77,29 @@ function Test-Release {
             if ((Get-FileHash $download -Algorithm SHA256).Hash -ne (Get-FileHash "$out\$file" -Algorithm SHA256).Hash) { throw "$file on GitHub is not the one from here." }
         }
     } finally { Remove-Item $download }
-    $there = Invoke-WebRequest "$address/latest/download/latest.txt" -TimeoutSec 20
-    Assert-Published $there.RawContentStream.ToArray() ([IO.File]::ReadAllBytes("$out\latest.txt")) $version (Get-Item "$out\$name").Length $hash
-    & "$PWD\target\debug\DobongZip.exe" --try-update 0.0.1; Test-Exit 'Updating from an older version'
+    # For a minute or two, GitHub still sends everybody to the version before. After three it would be something else.
+    $said = ''
+    foreach ($try in 1..36) {
+        if ($try -gt 1) { Start-Sleep 5 }
+        try {
+            $there = (Invoke-WebRequest "$address/latest/download/latest.txt" -TimeoutSec 20).RawContentStream.ToArray()
+            $newest = [regex]::Match([Text.Encoding]::UTF8.GetString($there), '(?m)^version ([\d.]+)\r?$').Groups[1].Value -as [version]
+            if (-not $newest -or $newest -ge [version]$version) { break }
+            $why = "On GitHub, $newest is still the newest version."
+        } catch {
+            # One failure does not mean anything, unless nothing comes after it.
+            if ($try -eq 36) { throw }
+            $why = "GitHub did not answer as it should: $_"
+        }
+        if ($why -ne $said) { "$why Waiting."; $said = $why }
+    }
+    Assert-Published $there ([IO.File]::ReadAllBytes("$out\latest.txt")) $version (Get-Item "$out\$name").Length $hash
+    # The program writes UTF-8, which is not what every console takes it for, and what is new is in Korean.
+    $before = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $found = @(& "$PWD\target\debug\DobongZip.exe" --try-update 0.0.1) } finally { [Console]::OutputEncoding = $before }
+    $found; Test-Exit 'Updating from an older version'
+    # It asks once more, and not every server of GitHub knows the same.
+    if (-not ($found -clike "found $version (*")) { throw "The program did not get $version. Try again later: scripts\publish.ps1 -Check" }
     "$version is out: $address/latest"
 }
 if ($Check) { Test-Release; return }

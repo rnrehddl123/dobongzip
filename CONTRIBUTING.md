@@ -18,7 +18,8 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 
 ## 구조
 
-- `crates\engine`: 내장한 `7z.dll`을 COM으로 부릅니다. 풀기, 만들기, 파일 이름 인코딩, 휴지통을 맡습니다.
+- `crates\engine`: 내장한 `7z.dll`을 COM으로 부릅니다. 풀기, 만들기, 파일 이름 인코딩, 휴지통을 맡습니다. ZIP은 스스로도 만들고(`zipwrite.rs`) 읽습니다(`spans.rs`).
+- `crates\codec`: ZIP을 더 빠르게 압축하고 푸는 `dz-codec.dll`입니다. zlib-rs를 씁니다. 작업 공간(workspace)에 들어 있지 않아 `check.ps1 -Tests all`과 `release.ps1`이 따로 빌드합니다. exe는 함께 빌드한 것과 SHA-256이 같은 코덱만 씁니다.
 - `crates\app`: Direct2D로 직접 그리는 UI입니다.
   - 바탕: `window.rs`, `gfx.rs`, `ui.rs`
   - 창과 목록: `app.rs`, `shelf.rs`
@@ -43,7 +44,7 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 업데이트는 서명된 `latest.txt`를 GitHub Releases에서 읽습니다. 서명 키는 만든 사람만 가지고 있습니다.
 
 1. `Cargo.toml`의 버전을 올리고, `cargo build`로 `Cargo.lock`도 맞춘 뒤 함께 커밋해서 푸시합니다.
-2. `.\scripts\publish.ps1 -Full -Notes '달라진 점', '또 하나'`를 실행합니다. 테스트, 빌드, 서명을 하고 `dist\release`에 올릴 파일을 만듭니다. `-Full`을 빼면, `dist`에 같은 버전의 Full 패키지가 이미 있을 때만 그것도 새로 만들어 냅니다. [GitHub CLI](https://cli.github.com)가 있으면 릴리스까지 만듭니다.
+2. `.\scripts\publish.ps1 -Full -Notes '달라진 점', '또 하나'`를 실행합니다. 테스트, 빌드, 서명을 하고 `dist\release`에 올릴 파일을 만듭니다. `-Full`을 빼면, `dist`에 같은 버전의 Full 패키지가 이미 있을 때만 그것도 새로 만들어 냅니다. [GitHub CLI](https://cli.github.com)가 있으면 릴리스까지 만들고, GitHub가 새 버전을 최신으로 알려 줄 때까지 5초씩 쉬며 서른여섯 번까지 물어본 뒤 확인합니다. 쉬는 시간만 3분쯤이고, 답이 늦으면 더 걸립니다.
 3. GitHub CLI가 없으면 안내에 나온 주소에서 거기 적힌 파일을 모두 직접 올린 뒤 `.\scripts\publish.ps1 -Check`로 확인합니다. `dz-codec.dll`이 빠지면 Lite를 Full로 바꿀 수 없습니다.
 
 `publish.ps1`은 빌드하기 전에 `.\scripts\updates.ps1`로 외부 소스(`7z.dll`의 7-Zip, `dz-codec.dll`의 zlib-rs, FFmpeg, Pretendard, 나머지 크레이트)에 새 버전이 있는지 봅니다. 새 버전이 있거나 확인하지 못한 것이 있으면 멈춥니다. 그대로 내려면 `-KeepOld`를 줍니다. `updates.ps1`은 보기만 하고 아무것도 고치지 않으며, 따로 돌려도 됩니다. DLL이나 Full 패키지에 넣는 파일을 더하면 `updates.ps1`의 `$shipped`에도 적습니다. 빠뜨리면 멈춥니다.
