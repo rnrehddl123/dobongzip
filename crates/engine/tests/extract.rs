@@ -8,7 +8,8 @@ use std::sync::Arc;
 use common::*;
 use dz_engine::create::{create, modify, password_is_valid, test, verify, CreateOptions, Kind, Level, Method};
 use dz_engine::util::for_each_parallel;
-use dz_engine::extract::{extract, find_conflicts, preview_output, Conflict, ExtractOptions, Layout, Marks, Progress, Selection};
+use dz_engine::extract::{check_conflicts, extract, find_conflicts, preview_output, Conflict, ExtractOptions, Layout, Marks, Progress, Selection};
+use dz_engine::identity::Protected;
 use dz_engine::recycle::{delete_permanently, recycle};
 use dz_engine::{Archive, Control, Error, OpenOptions};
 
@@ -186,6 +187,115 @@ fn conflicts_with_existing_files() {
         assert_eq!(list_files(&out), names, "{policy:?}");
         // Skipped files mean the archive still holds something the disk does not.
         assert_eq!(outcome.is_complete(), policy != Conflict::Skip);
+    }
+}
+
+/// There is nothing in it that could be in the way, but everything else still counts.
+#[test]
+fn a_new_folder_gets_every_file_under_its_own_name() {
+    let dir = TempDir::new("flat-new");
+    let zip = RawZip::default().file("a.txt", "1").file("A.TXT", "2").file("sub/deep/b.txt", "3").file("sub/deep/B.txt", "4").file("next.zip", "5").file("sub", "6");
+    let archive = open(&dir.write("in/c.zip", zip.build())).unwrap();
+    for (policy, known) in [Conflict::KeepBoth, Conflict::Overwrite, Conflict::OverwriteOlder, Conflict::Skip].into_iter().flat_map(|p| [(p, false), (p, true)]) {
+        let out = dir.path(&format!("{policy:?}-{known}")).join("one").join("two");
+        // An archive that is still to come, although it is not there at the moment.
+        let mut protected = Protected::default();
+        protected.add(&out.join("next.zip"));
+        let mut options = ExtractOptions { protected, ..flat(&out, policy) };
+        let check = check_conflicts(&archive.info, &options);
+        assert!(check.files.is_empty() && find_conflicts(&archive.info, &options).is_empty());
+        if known {
+            options.known = check.known;
+        }
+        let outcome = run(&archive, &options).unwrap();
+        assert!(outcome.is_complete() && outcome.files == 6, "{policy:?}: {outcome:?}");
+        assert_eq!(list_files(&out), ["A (2).TXT", "a.txt", "next (2).zip", "sub (2)", "sub/deep/B (2).txt", "sub/deep/b.txt"], "{policy:?}");
+        assert_eq!([read(out.join("a.txt")), read(out.join("sub/deep/B (2).txt")), read(out.join("next (2).zip"))], ["1", "4", "5"]);
+    }
+}
+
+/// Whether somebody has looked before or not, the same comes out of it.
+#[test]
+fn what_is_known_already_changes_nothing() {
+    let dir = TempDir::new("known");
+    let names = ["older.txt", "newer.txt", "free.txt", "folder.txt", "link.txt", "next.zip", "same file.zip", "old/a.txt", "old/b.txt", "old/new/c.txt", "new/d.txt", "new/D.TXT", "new/deep/e.txt"];
+    let zip = names.iter().fold(RawZip::default(), |zip, name| zip.file(name, "new"));
+    // The same name twice, a number that is taken, and links.
+    let zip = zip.file("older.txt", "again").link("second.txt", "free.txt").link("third.txt", "free.txt");
+    let archive = open(&dir.write("in/c.zip", zip.build())).unwrap();
+    for policy in [Conflict::KeepBoth, Conflict::Overwrite, Conflict::OverwriteOlder, Conflict::Skip] {
+        let results = [false, true].map(|reuse| {
+            let name = format!("{policy:?}-{reuse}");
+            let out = dir.path(&name);
+            for file in ["older.txt", "older (2).txt", "newer.txt", "next.zip", "old/a.txt", "folder.txt/x.txt", "second.txt"] {
+                dir.write(&format!("{name}/{file}"), "old");
+            }
+            // Everything in the archive is from 2024.
+            let file = fs::File::options().write(true).open(out.join("older.txt")).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400)).unwrap();
+            drop(file);
+            fs::hard_link(out.join("next.zip"), out.join("same file.zip")).unwrap();
+            // It leads nowhere, but the name is taken.
+            junction(&out.join("link.txt"), &out.join("nowhere"));
+            let mut protected = Protected::default();
+            protected.add(&out.join("next.zip"));
+            let mut options = ExtractOptions { protected, ..flat(&out, policy) };
+            let check = check_conflicts(&archive.info, &options);
+            assert_eq!(check.files, ["older.txt", "newer.txt", "next.zip", "same file.zip", "old/a.txt", "second.txt"].map(|name| name.split('/').fold(out.clone(), |p, c| p.join(c))));
+            assert_eq!(find_conflicts(&archive.info, &options), check.files);
+            if reuse {
+                options.known = check.known;
+            }
+            let outcome = run(&archive, &options).unwrap();
+            assert_eq!([read(out.join("next.zip")), read(out.join("same file.zip")), read(out.join("folder.txt/x.txt"))], ["old", "old", "old"], "{policy:?}");
+            assert!(outcome.failures.is_empty() && outcome.skipped.is_empty(), "{outcome:?}");
+            let files: Vec<_> = list_files(&out).into_iter().map(|name| (fs::read_to_string(out.join(&name)).ok(), name)).collect();
+            let mut placed: Vec<_> = outcome.placed.iter().map(|(index, path)| (*index, path.strip_prefix(&out).unwrap().to_path_buf())).collect();
+            placed.sort();
+            (files, placed, outcome.kept, outcome.files)
+        });
+        assert_eq!(results[0], results[1], "{policy:?}");
+        let text = |name: &str| results[1].0.iter().find(|(_, other)| other == name).and_then(|(text, _)| text.as_deref());
+        let (older, newer, numbered) = match policy {
+            Conflict::KeepBoth => ("old", "old", Some("new")),
+            Conflict::Overwrite => ("new", "new", None),
+            Conflict::OverwriteOlder => ("new", "old", None),
+            Conflict::Skip => ("old", "old", None),
+        };
+        assert_eq!((text("older.txt"), text("newer.txt"), text("newer (2).txt")), (Some(older), Some(newer), numbered), "{policy:?}");
+        assert_eq!((text("older (2).txt"), text("new/D (2).TXT"), text("new/deep/e.txt")), (Some("old"), Some("new"), Some("new")), "{policy:?}");
+    }
+}
+
+/// Files can come at any moment. Whoever was told that a name is free still does not write over one.
+#[test]
+fn a_file_that_nobody_knew_of_stays() {
+    let dir = TempDir::new("late");
+    let archive = open(&dir.write("in/c.zip", RawZip::default().file("a.txt", "new").file("sub/b.txt", "new").link("link.txt", "a.txt").file("c.txt", "new").build())).unwrap();
+    let only = open(&dir.write("in/d.zip", RawZip::default().file("sub/b.txt", "new").build())).unwrap();
+    for policy in [Conflict::KeepBoth, Conflict::Overwrite, Conflict::OverwriteOlder, Conflict::Skip] {
+        // With a folder that was there before, and with one that was not.
+        for exists in [true, false] {
+            let name = format!("{policy:?}-{exists}");
+            let out = dir.path(&name);
+            if exists {
+                fs::create_dir_all(&out).unwrap();
+            }
+            let check = check_conflicts(&archive.info, &flat(&out, policy));
+            assert!(check.files.is_empty());
+            for file in ["sub/b.txt", "link.txt"] {
+                dir.write(&format!("{name}/{file}"), "precious");
+            }
+            let options = ExtractOptions { known: check.known, ..flat(&out, policy) };
+            let outcome = run(&archive, &options).unwrap();
+            assert_eq!((outcome.files, outcome.failures.len(), outcome.skipped.len()), (2, 1, 1), "{outcome:?}");
+            assert!(outcome.failures[0].path.ends_with("b.txt") && !outcome.is_complete());
+            assert_eq!(["a.txt", "c.txt", "link.txt", "sub/b.txt"].map(|file| read(out.join(file))), ["new", "new", "precious", "precious"]);
+            assert_eq!(list_files(&out).len(), 4);
+            // Nothing else came out of it, so it counts as given up. That does not take away what others have made.
+            assert!(run(&only, &options).is_err());
+            assert_eq!((read(out.join("sub/b.txt")), list_files(&out).len()), ("precious".into(), 4));
+        }
     }
 }
 

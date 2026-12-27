@@ -9,7 +9,7 @@ use std::time::Instant;
 use dz_engine::archive::{Archive, OpenOptions};
 use dz_engine::create::{create, test, verify_and_hold, CreateOptions};
 use dz_engine::error::{Error, Result};
-use dz_engine::extract::{extract, find_conflicts, Conflict, ExtractOptions, Layout, Problem, Progress, Selection};
+use dz_engine::extract::{check_conflicts, extract, Conflict, ExtractOptions, Layout, Problem, Progress, Selection};
 use dz_engine::identity::{FileId, Identity, Protected};
 use dz_engine::lang::tr;
 use dz_engine::trf;
@@ -430,12 +430,15 @@ impl Job {
         options.layout = request.layout.unwrap_or(options.layout);
         options.protected = inputs.protected.clone();
         if config.same_names == SameNames::Ask {
-            let conflicts = find_conflicts(&archive.info, &options);
-            if let Some(first) = conflicts.first() {
-                match self.desk.ask(Question::Conflict { count: conflicts.len(), example: file_name(first) }) {
+            let check = check_conflicts(&archive.info, &options);
+            match check.files.first() {
+                // It goes on right away, so nobody has to look for the same files again.
+                None => options.known = check.known,
+                // Until somebody answers, files can come and go. What counts is what is there after that.
+                Some(first) => match self.desk.ask(Question::Conflict { count: check.files.len(), example: file_name(first) }) {
                     Some(Answer::Conflict(choice)) => options.conflict = choice,
                     _ => return Err(Error::Cancelled),
-                }
+                },
             }
         }
         self.phase(Phase::Extracting);
@@ -1225,6 +1228,48 @@ pub mod tests {
         // If nothing happens, it is deleted.
         fs::rename(dir.0.join("moved.zip"), &archive).unwrap();
         assert_eq!((run_all(vec![request()], &config, &|| ())[0].original.clone(), archive.exists()), (Original::Erased, false));
+    }
+
+    /// Nobody is asked about folders, and what is not there yet does not have to be looked up twice.
+    #[test]
+    fn without_a_question_everything_gets_a_name_of_its_own() {
+        let dir = Folder::new();
+        let archive = pack(&dir, &[dir.write("in/a.txt", "a"), dir.write("in/b.txt", "b"), dir.write("in/sub/c.txt", "c")], "x.zip");
+        let archive = [archive, pack(&dir, &[dir.0.join("in/sub")], "y.zip")];
+        dir.write("there/a.txt/x.txt", "old");
+        let config = Config { same_names: SameNames::Ask, new_folder: NewFolder::Never, ..Config::default() };
+        let extract = |archive: &PathBuf, folder: &str, answer| {
+            let request = ExtractRequest { destination: Some(dir.0.join(folder)), ..ExtractRequest::new(archive.clone(), false) };
+            run(Request::Extract(request), &config, answer)
+        };
+        for (folder, names) in [("there", ["a (2).txt", "a.txt", "b.txt", "c.txt"].as_slice()), ("not/there", &["a.txt", "b.txt", "c.txt"])] {
+            let (done, questions) = extract(&archive[0], folder, None);
+            assert_eq!((done.files, done.problems.len(), questions, dir.names(folder)), (3, 0, 0, names.iter().map(|n| n.to_string()).collect()), "{done:?}");
+            // The folder is there by now, but not the one in it.
+            let (done, questions) = extract(&archive[1], folder, None);
+            assert_eq!((done.files, done.problems.len(), questions, dir.read(&format!("{folder}/sub/c.txt"))), (1, 0, 0, "c".into()), "{done:?}");
+            // Now it is.
+            let (done, questions) = extract(&archive[1], folder, Some(Conflict::KeepBoth));
+            assert_eq!((done.files, questions, dir.names(&format!("{folder}/sub"))), (1, 1, vec!["c (2).txt".into(), "c.txt".into()]), "{done:?}");
+        }
+        assert_eq!((dir.read("there/a.txt/x.txt"), dir.read("there/a (2).txt")), ("old".into(), "a".into()));
+    }
+
+    #[test]
+    fn what_changes_during_the_question_counts() {
+        let dir = Folder::new();
+        let archive = pack(&dir, &[dir.write("in/a.txt", "new"), dir.write("in/b.txt", "new"), dir.write("in/c.txt", "new")], "x.zip");
+        dir.write("out/a.txt", "old");
+        dir.write("out/b.txt", "old");
+        let config = Config { same_names: SameNames::Ask, new_folder: NewFolder::Never, ..Config::default() };
+        let request = ExtractRequest { destination: Some(dir.0.join("out")), ..ExtractRequest::new(archive, false) };
+        let done = run_all(vec![Request::Extract(request)], &config, &|| {
+            let _ = fs::remove_file(dir.0.join("out/a.txt"));
+            dir.write("out/c.txt", "late");
+        });
+        // One has gone and another one has come. The answer is for all that are there.
+        assert!(done[0].problems.is_empty() && done[0].files == 3, "{done:?}");
+        assert_eq!((dir.names("out"), ["a", "b", "c"].map(|name| dir.read(&format!("out/{name}.txt")))), (vec!["a.txt".into(), "b.txt".into(), "c.txt".into()], ["new", "new", "new"].map(String::from)));
     }
 
     /// An archive that was exchanged for another one before its turn came is not opened.

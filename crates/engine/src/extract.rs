@@ -87,6 +87,8 @@ pub struct ExtractOptions {
     /// Files that nothing takes the place of, whatever `conflict` says: other archives that are still to be extracted. The
     /// archive itself is always one of them.
     pub protected: Protected,
+    /// What [`check_conflicts`] has seen just now. Without it everything is looked up.
+    pub known: Known,
 }
 
 impl ExtractOptions {
@@ -102,6 +104,7 @@ impl ExtractOptions {
             marks: Marks::Risky,
             temporary: false,
             protected: Protected::default(),
+            known: Known::default(),
         }
     }
 }
@@ -302,19 +305,92 @@ struct Plan {
     protected: Protected,
 }
 
+/// Whether something had the path of a file when somebody looked, so that [`extract`] does not have to ask for it again.
+/// Whoever waits for an answer in between should throw it away: what has come since then is not replaced, but reported as
+/// a failure, and what has gone since then still counts as taken.
+#[derive(Debug, Clone, Default)]
+pub struct Known(Arc<HashMap<PathBuf, bool>>);
+
+/// See [`check_conflicts`].
+#[derive(Debug, Clone, Default)]
+pub struct ConflictCheck {
+    /// Files that are there already.
+    pub files: Vec<PathBuf>,
+    /// For [`ExtractOptions::known`].
+    pub known: Known,
+}
+
 /// Files that would collide with existing ones, for asking the user up front.
 pub fn find_conflicts(info: &ArchiveInfo, options: &ExtractOptions) -> Vec<PathBuf> {
+    check_conflicts(info, options).files
+}
+
+/// The same, with everything that was seen on the way.
+pub fn check_conflicts(info: &ArchiveInfo, options: &ExtractOptions) -> ConflictCheck {
     if options.layout != Layout::Flat {
-        return Vec::new();
+        return ConflictCheck::default();
     }
-    let selected = select(info, options).items;
-    let mut seen = HashSet::new();
-    selected
-        .iter()
-        .filter(|(item, _)| !item.is_dir)
-        .map(|(_, parts)| parts.iter().fold(options.destination.clone(), |p, c| p.join(c)))
-        .filter(|p| seen.insert(p.clone()) && p.is_file())
-        .collect()
+    let mut disk = Disk::new(&options.destination, None);
+    let (mut files, mut known) = (Vec::new(), HashMap::new());
+    for (_, parts) in select(info, options).items.iter().filter(|(item, _)| !item.is_dir) {
+        let path = parts.iter().fold(options.destination.clone(), |p, c| p.join(c));
+        if known.contains_key(&path) {
+            continue;
+        }
+        let found = disk.look_at(&path);
+        // A folder with this name is no file that could be replaced. Only links have to be followed for that.
+        if found.as_ref().is_some_and(|meta| if meta.file_attributes() & REPARSE_POINT != 0 { path.is_file() } else { meta.is_file() }) {
+            files.push(path.clone());
+        }
+        known.insert(path, found.is_some());
+    }
+    ConflictCheck { files, known: Known(Arc::new(known)) }
+}
+
+const REPARSE_POINT: u32 = 0x400;
+
+/// Looks for files below `root`, and only asks Windows where there can be any: nothing is in a folder that is not there.
+struct Disk<'a> {
+    root: &'a Path,
+    known: Option<&'a Known>,
+    /// Whether these folders are missing.
+    missing: HashMap<PathBuf, bool>,
+}
+
+impl<'a> Disk<'a> {
+    fn new(root: &'a Path, known: Option<&'a Known>) -> Disk<'a> {
+        Disk { root, known, missing: HashMap::new() }
+    }
+
+    /// Where nobody can tell, creating the file will say what is wrong. It never replaces anything.
+    fn is_occupied(&mut self, path: &Path) -> bool {
+        self.known.and_then(|known| known.0.get(path)).copied().unwrap_or_else(|| self.look_at(path).is_some())
+    }
+
+    fn look_at(&mut self, path: &Path) -> Option<fs::Metadata> {
+        if path.parent().is_some_and(|folder| self.is_missing(folder)) { None } else { path.symlink_metadata().ok() }
+    }
+
+    /// Below the first folder that is missing, nothing is asked any more. If nobody can tell, it is not missing.
+    fn is_missing(&mut self, folder: &Path) -> bool {
+        if let Some(is_missing) = self.missing.get(folder) {
+            return *is_missing;
+        }
+        let unknown: Vec<&Path> = folder.ancestors().take_while(|a| a.starts_with(self.root) && !self.missing.contains_key(*a)).collect();
+        let mut is_missing = unknown.last().and_then(|top| self.missing.get(top.parent()?)).copied().unwrap_or(false);
+        for place in unknown.into_iter().rev() {
+            if is_missing {
+                break;
+            }
+            // Without a name it is the current folder.
+            is_missing = !place.as_os_str().is_empty() && matches!(names::is_occupied(place), Ok(false));
+            self.missing.insert(place.to_path_buf(), is_missing);
+        }
+        if is_missing {
+            self.missing.insert(folder.to_path_buf(), true);
+        }
+        is_missing
+    }
 }
 
 /// Folder or file a smart extraction would create.
@@ -477,6 +553,7 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
     let mut taken: HashSet<String> = folders.iter().map(|f| f.to_string_lossy().to_lowercase()).collect();
     // The number to go on with for each name that is taken.
     let mut numbers: HashMap<String, u32> = HashMap::new();
+    let mut disk = Disk::new(destination, Some(&options.known));
     for (item, parts) in &selected {
         if item.is_dir {
             continue;
@@ -488,8 +565,7 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
         let mut replace = false;
         let key = |p: &Path| p.to_string_lossy().to_lowercase();
         let fresh = plan.new_folder.is_some();
-        // Where nobody can tell, creating the file will say what is wrong. It never replaces anything.
-        let on_disk = !fresh && single_file.is_none() && names::is_occupied(&path).unwrap_or(false);
+        let on_disk = !fresh && single_file.is_none() && disk.is_occupied(&path);
         let is_input = !fresh && single_file.is_none() && (plan.protected.is_place(&path) || on_disk && plan.protected.is_file(&path));
         let overwrite = match options.conflict {
             Conflict::Overwrite => true,
@@ -505,9 +581,7 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
         } else if on_disk || is_input || taken.contains(&key(&path)) {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let number = numbers.entry(key(&path)).or_insert(2);
-            let is_free = |p: &Path| {
-                !taken.contains(&key(p)) && (fresh || !names::is_occupied(p).unwrap_or(false) && !plan.protected.is_place(p))
-            };
+            let mut is_free = |p: &Path| !taken.contains(&key(p)) && (fresh || !disk.is_occupied(p) && !plan.protected.is_place(p));
             path = 'found: {
                 for _ in 0..MOST_NUMBERS {
                     let other = path.with_file_name(names::numbered(&name, true, *number, 0));
@@ -1867,6 +1941,37 @@ mod tests {
         let plan = make_plan(&info, &ExtractOptions::smart(Path::new(r"Q:\nowhere")), false, None).unwrap();
         assert_eq!((plan.bytes, plan.entries.len()), (u64::MAX, 4));
         assert_eq!(split_work(&info, plan.bytes, 4, |index| plan.entries.contains_key(&index)).concat(), [0, 1, 2, 3]);
+    }
+
+    /// What comes later is not noticed, so nobody has asked for it again.
+    #[test]
+    fn nothing_is_looked_up_in_folders_that_are_not_there() {
+        let dir = std::env::temp_dir().join(format!("dz-missing-{}", util::unique_id()));
+        fs::create_dir_all(dir.join("old")).unwrap();
+        fs::write(dir.join("old").join("a.txt"), "x").unwrap();
+        let mut disk = Disk::new(&dir, None);
+        assert!(disk.is_occupied(&dir.join("old").join("a.txt")) && !disk.is_occupied(&dir.join("old").join("b.txt")));
+        assert!(!disk.is_occupied(&dir.join("new").join("sub").join("a.txt")));
+        fs::create_dir_all(dir.join("new").join("other")).unwrap();
+        for path in [dir.join("old").join("b.txt"), dir.join("new").join("a.txt"), dir.join("new").join("other").join("a.txt")] {
+            fs::write(&path, "x").unwrap();
+        }
+        assert!(disk.is_occupied(&dir.join("old").join("b.txt")));
+        assert!(!disk.is_occupied(&dir.join("new").join("a.txt")) && !disk.is_occupied(&dir.join("new").join("other").join("a.txt")));
+        // Only the first one that is missing, and those that were asked for.
+        assert_eq!(disk.missing.values().filter(|is_missing| !**is_missing).count(), 2);
+        assert!(Disk::new(&dir, None).is_occupied(&dir.join("new").join("other").join("a.txt")));
+
+        // What is known is not looked up at all.
+        let known = Known(Arc::new([(dir.join("old").join("a.txt"), false), (dir.join("gone.txt"), true)].into()));
+        let mut disk = Disk::new(&dir, Some(&known));
+        assert!(!disk.is_occupied(&dir.join("old").join("a.txt")) && disk.is_occupied(&dir.join("gone.txt")) && disk.missing.is_empty());
+        assert!(disk.is_occupied(&dir.join("old").join("b.txt")));
+
+        // The current folder is always there, and a file in the place of a folder is not a missing one.
+        assert!(!Disk::new(Path::new(""), None).is_missing(Path::new("")) && Disk::new(Path::new(""), None).is_occupied(Path::new("Cargo.toml")));
+        assert!(!Disk::new(&dir, None).is_missing(&dir.join("old").join("a.txt")));
+        util::remove_tree(&dir).unwrap();
     }
 
     /// One file and a second name for it.
