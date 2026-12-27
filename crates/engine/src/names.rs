@@ -56,9 +56,9 @@ fn safe_component(part: &str) -> String {
 /// A Mac takes Korean syllables apart, and Windows shows the pieces next to each other and sees another name in them. This
 /// puts them together the way it is described in section 3.12 of the Unicode standard. Normalizing everything would turn
 /// some ideographs into others, so nothing else is changed.
-fn compose_hangul(name: String) -> String {
-    // Most names have none of these pieces.
-    if !name.contains(|c| ('\u{1100}'..='\u{11FF}').contains(&c)) {
+pub fn compose_hangul(name: String) -> String {
+    // Most names have none of these pieces. All of them begin with the same byte, and that is found much sooner.
+    if !name.as_bytes().contains(&0xE1) || !name.contains(|c| ('\u{1100}'..='\u{11FF}').contains(&c)) {
         return name;
     }
     let mut out = String::with_capacity(name.len());

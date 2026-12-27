@@ -363,7 +363,7 @@ pub struct Matcher {
 
 impl Matcher {
     pub fn new(query: &str) -> Matcher {
-        let query = query.trim().to_lowercase();
+        let query = comparable(query.trim());
         let initials = !query.is_empty() && query.chars().all(|c| INITIALS.contains(&c) || c == ' ');
         Matcher { query, initials }
     }
@@ -373,8 +373,15 @@ impl Matcher {
     }
 
     pub fn matches(&self, name: &str) -> bool {
-        name.to_lowercase().contains(&self.query) || self.initials && name.chars().map(initial).collect::<String>().contains(&self.query)
+        let name = comparable(name);
+        name.contains(&self.query) || self.initials && name.chars().map(initial).collect::<String>().contains(&self.query)
     }
+}
+
+/// Without what does not matter to anybody who looks for a name: which letters are capitals, and that a Mac has taken the
+/// syllables apart.
+fn comparable(text: &str) -> String {
+    names::compose_hangul(text.to_lowercase())
 }
 
 const INITIALS: [char; 19] = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
@@ -489,5 +496,24 @@ mod tests {
         assert!(Matcher::new("도봉").matches("도봉산.JPG"));
         assert!(Matcher::new("jpg").matches("도봉산.JPG"));
         assert!(!Matcher::new("ㄱㄴ").matches("도봉산.jpg"));
+    }
+
+    #[test]
+    fn names_from_a_mac_are_found_as_well() {
+        // "도봉산 등산.JPG", "값.txt" and "도봉" the way a Mac writes them.
+        let mountain = "\u{1103}\u{1169}\u{1107}\u{1169}\u{11BC}\u{1109}\u{1161}\u{11AB} \u{1103}\u{1173}\u{11BC}\u{1109}\u{1161}\u{11AB}.JPG";
+        let price = "\u{1100}\u{1161}\u{11B9}.txt";
+        let pasted = "\u{1103}\u{1169}\u{1107}\u{1169}\u{11BC}";
+        for query in ["도봉", "봉산 등", "산.jpg", "ㄷㅂㅅ", "ㅅ ㄷㅅ", pasted] {
+            assert!(Matcher::new(query).matches(mountain) && !Matcher::new(query).matches(price), "{query}");
+            assert!(Matcher::new(query).matches("도봉산 등산.jpg"), "{query}");
+        }
+        assert!(Matcher::new("값").matches(price) && Matcher::new("ㄱ").matches(price) && !Matcher::new("가").matches(price));
+        assert!(!Matcher::new("도보").matches(mountain) && !Matcher::new("ㄷㅅㅂ").matches(mountain));
+
+        // The list still shows them as they are in the archive.
+        let tree = tree_of(&[(mountain, 1), ("b/도봉산.txt", 1), (price, 1)]);
+        let found: Vec<&str> = tree.search(0, &Matcher::new("도봉")).into_iter().map(|id| tree.get(id).name.as_str()).collect();
+        assert_eq!(found, [mountain, "도봉산.txt"]);
     }
 }
