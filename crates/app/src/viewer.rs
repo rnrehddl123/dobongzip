@@ -1585,7 +1585,7 @@ impl Show {
                 continue;
             }
             let turn = self.turn(leaf.position);
-            let key = (id, if self.pictures.has((id, Detail::Full)) { Detail::Full } else { fit });
+            let key = self.pictures.sharper(id, fit);
             // With its margins, the picture is larger than the place for the page.
             let part = leaf.part;
             let whole = Rect::new(area.x - part.x * area.w / part.w, area.y - part.y * area.h / part.h, area.w / part.w, area.h / part.h);

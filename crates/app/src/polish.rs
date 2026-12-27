@@ -398,7 +398,7 @@ mod tests {
     }
 
     fn decoded(pixels: Pixels) -> Decoded {
-        Decoded { width: pixels.width, height: pixels.height, frames: vec![(pixels, 0.0)], content: None, is_ink: false }
+        Decoded { width: pixels.width, height: pixels.height, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: false }
     }
 
     /// The first page of a book that consists of these.

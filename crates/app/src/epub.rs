@@ -563,7 +563,7 @@ impl Source for Files {
                 let by = if let Detail::Fit(w, h) = detail { (w as f32 / width).min(h as f32 / height) } else { 1.0 };
                 let whole = |length: f32| length.round().clamp(1.0, 8192.0) as u32;
                 let pixels = drawing.draw((whole(width * by), whole(height * by)), &find, stop).ok()?;
-                Decoded { width: whole(width), height: whole(height), frames: vec![(pixels, 0.0)], content: None, is_ink: false }
+                Decoded { width: whole(width), height: whole(height), frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: false }
             }
             None => decode::decode(&data, detail).ok()?,
         };

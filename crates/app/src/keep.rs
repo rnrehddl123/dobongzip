@@ -13,7 +13,7 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
 
-use crate::decode::{decode, turned, ImagingThread};
+use crate::decode::{decode_exactly, turned, ImagingThread};
 use crate::gfx;
 use crate::loader::Detail;
 use crate::shell::ShellThread;
@@ -128,8 +128,8 @@ pub fn put_on_desktop(data: &[u8], quarters: u8, side: u32) -> Result<(), String
 /// gets a new file, which also has to have a new name: Windows would not look into the same one again.
 fn prepare(folder: &Path, data: &[u8], quarters: u8, side: u32) -> Result<PathBuf, String> {
     let _imaging = ImagingThread::new();
-    let picture = decode(data, Detail::Fit(side, side)).map_err(|_| tr("사진을 읽지 못했습니다", "Could not read the picture"))?.frames.swap_remove(0).0;
-    let png = gfx::png(&turned(picture, quarters)).map_err(|e| e.message())?;
+    let picture = decode_exactly(data, Detail::Fit(side, side)).map_err(|_| tr("사진을 읽지 못했습니다", "Could not read the picture"))?;
+    let png = turned(picture, quarters).and_then(|picture| gfx::png(&picture)).map_err(|e| e.message())?;
     let file = folder.join(format!("{}.png", util::unique_id()));
     fs::create_dir_all(folder).and_then(|()| fs::write(&file, png)).map_err(|e| os_message(&e))?;
     Ok(file)
@@ -138,6 +138,8 @@ fn prepare(folder: &Path, data: &[u8], quarters: u8, side: u32) -> Result<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::tests::{bitmap, with_free, with_parts};
+    use crate::decode::{decode, size_of};
     use crate::gfx::Pixels;
 
     fn temp() -> PathBuf {
@@ -244,6 +246,22 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(seen), [(2, 1, true), (1, 2, true), (2, 1, false), (1, 2, false)]);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
         assert!(prepare(&folder, b"no picture", 0, 4000).is_err());
+        // Nobody would ever know that there was not enough memory for more of it.
+        let large = with_free(0, || prepare(&folder, &bitmap(6100, 6000), 1, 7680)).unwrap();
+        assert_eq!(size_of(&fs::read(large).unwrap()), Some((6000, 6100)));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Whoever just takes the memory ends the whole program if there is none.
+    #[test]
+    fn without_enough_memory_there_is_a_reason_and_no_background() {
+        let folder = temp();
+        let made = |parts| with_parts(parts, || prepare(&folder, &bitmap(90, 40), 1, 4000));
+        // For the picture, for the one that is turned, for some rows of it, and for the file.
+        for parts in 0..4 {
+            assert!(made(parts).is_err_and(|reason| !reason.is_empty()) && !folder.exists(), "{parts}");
+        }
+        assert_eq!(size_of(&fs::read(made(4).unwrap()).unwrap()), Some((40, 90)));
         fs::remove_dir_all(folder).unwrap();
     }
 }

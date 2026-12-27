@@ -1,7 +1,9 @@
 //! Turning image files into pixels with the Windows Imaging Component.
 
 use std::alloc::{alloc_zeroed, Layout};
+use std::sync::Mutex;
 
+use dz_engine::streams::lock;
 use dz_engine::util;
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
@@ -14,6 +16,64 @@ use crate::loader::Detail;
 /// Pictures with more pixels are scaled down. Four times that is what the pixels need in memory.
 const LARGEST: u64 = 256 << 20;
 
+/// How many bytes the pixels of a single picture may take up if this much memory is free.
+fn most_bytes(free: u64) -> u64 {
+    // They are there twice on their way to the graphics card, and the decoder needs some memory as well. With four gigabytes
+    // there is no need to save any more, and the least of it is still enough for every screen.
+    (free.saturating_sub(1 << 30) / 3).clamp(128 << 20, LARGEST * 4)
+}
+
+/// Memory for pixels. Several threads ask for it at the same time, and they must not all count on the same part.
+struct Room {
+    free: fn() -> u64,
+    /// What somebody is about to fill with pixels. Until then, Windows still says that it is free.
+    promised: Mutex<u64>,
+}
+
+/// Keeps some of the memory for one picture until its pixels are there.
+struct Promise<'a> {
+    room: &'a Room,
+    bytes: u64,
+}
+
+impl Room {
+    const fn new(free: fn() -> u64) -> Room {
+        Room { free, promised: Mutex::new(0) }
+    }
+
+    /// As much of that as there is room for.
+    fn promise(&self, wanted: u64) -> Promise<'_> {
+        let mut promised = lock(&self.promised);
+        let bytes = wanted.min(most_bytes((self.free)().saturating_sub(*promised)));
+        *promised += bytes;
+        Promise { room: self, bytes }
+    }
+}
+
+impl Drop for Promise<'_> {
+    fn drop(&mut self) {
+        *lock(&self.room.promised) -= self.bytes;
+    }
+}
+
+static MEMORY: Room = Room::new(free_memory);
+/// Whatever is really there. See [`decode_exactly`].
+static ANY: Room = Room::new(|| u64::MAX);
+
+#[cfg(not(test))]
+fn free_memory() -> u64 {
+    util::memory().1
+}
+
+#[cfg(not(test))]
+fn is_used_up() -> bool {
+    false
+}
+
+/// Tests can say how much there is, and when it is used up.
+#[cfg(test)]
+use tests::{free_memory, is_used_up};
+
 pub struct Decoded {
     /// Size of the original, turned upright.
     pub width: u32,
@@ -24,6 +84,8 @@ pub struct Decoded {
     pub content: Option<Rect>,
     /// Black on nothing at all, like letters. Only books ask for that.
     pub is_ink: bool,
+    /// Smaller than it was asked for, because there was not enough memory at that moment.
+    pub is_short: bool,
 }
 
 /// Lets a background thread decode pictures. It must have no other use for COM.
@@ -45,18 +107,37 @@ impl Drop for ImagingThread {
     }
 }
 
+/// With little memory left, large pictures become smaller than that.
 pub fn decode(data: &[u8], detail: Detail) -> Result<Decoded> {
-    decode_mode(data, detail, true)
+    decode_mode(data, detail, true, &MEMORY)
+}
+
+/// As many pixels as asked for, up to [`LARGEST`], for somebody who takes them somewhere else, where nobody would know that there
+/// should have been more of them. If there is not enough memory, that is an error.
+pub fn decode_exactly(data: &[u8], detail: Detail) -> Result<Pixels> {
+    Ok(decode_mode(data, detail, true, &ANY)?.frames.swap_remove(0).0)
 }
 
 /// Only the first picture of an animation, in no more detail than asked for. For those that nobody is looking at yet: all
 /// of the others together may need hundreds of megabytes. Everything else is the same as with [`decode`].
 pub fn decode_still(data: &[u8], detail: Detail) -> Result<Decoded> {
-    decode_mode(data, detail, false)
+    decode_mode(data, detail, false, &MEMORY)
+}
+
+/// How much smaller a picture has to become for this. No picture gets larger than it is.
+fn scale_for(detail: Detail, width: u32, height: u32) -> f64 {
+    let most = (LARGEST as f64 / (width as f64 * height as f64).max(1.0)).sqrt().min(1.0);
+    let factor = match detail {
+        Detail::Full => most,
+        Detail::Thumb(side) => side as f64 / width.min(height).max(1) as f64,
+        Detail::Fit(w, h) => (w as f64 / width.max(1) as f64).min(h as f64 / height.max(1) as f64),
+        Detail::Width(w) => w as f64 / width.max(1) as f64,
+    };
+    factor.min(most)
 }
 
 #[allow(non_upper_case_globals)]
-fn decode_mode(data: &[u8], detail: Detail, animate: bool) -> Result<Decoded> {
+fn decode_mode(data: &[u8], detail: Detail, animate: bool, room: &Room) -> Result<Decoded> {
     unsafe {
         let wic = wic()?;
         let stream = wic.CreateStream()?;
@@ -79,14 +160,13 @@ fn decode_mode(data: &[u8], detail: Detail, animate: bool) -> Result<Decoded> {
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
         let (width, height) = if is_sideways(turn) { (height, width) } else { (width, height) };
-        let most = (LARGEST as f64 / (width as f64 * height as f64).max(1.0)).sqrt().min(1.0);
-        let factor = match detail {
-            Detail::Full => most,
-            Detail::Thumb(side) => side as f64 / width.min(height).max(1) as f64,
-            Detail::Fit(w, h) => (w as f64 / width.max(1) as f64).min(h as f64 / height.max(1) as f64),
-            Detail::Width(w) => w as f64 / width.max(1) as f64,
-        };
-        let mut pixels = scaled(&wic, &frame, factor.min(most), turn)?;
+        let (factor, bytes) = (scale_for(detail, width, height), width as f64 * height as f64 * 4.0);
+        let wanted = (bytes * factor * factor) as u64;
+        let promise = room.promise(wanted);
+        let is_short = promise.bytes < wanted;
+        let factor = if is_short { (promise.bytes as f64 / bytes).sqrt() } else { factor };
+        let mut pixels = scaled(&wic, &frame, factor, turn)?;
+        drop(promise);
         let mut content = None;
         match detail {
             Detail::Thumb(side) => pixels = shortened(pixels, side),
@@ -94,7 +174,7 @@ fn decode_mode(data: &[u8], detail: Detail, animate: bool) -> Result<Decoded> {
             Detail::Fit(..) if !stands_in => content = without_margins(&pixels),
             Detail::Fit(..) | Detail::Width(_) | Detail::Full => {}
         }
-        Ok(Decoded { width, height, frames: vec![(pixels, 0.0)], content, is_ink: false })
+        Ok(Decoded { width, height, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short })
     }
 }
 
@@ -109,20 +189,20 @@ pub fn drawn(pixels: Pixels, size: (u32, u32), detail: Detail) -> Decoded {
         }
         Detail::Width(_) | Detail::Full => (pixels, None),
     };
-    Decoded { width: size.0, height: size.1, frames: vec![(pixels, 0.0)], content, is_ink: false }
+    Decoded { width: size.0, height: size.1, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short: false }
 }
 
 /// The same picture after some quarter turns to the right.
-pub fn turned(pixels: Pixels, quarters: u8) -> Pixels {
+pub fn turned(pixels: Pixels, quarters: u8) -> Result<Pixels> {
     let turn = [UPRIGHT, 6, 3, 8][quarters as usize % 4];
     if turn == UPRIGHT {
-        return pixels;
+        return Ok(pixels);
     }
     let (width, height) = (pixels.width, pixels.height);
-    let mut data = vec![0; pixels.data.len()];
+    let mut data = zeroed(pixels.data.len()).ok_or(E_OUTOFMEMORY)?;
     put_upright(&pixels.data, 0, (width as usize, height as usize), turn, &mut data);
     let (width, height) = if is_sideways(turn) { (height, width) } else { (width, height) };
-    Pixels { width, height, data }
+    Ok(Pixels { width, height, data })
 }
 
 /// Icons hold the same picture in several sizes; other files start with their main picture.
@@ -202,7 +282,7 @@ unsafe fn copy(source: &IWICBitmapSource, turn: u32) -> Result<Pixels> {
 
 /// Like `vec![0; size]`, which would end the program if there is not enough memory.
 pub fn zeroed(size: usize) -> Option<Vec<u8>> {
-    let layout = Layout::array::<u8>(size).ok().filter(|_| size > 0)?;
+    let layout = Layout::array::<u8>(size).ok().filter(|_| size > 0 && !is_used_up())?;
     unsafe {
         let start = alloc_zeroed(layout);
         (!start.is_null()).then(|| Vec::from_raw_parts(start, size, size))
@@ -502,7 +582,7 @@ unsafe fn webp_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) 
         let seconds = if delay <= 10 { 0.1 } else { delay as f32 / 1000.0 };
         frames.push((scaled(wic, &frame, 1.0, UPRIGHT)?, seconds));
     }
-    Ok(Decoded { width, height, frames, content: None, is_ink: false })
+    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false })
 }
 
 unsafe fn gif_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> Result<Decoded> {
@@ -558,12 +638,53 @@ unsafe fn gif_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -
             _ => {}
         }
     }
-    Ok(Decoded { width, height, frames, content: None, is_ink: false })
+    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread::LocalKey;
+
+    thread_local! {
+        static FREE: Cell<Option<u64>> = const { Cell::new(None) };
+        static PARTS: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn free_memory() -> u64 {
+        FREE.get().unwrap_or_else(|| util::memory().1)
+    }
+
+    pub(super) fn is_used_up() -> bool {
+        let parts = PARTS.get();
+        PARTS.set(parts.map(|parts| parts.saturating_sub(1)));
+        parts == Some(0)
+    }
+
+    /// As if there was only so much memory left, for everything that is decoded on this very thread.
+    pub(crate) fn with_free<T>(bytes: u64, work: impl FnOnce() -> T) -> T {
+        with(&FREE, bytes, work)
+    }
+
+    /// As if nobody got any memory on this very thread after [`zeroed`] has given some this many times.
+    pub(crate) fn with_parts<T>(count: u64, work: impl FnOnce() -> T) -> T {
+        with(&PARTS, count, work)
+    }
+
+    fn with<T>(which: &'static LocalKey<Cell<Option<u64>>>, value: u64, work: impl FnOnce() -> T) -> T {
+        /// Also after a panic, because the thread may go on with another test.
+        struct Reset(&'static LocalKey<Cell<Option<u64>>>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        let _reset = Reset(which);
+        which.set(Some(value));
+        work()
+    }
 
     fn setup() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -610,6 +731,97 @@ mod tests {
     fn animations_leave_memory_to_others() {
         const GB: u64 = 1 << 30;
         assert_eq!([0, GB, 2 * GB, 3 * GB, 4 * GB, 64 * GB].map(|free| most_frames(free) >> 20), [64, 64, 256, 512, 768, 768]);
+    }
+
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn large_pictures_leave_memory_to_others() {
+        // From four gigabytes on it is what it has always been.
+        assert_eq!([0, GB, 2 * GB, 3 * GB, 4 * GB, 64 * GB].map(|free| most_bytes(free) >> 20), [128, 128, 341, 682, 1024, 1024]);
+        // Enough for the largest screens there are, and for comic strips.
+        assert!(most_bytes(0) >= 7680 * 4320 * 4 && most_bytes(0) >= 800 * 40_000 * 4);
+
+        // Whoever comes later does not count on what the others are about to fill.
+        let room = Room::new(|| 5 * GB);
+        let first = room.promise(3 * GB);
+        let second = room.promise(GB / 2);
+        let third = room.promise(GB);
+        assert_eq!([&first, &second, &third].map(|p| p.bytes >> 20), [1024, 512, 853]);
+        drop((first, second));
+        assert_eq!((room.promise(GB).bytes, room.promise(5).bytes), (GB, 5));
+        drop(third);
+        assert_eq!(*lock(&room.promised), 0);
+    }
+
+    #[test]
+    fn with_enough_memory_only_the_largest_pictures_become_smaller() {
+        for (width, height) in [(400, 200), (6000, 4000), (800, 60_000), (16_384, 16_384), (30_000, 20_000), (65_535, 65_535)] {
+            let area = width as f64 * height as f64;
+            let full = scale_for(Detail::Full, width, height);
+            assert_eq!(full == 1.0, area <= LARGEST as f64);
+            assert!((area * full * full).min(LARGEST as f64) >= area.min(LARGEST as f64) * 0.999);
+            // Whatever is asked for, there is room for all of it.
+            for detail in [Detail::Full, Detail::Fit(1920, 1080), Detail::Width(1600), Detail::Thumb(300)] {
+                let scale = scale_for(detail, width, height);
+                let wanted = (area * 4.0 * scale * scale) as u64;
+                assert!(scale <= full && Room::new(|| 4 * GB).promise(wanted).bytes == wanted, "{detail:?} of {width} x {height}");
+            }
+        }
+    }
+
+    /// Black and white, in a file with a single bit for every pixel.
+    pub(crate) fn bitmap(width: u32, height: u32) -> Vec<u8> {
+        let row = width.div_ceil(32) * 4;
+        let mut file = b"BM\0\0\0\0\0\0\0\0\x3E\0\0\0\x28\0\0\0".to_vec();
+        [width, height, 1 | 1 << 16, 0, row * height, 2835, 2835, 2, 2, 0, 0x00FF_FFFF].iter().for_each(|n| file.extend(n.to_le_bytes()));
+        file.resize(file.len() + (row * height) as usize, 0xF0);
+        file
+    }
+
+    #[test]
+    fn with_little_memory_large_pictures_become_smaller() {
+        let _thread = ImagingThread::new();
+        let (large, small) = (bitmap(9000, 4000), bitmap(90, 40));
+        let size = |data: &[u8], detail, free| {
+            let room = Room::new(free);
+            let decoded = decode_mode(data, detail, true, &room).unwrap();
+            assert_eq!(*lock(&room.promised), 0);
+            assert_eq!((decoded.width, decoded.height), if data.len() == large.len() { (9000, 4000) } else { (90, 40) });
+            (decoded.frames[0].0.width, decoded.frames[0].0.height, decoded.is_short)
+        };
+        // With 144 MB, this one is a little too large for what is left.
+        let (width, height, is_short) = size(&large, Detail::Full, || GB);
+        assert!(is_short && (width * height * 4).abs_diff(128 << 20) < 100_000 && (width as f32 / height as f32 - 2.25).abs() < 0.001);
+        assert_eq!(size(&large, Detail::Full, || 2 * GB), (9000, 4000, false));
+        // Nobody notices anything as long as nothing large is needed.
+        assert_eq!(size(&large, Detail::Fit(900, 900), || 0), (900, 400, false));
+        assert_eq!(size(&small, Detail::Full, || 0), (90, 40, false));
+        // Whoever takes it somewhere else gets all of it, or nothing.
+        let widths = with_free(0, || (decode(&large, Detail::Full).unwrap().frames[0].0.width, decode_exactly(&large, Detail::Full).unwrap().width));
+        assert!(widths.0 < 9000 && widths.1 == 9000, "{widths:?}");
+    }
+
+    /// Windows makes something of most broken files. This one says how large it is, and then there are no pixels.
+    #[test]
+    fn what_fails_does_not_keep_its_memory() {
+        let _thread = ImagingThread::new();
+        let mut tiff = b"II*\0\x08\0\0\0\x09\0".to_vec();
+        // Width, height, bits, no compression, black is zero, where the pixels are, one color, rows, bytes.
+        for (tag, value) in [(256u16, 300u32), (257, 200), (258, 8), (259, 1), (262, 1), (273, 122), (277, 1), (278, 200), (279, 60_000)] {
+            tiff.extend([&tag.to_le_bytes()[..], &[4, 0, 1, 0, 0, 0], &value.to_le_bytes()].concat());
+        }
+        tiff.extend([0; 4]);
+        let whole = [&tiff[..], &[90; 60_000]].concat();
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        let room = Room::new(|| {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            GB
+        });
+        for (detail, asked) in [(Detail::Full, 2), (Detail::Fit(100, 100), 4)] {
+            assert!(decode_mode(&whole, detail, true, &room).is_ok() && decode_mode(&tiff, detail, true, &room).is_err(), "{detail:?}");
+            assert_eq!((ASKED.load(Ordering::Relaxed), *lock(&room.promised)), (asked, 0), "{detail:?}");
+        }
     }
 
     /// Frames may claim to lie anywhere, also beside and below the picture.

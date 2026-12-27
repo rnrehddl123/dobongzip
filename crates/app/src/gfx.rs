@@ -1625,7 +1625,7 @@ pub fn png(pixels: &Pixels) -> Result<Vec<u8>> {
         let mut about = STATSTG::default();
         stream.Stat(&mut about, STATFLAG_NONAME)?;
         stream.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut data = vec![0; about.cbSize as usize];
+        let mut data = decode::zeroed(about.cbSize as usize).ok_or(E_OUTOFMEMORY)?;
         let mut read = 0;
         stream.Read(data.as_mut_ptr() as _, data.len() as u32, Some(&mut read)).ok()?;
         data.truncate(read as usize);
@@ -1648,15 +1648,6 @@ pub fn encode_png(pixels: &Pixels, path: &Path) -> Result<()> {
 
 /// The only picture of a new file.
 unsafe fn write_frame(encoder: &IWICBitmapEncoder, pixels: &Pixels) -> Result<()> {
-    let mut straight = pixels.data.clone();
-    for p in straight.as_chunks_mut::<4>().0 {
-        let a = p[3] as u32;
-        if a > 0 && a < 255 {
-            for c in &mut p[..3] {
-                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
     let mut frame = None;
     encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
     let frame = frame.ok_or(E_FAIL)?;
@@ -1664,7 +1655,23 @@ unsafe fn write_frame(encoder: &IWICBitmapEncoder, pixels: &Pixels) -> Result<()
     frame.SetSize(pixels.width, pixels.height)?;
     let mut format = GUID_WICPixelFormat32bppBGRA;
     frame.SetPixelFormat(&mut format)?;
-    frame.WritePixels(pixels.height, pixels.width * 4, &straight)?;
+    // Some rows at a time. All of them would need as much memory as the picture itself again.
+    let row = pixels.width as usize * 4;
+    let rows = ((1 << 20) / row.max(1)).clamp(1, pixels.height.max(1) as usize);
+    let mut straight = decode::zeroed(rows * row).ok_or(E_OUTOFMEMORY)?;
+    for strip in pixels.data.chunks(rows * row) {
+        let straight = &mut straight[..strip.len()];
+        straight.copy_from_slice(strip);
+        for p in straight.as_chunks_mut::<4>().0 {
+            let a = p[3] as u32;
+            if a > 0 && a < 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        frame.WritePixels((strip.len() / row) as u32, row as u32, straight)?;
+    }
     frame.Commit()?;
     encoder.Commit()
 }
@@ -1766,6 +1773,21 @@ pub mod tests {
             threads.into_iter().map(|thread| thread.join().unwrap()).collect()
         });
         assert_eq!(there, [here; 8]);
+    }
+
+    /// They are written a few rows at a time.
+    #[test]
+    fn pictures_in_files_are_complete() {
+        let _imaging = decode::ImagingThread::new();
+        let pixel = |i: u32| {
+            let alpha = i % 256;
+            // No color is brighter than that.
+            [i / 256 % (alpha + 1), i / 7 % (alpha + 1), i / 3 % (alpha + 1), alpha].map(|n| n as u8)
+        };
+        let (width, height) = (701, 1013);
+        let pixels = Pixels { width, height, data: (0..width * height).flat_map(pixel).collect() };
+        let seen = decode::decode_exactly(&png(&pixels).unwrap(), crate::loader::Detail::Full).unwrap();
+        assert!((seen.width, seen.height) == (width, height) && seen.data == pixels.data);
     }
 
     #[test]

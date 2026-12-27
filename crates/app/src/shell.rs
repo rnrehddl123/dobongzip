@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use dz_engine::lang::tr;
 
-use crate::decode::{decode, ImagingThread};
+use crate::decode::{decode_exactly, ImagingThread};
 use crate::gfx::Pixels;
 use crate::icons::FAMILIES;
 use crate::loader::Detail;
@@ -333,7 +333,7 @@ pub fn copy_picture(owner: Option<isize>, data: &[u8], path: Option<PathBuf>, na
         }
     };
     let _imaging = ImagingThread::new();
-    let pixels = decode(data, Detail::Full)?.frames.swap_remove(0).0;
+    let pixels = decode_exactly(data, Detail::Full)?;
     set_clipboard(owner, vec![(CF_HDROP, file_list(&[path])?), (CF_DIB, bitmap(&pixels)?)])
 }
 

@@ -144,6 +144,8 @@ pub struct Picture {
     pub is_ink: bool,
     /// It would move, but only its beginning was asked for.
     pub is_stopped: bool,
+    /// With more memory it would have become larger.
+    is_short: bool,
     frames: Vec<Frame>,
     bytes: usize,
     used: u64,
@@ -184,8 +186,13 @@ impl Picture {
         }
         let bytes = bytes_of(decoded);
         let reduced = decoded.frames.first().is_some_and(|(p, _)| p.width < decoded.width || p.height < decoded.height);
-        let Decoded { width, height, content, is_ink, .. } = *decoded;
-        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, frames, bytes, used: 0, look: 0 })
+        let Decoded { width, height, content, is_ink, is_short, .. } = *decoded;
+        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, is_short, frames, bytes, used: 0, look: 0 })
+    }
+
+    /// How many there really are, whatever was asked for.
+    fn pixels(&self) -> usize {
+        self.bytes / 4 / self.frames.len().max(1)
     }
 
     /// Frame to show after some time, and how long it stays.
@@ -210,7 +217,8 @@ impl Picture {
         let (at, left) = self.frame_at(time);
         for tile in &self.frames[at].tiles {
             let place = tile.place(c, rect);
-            let sharp = place.w * c.scale > tile.image.width * sharp;
+            // Those of a smaller version are not the ones that somebody wants to see.
+            let sharp = !self.reduced && place.w * c.scale > tile.image.width * sharp;
             c.image_part(&tile.image, place, 1.0, sharp);
         }
         left
@@ -325,6 +333,8 @@ pub struct Loader {
     details: HashMap<u32, Vec<Detail>>,
     /// How large still pictures have turned out to be, also those that are gone.
     sizes: HashMap<Key, usize>,
+    /// Some of them may be smaller than they should be.
+    has_short: bool,
     bytes: usize,
     budget: usize,
     frame: u64,
@@ -364,6 +374,7 @@ impl Loader {
             pictures: HashMap::new(),
             details: HashMap::new(),
             sizes: HashMap::new(),
+            has_short: false,
             bytes: 0,
             budget,
             frame: 0,
@@ -391,6 +402,7 @@ impl Loader {
         self.take(&key);
         if let Some(picture) = &picture {
             self.bytes += picture.bytes;
+            self.has_short |= picture.is_short;
             // What moves would be much smaller if it did not.
             if picture.frames.len() == 1 {
                 self.sizes.insert(key, picture.bytes);
@@ -458,6 +470,9 @@ impl Loader {
             self.take_over(c, results);
             has_changed = true;
         }
+        if self.has_short {
+            self.forget_short();
+        }
         if self.bytes > self.budget {
             self.evict();
         }
@@ -510,6 +525,22 @@ impl Loader {
             old.retain(|key| !shelf.wants(key));
         }
         for key in old {
+            self.take(&key);
+        }
+    }
+
+    /// By the time somebody comes back to a picture that had to become smaller, there may be more memory. So it only stays
+    /// as long as it can be seen or is about to be.
+    fn forget_short(&mut self) {
+        let wish = self.wish.borrow();
+        let is_wished = |key: &Key| wish.urgent.contains(key) || wish.ahead.contains(key);
+        let is_short = |p: &Option<Picture>| p.as_ref().is_some_and(|p| p.is_short);
+        let short: Vec<Key> = self.pictures.iter().filter(|(_, p)| is_short(p)).map(|(key, _)| *key).collect();
+        let is_hidden = |key: &Key| matches!(self.pictures.get(key), Some(Some(p)) if p.used + 2 <= self.frame);
+        let (gone, kept): (Vec<Key>, Vec<Key>) = short.into_iter().partition(|key| is_hidden(key) && !is_wished(key));
+        drop(wish);
+        self.has_short = !kept.is_empty();
+        for key in gone {
             self.take(&key);
         }
     }
@@ -586,7 +617,8 @@ impl Loader {
         }
     }
 
-    /// The sharpest version that is there already.
+    /// The sharpest version that is there already. With little memory, that is not always the one that was to be the
+    /// largest.
     pub fn best(&mut self, id: u32) -> Option<&Picture> {
         let rank = |d: &Detail| match d {
             Detail::Full => u32::MAX,
@@ -594,9 +626,17 @@ impl Loader {
             Detail::Width(w) => *w,
             Detail::Thumb(_) => 0,
         };
-        let there = self.versions(id).filter(|(key, p)| p.is_some() && !matches!(key.1, Detail::Thumb(_)));
-        let key = there.max_by_key(|(key, _)| rank(&key.1))?.0;
+        let there = self.versions(id).filter(|(key, _)| !matches!(key.1, Detail::Thumb(_)));
+        let there = there.filter_map(|(key, p)| Some((p.as_ref()?.pixels(), rank(&key.1), key)));
+        let key = there.max_by_key(|(pixels, rank, _)| (*pixels, *rank))?.2;
         self.get(key).ok().flatten()
+    }
+
+    /// The picture in this detail, or all of it if that is there and at least as sharp.
+    pub fn sharper(&self, id: u32, detail: Detail) -> Key {
+        let pixels = |detail| self.pictures.get(&(id, detail)).and_then(Option::as_ref).map_or(0, Picture::pixels);
+        let is_better = self.has((id, Detail::Full)) && pixels(Detail::Full) >= pixels(detail);
+        (id, if is_better { Detail::Full } else { detail })
     }
 
     /// The largest thumbnail that is there already, whatever size was asked for.
@@ -782,7 +822,7 @@ mod tests {
             let data = (0..side * side).flat_map(|i| if i / side % 10 < 2 { [90, 90, 90, 255] } else { [210, 210, 210, 255] }).collect();
             let frame = (Pixels { width: side, height: side, data }, 0.1);
             let frames = vec![frame; if picture == 2 { 2 } else { 1 }];
-            (picture != 3).then_some(Decoded { width: 200, height: 200, frames, content: None, is_ink: false })
+            (picture != 3).then_some(Decoded { width: 200, height: 200, frames, content: None, is_ink: false, is_short: false })
         }
     }
 
@@ -966,6 +1006,85 @@ mod tests {
         drop(loader);
         let gone = (0..1000).any(|_| !tell() || { std::thread::sleep(Duration::from_millis(5)); false });
         assert!(gone);
+    }
+
+    /// Pages in full, for which there is only enough memory every now and then.
+    #[derive(Default)]
+    struct Tight {
+        has_room: std::sync::atomic::AtomicBool,
+        /// How often they were loaded in full.
+        count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Source for Tight {
+        fn load(&self, picture: u32, detail: Detail, stop: &Control) -> Option<Decoded> {
+            let mut decoded = Pages.load(picture, detail, stop)?;
+            if detail == Detail::Full {
+                self.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !self.has_room.load(std::sync::atomic::Ordering::Relaxed) {
+                    let side = 60;
+                    decoded.frames[0].0 = Pixels { width: side, height: side, data: [90, 90, 90, 255].repeat((side * side) as usize) };
+                    decoded.is_short = true;
+                }
+            }
+            Some(decoded)
+        }
+    }
+
+    #[test]
+    fn what_became_too_small_is_loaded_again_when_somebody_comes_back() {
+        const FULL: Detail = Detail::Full;
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let source = Arc::new(Tight::default());
+        let count = || source.count.load(std::sync::atomic::Ordering::Relaxed);
+        let mut loader = Loader::new(source.clone(), 2, 64 << 20, Waker::none());
+        // Some frames in which these are wanted, and the first of them is drawn. The others may be needed soon.
+        let mut show_near = |keys: &[Key], ahead: &[Key]| {
+            settle(&mut loader, &c, &[keys, ahead].concat());
+            for _ in 0..5 {
+                loader.update(&c);
+                loader.want_near(keys.to_vec(), ahead.to_vec(), Vec::new());
+                assert!(loader.get(keys[0]).unwrap().is_some() && !loader.is_loading());
+            }
+            check(&loader);
+            let full = loader.peek((0, FULL)).ok().flatten().map(|p| (p.pixels(), p.reduced));
+            (full, loader.sharper(0, FIT).1, loader.best(0).unwrap().pixels())
+        };
+        // As long as anybody looks at it, it stays, and the small one is the better one.
+        assert_eq!(show_near(&[(0, FULL), (0, FIT)], &[]), (Some((3600, true)), FIT, 10_000));
+        source.has_room.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((show_near(&[(0, FULL), (0, FIT)], &[]).0, count()), (Some((3600, true)), 1));
+        // So it does as long as somebody may come back to it soon, although nobody can see it.
+        assert_eq!((show_near(&[(1, FIT)], &[(0, FIT), (0, FULL)]).0, count()), (Some((3600, true)), 1));
+        // It goes as soon as nobody asks for it or draws it any more, and is loaded again for whoever comes back.
+        let mut show = |keys: &[Key]| show_near(keys, &[]);
+        assert_eq!((show(&[(0, FIT)]).0, count()), (None, 1));
+        assert_eq!((show(&[(0, FULL), (0, FIT)]), count()), ((Some((40_000, false)), FULL, 40_000), 2));
+        // This one is as large as it can be, so nobody has to load it once more.
+        show(&[(1, FIT)]);
+        assert_eq!((show(&[(0, FULL), (0, FIT)]), count()), ((Some((40_000, false)), FULL, 40_000), 2));
+        drop((loader, c));
+        gfx::shutdown();
+    }
+
+    /// The pixels of the original may be shown as squares, but not those of a smaller version of it.
+    #[test]
+    fn only_real_pixels_become_squares() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        // Two columns, one black and one white, and how many different shades there are on the screen.
+        let shades = |width: u32, sharp: f32| {
+            let pixels = Pixels { width: 2, height: 1, data: vec![0, 0, 0, 255, 255, 255, 255, 255] };
+            let decoded = Decoded { width, height: width / 2, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: width > 2 };
+            c.begin(Color::BLACK);
+            Picture::upload(&c, &decoded).unwrap().draw(&c, Rect::new(0.0, 0.0, 100.0, 50.0), 0.0, sharp);
+            c.end(false).unwrap();
+            let all: HashSet<u8> = c.read_pixels().unwrap().data[25 * 400..26 * 400].as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+            all.len()
+        };
+        assert_eq!(shades(2, 3.0), 2);
+        assert!(shades(2, f32::INFINITY) > 2 && shades(3, 3.0) > 2 && shades(50, 3.0) > 2);
+        drop(c);
+        gfx::shutdown();
     }
 
     #[test]
