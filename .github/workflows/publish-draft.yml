@@ -1,0 +1,59 @@
+# Publishes a release that is already on GitHub as a draft, once the wait of the environment "later" is over. Nobody has to keep a
+# computer running for that. Its files have been tested, built and signed before (see scripts\publish.ps1), and nothing is built here.
+# gh workflow run publish-draft.yml -f tag=v1.2.3
+name: Publish a draft later
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The draft to publish, such as v1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  # Right away, so that it is known before the wait whether it can work at all.
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: The draft is there with its files, and may be changed
+        run: |
+          gh release view "$TAG" --json isDraft,assets --jq '"draft: \(.isDraft)", (.assets[] | "\(.name) \(.size)")'
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          # It is a draft already, so this changes nothing.
+          gh release edit "$TAG" --draft
+
+  publish:
+    needs: look
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: later
+    steps:
+      - name: Publish it
+        run: |
+          for try in 1 2 3 4 5; do
+            gh release edit "$TAG" --draft=false --latest && break
+            sleep 60
+          done
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+      - name: Everybody gets it
+        run: |
+          releases="https://github.com/$GH_REPO/releases"
+          gh release download "$TAG" --dir here
+          # For a minute or two, GitHub still sends everybody to the version before.
+          for try in $(seq 60); do
+            curl -fsSL "$releases/latest/download/latest.txt" -o there.txt && cmp -s here/latest.txt there.txt && break
+            sleep 10
+          done
+          cmp here/latest.txt there.txt
+          curl -fsSL "$releases/download/$TAG/DobongZip-${TAG#v}.exe" -o there.exe
+          grep -qx "sha256 $(sha256sum there.exe | cut -d' ' -f1)" there.txt
