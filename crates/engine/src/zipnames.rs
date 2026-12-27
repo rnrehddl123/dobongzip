@@ -9,6 +9,8 @@ use windows::Win32::Globalization::{
     IsDBCSLeadByteEx, MultiByteToWideChar, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
 };
 
+use crate::crc::Crc;
+
 pub const UTF8: u32 = 65001;
 pub const KOREAN: u32 = 949;
 pub const JAPANESE: u32 = 932;
@@ -132,8 +134,7 @@ impl Directory {
 
     /// Names without anything that says how they are encoded.
     pub fn ambiguous_names(&self) -> Vec<Vec<u8>> {
-        // Info-ZIP keeps a UTF-8 copy of the name in a field of its own.
-        let is_ambiguous = |e: &Entry| e.flags & 0x800 == 0 && !e.name.is_ascii() && extra_field(e.extra, 0x7075).is_none();
+        let is_ambiguous = |e: &Entry| e.flags & 0x800 == 0 && !e.name.is_ascii() && !has_unicode_name(e);
         self.entries().filter(is_ambiguous).map(|e| e.name.to_vec()).collect()
     }
 
@@ -196,6 +197,28 @@ fn extra_field(mut extra: &[u8], kind: usize) -> Option<&[u8]> {
     }
     None
 }
+
+/// Info-ZIP keeps a UTF-8 copy of the name in a field of its own: a version, the checksum of the name that it is a copy of,
+/// and the copy. A program that does not know the field leaves it behind when it changes the name, so the checksum decides.
+///
+/// Whatever 7-Zip refuses has to be refused here as well, or it would read the name in a code page that nobody has looked
+/// for. That is why only the first of several fields counts, and why nothing behind one that is cut off does.
+fn has_unicode_name(entry: &Entry) -> bool {
+    let mut extra = entry.extra;
+    while extra.len() >= 4 {
+        let end = 4 + u16_at(extra, 2);
+        let Some(field) = extra.get(4..end) else { return false };
+        if u16_at(extra, 0) == 0x7075 {
+            let Some((&[1, a, b, c, d], copy)) = field.split_first_chunk::<5>() else { return false };
+            let mut crc = Crc::default();
+            crc.update(entry.name);
+            return crc.value() == u32::from_le_bytes([a, b, c, d]) && !copy.contains(&0) && std::str::from_utf8(copy).is_ok();
+        }
+        extra = &extra[end..];
+    }
+    false
+}
+
 /// Picks the most plausible code page for raw names.
 pub fn detect(names: &[Vec<u8>]) -> u32 {
     // A long listing repeats the same words; a sample decides just as well.
@@ -388,6 +411,60 @@ mod tests {
         }
         // It would fit, but is in neither of the two places.
         assert!(read(tiny(honest + 1, 30)).is_empty());
+    }
+
+    /// Only a copy of the name that belongs to it says what it is called.
+    #[test]
+    fn copies_of_names_have_to_be_right() {
+        let name = encode(KOREAN, "한글.txt");
+        let crc_of = |name: &[u8]| {
+            let mut crc = Crc::default();
+            crc.update(name);
+            crc.value()
+        };
+        let extra = |kind: u16, data: &[u8]| [&kind.to_le_bytes()[..], &(data.len() as u16).to_le_bytes(), data].concat();
+        let copy = |version: u8, crc: u32, text: &[u8]| extra(0x7075, &[&[version][..], &crc.to_le_bytes(), text].concat());
+        let is_ambiguous = |flags: u16, extra: &[u8]| {
+            let mut data = b"PK\x01\x02".to_vec();
+            data.resize(46, 0);
+            data[8..10].copy_from_slice(&flags.to_le_bytes());
+            data[28] = name.len() as u8;
+            data[30] = extra.len() as u8;
+            data.extend(&name);
+            data.extend(extra);
+            let names = Directory { data, shift: 0, is_exact: true, disks: (0, 0) }.ambiguous_names();
+            assert!(names.is_empty() || names == [name.clone()]);
+            !names.is_empty()
+        };
+        let (crc, text) = (crc_of(&name), "한글.txt".as_bytes());
+        let good = copy(1, crc, text);
+        let time = extra(0x5455, &[1, 0, 0, 0, 0]);
+        let stale = copy(1, crc_of(b"old.txt"), b"old.txt");
+        for (what, extra, expected) in [
+            ("nothing", vec![], true),
+            ("something else", time.clone(), true),
+            ("a copy", good.clone(), false),
+            ("a copy behind something else", [&time[..], &good].concat(), false),
+            ("a copy with a few bytes behind it", [&good[..], &[0; 3]].concat(), false),
+            ("a copy of another name", stale.clone(), true),
+            ("another version", copy(2, crc, text), true),
+            ("no version", copy(0, crc, text), true),
+            ("nothing in the field", extra(0x7075, &[]), true),
+            ("half of a checksum", extra(0x7075, &[1, 0, 0, 0]), true),
+            ("no UTF-8", copy(1, crc, &name), true),
+            ("a zero", copy(1, crc, b"a\0b"), true),
+            // 7-Zip only looks at the first one.
+            ("two copies", [&good[..], &stale].concat(), false),
+            ("two copies, the wrong one first", [&stale[..], &good].concat(), true),
+            // What is left of it would still be a name.
+            ("a copy that is cut off", good[..good.len() - 4].to_vec(), true),
+            ("a copy behind a field that is too long", [&[0x55, 0x54, 0xFF, 0xFF][..], &good].concat(), true),
+            ("half of a header", good[..3].to_vec(), true),
+        ] {
+            assert_eq!(is_ambiguous(0, &extra), expected, "{what}");
+            // Names that are marked need no copy.
+            assert!(!is_ambiguous(0x800, &extra), "{what}");
+        }
     }
 
     /// Two files whose entries are equally long, with something between the list and its end.

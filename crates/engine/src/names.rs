@@ -37,8 +37,9 @@ fn safe_component(part: &str) -> String {
             c => c,
         })
         .collect();
-    // Before the rest, because the cut can bring a dot or a space to the end.
-    let mut out = shorten(out, 240);
+    // Before the rest, because the cut can bring a dot or a space to the end. It counts whole syllables, and does not go
+    // through the middle of one.
+    let mut out = shorten(compose_hangul(out), 240);
     // Windows silently strips trailing dots and spaces, which would make two names collide.
     let kept = out.trim_end_matches(['.', ' ']).len();
     if kept < out.len() {
@@ -50,6 +51,40 @@ fn safe_component(part: &str) -> String {
         out.insert(0, '_');
     }
     out
+}
+
+/// A Mac takes Korean syllables apart, and Windows shows the pieces next to each other and sees another name in them. This
+/// puts them together the way it is described in section 3.12 of the Unicode standard. Normalizing everything would turn
+/// some ideographs into others, so nothing else is changed.
+fn compose_hangul(name: String) -> String {
+    // Most names have none of these pieces.
+    if !name.contains(|c| ('\u{1100}'..='\u{11FF}').contains(&c)) {
+        return name;
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut last = None;
+    for c in name.chars() {
+        let joined = last.and_then(|last| join_hangul(last, c));
+        if joined.is_some() {
+            out.pop();
+        }
+        let c = joined.unwrap_or(c);
+        out.push(c);
+        last = Some(c);
+    }
+    out
+}
+
+/// A consonant with the vowel after it, or a syllable that ends with a vowel with the consonant after it.
+fn join_hangul(first: char, second: char) -> Option<char> {
+    let (first, second) = (first as u32, second as u32);
+    let code = match (first, second) {
+        (0x1100..=0x1112, 0x1161..=0x1175) => 0xAC00 + ((first - 0x1100) * 21 + second - 0x1161) * 28,
+        // Syllables with the same beginning follow each other, and the first of them has nothing at its end.
+        (0xAC00..=0xD7A3, 0x11A8..=0x11C2) if (first - 0xAC00).is_multiple_of(28) => first + second - 0x11A8 + 1,
+        _ => return None,
+    };
+    char::from_u32(code)
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -463,6 +498,84 @@ mod tests {
         assert_eq!(safe_components(&hostile), ["_".repeat(240)]);
         let reserved = format!("con.{}", "x".repeat(300));
         assert_eq!(safe_components(&reserved), ["_con"]);
+    }
+
+    #[test]
+    fn korean_from_a_mac_is_put_together() {
+        let safe = |p: &str| safe_components(p).join("/");
+        for (name, expected) in [
+            ("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.txt", "한글.txt"),
+            ("\u{1102}\u{1162}\u{1109}\u{1161}\u{110C}\u{1175}\u{11AB}/\u{1100}\u{1161}.jpg", "내사진/가.jpg"),
+            // The first and the last of each kind.
+            ("\u{1100}\u{1161}", "\u{AC00}"),
+            ("\u{1112}\u{1175}", "\u{D788}"),
+            ("\u{1100}\u{1161}\u{11A8}", "\u{AC01}"),
+            ("\u{1100}\u{1161}\u{11C2}", "\u{AC1B}"),
+            ("\u{1112}\u{1175}\u{11C2}", "\u{D7A3}"),
+            // Only the end is missing.
+            ("하\u{11AB}글", "한글"),
+            // There is no room for a second one, and the next syllable begins with one of its own.
+            ("한\u{11AB}", "한\u{11AB}"),
+            ("\u{1100}\u{1161}\u{11A8}\u{11A8}", "각\u{11A8}"),
+            ("\u{1100}\u{1100}\u{1161}\u{1161}", "\u{1100}가\u{1161}"),
+        ] {
+            assert_eq!(safe(name), expected, "{name:?}");
+        }
+        for first in 0..19 {
+            for vowel in 0..21 {
+                for last in 0..28 {
+                    let pieces = [Some(0x1100 + first), Some(0x1161 + vowel), (last > 0).then_some(0x11A7 + last)];
+                    let name: String = pieces.into_iter().flatten().filter_map(char::from_u32).collect();
+                    assert_eq!(safe(&name).chars().map(u32::from).collect::<Vec<_>>(), [0xAC00 + (first * 21 + vowel) * 28 + last]);
+                }
+            }
+        }
+        assert_eq!(base_name("\u{1102}\u{1162}\u{1109}\u{1161}\u{110C}\u{1175}\u{11AB}.zip"), "내사진");
+    }
+
+    #[test]
+    fn nothing_but_korean_pieces_is_put_together() {
+        for name in [
+            "한글.txt",
+            // Pieces on their own, or in an order that makes no syllable.
+            "\u{1100}",
+            "\u{1161}",
+            "\u{11A8}",
+            "\u{1161}\u{1100}",
+            "\u{1100}\u{11A8}",
+            "\u{1100} \u{1161}",
+            "a\u{1161}\u{11A8}",
+            // Letters as they are typed, also half as wide.
+            "ㄱㅏ",
+            "ㅋㅋㅋ",
+            "\u{FFA1}\u{FFC2}",
+            // Old Korean, right behind the end of what belongs together.
+            "\u{1112}\u{119E}\u{11AB}",
+            "\u{1113}\u{1161}",
+            "\u{1100}\u{1160}",
+            "\u{1100}\u{1176}",
+            "가\u{11A7}",
+            "가\u{11C3}",
+            "\u{A960}\u{1161}",
+            // Windows would make other characters out of these.
+            "\u{F914}園.txt",
+            "\u{F900}\u{FA0E}",
+            "e\u{301}.txt",
+            "か\u{3099}.txt",
+            "\u{212B}",
+        ] {
+            assert_eq!(safe_components(name), [name], "{name:?}");
+        }
+        // Not even next to some.
+        assert_eq!(safe_components("e\u{301}\u{F914}か\u{3099}\u{1100}\u{1161}ㅏ"), ["e\u{301}\u{F914}か\u{3099}가ㅏ"]);
+    }
+
+    #[test]
+    fn korean_is_put_together_before_it_is_cut() {
+        let taken_apart = |count: usize| format!("{}.txt", "\u{1112}\u{1161}\u{11AB}".repeat(count));
+        assert_eq!(safe_components(&taken_apart(200)), [format!("{}.txt", "한".repeat(200))]);
+        assert_eq!(safe_components(&taken_apart(236)), [format!("{}.txt", "한".repeat(236))]);
+        assert_eq!(safe_components(&taken_apart(237)), [format!("{}.txt", "한".repeat(236))]);
     }
 
     #[test]

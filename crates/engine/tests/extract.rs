@@ -1179,3 +1179,132 @@ fn unreadable_sources_are_reported() {
         assert_eq!(names, ["in/ok.txt"]);
     }
 }
+
+/// The name as a Mac writes it, with every syllable taken apart.
+fn as_on_a_mac(name: &str) -> String {
+    let pieces = |c: char| match c as u32 {
+        code @ 0xAC00..=0xD7A3 => {
+            let (syllable, last) = ((code - 0xAC00) / 28, (code - 0xAC00) % 28);
+            [Some(0x1100 + syllable / 21), Some(0x1161 + syllable % 21), (last > 0).then_some(0x11A7 + last)]
+        }
+        code => [Some(code), None, None],
+    };
+    name.chars().flat_map(pieces).flatten().filter_map(char::from_u32).collect()
+}
+
+#[test]
+fn folders_from_a_mac_are_not_put_into_themselves() {
+    assert_eq!(as_on_a_mac("한가.txt"), "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1161}.txt");
+    let dir = TempDir::new("mac-folder");
+    let mac = |name: &str| as_on_a_mac(name);
+    let inside = [mac("내사진/바다.jpg"), mac("내사진/여름/산.jpg")];
+    // One that was packed on a Mac, one that somebody added a file to on Windows, and one that is itself called like that.
+    let zip = || inside.iter().fold(RawZip::default(), |zip, name| zip.file(name, "data"));
+    for (at, (name, zip, extra)) in [("내사진.zip".to_string(), zip(), None), ("내사진.zip".to_string(), zip().file("내사진/강.jpg", "data"), Some("강.jpg")), (mac("내사진.zip"), zip(), None)].into_iter().enumerate() {
+        let archive = open(&dir.write(&format!("{at}/{name}"), zip.build())).unwrap();
+        // The list keeps the names as they are.
+        assert_eq!(archive.info.items[0].path, inside[0]);
+        let options = ExtractOptions::smart(&dir.path(&at.to_string()));
+        let expected = dir.path(&at.to_string()).join("내사진");
+        assert_eq!(preview_output(&archive.info, &options), expected);
+        let outcome = run(&archive, &options).unwrap();
+        assert!(outcome.is_complete(), "{outcome:?}");
+        assert_eq!(outcome.output, expected);
+        let files: Vec<_> = extra.into_iter().chain(["바다.jpg", "여름/산.jpg"]).collect();
+        assert_eq!(list_files(&outcome.output), files);
+    }
+}
+
+#[test]
+fn names_from_a_mac_and_from_windows_are_kept_apart() {
+    let dir = TempDir::new("mac-twice");
+    let mac = as_on_a_mac("한글.txt");
+    for (name, first, second) in [("a.zip", mac.as_str(), "한글.txt"), ("b.zip", "한글.txt", mac.as_str())] {
+        let archive = dir.write(name, RawZip::default().file(first, "1").file(second, "2").build());
+        let outcome = smart(&archive).unwrap();
+        assert!(outcome.is_complete() && outcome.files == 2, "{outcome:?}");
+        assert_eq!(list_files(&outcome.output), ["한글 (2).txt", "한글.txt"]);
+        assert_eq!((read(outcome.output.join("한글.txt")), read(outcome.output.join("한글 (2).txt"))), ("1".into(), "2".into()));
+    }
+    // A link still finds the one that it means.
+    let zip = RawZip::default().file("한글.txt", "windows").file(&mac, "mac").link("link.txt", &mac);
+    let outcome = smart(&dir.write("c.zip", zip.build())).unwrap();
+    assert_eq!(read(outcome.output.join("link.txt")), "mac", "{outcome:?}");
+}
+
+#[test]
+fn names_from_a_mac_meet_existing_files() {
+    let dir = TempDir::new("mac-conflict");
+    let archive = open(&dir.write("in/c.zip", RawZip::default().file(&as_on_a_mac("폴더/한글.txt"), "new").build())).unwrap();
+    for (policy, expected, names) in [
+        (Conflict::KeepBoth, "old", &["폴더/한글 (2).txt", "폴더/한글.txt"][..]),
+        (Conflict::Overwrite, "new", &["폴더/한글.txt"]),
+        (Conflict::Skip, "old", &["폴더/한글.txt"]),
+    ] {
+        let out = dir.path(&format!("{policy:?}"));
+        let existing = dir.write(&format!("{policy:?}/폴더/한글.txt"), "old");
+        let options = flat(&out, policy);
+        assert_eq!(find_conflicts(&archive.info, &options).len(), 1, "{policy:?}");
+        let outcome = run(&archive, &options).unwrap();
+        assert_eq!((read(existing).as_str(), list_files(&out)), (expected, names.iter().map(|n| n.to_string()).collect()), "{policy:?}");
+        assert_eq!((outcome.is_complete(), outcome.kept.len()), (policy != Conflict::Skip, (policy == Conflict::Skip) as usize));
+        if policy == Conflict::KeepBoth {
+            assert_eq!(read(out.join("폴더/한글 (2).txt")), "new");
+        }
+    }
+}
+
+/// Only what comes out of an archive gets other names, not what goes into one.
+#[test]
+fn archives_keep_names_as_they_are() {
+    let dir = TempDir::new("mac-create");
+    let (folder, file, added) = (as_on_a_mac("사진"), as_on_a_mac("바다.txt"), as_on_a_mac("산.txt"));
+    dir.write(&format!("in/{folder}/{file}"), "1");
+    let (new, same) = (dir.write(&format!("new/{added}"), "2"), dir.write("new/바다.txt", "3"));
+    for (name, kind) in [("m.zip", Kind::Zip), ("m.7z", Kind::SevenZip)] {
+        let path = dir.path(name);
+        create(&[dir.path("in").join(&folder)], &CreateOptions::new(path.clone(), kind), &Arc::default()).unwrap();
+        let names = || {
+            let mut names: Vec<_> = open(&path).unwrap().info.items.iter().filter(|i| !i.is_dir).map(|i| i.path.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(), [format!("{folder}/{file}")], "{name}");
+        assert_eq!(modify(open(&path).unwrap(), &Default::default(), &[new.clone(), same.clone()], &folder, &[], &Arc::default()).unwrap(), []);
+        let mut expected = vec![format!("{folder}/{file}"), format!("{folder}/{added}"), format!("{folder}/바다.txt")];
+        expected.sort();
+        assert_eq!(names(), expected, "{name}");
+    }
+}
+
+/// Some programs change a name and leave the copy of the old one behind.
+#[test]
+fn copies_of_names_only_count_if_they_belong_to_them() {
+    let dir = TempDir::new("unicode-path");
+    let name = b"\xC7\xD1\xB1\xDB.txt";
+    let copy = |of: &[u8], text: &str| {
+        let data = [&[1][..], &crc32(of).to_le_bytes(), text.as_bytes()].concat();
+        [&0x7075u16.to_le_bytes()[..], &(data.len() as u16).to_le_bytes(), &data].concat()
+    };
+    let (good, stale) = (copy(name, "사본.txt"), copy(b"old.txt", "old.txt"));
+    for (at, (extra, page, expected)) in [
+        (good.clone(), None, "사본.txt"),
+        (stale.clone(), Some(949), "한글.txt"),
+        ([&good[..], &stale].concat(), None, "사본.txt"),
+        ([&stale[..], &good].concat(), Some(949), "한글.txt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut zip = RawZip::default().add(RawEntry::new(name, b"kr")).build();
+        // The only entry of the list is right before the end record, which has to know how long it is now.
+        let end = zip.len() - 22;
+        let entry = end - 46 - name.len();
+        zip[entry + 30] = extra.len() as u8;
+        zip[end + 12] += extra.len() as u8;
+        zip.splice(end..end, extra);
+        let archive = open(&dir.write(&format!("{at}.zip"), zip)).unwrap();
+        assert_eq!((archive.info.code_page, archive.info.items[0].path.as_str()), (page, expected), "{at}");
+        assert_eq!(archive.read(0, 100).unwrap(), b"kr");
+    }
+}
