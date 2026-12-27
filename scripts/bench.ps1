@@ -1,4 +1,4 @@
-# Measures how fast the engine compresses, extracts and tests six kinds of data, and how much it writes to the disk for that.
+# Measures how fast the engine compresses, extracts and tests seven kinds of data, and how much it writes to the disk for that.
 # scripts\bench.ps1 [-Rounds 3] [-Kinds zip,7z] [-Cases logs,small] [-Csv before.csv]
 # Once through everything takes about a minute or two. For deciding whether a change has made something faster, take -Rounds 3 or
 # more, before and after it, while the computer has nothing else to do.
@@ -14,7 +14,7 @@ param(
     # The time is the median of so many. What is written is measured in the first round.
     [ValidateRange(1, 99)][int]$Rounds = 1,
     [ValidateSet('zip', '7z')][string[]]$Kinds = @('zip', '7z'),
-    [ValidateSet('backup', 'logs', 'programs', 'packed', 'small', 'large')][string[]]$Cases = @('backup', 'logs', 'programs', 'packed', 'small', 'large'),
+    [ValidateSet('backup', 'logs', 'programs', 'packed', 'small', 'large', 'video')][string[]]$Cases = @('backup', 'logs', 'programs', 'packed', 'small', 'large', 'video'),
     # Also writes the numbers into a file, for comparing them with others.
     [string]$Csv = ''
 )
@@ -210,6 +210,14 @@ fn make(case: &str, folder: &Path) {
                     1 => out.write_all(&vec![part as u8; 1 << 20]).unwrap(),
                     _ => out.write_all(&dice.code(&words, 1 << 20)[..1 << 20]).unwrap(),
                 }
+            }
+            out.flush().unwrap();
+        }
+        // A single large video file that is already compressed.
+        "video" => {
+            let mut out = BufWriter::new(File::create(folder.join("clip.mp4")).unwrap());
+            for _ in 0..2048 {
+                out.write_all(&dice.noise(1 << 20)).unwrap();
             }
             out.flush().unwrap();
         }
