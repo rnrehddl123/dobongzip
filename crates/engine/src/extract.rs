@@ -11,7 +11,8 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::HANDLE;
@@ -669,6 +670,10 @@ fn read_download_mark(archive: &Path) -> Option<Vec<u8>> {
 /// Files up to this size are collected in memory and written by the pool.
 const SMALL_FILE: usize = 1 << 20;
 const WRITE_CHUNK: usize = 1 << 20;
+/// So many chunks of a large file go around between whoever decompresses it and the thread that writes it.
+const PIPE_CHUNKS: usize = 3;
+/// For files that are known to be smaller, a thread of their own is not worth it.
+const PIPE_FROM: u64 = 4 << 20;
 
 struct Task {
     index: u32,
@@ -685,7 +690,10 @@ enum Finished {
 #[derive(Default)]
 struct Queue {
     tasks: VecDeque<Task>,
+    /// What the tasks and the pipes hold in memory.
     bytes: usize,
+    /// The share of the pipes.
+    piped: usize,
     closed: bool,
 }
 
@@ -770,6 +778,12 @@ impl Shared {
         lock(&self.fatal).clone()
     }
 
+    /// Everything goes away again, so nothing may take the place of an existing file any more. After damage, what was read
+    /// until then stays.
+    fn is_given_up(&self) -> bool {
+        self.progress.control.is_cancelled() || self.stopped().is_some_and(|e| e != Error::Corrupt)
+    }
+
     /// The first reason explains the ones after it.
     fn fail(&self, entry: &Entry, reason: &str) {
         let path = entry.path.to_string_lossy().into_owned();
@@ -808,6 +822,18 @@ impl Shared {
         self.wake_writer.notify_one();
     }
 
+    /// Takes memory for a pipe out of what the queue may have. Pipes never wait for it, and half of it is always left for
+    /// the small files, so nobody can wait for somebody who is waiting as well.
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<Reserved> {
+        let mut queue = lock(&self.queue);
+        if queue.piped + bytes > self.queue_limit / 2 || queue.bytes + bytes > self.queue_limit {
+            return None;
+        }
+        queue.piped += bytes;
+        queue.bytes += bytes;
+        Some(Reserved { shared: self.clone(), bytes })
+    }
+
     fn writer_loop(&self) {
         loop {
             let mut queue = lock(&self.queue);
@@ -835,9 +861,7 @@ impl Shared {
             self.stop(Error::Cancelled);
         }
         let entry = &self.entries[&task.index];
-        // Everything goes away again, so nothing may take the place of an existing file any more. After damage, what
-        // was read until then stays.
-        let is_given_up = self.stopped().is_some_and(|e| e != Error::Corrupt);
+        let is_given_up = self.is_given_up();
         let result = match task.data {
             Finished::Small(_) if is_given_up => Ok(()),
             Finished::Small(data) => self.create(entry).and_then(|(mut file, path)| match file.write_all(&data) {
@@ -935,6 +959,22 @@ impl Task {
     }
 }
 
+/// See [`Shared::reserve`].
+struct Reserved {
+    shared: Arc<Shared>,
+    bytes: usize,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let mut queue = lock(&self.shared.queue);
+        queue.piped -= self.bytes;
+        queue.bytes -= self.bytes;
+        drop(queue);
+        self.shared.wake_producer.notify_all();
+    }
+}
+
 struct CloseQueue<'a>(&'a Shared);
 
 impl Drop for CloseQueue<'_> {
@@ -1008,9 +1048,151 @@ fn preallocate(file: &File, size: u64) {
     }
 }
 
+/// Writes the chunks of one large file in their order while the next ones are still being decompressed.
+struct Pipe {
+    full: mpsc::Sender<Vec<u8>>,
+    /// Chunks that have been written come back to be filled again.
+    empty: mpsc::Receiver<Vec<u8>>,
+    /// How many more chunks there may be.
+    spare: usize,
+    /// Tells whether everything was written. If not, and without an error, the job was given up.
+    thread: JoinHandle<io::Result<bool>>,
+    /// Comes last, because the memory has to be free before others may have it.
+    _reserved: Reserved,
+}
+
+impl Pipe {
+    /// `None` if there is not enough memory or no thread. Then whoever decompresses also writes.
+    fn start(shared: &Arc<Shared>, file: &File, pending: &mut Vec<u8>) -> Option<Pipe> {
+        if shared.no_writers.load(Ordering::Relaxed) {
+            return None;
+        }
+        // What a small file has collected before it became a large one can take more room than a chunk.
+        let reserved = shared.reserve(pending.capacity().max(WRITE_CHUNK) + (PIPE_CHUNKS - 1) * WRITE_CHUNK)?;
+        pending.try_reserve_exact(WRITE_CHUNK.saturating_sub(pending.len())).ok()?;
+        let second = new_chunk()?;
+        // Both write to the same position, and the file is not closed before the last of them is gone.
+        let own = file.try_clone().ok()?;
+        let ((full, to_write), (written, empty)) = (mpsc::channel(), mpsc::channel());
+        written.send(second).ok()?;
+        let job = shared.clone();
+        let thread = std::thread::Builder::new().spawn(move || Pipe::write_all(&job, own, to_write, written)).ok()?;
+        Some(Pipe { full, empty, spare: PIPE_CHUNKS - 2, thread, _reserved: reserved })
+    }
+
+    fn write_all(shared: &Shared, mut file: File, to_write: mpsc::Receiver<Vec<u8>>, written: mpsc::Sender<Vec<u8>>) -> io::Result<bool> {
+        for mut chunk in to_write {
+            if shared.is_given_up() {
+                return Ok(false);
+            }
+            file.write_all(&chunk)?;
+            chunk.clear();
+            // Nobody needs it any more after the last one.
+            let _ = written.send(chunk);
+        }
+        Ok(true)
+    }
+
+    /// Hands over a full chunk for an empty one. `None` if the thread has stopped, and [`Pipe::close`] tells why.
+    fn exchange(&mut self, chunk: Vec<u8>) -> Option<Vec<u8>> {
+        self.full.send(chunk).ok()?;
+        if let Ok(chunk) = self.empty.try_recv() {
+            return Some(chunk);
+        }
+        if self.spare > 0 {
+            self.spare -= 1;
+            if let Some(chunk) = new_chunk() {
+                return Some(chunk);
+            }
+        }
+        self.empty.recv().ok()
+    }
+
+    /// Waits until the thread is done with what it has got. After that, nobody else has the file.
+    fn close(self) -> io::Result<bool> {
+        drop(self.full);
+        let unexpected = || io::Error::other(tr("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred."));
+        self.thread.join().unwrap_or_else(|_| Err(unexpected()))
+    }
+}
+
+/// `None` if Windows has no more memory to give.
+fn new_chunk() -> Option<Vec<u8>> {
+    let mut chunk = Vec::new();
+    chunk.try_reserve_exact(WRITE_CHUNK).ok()?;
+    Some(chunk)
+}
+
+/// A file that is written while it is decompressed.
+struct LargeFile {
+    file: File,
+    path: PathBuf,
+    /// Comes after everything that was written or handed over.
+    pending: Vec<u8>,
+    pipe: Option<Pipe>,
+}
+
+impl LargeFile {
+    /// False if the job was given up in the meantime. After that or an error, the file has to be discarded.
+    fn write(&mut self, shared: &Arc<Shared>, size: Option<u64>, mut data: &[u8]) -> io::Result<bool> {
+        if self.pending.len() + data.len() < WRITE_CHUNK {
+            self.pending.extend_from_slice(data);
+            return Ok(true);
+        }
+        if self.pipe.is_none() && size.is_none_or(|size| size >= PIPE_FROM) {
+            self.pipe = Pipe::start(shared, &self.file, &mut self.pending);
+        }
+        let Some(pipe) = &mut self.pipe else {
+            self.file.write_all(&self.pending)?;
+            self.pending.clear();
+            if data.len() >= WRITE_CHUNK / 2 {
+                self.file.write_all(data)?;
+            } else {
+                self.pending.extend_from_slice(data);
+            }
+            return Ok(true);
+        };
+        while !data.is_empty() {
+            let (now, later) = data.split_at(data.len().min(WRITE_CHUNK - self.pending.len()));
+            self.pending.extend_from_slice(now);
+            data = later;
+            if self.pending.len() == WRITE_CHUNK {
+                match pipe.exchange(std::mem::take(&mut self.pending)) {
+                    Some(empty) => self.pending = empty,
+                    None => return self.close_pipe(),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The same for what is still pending. Returns once all of it is in the file.
+    fn flush(&mut self) -> io::Result<bool> {
+        let pending = std::mem::take(&mut self.pending);
+        match &self.pipe {
+            // If the thread has stopped already, closing tells why.
+            Some(pipe) => drop(pipe.full.send(pending)),
+            None => self.file.write_all(&pending)?,
+        }
+        self.close_pipe()
+    }
+
+    fn close_pipe(&mut self) -> io::Result<bool> {
+        self.pipe.take().map_or(Ok(true), Pipe::close)
+    }
+
+    /// Removes the file as soon as nobody writes to it any more. Returns what went wrong until then.
+    fn discard(mut self) -> io::Result<bool> {
+        self.pending = Vec::new();
+        let result = self.close_pipe();
+        discard(self.file, &self.path);
+        result
+    }
+}
+
 enum Output {
     Small(Vec<u8>),
-    Large { file: File, path: PathBuf, pending: Vec<u8> },
+    Large(LargeFile),
     /// The file could not be written; the rest of its data is dropped.
     Broken,
 }
@@ -1025,8 +1207,8 @@ impl Drop for FileTarget {
     /// Whatever is still here was given up by 7-Zip in the middle, without a verdict.
     fn drop(&mut self) {
         let output = self.output.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if let Output::Large { file, path, .. } = std::mem::replace(output, Output::Broken) {
-            discard(file, &path);
+        if let Output::Large(large) = std::mem::replace(output, Output::Broken) {
+            let _ = large.discard();
         }
     }
 }
@@ -1043,12 +1225,23 @@ impl FileTarget {
                 if let Some(size) = entry.size.filter(|s| *s > start.len() as u64) {
                     preallocate(&file, size);
                 }
-                Output::Large { file, path, pending: start }
+                Output::Large(LargeFile { file, path, pending: start, pipe: None })
             }
             Err(e) => {
                 self.shared.write_error(entry, &e);
                 Output::Broken
             }
+        }
+    }
+
+    /// Removes a file that will not be finished, because of what `result` says or for another reason.
+    fn give_up(&self, large: LargeFile, result: io::Result<bool>) {
+        let closed = large.discard();
+        match result.and_then(|is_all| Ok(is_all && closed?)) {
+            Ok(true) => {}
+            // Usually everybody knows already, but somebody may have cancelled just now.
+            Ok(false) => self.shared.stop(Error::Cancelled),
+            Err(e) => self.shared.write_error(self.entry(), &e),
         }
     }
 }
@@ -1064,29 +1257,14 @@ impl Target for FileTarget {
             let start = std::mem::take(buffer);
             *output = self.open_large(start);
         }
-        let mut error = None;
-        if let Output::Large { file, pending, .. } = &mut *output {
-            let mut step = || -> io::Result<()> {
-                if pending.len() + data.len() < WRITE_CHUNK {
-                    pending.extend_from_slice(data);
-                    return Ok(());
-                }
-                file.write_all(pending)?;
-                pending.clear();
-                if data.len() >= WRITE_CHUNK / 2 {
-                    file.write_all(data)
-                } else {
-                    pending.extend_from_slice(data);
-                    Ok(())
-                }
-            };
-            error = step().err();
-        }
-        if let Some(e) = error {
-            if let Output::Large { file, path, .. } = std::mem::replace(&mut *output, Output::Broken) {
-                discard(file, &path);
+        let result = match &mut *output {
+            Output::Large(large) => large.write(&self.shared, self.entry().size, data),
+            _ => Ok(true),
+        };
+        if !matches!(result, Ok(true)) {
+            if let Output::Large(large) = std::mem::replace(&mut *output, Output::Broken) {
+                self.give_up(large, result);
             }
-            self.shared.write_error(self.entry(), &e);
         }
         match self.shared.stopped() {
             Some(fatal) => Err(fatal),
@@ -1184,17 +1362,14 @@ impl Sink for DiskSink {
         }
         match output {
             // An existing file is only replaced by an intact one.
-            Output::Large { file, path, .. } if !good && entry.replace => discard(file, &path),
+            Output::Large(large) if !good && entry.replace => target.give_up(large, Ok(true)),
             Output::Small(_) if !good && entry.replace => {}
             Output::Small(data) if good || !data.is_empty() => {
                 self.shared.push(Task { index, good, data: Finished::Small(data) });
             }
-            Output::Large { mut file, path, pending } => match file.write_all(&pending) {
-                Ok(()) => self.shared.push(Task { index, good, data: Finished::Large(file, path) }),
-                Err(e) => {
-                    discard(file, &path);
-                    self.shared.write_error(entry, &e);
-                }
+            Output::Large(mut large) => match large.flush() {
+                Ok(true) => self.shared.push(Task { index, good, data: Finished::Large(large.file, large.path) }),
+                result => target.give_up(large, result),
             },
             Output::Small(_) | Output::Broken => {}
         }
@@ -1741,6 +1916,9 @@ fn resolve_link(link: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::tests::both_ways;
+    use crate::create::{create, CreateOptions, Kind, Level};
+    use std::io::{Seek, SeekFrom};
 
     #[test]
     fn dictionary_sizes() {
@@ -2070,6 +2248,269 @@ mod tests {
         let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left, ["0.mp4"]);
         assert_eq!(fs::read(dir.join("0.mp4")).unwrap(), b"old");
+        util::remove_tree(&dir).unwrap();
+    }
+
+    const MB: usize = 1 << 20;
+
+    /// Every place in it looks different, so that chunks in the wrong order are noticed. Still, it can be compressed.
+    fn numbers(len: usize, seed: u32) -> Vec<u8> {
+        (0u32..).flat_map(|i| (i ^ seed).wrapping_mul(2654435761).to_string().into_bytes()).take(len).collect()
+    }
+
+    fn sink_of(shared: Shared) -> DiskSink {
+        DiskSink { shared: Arc::new(shared), encrypted: Arc::default(), whole: true, completed: AtomicU64::new(0), current: Mutex::new(None) }
+    }
+
+    fn is_piped(sink: &DiskSink) -> bool {
+        lock(&sink.current).as_ref().is_some_and(|target| matches!(&*lock(&target.output), Output::Large(large) if large.pipe.is_some()))
+    }
+
+    /// Lets the writers do what is left, and makes sure that nothing is held in memory after that.
+    fn write_rest(shared: &Shared) {
+        drop(CloseQueue(shared));
+        shared.writer_loop();
+        let queue = lock(&shared.queue);
+        assert_eq!((queue.bytes, queue.piped), (0, 0));
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    /// Whether the size is known or not, and whether there is a thread for writing or not, the same comes out.
+    #[test]
+    fn large_files_grow_out_of_small_ones() {
+        let dir = std::env::temp_dir().join(format!("dz-grow-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let data = numbers(9 * MB + 77, 1);
+        // Little by little, exactly in chunks, and more than all chunks together at once.
+        for (len, step) in [(MB, 65_536), (MB + 1, 65_536), (3 * MB, MB), (5 * MB + 5, 99_991), (8 * MB, 65_536), (data.len(), 700_001), (data.len(), 5 * MB)] {
+            for (is_known, has_room) in [(false, true), (true, true), (false, false)] {
+                let mut entry = plain_entry(0, dir.join("a.bin"), false);
+                entry.size = is_known.then_some(len as u64);
+                let mut shared = Shared::new(HashMap::from([(0, entry)]), Arc::default());
+                if !has_room {
+                    shared.queue_limit = 1;
+                }
+                let sink = sink_of(shared);
+                let target = sink.begin(0).unwrap().unwrap();
+                data[..len].chunks(step).for_each(|piece| target.write(piece).unwrap());
+                let is_worth_it = len > MB && !(is_known && len < PIPE_FROM as usize);
+                assert_eq!(is_piped(&sink), has_room && is_worth_it, "{len} {step} {is_known}");
+                sink.end(0, op_result::OK).unwrap();
+                write_rest(&sink.shared);
+                assert!(fs::read(dir.join("a.bin")).unwrap() == data[..len], "{len} {step} {is_known} {has_room}");
+                assert_eq!(sink.shared.written.load(Ordering::Relaxed), 1);
+                fs::remove_file(dir.join("a.bin")).unwrap();
+            }
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Whoever gets no memory for a pipe writes without one, and small files never have to wait for the large ones.
+    #[test]
+    fn pipes_stay_within_the_memory_of_the_queue() {
+        let dir = std::env::temp_dir().join(format!("dz-pipes-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = (0..6).map(|i| (i, plain_entry(i, dir.join(i.to_string()), false))).collect();
+        let shared = Arc::new(Shared { queue_limit: 4 * PIPE_CHUNKS * MB, ..Shared::new(entries, Arc::default()) });
+        let sinks: Vec<_> = (0..5).map(|_| DiskSink { shared: shared.clone(), ..sink_of(Shared::new(HashMap::new(), Arc::default())) }).collect();
+        let data: Vec<_> = (0..5).map(|i| numbers(6 * MB + 1, i)).collect();
+        let targets: Vec<_> = (0..).zip(&sinks).map(|(i, sink)| sink.begin(i).unwrap().unwrap()).collect();
+        for at in (0..6 * MB).step_by(MB / 2) {
+            for (target, data) in targets.iter().zip(&data) {
+                target.write(&data[at..at + MB / 2]).unwrap();
+            }
+            let queue = lock(&shared.queue);
+            assert!(queue.piped <= shared.queue_limit / 2 && queue.bytes == queue.piped);
+        }
+        assert_eq!(sinks.iter().map(is_piped).collect::<Vec<_>>(), [true, true, false, false, false]);
+        shared.push(Task { index: 5, good: true, data: Finished::Small(vec![b'x'; MB]) });
+        for (i, sink) in (0..).zip(&sinks) {
+            targets[i as usize].write(&data[i as usize][6 * MB..]).unwrap();
+            sink.end(i, op_result::OK).unwrap();
+        }
+        write_rest(&shared);
+        assert!((0..5).all(|i| fs::read(dir.join(i.to_string())).unwrap() == data[i]));
+        assert_eq!(lock(&shared.succeeded).len(), 6);
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// However a large file ends other than well, nobody still writes to it, and only what may stay is there.
+    #[test]
+    fn large_files_that_are_given_up_do_not_stay() {
+        let data = numbers(6 * MB + 5, 1);
+        for (replace, has_room) in [(false, true), (true, true), (false, false), (true, false)] {
+            for case in ["cancelled", "cancelled at the end", "stopped", "damaged", "no verdict"] {
+                let dir = std::env::temp_dir().join(format!("dz-given-up-{}", util::unique_id()));
+                fs::create_dir_all(&dir).unwrap();
+                if replace {
+                    fs::write(dir.join("a.mp4"), "old").unwrap();
+                }
+                let mut shared = Shared::new(HashMap::from([(0, plain_entry(0, dir.join("a.mp4"), replace))]), Arc::default());
+                if !has_room {
+                    shared.queue_limit = 1;
+                }
+                let sink = sink_of(shared);
+                let shared = sink.shared.clone();
+                let target = sink.begin(0).unwrap().unwrap();
+                data.chunks(65_536).for_each(|piece| target.write(piece).unwrap());
+                assert_eq!(is_piped(&sink), has_room);
+                match case {
+                    "cancelled" => {
+                        shared.progress.control.cancel();
+                        while has_room && target.write(&data[..65_536]).is_ok() {}
+                        drop((target, sink));
+                    }
+                    "cancelled at the end" => {
+                        shared.progress.control.cancel();
+                        let ended = sink.end(0, op_result::OK);
+                        assert!(!has_room || ended == Err(Error::Cancelled));
+                    }
+                    "stopped" => {
+                        shared.stop(Error::OutOfMemory);
+                        assert_eq!(target.write(&data), Err(Error::OutOfMemory));
+                        assert_eq!(sink.end(0, op_result::OK), Err(Error::OutOfMemory));
+                    }
+                    "damaged" => sink.end(0, op_result::DATA_ERROR).unwrap(),
+                    _ => drop((target, sink)),
+                }
+                write_rest(&shared);
+                // What could be read of a damaged file stays, unless it would replace an intact one.
+                let is_kept = case == "damaged" && !replace;
+                assert_eq!(names_in(&dir).len(), (is_kept || replace) as usize, "{case} {replace} {has_room}");
+                if is_kept || replace {
+                    let expected = if is_kept { data.as_slice() } else { b"old" };
+                    assert!(fs::read(dir.join("a.mp4")).unwrap() == expected, "{case} {replace} {has_room}");
+                }
+                assert_eq!((lock(&shared.succeeded).len(), lock(&shared.failures).len()), (0, (case == "damaged") as usize));
+                util::remove_tree(&dir).unwrap();
+            }
+        }
+    }
+
+    /// The error can come from the thread that writes, long after the data was handed over.
+    #[test]
+    fn large_files_that_cannot_be_written_do_not_stay() {
+        let data = numbers(6 * MB, 1);
+        // With so little, the first write comes at the very end.
+        for (len, has_room) in [(6 * MB, true), (6 * MB, false), (MB / 2, true), (MB / 2, false)] {
+            for is_full in [true, false] {
+                let dir = std::env::temp_dir().join(format!("dz-unwritable-{}", util::unique_id()));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("a.mp4"), "old").unwrap();
+                let mut shared = Shared::new(HashMap::from([(0, plain_entry(0, dir.join("a.mp4"), true))]), Arc::default());
+                if !has_room {
+                    shared.queue_limit = 1;
+                }
+                let sink = sink_of(shared);
+                let target = sink.begin(0).unwrap().unwrap();
+                target.write(&data[..MB]).unwrap();
+                target.write(&data[..MB]).unwrap();
+                assert_eq!(is_piped(&sink), has_room);
+                {
+                    let current = lock(&sink.current).clone().unwrap();
+                    let mut output = lock(&current.output);
+                    let Output::Large(large) = &mut *output else { panic!("not a large file") };
+                    if is_full {
+                        // No disk has room for all that would come before this.
+                        large.file.seek(SeekFrom::Start(1 << 43)).unwrap();
+                    } else {
+                        // Begins again with a file that can only be read.
+                        large.close_pipe().unwrap();
+                        large.file = OpenOptions::new().read(true).share_mode(7).open(&large.path).unwrap();
+                    }
+                }
+                let written = data[..len].chunks(65_536).try_for_each(|piece| target.write(piece));
+                let ended = sink.end(0, op_result::OK);
+                write_rest(&sink.shared);
+                if is_full {
+                    assert!(matches!(written.and(ended), Err(Error::NoSpace { .. })), "{len} {has_room}");
+                } else {
+                    assert_eq!((written, ended), (Ok(()), Ok(())));
+                    assert_eq!(lock(&sink.shared.failures).len(), 1, "{len} {has_room}");
+                    assert!(lock(&sink.shared.write_failure).is_some());
+                }
+                assert_eq!((names_in(&dir), fs::read(dir.join("a.mp4")).unwrap()), (vec!["a.mp4".to_string()], b"old".to_vec()));
+                assert!(lock(&sink.shared.succeeded).is_empty());
+                util::remove_tree(&dir).unwrap();
+            }
+        }
+    }
+
+    /// From a real archive, several at once, compressed or not.
+    #[test]
+    fn large_files_come_out_as_they_went_in() {
+        let dir = std::env::temp_dir().join(format!("dz-large-{}", util::unique_id()));
+        fs::create_dir_all(dir.join("in")).unwrap();
+        let sizes = [5 * MB + 123, 8 * MB, 10 * MB + 1, MB + 1, 4 * MB, 6 * MB - 1];
+        let data: Vec<_> = (0..).zip(sizes).map(|(i, len)| numbers(len, i)).collect();
+        let files: Vec<_> = (0..sizes.len()).map(|i| dir.join("in").join(format!("{i}.txt"))).collect();
+        files.iter().zip(&data).for_each(|(file, data)| fs::write(file, data).unwrap());
+        for (name, level) in [("deflated", Level::Normal), ("stored", Level::Store)] {
+            for count in [1, files.len()] {
+                let path = dir.join(format!("{name} {count}.zip"));
+                let options = CreateOptions { level, ..CreateOptions::new(path.clone(), Kind::Zip) };
+                create(&files[..count], &options, &Arc::default()).unwrap();
+                both_ways(|has_codec| {
+                    let archive = Archive::open(&path, &Default::default()).unwrap();
+                    let options = ExtractOptions { layout: Layout::Flat, ..ExtractOptions::smart(&dir.join("out")) };
+                    let outcome = extract(&archive, &options, &Arc::default()).unwrap();
+                    assert!(outcome.is_complete() && outcome.files == count as u64 && outcome.hold().is_ok());
+                    for (i, data) in data[..count].iter().enumerate() {
+                        assert!(fs::read(dir.join("out").join(format!("{i}.txt"))).unwrap() == *data, "{name} {i} {has_codec}");
+                    }
+                    util::remove_tree(&dir.join("out")).unwrap();
+                });
+            }
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+
+    #[test]
+    fn large_archives_that_are_cancelled_or_damaged_leave_what_they_should() {
+        let dir = std::env::temp_dir().join(format!("dz-large-stop-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let data = numbers(24 * MB, 1);
+        fs::write(dir.join("a.txt"), &data).unwrap();
+        let path = dir.join("x.zip");
+        create(&[dir.join("a.txt")], &CreateOptions { level: Level::Store, ..CreateOptions::new(path.clone(), Kind::Zip) }, &Arc::default()).unwrap();
+        let out = dir.join("out");
+        let options = |conflict| ExtractOptions { layout: Layout::Flat, conflict, ..ExtractOptions::smart(&out) };
+        both_ways(|has_codec| {
+            let archive = Archive::open(&path, &Default::default()).unwrap();
+            let progress = Arc::<Progress>::default();
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while progress.done.load(Ordering::Relaxed) == 0 {
+                        std::thread::yield_now();
+                    }
+                    progress.control.cancel();
+                });
+                extract(&archive, &options(Conflict::KeepBoth), &progress)
+            });
+            assert_eq!(result.err(), Some(Error::Cancelled), "{has_codec}");
+            assert!(!out.exists() && lock(&progress.left).is_empty(), "{has_codec}");
+        });
+
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[20 * MB] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        both_ways(|has_codec| {
+            let archive = Archive::open(&path, &Default::default()).unwrap();
+            // The only file is damaged. There is something of it, but nothing takes the place of an intact one.
+            let outcome = extract(&archive, &options(Conflict::KeepBoth), &Arc::default()).unwrap();
+            assert_eq!((outcome.files, outcome.failures.len()), (0, 1), "{has_codec}");
+            let there = fs::read(out.join("a.txt")).unwrap();
+            assert_eq!((there.len(), there.iter().zip(&data).filter(|(a, b)| a != b).count()), (data.len(), 1), "{has_codec}");
+            fs::write(out.join("a.txt"), "old").unwrap();
+            assert_eq!(extract(&archive, &options(Conflict::Overwrite), &Arc::default()).err(), Some(Error::Corrupt), "{has_codec}");
+            assert_eq!((names_in(&out), fs::read(out.join("a.txt")).unwrap()), (vec!["a.txt".to_string()], b"old".to_vec()));
+            util::remove_tree(&out).unwrap();
+        });
         util::remove_tree(&dir).unwrap();
     }
 }
