@@ -36,6 +36,8 @@ const CHUNK: usize = 4 << 20;
 const WINDOW: usize = 32 << 10;
 /// So much of a file tells whether compressing it is worth it.
 const SAMPLE: usize = 1 << 20;
+/// The same, but taken from the beginning, the middle and the end. Together they are no more than the one above.
+const PART: usize = SAMPLE / 3;
 /// Smaller files are not worth asking.
 const SAMPLED: usize = 256 << 10;
 /// Small files are handed out together, because most of them are done in no time.
@@ -165,7 +167,7 @@ struct Opened<'a> {
 
 struct Large<'a> {
     opened: Opened<'a>,
-    /// Whether to compress it. The first piece tells.
+    /// Whether to compress it. Whoever has the first piece finds out.
     choice: OnceLock<bool>,
     /// How the pieces end that others are waiting for, by the number of the piece. Reading that from the file once more could
     /// lead to something else if somebody is writing to it, and then nobody could unpack the next piece.
@@ -224,8 +226,8 @@ impl Opened<'_> {
     }
 
     /// Less than asked for if the file has become shorter.
-    fn read(&self, offset: u64) -> Result<Arc<Vec<u8>>> {
-        let wanted = self.size.saturating_sub(offset).min(CHUNK as u64) as usize;
+    fn read(&self, offset: u64, most: usize) -> Result<Arc<Vec<u8>>> {
+        let wanted = self.size.saturating_sub(offset).min(most as u64) as usize;
         let mut data = util::try_vec(wanted).ok_or(Error::OutOfMemory)?;
         let mut filled = 0;
         while filled < wanted {
@@ -339,7 +341,7 @@ impl<'a> Job<'a> {
             work = match work {
                 Work::Batch(range) => Work::Loaded(self.load(range)?),
                 Work::Chunk(large, number, _) => {
-                    let data = large.opened.read(number * CHUNK as u64)?;
+                    let data = large.opened.read(number * CHUNK as u64, CHUNK)?;
                     Work::Chunk(large, number, Some(data))
                 }
                 other => other,
@@ -408,7 +410,7 @@ impl<'a> Job<'a> {
                 Err(problem) => Loaded::Unreadable(problem),
                 Ok(opened) if opened.size > CHUNK as u64 => Loaded::Grown(opened),
                 Ok(opened) => {
-                    let data = opened.read(0)?;
+                    let data = opened.read(0, CHUNK)?;
                     Loaded::Whole(opened, data)
                 }
             })
@@ -424,9 +426,9 @@ impl<'a> Job<'a> {
             Work::Loaded(loaded) => loaded,
             Work::Unreadable(problem) => vec![Loaded::Unreadable(problem)],
             Work::Chunk(large, number, data) => {
-                let data = data.map_or_else(|| large.opened.read(number * CHUNK as u64), Ok)?;
+                let data = data.map_or_else(|| large.opened.read(number * CHUNK as u64, CHUNK), Ok)?;
                 if number == 0 {
-                    let _ = large.choice.set(packer.is_worth_it(large.opened.source, large.opened.size, &data)?);
+                    let _ = large.choice.set(packer.is_worth_it(&large.opened, &data)?);
                     self.tell();
                 }
                 let Some(compressed) = self.wait_for(|| large.choice.get().copied()) else { return Ok(()) };
@@ -461,7 +463,7 @@ impl<'a> Job<'a> {
                 Loaded::Folder(index) => parts.push(Part::Folder(index)),
                 Loaded::Unreadable(problem) => parts.push(Part::Unreadable(problem)),
                 Loaded::Whole(opened, data) => {
-                    let packed = packer.pack_whole(opened.source, &data)?;
+                    let packed = packer.pack_whole(&opened, &data)?;
                     parts.push(Part::Begin(opened.entry(packed.is_some())));
                     parts.push(Part::Data { crc: sum_of(&data), length: data.len() as u64, data: packed.unwrap_or_else(|| data.clone()) });
                     parts.push(Part::End);
@@ -473,9 +475,9 @@ impl<'a> Job<'a> {
                     let count = opened.size.div_ceil(CHUNK as u64);
                     for number in 0..count {
                         self.proceed()?;
-                        let data = opened.read(number * CHUNK as u64)?;
+                        let data = opened.read(number * CHUNK as u64, CHUNK)?;
                         if number == 0 {
-                            compressed = packer.is_worth_it(opened.source, opened.size, &data)?;
+                            compressed = packer.is_worth_it(&opened, &data)?;
                             parts.push(Part::Begin(opened.entry(compressed)));
                         }
                         parts.push(packer.pack_chunk(&before, &data, compressed, number + 1 == count)?);
@@ -561,49 +563,79 @@ impl<'a> Packer<'a> {
         if self.settings.auto && size >= SAMPLED { size - size.div_ceil(50) } else { size.saturating_sub(1) }
     }
 
-    /// For a file that is cut into pieces, by the first one of them.
-    fn is_worth_it(&mut self, source: &Source, size: u64, first: &Arc<Vec<u8>>) -> Result<bool> {
-        if !self.is_tried(source, size) || !self.settings.auto {
-            return Ok(self.is_tried(source, size));
+    /// For a file that is cut into pieces, of which this is the first one.
+    fn is_worth_it(&mut self, opened: &Opened, first: &Arc<Vec<u8>>) -> Result<bool> {
+        let is_tried = self.is_tried(opened.source, opened.size);
+        if !is_tried || !self.settings.auto {
+            return Ok(is_tried);
         }
-        let sample = first.len().min(SAMPLE);
-        Ok(sample > 0 && self.pack(&[], first, sample, true, self.limit(sample))?.is_some())
+        // To look anywhere else, the disk would have to move its head there and back.
+        if self.settings.one_reader {
+            let sample = first.len().min(SAMPLE);
+            return Ok(sample > 0 && self.pack(&[], first, 0..sample, true, self.limit(sample))?.is_some());
+        }
+        self.do_parts_shrink(opened, opened.size, first)
     }
 
     /// `None` if the file is better stored as it is.
-    fn pack_whole(&mut self, source: &Source, data: &Arc<Vec<u8>>) -> Result<Option<Arc<Vec<u8>>>> {
+    fn pack_whole(&mut self, opened: &Opened, data: &Arc<Vec<u8>>) -> Result<Option<Arc<Vec<u8>>>> {
         let size = data.len();
-        if !self.is_tried(source, size as u64) || self.settings.auto && size > SAMPLE && self.pack(&[], data, SAMPLE, true, self.limit(SAMPLE))?.is_none() {
+        if !self.is_tried(opened.source, size as u64) || self.settings.auto && size > SAMPLE && !self.do_parts_shrink(opened, size as u64, data)? {
             return Ok(None);
         }
-        Ok(self.pack(&[], data, size, true, self.limit(size))?.map(Arc::new))
+        Ok(self.pack(&[], data, 0..size, true, self.limit(size))?.map(Arc::new))
+    }
+
+    /// Tries the beginning, the middle and the end of a file that is larger than a sample. Often the beginning alone saves
+    /// enough for all three of them, and then nobody has to look at the others. What is not in `first` is read.
+    fn do_parts_shrink(&mut self, opened: &Opened, size: u64, first: &Arc<Vec<u8>>) -> Result<bool> {
+        let (mut total, mut saved) = (3 * PART, 0);
+        let end = size.saturating_sub(PART as u64);
+        for offset in [0, end / 2, end] {
+            let (data, range) = if offset == 0 || offset + PART as u64 <= first.len() as u64 {
+                (first.clone(), offset as usize..first.len().min(offset as usize + PART))
+            } else {
+                let data = opened.read(offset, PART)?;
+                let len = data.len();
+                (data, 0..len)
+            };
+            // If the file has become shorter, what is missing does not count.
+            let len = range.len();
+            total -= PART - len;
+            // What does not get any smaller can still be stored within the stream.
+            saved += self.pack(&[], &data, range, true, len)?.map_or(0, |packed| len - packed.len());
+            if saved > 0 && saved >= total - self.limit(total) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A piece of a file, and how the one before it ends. All of them but the last one end so that another one can follow.
     fn pack_chunk(&mut self, before: &[u8], data: &Arc<Vec<u8>>, compressed: bool, is_last: bool) -> Result<Part> {
         let (crc, length) = (sum_of(data), data.len() as u64);
         let packed = if compressed {
-            Arc::new(self.pack(before, data, data.len(), is_last, stored_size(data.len()))?.map_or_else(|| stored(data, is_last), Ok)?)
+            Arc::new(self.pack(before, data, 0..data.len(), is_last, stored_size(data.len()))?.map_or_else(|| stored(data, is_last), Ok)?)
         } else {
             data.clone()
         };
         Ok(Part::Data { data: packed, crc, length })
     }
 
-    /// The first `len` bytes as a Deflate stream, or as a part of one that others can follow. `None` if it gets longer than
+    /// This range of the data as a Deflate stream, or as a part of one that others can follow. `None` if it gets longer than
     /// `most`.
-    fn pack(&mut self, before: &[u8], data: &Arc<Vec<u8>>, len: usize, is_last: bool, most: usize) -> Result<Option<Vec<u8>>> {
+    fn pack(&mut self, before: &[u8], data: &Arc<Vec<u8>>, range: Range<usize>, is_last: bool, most: usize) -> Result<Option<Vec<u8>>> {
         if let Some(codec) = self.settings.codec {
             if self.control.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             // If something is wrong with it, 7-Zip can still do it.
-            if let Ok(packed) = self.deflate(codec, before, &data[..len], is_last, most) {
+            if let Ok(packed) = self.deflate(codec, before, &data[range.clone()], is_last, most) {
                 return Ok(packed);
             }
             self.deflater = None;
         }
-        let packed = self.encode(data, len)?;
+        let packed = self.encode(data, range)?;
         let packed = if is_last { Some(packed) } else { open_end(packed) };
         Ok(packed.filter(|packed| packed.len() <= most))
     }
@@ -626,8 +658,8 @@ impl<'a> Packer<'a> {
         Ok(Some(packed))
     }
 
-    /// The first `len` bytes as a complete Deflate stream by 7-Zip.
-    fn encode(&mut self, data: &Arc<Vec<u8>>, len: usize) -> Result<Vec<u8>> {
+    /// This range of the data as a complete Deflate stream by 7-Zip.
+    fn encode(&mut self, data: &Arc<Vec<u8>>, range: Range<usize>) -> Result<Vec<u8>> {
         let fail = |code: HRESULT| Error::from_hresult(code);
         if self.encoder.is_none() {
             let encoder = Library::get().map_err(Error::Other)?.create_encoder(method_id::DEFLATE).map_err(fail)?;
@@ -647,7 +679,7 @@ impl<'a> Packer<'a> {
         let encoder = self.encoder.as_ref().unwrap();
         let packed = Arc::new(Mutex::new(Vec::new()));
         // 7-Zip does not care how much it is told to read. It stops where the stream ends.
-        let input = ISequentialInStream::from(ChunkReader { data: data.clone(), end: len, at: AtomicUsize::new(0), control: self.control.clone() });
+        let input = ISequentialInStream::from(ChunkReader { data: data.clone(), end: range.end, at: AtomicUsize::new(range.start), control: self.control.clone() });
         let output = ISequentialOutStream::from(ChunkWriter { data: packed.clone() });
         let code = unsafe { encoder.Code(input.as_raw(), output.as_raw(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) };
         if code != S_OK {
@@ -660,7 +692,7 @@ impl<'a> Packer<'a> {
     }
 }
 
-/// The beginning of a piece, as if there was nothing behind it.
+/// A piece or some of it, as if there was nothing around it.
 #[implement(ISequentialInStream)]
 struct ChunkReader {
     data: Arc<Vec<u8>>,
@@ -1266,7 +1298,7 @@ mod tests {
 
     fn encode(data: &[u8], level: u32) -> Vec<u8> {
         let (settings, control) = (settings(level, false, 1), Arc::default());
-        Packer::new(&settings, &control).encode(&Arc::new(data.to_vec()), data.len()).unwrap()
+        Packer::new(&settings, &control).encode(&Arc::new(data.to_vec()), 0..data.len()).unwrap()
     }
 
     /// Has 7-Zip unpack a Deflate stream, by way of a gzip file.
@@ -1370,7 +1402,7 @@ mod tests {
     fn levels_and_names() {
         let dir = Folder::new("levels");
         let words = text(2 * CHUNK + 1000, 9);
-        // Not worth it by its beginning, and nothing to be gained from the second piece.
+        // Nothing to be gained from the first piece, and nothing from the second one.
         let late = [noise(CHUNK, 1), words.clone()].concat();
         let early = [text(CHUNK, 2), noise(CHUNK + 5, 3)].concat();
         let files: [(&str, &[u8]); 5] = [("a.txt", &words), ("b.MP4", &words), ("c.jpg", &words[..5000]), ("late.bin", &late), ("early.bin", &early)];
@@ -1379,11 +1411,96 @@ mod tests {
             let (archive, _) = pack(&sources, &Settings { word_size: Some(64), ..settings(level, auto, 4) });
             check(&dir, &archive, &files).iter().map(|m| m.contains("Deflate")).collect::<Vec<_>>()
         };
-        assert_eq!(methods(3, true), [true, false, false, false, true]);
+        assert_eq!(methods(3, true), [true, false, false, true, true]);
         // Whoever chooses a level gets it for everything.
         assert_eq!(methods(9, false), [true; 5]);
         assert_eq!(methods(1, false), [true; 5]);
         assert_eq!(methods(0, false), [false; 5]);
+    }
+
+    /// The beginning of a file can be quite different from the rest of it.
+    #[test]
+    fn a_file_is_judged_by_more_than_its_beginning() {
+        both_ways(|_| mixed_files());
+    }
+
+    fn mixed_files() {
+        let dir = Folder::new("mixed");
+        let (half, large) = (SAMPLE / 2, 5 * SAMPLE + 4321);
+        let late = [noise(3 * half, 1), text(large - 3 * half, 2)].concat();
+        // Only the end of this one is worth it, and that is not in the first piece.
+        let last = [noise(2 * CHUNK, 3), text(SAMPLE, 4)].concat();
+        let whole = [noise(SAMPLE, 5), text(3 * half, 6)].concat();
+        let (random, words) = (noise(large, 7), text(large, 8));
+        let (random_whole, words_whole) = (noise(5 * half, 9), text(5 * half, 10));
+        // Each of them with whether it is compressed on a disk without a head, and on one that has to move it.
+        let files: [(&str, &[u8], bool, bool); 8] = [
+            ("late.bin", &late, true, false),
+            ("last.bin", &last, true, false),
+            ("whole.bin", &whole, true, true),
+            ("random.bin", &random, false, false),
+            ("words.bin", &words, true, true),
+            ("random whole.bin", &random_whole, false, false),
+            ("words whole.bin", &words_whole, true, true),
+            ("grown.bin", &late, true, false),
+        ];
+        let size = |name: &str, data: &[u8]| if name == "grown.bin" { 10 } else { data.len() as u64 };
+        let sources: Vec<Source> = files.iter().map(|(name, data, ..)| dir.source(name, data, size(name, data))).collect();
+        let expected: Vec<(&str, &[u8])> = files.iter().map(|(name, data, ..)| (*name, *data)).collect();
+        for one_reader in [false, true] {
+            let [alone, together] = [1, 4].map(|threads| pack(&sources, &Settings { one_reader, ..settings(3, true, threads) }).0);
+            assert!(alone == together);
+            for ((name, _, with_ssd, with_hdd), method) in files.iter().zip(check(&dir, &alone, &expected)) {
+                assert_eq!(method.contains("Deflate"), if one_reader { *with_hdd } else { *with_ssd }, "{name}, {one_reader}: {method}");
+            }
+        }
+    }
+
+    #[test]
+    fn samples_are_only_read_when_they_are_needed() {
+        both_ways(|_| samples_when_needed());
+    }
+
+    fn samples_when_needed() {
+        let dir = Folder::new("samples");
+        let size = 3 * CHUNK as u64;
+        // Nothing can be read from the file if `is_closed`. Whoever tries gets an error.
+        let is_worth_it = |first: &[u8], rest: &[u8], is_closed: bool, one_reader: bool| {
+            let source = dir.source("x.bin", &[first, rest].concat(), size);
+            let file = File::options().read(!is_closed).write(is_closed).open(&source.path).unwrap();
+            let opened = Opened { index: 0, source: &source, file, size, identity: None, times: Times::default() };
+            let (settings, control) = (Settings { one_reader, ..settings(3, true, 1) }, Arc::default());
+            Packer::new(&settings, &control).is_worth_it(&opened, &Arc::new(first.to_vec()))
+        };
+        let (random, words) = (noise(CHUNK, 1), text(CHUNK, 2));
+        // Zeros take next to no space, so this is how much the beginning saves, in percent.
+        let saving = |percent: usize| {
+            let mut data = random.clone();
+            data[PART - PART * percent / 100..PART].fill(0);
+            data
+        };
+        assert_eq!(is_worth_it(&words, &[], true, false), Ok(true));
+        assert_eq!(is_worth_it(&saving(8), &[], true, false), Ok(true));
+        assert!(is_worth_it(&saving(4), &[], true, false).is_err());
+        assert!(is_worth_it(&random, &[], true, false).is_err());
+        assert_eq!(is_worth_it(&saving(4), &noise(2 * CHUNK, 3), false, false), Ok(false));
+        // On a disk that has to move its head, nobody even tries.
+        assert_eq!(is_worth_it(&words, &[], true, true), Ok(true));
+        assert_eq!(is_worth_it(&random, &[], true, true), Ok(false));
+
+        // The file has become shorter: nothing is left behind the first piece, or not all of the sample in the middle, or
+        // not even a whole first piece.
+        let middle = (size as usize - PART) / 2 - CHUNK;
+        assert_eq!(is_worth_it(&random, &[], false, false), Ok(false));
+        assert_eq!(is_worth_it(&saving(4), &[], false, false), Ok(true));
+        assert_eq!(is_worth_it(&random, &[noise(middle, 4), text(PART / 2, 5)].concat(), false, false), Ok(true));
+        assert_eq!(is_worth_it(&random, &noise(middle + PART / 2, 6), false, false), Ok(false));
+        for len in [1, 1000, PART - 1, PART + 1] {
+            assert_eq!(is_worth_it(&random[..len], &[], false, false), Ok(false), "{len}");
+        }
+        assert_eq!(is_worth_it(&words[..1000], &[], false, false), Ok(true));
+        assert_eq!(is_worth_it(&[], &[], false, false), Ok(false));
+        assert_eq!(is_worth_it(&[], &[], false, true), Ok(false));
     }
 
     /// Between looking at a folder and reading its files, a lot can happen.
