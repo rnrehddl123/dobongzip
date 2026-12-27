@@ -665,8 +665,6 @@ pub fn set_wish(full: bool) -> bool {
 /// What is to happen so that this is what somebody wants it to be.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Next {
-    /// Nobody has said anything yet.
-    Ask(Parts),
     /// To become the full version.
     Full(Parts),
     /// To stay the full version, although this one needs another codec than the one before.
@@ -679,7 +677,8 @@ impl Next {
         match wish {
             Some(false) => None,
             _ if has_other_codec && parts == Parts::CODEC => Some(Next::Codec),
-            None if !has_other_codec => Some(Next::Ask(parts)),
+            // Nobody has said anything yet. The window of the next update asks, and so do the settings.
+            None if !has_other_codec => None,
             _ => Some(Next::Full(parts)),
         }
     }
@@ -693,13 +692,13 @@ impl Next {
     /// It is worth one more try, but nobody hears of it a third time. A new version that has only come to replace the installed
     /// one leaves that to it.
     pub fn left_over() -> Option<Next> {
-        Next::after_update().filter(|next| !matches!(next, Next::Ask(_)) && runs_installed() && set_wish(false))
+        Next::after_update().filter(|_| runs_installed() && set_wish(false))
     }
 
     /// For whoever is offered that once more.
     pub fn reminder(self) -> String {
         match self {
-            Next::Ask(parts) | Next::Full(parts) => trf!("Full 버전으로 바꾸기를 마치지 못했습니다 ({})", "Switching to the full version is not finished ({})", parts.size()),
+            Next::Full(parts) => trf!("Full 버전으로 바꾸기를 마치지 못했습니다 ({})", "Switching to the full version is not finished ({})", parts.size()),
             Next::Codec => trf!("이 버전에 맞는 ZIP 가속 부품을 받지 못했습니다 ({})", "This version still needs its ZIP accelerator ({})", Parts::CODEC.size()),
         }
     }
@@ -929,10 +928,10 @@ mod tests {
         let (all, codec, font) = (Parts { codec: true, font: true }, Parts::CODEC, Parts::FONT);
         // What is missing, what somebody has said, whether there is a codec of another version, and what comes of that.
         for (missing, wish, has_other_codec, next) in [
-            // Up to 1.8.0 nobody was asked.
-            (Some(all), None, false, Some(Next::Ask(all))),
-            (Some(codec), None, false, Some(Next::Ask(codec))),
-            (Some(font), None, false, Some(Next::Ask(font))),
+            // Up to 1.8.0 nobody was asked, and nobody is right after the update.
+            (Some(all), None, false, None),
+            (Some(codec), None, false, None),
+            (Some(font), None, false, None),
             // Whoever has one of these had the full version.
             (Some(codec), None, true, Some(Next::Codec)),
             (Some(all), None, true, Some(Next::Full(all))),

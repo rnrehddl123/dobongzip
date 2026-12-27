@@ -28,8 +28,6 @@ enum Aim {
 }
 
 enum Step {
-    /// Nobody has said yet that this is to be done.
-    Ask,
     Start,
     Loading(Arc<Progress>, Task<Result<(), String>>),
     Failed(String),
@@ -54,14 +52,12 @@ impl PartsForm {
         PartsForm { aim: Aim::Font, parts: Parts::FONT, step: Step::Start }
     }
 
-    /// Unless nobody has said yet that this is to be done, it begins at once.
     pub fn new(next: Next) -> PartsForm {
-        let (aim, parts, step) = match next {
-            Next::Ask(parts) => (Aim::Full, parts, Step::Ask),
-            Next::Full(parts) => (Aim::Full, parts, Step::Start),
-            Next::Codec => (Aim::Codec, Parts::CODEC, Step::Start),
+        let (aim, parts) = match next {
+            Next::Full(parts) => (Aim::Full, parts),
+            Next::Codec => (Aim::Codec, Parts::CODEC),
         };
-        PartsForm { aim, parts, step }
+        PartsForm { aim, parts, step: Step::Start }
     }
 
     #[cfg(debug_assertions)]
@@ -80,7 +76,7 @@ impl PartsForm {
     /// Goes on when something has arrived. True when everything is there.
     fn check(&mut self, ui: &mut Ui, waker: Waker) -> bool {
         let next = match &self.step {
-            Step::Ask | Step::Failed(_) => return false,
+            Step::Failed(_) => return false,
             Step::Start => {
                 // If this does not come to its end, somebody hears of it the next time.
                 self.wants(true);
@@ -120,13 +116,8 @@ impl PartsForm {
             Aim::Codec => (tr("ZIP 가속 부품 받기", "Get the ZIP accelerator"), tr("ZIP 가속 부품을 받지 못했습니다", "Could not download the ZIP accelerator")),
         };
         let mut text = if self.aim == Aim::Font { update::about_font() } else { self.parts.about() };
-        let (mut yes, mut no) = (tr("다시 하기", "Try again"), tr("닫기", "Close"));
         let mut busy = None;
         match &self.step {
-            Step::Ask => {
-                title = tr("Full 버전으로 바꿀까요?", "Switch to the full version?");
-                (yes, no) = (tr("바꾸기", "Switch"), tr("나중에", "Later"));
-            }
             Step::Start => busy = Some(0),
             Step::Loading(progress, _) => {
                 let (done, whole) = (progress.done.load(Ordering::Relaxed), progress.whole.load(Ordering::Relaxed));
@@ -152,9 +143,10 @@ impl PartsForm {
                 close = ui.button("parts-no", row.cut_right(76.0, 8.0), None, tr("취소", "Cancel"), Look::Normal);
                 c.text(row, &trf!("받는 중… {percent}%", "Downloading… {percent}%"), BODY.tabular(), Align::Left, t.dim);
             } else {
-                let width = ui.button_width(yes, false).max(92.0);
-                go = ui.button("parts-yes", row.cut_right(width, 8.0), None, yes, Look::Primary);
-                close = ui.button("parts-no", row.cut_right(76.0, 0.0), None, no, Look::Normal);
+                let again = tr("다시 하기", "Try again");
+                let width = ui.button_width(again, false).max(92.0);
+                go = ui.button("parts-yes", row.cut_right(width, 8.0), None, again, Look::Primary);
+                close = ui.button("parts-no", row.cut_right(76.0, 0.0), None, tr("닫기", "Close"), Look::Normal);
             }
             close |= ui.key(VK_ESCAPE);
             // Only now, because Enter belongs to the button that has the keyboard.
@@ -164,7 +156,7 @@ impl PartsForm {
             self.step = Step::Start;
             ui.s.animating = true;
         }
-        // Whoever says no means it. After a failure, it is worth another try later.
+        // Whoever stops it means that. After a failure, it is worth another try later.
         if close && !matches!(self.step, Step::Failed(_)) {
             self.wants(false);
         }

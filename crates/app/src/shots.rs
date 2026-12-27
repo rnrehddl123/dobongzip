@@ -751,7 +751,6 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
         ("dialog-update-full", Dialog::Update(UpdateForm::sample(Release::sample()))),
         ("dialog-update-failed", Dialog::Update(UpdateForm::failed("업데이트 서버에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
         ("dialog-font-failed", Dialog::Parts(PartsForm::font().failed("글꼴을 받는 곳에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
-        ("dialog-full-ask", Dialog::Parts(PartsForm::new(Next::Ask(whole)))),
         ("dialog-full-failed", Dialog::Parts(PartsForm::new(Next::Full(whole)).failed("업데이트 서버에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
         ("dialog-codec-failed", Dialog::Parts(PartsForm::new(Next::Codec).failed("업데이트 서버에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
         ("dialog-licenses", Dialog::Licenses(Licenses::new())),
