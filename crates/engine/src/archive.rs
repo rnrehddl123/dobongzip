@@ -1,6 +1,6 @@
 //! Opening archives, listing their contents and running extraction passes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions as FileOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -161,6 +161,19 @@ impl ArchiveInfo {
                 "Rar" | "Rar5" => !self.solid,
                 _ => false,
             }
+    }
+
+    /// Reading a single item takes no longer than it has to, because nothing else has to be decompressed before it. Unlike
+    /// with [`ArchiveInfo::random_access`], that is also true of 7z archives with a block for every file.
+    pub fn is_random_access_read(&self) -> bool {
+        let mut blocks = HashSet::new();
+        self.random_access() || self.handler == "7z" && !self.solid && self.items.iter().filter_map(|i| i.block).all(|block| blocks.insert(block))
+    }
+
+    /// The archive inside of another compression has been unpacked already. [`Archive::reopen`] uses it again, as long as
+    /// somebody holds on to this.
+    pub fn has_unpacked_inner(&self) -> bool {
+        self.inner.is_some()
     }
 }
 
@@ -843,8 +856,11 @@ fn short_name(format: &str) -> &str {
 
 // ---- compressed tar ----
 
-/// Up to this size the inner tar stays in memory.
-const SPILL_LIMIT: usize = 256 << 20;
+/// Up to this size the inner tar stays in memory: a quarter of what is free, but nothing of what Windows needs.
+fn spill_limit() -> usize {
+    util::memory_room((util::memory().1 / 4).min(2 << 30)).max(64 << 20) as usize
+}
+
 /// Space that the temporary file leaves free. Windows needs some on the same disk.
 const SPILL_RESERVE: u64 = 1 << 30;
 /// The size is not known beforehand, so the free space is looked at again after this much.
@@ -853,7 +869,7 @@ const SPILL_STEP: u64 = 256 << 20;
 struct SpillWriter {
     limit: usize,
     reserve: u64,
-    memory: Mutex<Vec<u8>>,
+    memory: Mutex<Pieces>,
     disk: Mutex<Option<SpillFile>>,
 }
 
@@ -894,12 +910,12 @@ impl Target for SpillWriter {
         let mut disk = lock(&self.disk);
         if disk.is_none() {
             let mut memory = lock(&self.memory);
-            if memory.len() + data.len() <= self.limit {
-                memory.extend_from_slice(data);
+            // The disk also has to do when Windows has no more memory to give.
+            if memory.size() + data.len() <= self.limit && memory.add(data) {
                 return Ok(());
             }
             // All of that is written at once.
-            check_room(&temp, self.reserve.saturating_add((memory.len() + data.len()) as u64))?;
+            check_room(&temp, self.reserve.saturating_add((memory.size() + data.len()) as u64))?;
             const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
             const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
             let mut file = FileOptions::new()
@@ -911,9 +927,9 @@ impl Target for SpillWriter {
                 .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
                 .open(temp.join(format!("DobongZip-{}.tar", util::unique_id())))
                 .map_err(fail)?;
-            file.write_all(&memory).map_err(fail)?;
-            *disk = Some(SpillFile { file, size: memory.len() as u64, checked: 0 });
-            *memory = Vec::new();
+            memory.write_to(&mut file).map_err(fail)?;
+            *disk = Some(SpillFile { file, size: memory.size() as u64, checked: 0 });
+            *memory = Pieces::default();
         }
         let disk = disk.as_mut().unwrap();
         let size = disk.size + data.len() as u64;
@@ -956,7 +972,7 @@ impl Sink for SpillSink {
 }
 
 fn unpack_stream(handler: &IInArchive, index: u32, packed_size: u64, options: &OpenOptions) -> Result<Spill> {
-    let writer = Arc::new(SpillWriter::new(SPILL_LIMIT, SPILL_RESERVE));
+    let writer = Arc::new(SpillWriter::new(spill_limit(), SPILL_RESERVE));
     let sink = Arc::new(SpillSink {
         writer: writer.clone(),
         options: options.clone(),
@@ -1085,6 +1101,47 @@ mod tests {
         // It has to fit before the first byte is written.
         let writer = SpillWriter::new(1000, u64::MAX);
         writer.write(&[1; 700]).unwrap();
-        assert!(writer.write(&[2; 700]).is_err() && lock(&writer.disk).is_none() && lock(&writer.memory).len() == 700);
+        assert!(writer.write(&[2; 700]).is_err() && lock(&writer.disk).is_none() && lock(&writer.memory).size() == 700);
+        assert!((64 << 20..=2 << 30).contains(&spill_limit()));
     }
-}
+
+    /// What 7-Zip says about its own archives.
+    #[test]
+    fn blocks_of_real_archives_are_told_apart() {
+        use crate::create::{create, CreateOptions, Kind};
+        let dir = std::env::temp_dir().join(format!("dz-blocks-{}", util::unique_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("{i}.txt"))).collect();
+        files.iter().enumerate().for_each(|(i, file)| std::fs::write(file, i.to_string().repeat(i * 5000)).unwrap());
+        for (solid, expected) in [(0, true), (u64::MAX, false)] {
+            let output = dir.join(format!("{expected}.7z"));
+            create(&files, &CreateOptions { solid: Some(solid), ..CreateOptions::new(output.clone(), Kind::SevenZip) }, &Arc::default()).unwrap();
+            let archive = Archive::open(&output, &OpenOptions::default()).unwrap();
+            assert_eq!((archive.info.is_random_access_read(), archive.info.random_access()), (expected, false));
+            let last = archive.info.items.iter().find(|i| i.path == "2.txt").unwrap().index;
+            assert_eq!(archive.read(last, 1 << 20).unwrap(), "2".repeat(10_000).as_bytes());
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+    #[test]
+    fn single_files_can_be_read_if_each_has_its_own_block() {
+        let info = |handler, solid, blocks: [Option<u32>; 3]| {
+            let mut info = ArchiveInfo::pretend(handler, &[1, 2, 0]);
+            info.solid = solid;
+            info.items.iter_mut().zip(blocks).for_each(|(item, block)| item.block = block);
+            info
+        };
+        let own = [Some(0), Some(1), None];
+        for (handler, solid, blocks, expected) in [
+            ("7z", false, own, true),
+            ("7z", true, own, false),
+            ("7z", false, [Some(0), Some(0), None], false),
+            ("Cab", false, own, false),
+            ("zip", false, [None; 3], true),
+            ("Rar5", true, [None; 3], false),
+        ] {
+            let info = info(handler, solid, blocks);
+            assert_eq!(info.is_random_access_read(), expected, "{handler} {solid} {blocks:?}");
+            assert!(!info.has_unpacked_inner() && (info.random_access() == (handler == "zip")));
+        }
+    }}

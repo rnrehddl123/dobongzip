@@ -1,10 +1,18 @@
-//! Items that lie in an archive as they are, neither compressed nor encrypted. They can be read right from its file, at any
-//! position and without writing anything somewhere else.
+//! Where the items of an archive lie. Those that are neither compressed nor encrypted can be read right from its file, at any
+//! position and without writing anything somewhere else. Ordinary files in a ZIP archive can also be unpacked without 7-Zip
+//! if there is a [`crate::codec`].
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::archive::{ArchiveInfo, Item, SourceReader};
-use crate::streams::ReadAt;
+use crate::codec::{Codec, Inflater};
+use crate::crc::Crc;
+use crate::error::{Error, Result};
+use crate::sevenzip::{op_result, S_OK};
+use crate::streams::{lock, Failure, ReadAt};
+use crate::util;
 use crate::zipnames::Directory;
 
 /// Where the bytes of an item lie.
@@ -66,14 +74,20 @@ fn read_exact_at(source: &Arc<dyn ReadAt>, buffer: &mut [u8], at: u64) -> bool {
 
 // ---- ZIP ----
 
-fn in_zip(source: &Arc<dyn ReadAt>, item: &Item) -> Option<u64> {
-    /// Encrypted, a patch for another file, encrypted in another way, or with a hidden header.
-    const UNUSUAL: u16 = 0x0001 | 0x0020 | 0x0040 | 0x2000;
+/// Encrypted, a patch for another file, encrypted in another way, or with a hidden header.
+const UNUSUAL: u16 = 0x0001 | 0x0020 | 0x0040 | 0x2000;
+const STORED: u16 = 0;
+const DEFLATED: u16 = 8;
+
+/// The list of all files, if its numbers can be relied on.
+fn directory_of(source: &Arc<dyn ReadAt>) -> Option<Directory> {
     let directory = Directory::read(&mut SourceReader::new(source.clone())).ok()??;
     // Where volumes are missing, the numbers lead to somewhere else.
-    if !directory.is_exact || directory.disks != (0, 0) {
-        return None;
-    }
+    (directory.is_exact && directory.disks == (0, 0)).then_some(directory)
+}
+
+fn in_zip(source: &Arc<dyn ReadAt>, item: &Item) -> Option<u64> {
+    let directory = directory_of(source)?;
     let entry = directory.entries().nth(item.index as usize)?;
     // With the same length and checksum, it is the same file, whatever 7-Zip may have counted differently.
     let is_same = Some(entry.size) == item.size && Some(entry.packed) == item.packed && Some(entry.crc) == item.crc;
@@ -89,6 +103,271 @@ fn in_zip(source: &Arc<dyn ReadAt>, item: &Item) -> Option<u64> {
     let is_stored = number(&header, 8) == 0 && number(&header, 6) & UNUSUAL == 0;
     let names = 30 + number(&header, 26) as u64 + number(&header, 28) as u64;
     at.checked_add(names).filter(|_| is_header && is_stored)
+}
+
+// ---- unpacking ZIP without 7-Zip ----
+
+/// The ordinary files of a ZIP archive: stored or deflated, not encrypted, and with nothing unusual about them. Whatever is
+/// not in here is left to 7-Zip.
+pub(crate) struct ZipIndex {
+    source: Arc<dyn ReadAt>,
+    /// By the number of the item.
+    places: HashMap<u32, Place>,
+}
+
+/// What the list of the archive says about a file.
+struct Place {
+    /// Where everything is said once more, right before the data.
+    header: u64,
+    method: u16,
+    flags: u16,
+    name_len: usize,
+    name_hash: u64,
+    packed: u64,
+    size: u64,
+    crc: u32,
+}
+
+/// A file whose data is where the list says.
+pub(crate) struct Spot<'a> {
+    place: &'a Place,
+    data: u64,
+}
+
+impl Spot<'_> {
+    /// Length and checksum, as they are once the file has come out right.
+    pub fn measure(&self) -> (u64, u32) {
+        (self.place.size, self.place.crc)
+    }
+}
+
+impl ZipIndex {
+    /// Reads the list once for all files. `None` if there is anything unusual about the archive as a whole.
+    pub fn of(info: &ArchiveInfo) -> Option<ZipIndex> {
+        let is_ordinary = info.handler_name() == "zip" && info.is_one_stream() && info.missing_volume.is_none() && !info.encrypted && !info.damaged;
+        if !is_ordinary {
+            return None;
+        }
+        let source = info.open_source().ok()?.0;
+        let directory = directory_of(&source)?;
+        let items: HashMap<u32, &Item> = info.items.iter().map(|item| (item.index, item)).collect();
+        let place = |(index, entry): (u32, crate::zipnames::Entry)| {
+            let item = items.get(&index).filter(|item| !item.is_dir && !item.encrypted && item.link.is_none())?;
+            let is_same = (Some(entry.size), Some(entry.packed), Some(entry.crc)) == (item.size, item.packed, item.crc);
+            let is_known = entry.method == DEFLATED || entry.method == STORED && entry.packed == entry.size;
+            if !is_same || !is_known || entry.flags & UNUSUAL != 0 || entry.disk != 0 {
+                return None;
+            }
+            let place = Place {
+                header: entry.start.checked_add(directory.shift)?,
+                method: entry.method,
+                flags: entry.flags,
+                name_len: entry.name.len(),
+                name_hash: util::fnv1a(entry.name),
+                packed: entry.packed,
+                size: entry.size,
+                crc: entry.crc,
+            };
+            Some((index, place))
+        };
+        let places: HashMap<u32, Place> = (0..).zip(directory.entries()).filter_map(place).collect();
+        (!places.is_empty()).then_some(ZipIndex { source, places })
+    }
+
+    /// Goes through the passes with up to `workers` threads. `unpack` gets every file that lies where it should, and says
+    /// whether it is done with it. Returns the items that 7-Zip still has to look at: whatever is not an ordinary file, and
+    /// whatever did not come out right, because 7-Zip has the last word about damage.
+    pub fn unpack_each(
+        &self,
+        codec: &'static Codec,
+        passes: &[Vec<u32>],
+        workers: usize,
+        unpack: impl Fn(&mut Unpacker, u32, &Spot) -> Result<bool> + Sync,
+    ) -> Result<HashSet<u32>> {
+        let (next, has_failed, failure) = (AtomicUsize::new(0), AtomicBool::new(false), Failure::default());
+        let left = Mutex::new(HashSet::new());
+        let run_pass = |unpacker: &mut Unpacker, pass: &[u32]| {
+            for index in pass {
+                if has_failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let is_done = match unpacker.find(*index) {
+                    Some(found) => unpack(unpacker, *index, &found)?,
+                    None => false,
+                };
+                if !is_done {
+                    lock(&left).insert(*index);
+                }
+            }
+            Ok(())
+        };
+        let work = || {
+            // Without enough memory for this one, the others do it, or 7-Zip.
+            let Ok(mut unpacker) = Unpacker::new(self, codec) else { return };
+            while let Some(pass) = passes.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if failure.guard(|| run_pass(&mut unpacker, pass)) != S_OK {
+                    has_failed.store(true, Ordering::Relaxed);
+                }
+                if has_failed.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers.min(passes.len()) {
+                // This one gets through everything alone if none of the others can start.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+            work();
+        });
+        if let Some(error) = failure.take() {
+            return Err(error);
+        }
+        let mut left = std::mem::take(&mut *lock(&left));
+        left.extend(passes.iter().skip(next.load(Ordering::Relaxed)).flatten());
+        Ok(left)
+    }
+}
+
+/// So much of a compressed file is read at once, and of a stored one, which takes no time to unpack.
+const INPUT: usize = 256 << 10;
+const STORED_INPUT: usize = 1 << 20;
+/// So much is unpacked before it is handed over.
+const OUTPUT: usize = 256 << 10;
+
+/// Unpacks one file after the other, for a single thread.
+pub(crate) struct Unpacker<'a> {
+    index: &'a ZipIndex,
+    inflater: Inflater,
+    input: Window<'a>,
+    output: Vec<u8>,
+}
+
+impl<'a> Unpacker<'a> {
+    fn new(index: &'a ZipIndex, codec: &'static Codec) -> Result<Unpacker<'a>> {
+        let memory = |size| util::try_vec(size).ok_or(Error::OutOfMemory);
+        let input = Window { source: &index.source, data: memory(STORED_INPUT)?, start: 0, filled: 0 };
+        Ok(Unpacker { index, inflater: codec.inflater()?, input, output: memory(OUTPUT)? })
+    }
+
+    /// Compares the list of the archive with what stands right before the data. 7-Zip has its own opinion about archives
+    /// where the two differ.
+    fn find(&mut self, index: u32) -> Option<Spot<'a>> {
+        let place = self.index.places.get(&index)?;
+        let start = 30 + place.name_len;
+        // Usually the data follows soon, and a small file is all there already.
+        let likely = (start as u64 + 64).saturating_add(place.packed).min(INPUT as u64) as usize;
+        let header = self.input.at(place.header, start, likely).get(..start).filter(|h| h.starts_with(b"PK\x03\x04"))?;
+        let short = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+        let long = |at: usize| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+        // The numbers may follow after the data instead, or be too large for their place.
+        let has_numbers = place.flags & 0x0008 == 0;
+        let is_number = |at: usize, number: u64| long(at) as u64 == number || long(at) == u32::MAX;
+        let is_same = (short(6), short(8), short(26) as usize) == (place.flags, place.method, place.name_len)
+            && (!has_numbers || long(14) == place.crc && is_number(18, place.packed) && is_number(22, place.size))
+            && util::fnv1a(&header[30..]) == place.name_hash;
+        let data = place.header.checked_add(start as u64 + short(28) as u64)?;
+        let is_there = data.checked_add(place.packed)? <= self.index.source.size();
+        (is_same && is_there).then_some(Spot { place, data })
+    }
+
+    /// Hands over what comes out, piece by piece. Only if this returns [`op_result::OK`], it was the right thing: as long as
+    /// it should be, with the right checksum, and with nothing left over.
+    pub fn unpack(&mut self, spot: &Spot, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<i32> {
+        let place = spot.place;
+        let (mut at, end) = (spot.data, spot.data + place.packed);
+        let (mut crc, mut size) = (Crc::default(), 0);
+        if place.method == STORED {
+            while at < end {
+                let piece = self.input.until(at, end, STORED_INPUT);
+                if piece.is_empty() {
+                    return Ok(op_result::UNEXPECTED_END);
+                }
+                crc.update(piece);
+                write(piece)?;
+                at += piece.len() as u64;
+            }
+            size = place.packed;
+        } else {
+            if self.inflater.reset().is_err() {
+                return Ok(op_result::UNAVAILABLE);
+            }
+            let mut is_end = false;
+            while !is_end {
+                let mut filled = 0;
+                while !is_end && filled < self.output.len() {
+                    let Some(step) = self.inflater.step(self.input.until(at, end, INPUT), &mut self.output[filled..]) else {
+                        return Ok(op_result::DATA_ERROR);
+                    };
+                    if !step.is_end && (step.used, step.made) == (0, 0) {
+                        return Ok(op_result::UNEXPECTED_END);
+                    }
+                    at += step.used as u64;
+                    filled += step.made;
+                    is_end = step.is_end;
+                }
+                size += filled as u64;
+                // However much more there is, nobody wants it.
+                if size > place.size {
+                    return Ok(op_result::DATA_ERROR);
+                }
+                let piece = &self.output[..filled];
+                crc.update(piece);
+                write(piece)?;
+            }
+        }
+        Ok(if size != place.size {
+            op_result::DATA_ERROR
+        } else if crc.value() != place.crc {
+            op_result::CRC_ERROR
+        } else if at != end {
+            op_result::DATA_AFTER_END
+        } else {
+            op_result::OK
+        })
+    }
+}
+
+/// The part of the archive that was read last. Small files lie close to each other, so the next one is often in there.
+struct Window<'a> {
+    source: &'a Arc<dyn ReadAt>,
+    data: Vec<u8>,
+    start: u64,
+    filled: usize,
+}
+
+impl Window<'_> {
+    /// What lies there, and that is `least` bytes or more, unless the archive ends before that or cannot be read. If they
+    /// have to be read first, `wanted` are read, or more if one thing comes after the other.
+    fn at(&mut self, at: u64, least: usize, wanted: usize) -> &[u8] {
+        const NEAR: u64 = 64 << 10;
+        let known = at.checked_sub(self.start).map_or(usize::MAX, |skip| usize::try_from(skip).unwrap_or(usize::MAX));
+        if known > self.filled || self.filled - known < least {
+            let is_next = self.filled > 0 && known != usize::MAX && known as u64 <= self.filled as u64 + NEAR;
+            let count = if is_next { wanted.max(INPUT) } else { wanted }.max(least).min(self.data.len());
+            (self.start, self.filled) = (at, 0);
+            while self.filled < count {
+                let Some(from) = at.checked_add(self.filled as u64) else { break };
+                match self.source.read_at(&mut self.data[self.filled..count], from) {
+                    Ok(n @ 1..) => self.filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => break,
+                }
+            }
+            return &self.data[..self.filled];
+        }
+        &self.data[known..self.filled]
+    }
+
+    /// What lies there, but nothing behind `end`. Empty if there is nothing more.
+    fn until(&mut self, at: u64, end: u64, most: usize) -> &[u8] {
+        let rest = usize::try_from(end - at).unwrap_or(usize::MAX);
+        if rest == 0 {
+            return &[];
+        }
+        let piece = self.at(at, 1, rest.min(most));
+        &piece[..piece.len().min(rest)]
+    }
 }
 
 // ---- TAR ----
@@ -240,6 +519,316 @@ fn is_name_of(name: &[u8], item: &Item) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::tests::{both_ways, codec, with_codec};
+    use crate::extract::{extract, ExtractOptions, Layout, Outcome, Problem};
+    use crate::{Archive, OpenOptions};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let path = std::env::temp_dir().join(format!("dz-{name}-{}", util::unique_id()));
+            fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = util::remove_tree(&self.0);
+        }
+    }
+
+    /// A file in an archive, with whatever the archive says about it.
+    #[derive(Clone)]
+    struct File {
+        name: &'static str,
+        method: u16,
+        flags: u16,
+        crc: u32,
+        size: u32,
+        data: Vec<u8>,
+        external: u32,
+        /// Changes what stands before the data and leaves the list as it is.
+        local: fn(&mut Vec<u8>),
+    }
+
+    fn sum_of(data: &[u8]) -> u32 {
+        let mut crc = Crc::default();
+        crc.update(data);
+        crc.value()
+    }
+
+    fn stored(name: &'static str, data: &[u8]) -> File {
+        File { name, method: STORED, flags: 0, crc: sum_of(data), size: data.len() as u32, data: data.to_vec(), external: 0, local: |_| () }
+    }
+
+    fn deflated(name: &'static str, data: &[u8]) -> File {
+        let mut room = vec![0; data.len() + data.len() / 100 + 100];
+        let len = codec().deflater(6).unwrap().compress(&[], data, true, &mut room).unwrap().unwrap();
+        room.truncate(len);
+        File { method: DEFLATED, data: room, ..stored(name, data) }
+    }
+
+    fn zip(files: &[File]) -> Vec<u8> {
+        let (mut out, mut list) = (Vec::new(), Vec::new());
+        for file in files {
+            let mut shared = Vec::new();
+            [20, file.flags, file.method, 0x6000, 0x5999].iter().for_each(|n: &u16| shared.extend(n.to_le_bytes()));
+            [file.crc, file.data.len() as u32, file.size, file.name.len() as u32].iter().for_each(|n| shared.extend(n.to_le_bytes()));
+            list.extend(b"PK\x01\x02\x1E\x03");
+            list.extend(&shared);
+            list.extend([0; 6]);
+            list.extend(file.external.to_le_bytes());
+            list.extend((out.len() as u32).to_le_bytes());
+            list.extend(file.name.as_bytes());
+            let mut local = [b"PK\x03\x04", shared.as_slice(), file.name.as_bytes()].concat();
+            (file.local)(&mut local);
+            out.extend(local);
+            out.extend(&file.data);
+        }
+        let start = out.len() as u32;
+        out.extend(&list);
+        out.extend(b"PK\x05\x06\0\0\0\0");
+        out.extend([(files.len() as u16).to_le_bytes(), (files.len() as u16).to_le_bytes()].concat());
+        out.extend((list.len() as u32).to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend([0, 0]);
+        out
+    }
+
+    fn text(len: usize) -> Vec<u8> {
+        (0u32..).flat_map(|i| format!("{} {} ", i.wrapping_mul(2654435761) >> 18, i % 97).into_bytes()).take(len).collect()
+    }
+
+    fn open(path: &Path) -> Archive {
+        Archive::open(path, &OpenOptions::default()).unwrap()
+    }
+
+    /// What the codec alone says about every item, or `None` for what it does not take on.
+    fn verdicts(archive: &Archive) -> Vec<Option<i32>> {
+        let index = ZipIndex::of(&archive.info).unwrap();
+        let mut unpacker = Unpacker::new(&index, codec()).unwrap();
+        archive.info.items.iter().map(|item| unpacker.find(item.index).map(|spot| unpacker.unpack(&spot, |_| Ok(())).unwrap())).collect()
+    }
+
+    /// A file on the disk: its path, what is in it, and when it was changed.
+    type There = (PathBuf, Vec<u8>, std::time::SystemTime);
+
+    /// Extracts everything into a new folder. What was said about it, and what is there now.
+    fn unpacked(archive: &Archive, to: &Path) -> (Result<Outcome>, Vec<There>) {
+        let options = ExtractOptions { layout: Layout::Flat, ..ExtractOptions::smart(to) };
+        let outcome = extract(archive, &options, &Arc::default());
+        let (mut files, mut folders) = (Vec::new(), vec![to.to_path_buf()]);
+        while let Some(folder) = folders.pop() {
+            for path in fs::read_dir(folder).into_iter().flatten().map(|e| e.unwrap().path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    files.push((path.strip_prefix(to).unwrap().to_path_buf(), fs::read(&path).unwrap(), path.metadata().unwrap().modified().unwrap()));
+                }
+            }
+        }
+        files.sort();
+        let _ = util::remove_tree(to);
+        (outcome, files)
+    }
+
+    /// Both ways have to tell the same about an archive, and leave the same behind. Returns what is wrong with it.
+    fn compare(dir: &Folder, bytes: &[u8]) -> Vec<Problem> {
+        let path = dir.0.join(format!("{}.zip", util::unique_id()));
+        fs::write(&path, bytes).unwrap();
+        let archive = open(&path);
+        let look = || {
+            let (outcome, files) = unpacked(&archive, &dir.0.join("out"));
+            let said = outcome.map(|o| (o.files, o.bytes, o.failures, o.skipped, o.placed));
+            (crate::create::test(&archive, &Arc::default()).unwrap(), said, files)
+        };
+        let (without, with) = (look(), with_codec(look));
+        assert_eq!((&without.0, &without.1), (&with.0, &with.1));
+        assert!(without.2 == with.2);
+        with.0
+    }
+
+    #[test]
+    fn ordinary_files_are_unpacked_without_7_zip() {
+        let dir = Folder::new("quick");
+        let long = text(3 * STORED_INPUT + 12_345);
+        let files = [
+            deflated("empty.txt", b""),
+            stored("nothing.txt", b""),
+            deflated("a/small.txt", b"small"),
+            stored("a/stored.txt", b"stored"),
+            deflated("long.txt", &long),
+            stored("long stored.txt", &long),
+            deflated("same.bin", &vec![7; 5 * OUTPUT]),
+            deflated("exactly.txt", &long[..OUTPUT]),
+            deflated("one more.txt", &long[..OUTPUT + 1]),
+            // The numbers would follow after the data. 7-Zip does not look at them there either.
+            File { flags: 8, local: |header| header[14..26].fill(0), ..deflated("streamed.txt", &long[..50_000]) },
+        ];
+        let path = dir.0.join("x.zip");
+        // Behind a program, everything lies further back than the archive says.
+        for before in [[].as_slice(), &[b"MZ".as_slice(), &[0; 70_000]].concat()] {
+            fs::write(&path, [before, &zip(&files)].concat()).unwrap();
+            assert_eq!(verdicts(&open(&path)), vec![Some(op_result::OK); files.len()]);
+            assert_eq!(compare(&dir, &fs::read(&path).unwrap()), []);
+        }
+        // Not a single one of them is left to 7-Zip, whoever does it.
+        let archive = open(&path);
+        let passes: Vec<Vec<u32>> = (0..files.len() as u32).map(|i| vec![i]).collect();
+        for workers in [1, 4] {
+            let (index, count) = (ZipIndex::of(&archive.info).unwrap(), AtomicUsize::new(0));
+            let left = index.unpack_each(codec(), &passes, workers, |unpacker, number, spot| {
+                let mut out = Vec::new();
+                assert_eq!(unpacker.unpack(spot, |data| { out.extend_from_slice(data); Ok(()) }), Ok(op_result::OK));
+                assert_eq!(((out.len() as u64, sum_of(&out)), files[number as usize].crc), (spot.measure(), sum_of(&out)));
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            });
+            assert_eq!((left, count.into_inner()), (Ok(HashSet::new()), files.len()));
+        }
+    }
+
+    #[test]
+    fn damage_is_never_taken_for_a_good_file() {
+        let dir = Folder::new("quick-damage");
+        // So long that a part of it is on the disk before anybody notices.
+        let data = text(2_700_000);
+        let good = deflated("b.txt", &data);
+        let cut = |by: usize| File { data: good.data[..good.data.len() - by].to_vec(), ..good.clone() };
+        let changed = |at: usize| {
+            let mut file = good.clone();
+            file.data[at] ^= 0x10;
+            file
+        };
+        let bad = [
+            (File { crc: good.crc ^ 1, ..good.clone() }, Some(op_result::CRC_ERROR)),
+            (File { crc: 5, ..stored("b.txt", &data) }, Some(op_result::CRC_ERROR)),
+            (File { size: good.size - 1, ..good.clone() }, Some(op_result::DATA_ERROR)),
+            (File { size: good.size + 1, ..good.clone() }, Some(op_result::DATA_ERROR)),
+            (File { size: 0, ..good.clone() }, Some(op_result::DATA_ERROR)),
+            (cut(1), Some(op_result::UNEXPECTED_END)),
+            (cut(good.data.len() / 2), Some(op_result::UNEXPECTED_END)),
+            (cut(good.data.len()), Some(op_result::UNEXPECTED_END)),
+            (File { data: vec![0xFF; 1000], ..good.clone() }, Some(op_result::DATA_ERROR)),
+            (File { data: [good.data.as_slice(), b"more"].concat(), ..good.clone() }, Some(op_result::DATA_AFTER_END)),
+            // It does not matter where it is, only that somebody notices.
+            (changed(0), None),
+            (changed(100), None),
+            (changed(good.data.len() / 2), None),
+            // The last byte may hold nothing but filling, see below.
+            (changed(good.data.len() - 2), None),
+        ];
+        let (before, after) = (deflated("a.txt", &data[..5000]), stored("c.txt", &data[..5000]));
+        for (number, (file, expected)) in bad.into_iter().enumerate() {
+            let bytes = zip(&[before.clone(), file, after.clone()]);
+            let path = dir.0.join("bad.zip");
+            fs::write(&path, &bytes).unwrap();
+            let found = verdicts(&open(&path));
+            assert_eq!((found[0], found[2]), (Some(op_result::OK), Some(op_result::OK)), "{number}");
+            assert!(found[1].is_some_and(|code| code != op_result::OK && expected.is_none_or(|e| e == code)), "{number}: {found:?}");
+            let problems = compare(&dir, &bytes);
+            assert!(problems.len() == 1 && problems[0].path == "b.txt", "{number}: {problems:?}");
+        }
+        // The bits after the end of the stream only fill up the last byte. 7-Zip does not mind them either.
+        let filling = zip(&[before, changed(good.data.len() - 1), after]);
+        fs::write(dir.0.join("filling.zip"), &filling).unwrap();
+        assert_eq!(verdicts(&open(&dir.0.join("filling.zip"))), [Some(op_result::OK); 3]);
+        assert_eq!(compare(&dir, &filling), []);
+    }
+
+    /// A single bit is enough, wherever in the archive it is.
+    #[test]
+    fn every_changed_bit_is_noticed_as_before() {
+        let dir = Folder::new("quick-bits");
+        let good = zip(&[deflated("a.txt", &text(3000)), stored("b.txt", &text(300))]);
+        let path = dir.0.join("x.zip");
+        for at in (0..good.len()).step_by(7) {
+            let mut bad = good.clone();
+            bad[at] ^= 1 << (at % 8);
+            fs::write(&path, &bad).unwrap();
+            // The list itself can be so wrong that it is no archive any more.
+            let Ok(archive) = Archive::open(&path, &OpenOptions::default()) else { continue };
+            let test = || crate::create::test(&archive, &Arc::default());
+            assert_eq!(test(), with_codec(test), "{at}");
+        }
+    }
+
+    #[test]
+    fn unusual_files_are_left_to_7_zip() {
+        let dir = Folder::new("quick-unusual");
+        let data = text(20_000);
+        let good = deflated("good.txt", &data);
+        let odd: [(File, &str); 5] = [
+            (File { external: 0o120777 << 16, ..stored("link", b"good.txt") }, "a link"),
+            (File { method: 12, ..stored("b.txt", &data) }, "another method, which is not even right"),
+            (File { local: |header| header[8] = 0, ..deflated("b.txt", &data) }, "another method before the data"),
+            (File { local: |header| header[30] = b'x', ..deflated("b.txt", &data) }, "another name before the data"),
+            (File { local: |header| header[14] ^= 1, ..deflated("b.txt", &data) }, "another checksum before the data"),
+        ];
+        for (file, what) in odd {
+            let bytes = zip(&[good.clone(), file, deflated("z.txt", &data)]);
+            let path = dir.0.join("odd.zip");
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(verdicts(&open(&path)), [Some(op_result::OK), None, Some(op_result::OK)], "{what}");
+            compare(&dir, &bytes);
+        }
+        // Volumes that are missing, encryption, and other kinds of archives concern everything in there.
+        use crate::create::{create, CreateOptions, Kind};
+        fs::write(dir.0.join("a.txt"), &data).unwrap();
+        let make = |name: &str, change: &dyn Fn(&mut CreateOptions)| {
+            let mut options = CreateOptions::new(dir.0.join(name), if name.ends_with("7z") { Kind::SevenZip } else { Kind::Zip });
+            change(&mut options);
+            create(&[dir.0.join("a.txt")], &options, &Arc::default()).unwrap().output
+        };
+        let is_quick = |path: &Path| ZipIndex::of(&open(path).info).is_some();
+        assert!(is_quick(&make("plain.zip", &|_| ())) && !is_quick(&make("x.7z", &|_| ())));
+        assert!(!is_quick(&make("secret.zip", &|o| o.password = Some("a".into()))));
+        // Cut into volumes that only have to be put together, it is still one.
+        assert!(is_quick(&make("cut.zip", &|o| o.volume_size = Some(1000))));
+    }
+
+    /// Whoever begins to read somewhere gets what is there, however much of it is known already.
+    #[test]
+    fn the_window_shows_what_is_there() {
+        let dir = Folder::new("window");
+        let data = text(3 * INPUT);
+        fs::write(dir.0.join("x"), &data).unwrap();
+        let source: Arc<dyn ReadAt> = Arc::new(crate::streams::Files::open(&[dir.0.join("x")]).unwrap());
+        let mut window = Window { source: &source, data: vec![0; STORED_INPUT], start: 0, filled: 0 };
+        for (at, least, wanted) in [(0, 30, 30), (10, 20, 20), (10, 21, 100), (200, 5, 9), (90_000, 5, 9), (89_000, 1, 1), (3 * INPUT - 4, 30, 30), (3 * INPUT, 1, 9), (0, 1, 3 * INPUT), (3 * INPUT + 9, 1, 9)] {
+            let found = window.at(at as u64, least, wanted);
+            let there = data.get(at..).unwrap_or_default();
+            assert!(found.len() >= least.min(there.len()) && there.starts_with(found), "{at}");
+        }
+        assert!(window.at(u64::MAX - 3, 30, 30).is_empty() && window.until(5, 5, 100).is_empty());
+        assert_eq!(window.until(100, 107, 1000), &data[100..107]);
+    }
+
+    /// A panic or an error ends the work of everybody, and there is something to be said about it.
+    #[test]
+    fn errors_stop_all_of_them() {
+        let dir = Folder::new("quick-stop");
+        let path = dir.0.join("x.zip");
+        fs::write(&path, zip(&vec![deflated("a.txt", b"a"); 100])).unwrap();
+        let index = ZipIndex::of(&open(&path).info).unwrap();
+        let passes: Vec<Vec<u32>> = (0..100).map(|i| vec![i]).collect();
+        for workers in [1, 5] {
+            assert_eq!(index.unpack_each(codec(), &passes, workers, |_, _, _| Err(Error::Cancelled)), Err(Error::Cancelled));
+            assert!(matches!(index.unpack_each(codec(), &passes, workers, |_, _, _| panic!("on purpose")), Err(Error::Other(_))));
+            assert_eq!(index.unpack_each(codec(), &passes, workers, |_, index, _| Ok(index != 7)), Ok(HashSet::from([7])));
+        }
+        both_ways(|_| {
+            let progress = Arc::<crate::extract::Progress>::default();
+            progress.control.cancel();
+            assert_eq!(crate::create::test(&open(&path), &progress), Err(Error::Cancelled));
+            assert_eq!(extract(&open(&path), &ExtractOptions::smart(&dir.0), &progress).err(), Some(Error::Cancelled));
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        });
+    }
 
     #[test]
     fn numbers_in_headers() {

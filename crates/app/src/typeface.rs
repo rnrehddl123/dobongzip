@@ -1,7 +1,8 @@
 //! The font that everything is written in. It is no part of the program, which would be almost twice as large with it.
 //!
 //! Many people have Pretendard already. The others are asked once whether it is to be brought here, see
-//! [`crate::update::bring_font`], and until then everything is written in what Windows has.
+//! [`crate::update::bring_font`], and until then everything is written in what Windows has. In the full package it lies next to
+//! the program and only has to be unpacked once.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -16,6 +17,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use crate::config::KEY;
 use crate::gfx::{with_fonts, EmbeddedFont};
 use crate::registry;
+use crate::update;
 
 /// What everything was designed with, as one file for all weights or as one file for each.
 const BEST: [PCWSTR; 2] = [w!("Pretendard Variable"), w!("Pretendard")];
@@ -48,6 +50,9 @@ pub fn own_place() -> PathBuf {
 }
 
 fn own_font() -> Option<EmbeddedFont> {
+    if !update::try_install_bundled_font() {
+        return None;
+    }
     let data = std::fs::read(own_place()).ok()?;
     EmbeddedFont::read(&Arc::new(data), LARGEST).ok()
 }

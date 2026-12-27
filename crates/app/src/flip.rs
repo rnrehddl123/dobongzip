@@ -76,11 +76,20 @@ pub struct Flip {
     /// Black with more and more opacity from left to right.
     shades: Image,
     paper: Image,
+    /// Without a graphics card, all these strips would take longer than there is time for. Then one side moves away and
+    /// the other one follows it.
+    plain: Option<(Scene, Scene)>,
 }
 
 impl Flip {
     /// Starts at `since` and takes some seconds.
     pub fn new(c: &Canvas, old: &Scene, new: &Scene, forward: bool, right_to_left: bool, (since, seconds): (f64, f64)) -> Option<Flip> {
+        let is_plain = c.is_software();
+        let flip = Flip::bent(c, old, new, forward, right_to_left, (since, if is_plain { seconds * 0.5 } else { seconds }))?;
+        Some(Flip { plain: is_plain.then(|| (old.clone(), new.clone())), ..flip })
+    }
+
+    fn bent(c: &Canvas, old: &Scene, new: &Scene, forward: bool, right_to_left: bool, (since, seconds): (f64, f64)) -> Option<Flip> {
         let paper = c.upload(&Pixels { width: 1, height: 1, data: vec![0xE2, 0xE8, 0xEB, 255] })?;
         let shades = c.upload(&Pixels { width: 256, height: 1, data: (0..=255).flat_map(|a| [0, 0, 0, a]).collect() })?;
         if old.spine.is_none() && new.spine.is_none() {
@@ -99,6 +108,7 @@ impl Flip {
                 covered: None,
                 shades,
                 paper,
+                plain: None,
             });
         }
         let leftward = forward != right_to_left;
@@ -119,6 +129,7 @@ impl Flip {
             covered: old.part(leftward, from),
             shades,
             paper,
+            plain: None,
         })
     }
 
@@ -132,8 +143,23 @@ impl Flip {
         now - self.since >= self.seconds
     }
 
+    /// Both pages side by side, of which the window shows more and more of the new one.
+    fn slide(&self, c: &Canvas, view: Rect, (old, new): &(Scene, Scene), passed: f32) {
+        // Turning back, the sheet starts on the other side.
+        let way = if self.leftward != self.reverse { view.w } else { -view.w };
+        let gone = c.snap(way * smooth(passed));
+        c.clip(view, || {
+            for (scene, by) in [(old, -gone), (new, c.snap(way) - gone)] {
+                Scene { rect: scene.rect.moved(by, 0.0), ..scene.clone() }.draw(c);
+            }
+        });
+    }
+
     pub fn draw(&self, c: &Canvas, view: Rect, now: f64) {
         let passed = ((now - self.since) / self.seconds).clamp(0.0, 1.0) as f32;
+        if let Some(scenes) = &self.plain {
+            return self.slide(c, view, scenes, passed);
+        }
         let turned = if self.reverse { 1.0 - passed } else { passed };
         let spine = self.spine.0 + (self.spine.1 - self.spine.0) * smooth(passed);
 
@@ -349,16 +375,20 @@ mod tests {
         let cases = [(pair(1), pair(2)), (single(3), pair(4)), (pair(5), single(6)), (single(7), single(8))];
         for (i, (old, new)) in cases.iter().enumerate() {
             for (forward, right_to_left) in [(true, false), (false, false), (true, true), (false, true)] {
-                let flip = Flip::new(&c, old, new, forward, right_to_left, (0.0, SECONDS)).unwrap();
-                for (time, scene) in [(0.0, old), (SECONDS, new)] {
-                    let still = show(&|| scene.draw(&c));
-                    let moving = show(&|| flip.draw(&c, view, time));
-                    let wrong = still.iter().zip(&moving).filter(|(a, b)| a.abs_diff(**b) > 40).count();
-                    // Only the edges may be smoothed differently.
-                    assert!(wrong * 100 < still.len(), "case {i}, forward {forward}, right to left {right_to_left}, at {time}: {wrong}");
+                // The way it is done with a graphics card and without one.
+                for plain in [None, Some((old.clone(), new.clone()))] {
+                    let is_plain = plain.is_some();
+                    let flip = Flip { plain, ..Flip::bent(&c, old, new, forward, right_to_left, (0.0, SECONDS)).unwrap() };
+                    for (time, scene) in [(0.0, old), (SECONDS, new)] {
+                        let still = show(&|| scene.draw(&c));
+                        let moving = show(&|| flip.draw(&c, view, time));
+                        let wrong = still.iter().zip(&moving).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+                        // Only the edges may be smoothed differently.
+                        assert!(wrong * 100 < still.len(), "case {i}, plain {is_plain}, forward {forward}, right to left {right_to_left}, at {time}: {wrong}");
+                    }
+                    let halfway = show(&|| flip.draw(&c, view, SECONDS / 2.0));
+                    assert!(halfway != show(&|| old.draw(&c)));
                 }
-                let halfway = show(&|| flip.draw(&c, view, SECONDS / 2.0));
-                assert!(halfway != show(&|| old.draw(&c)));
             }
         }
         drop(cases);

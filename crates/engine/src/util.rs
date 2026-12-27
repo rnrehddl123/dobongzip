@@ -204,20 +204,38 @@ pub fn memory() -> (u64, u64) {
     }
 }
 
+/// So much memory always stays free. With less than that, Windows starts writing to the disk, and everything gets slow.
+const MEMORY_RESERVE: u64 = 1 << 30;
+
+/// How much memory something may take at the moment that would like to have up to `limit`.
+pub fn memory_room(limit: u64) -> u64 {
+    limit.min(memory().1.saturating_sub(MEMORY_RESERVE))
+}
+
+/// `len` zeros, or `None` if Windows has no more memory to give. `vec!` would end the program then.
+pub fn try_vec(len: usize) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).ok()?;
+    data.resize(len, 0);
+    Some(data)
+}
+
 pub fn cpu_count() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
 
-/// Runs `work` for every item on up to `threads` threads.
+/// Runs `work` for every item on up to `threads` threads. If Windows does not give any, this one does it all.
 pub fn for_each_parallel<T: Sync>(items: &[T], threads: usize, work: impl Fn(&T) + Sync) {
     let next = AtomicUsize::new(0);
+    let run = || {
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            work(item);
+        }
+    };
     std::thread::scope(|scope| {
-        for _ in 0..threads.min(items.len()) {
-            scope.spawn(|| {
-                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    work(item);
-                }
-            });
+        let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, run).is_ok();
+        if (0..threads.min(items.len())).filter(start).count() == 0 {
+            run();
         }
     });
 }
@@ -354,6 +372,14 @@ mod tests {
         assert_eq!(format_count(0), "0");
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn memory_is_only_taken_if_it_is_there() {
+        assert_eq!(memory_room(0), 0);
+        assert!(memory_room(u64::MAX) < memory().0);
+        assert_eq!((try_vec(0), try_vec(3)), (Some(vec![]), Some(vec![0; 3])));
+        assert_eq!(try_vec(isize::MAX as usize), None);
     }
 
     #[test]

@@ -14,10 +14,11 @@ const NOTES: Text = Text(include_str!("../assets/Notes.txt"), include_str!("../a
 /// Goes with the font when it is brought here.
 pub const FONT: &str = include_str!("../assets/Pretendard-License.txt");
 
-const TEXTS: [(&str, &str); 4] = [
+const TEXTS: [(&str, &str); 5] = [
     ("7-Zip", include_str!("../../engine/assets/7-Zip-License.txt")),
     ("GNU LGPL", include_str!("../../engine/assets/LGPL-2.1.txt")),
     ("Pretendard", FONT),
+    ("zlib-rs", include_str!("../assets/Zlib-rs-License.txt")),
     ("Rust", include_str!("../assets/Rust-License.txt")),
 ];
 

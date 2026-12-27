@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -122,6 +122,8 @@ pub struct JobView {
     shown: f32,
     speed: Speed,
     password: Option<PasswordBox>,
+    /// What somebody has to know after the work is done. Nothing is added to it any more by then.
+    troubles: Rc<[Trouble]>,
     /// The path that is in the clipboard now, by its place in the list.
     copied: Option<usize>,
     finished_at: Option<f64>,
@@ -175,6 +177,7 @@ impl JobView {
             shown: 0.0,
             speed: Speed::default(),
             password: None,
+            troubles: Rc::default(),
             copied: None,
             finished_at: None,
             closes_at: None,
@@ -232,8 +235,8 @@ impl JobView {
         }
     }
 
-    fn outputs(&self, state: &State) -> Vec<PathBuf> {
-        state.reports.iter().filter_map(|r| r.result.as_ref().ok()).map(|f| f.output.clone()).collect()
+    fn outputs(state: &State) -> Vec<&Path> {
+        state.reports.iter().filter_map(|r| r.result.as_ref().ok()).map(|f| f.output.as_path()).collect()
     }
 
     fn running_panel(&mut self, ui: &mut Ui, state: &State, mut panel: Rect) {
@@ -291,7 +294,7 @@ impl JobView {
 
     fn finished_panel(&mut self, ui: &mut Ui, state: &State, mut panel: Rect, good: bool) {
         let t = ui.t;
-        let outputs = self.outputs(state);
+        let outputs = JobView::outputs(state);
         let mut hold = false;
         if self.purpose == Purpose::Test || outputs.is_empty() {
             let close = panel.cut_right(86.0, 8.0);
@@ -301,15 +304,16 @@ impl JobView {
             let width = ui.button_width(label, true);
             if ui.button("open", panel.cut_right(width, 8.0), Some(icon::FOLDER_OPEN), label, Look::Primary) {
                 // Several archives usually end up next to each other, if not in the same folder.
-                let first = &outputs[0];
-                let target = if outputs.iter().all(|o| o == first) { first } else { first.parent().unwrap_or(first) };
+                let first = outputs[0];
+                let target = if outputs.iter().all(|o| *o == first) { first } else { first.parent().unwrap_or(first) };
                 shell::show_in_explorer(target);
                 ui.s.close = true;
             }
-            let picture = state.reports.iter().filter_map(|r| r.result.as_ref().ok()).find_map(|f| f.picture.clone());
+            let picture = state.reports.iter().filter_map(|r| r.result.as_ref().ok()).find_map(|f| f.picture.as_ref());
             if let Some(picture) = picture.filter(|_| self.purpose == Purpose::Extract) {
                 let width = ui.button_width(tr("사진 보기", "View pictures"), true);
                 if ui.button("look", panel.cut_right(width, 8.0), Some(icon::PICTURE), tr("사진 보기", "View pictures"), Look::Normal) {
+                    let picture = picture.clone();
                     ui.later(move |_| app::open(app::Start::Path(picture)));
                     ui.s.close = true;
                 }
@@ -356,15 +360,16 @@ impl JobView {
     fn on_finished(&mut self, ui: &mut Ui, state: &State, good: bool) {
         self.finished_at = Some(ui.s.time);
         self.mouse = ui.s.input.mouse;
+        self.troubles = troubles(&state.reports).into();
         // Only the user stops before the end of the queue. What went wrong until then is still worth reading.
         let stopped = state.reports.len() < state.count || matches!(state.reports.last().map(|r| &r.result), None | Some(Err(Error::Cancelled)));
-        if stopped && troubles(&state.reports).is_empty() {
+        if stopped && self.troubles.is_empty() {
             ui.s.close = true;
             return;
         }
         if good && self.purpose != Purpose::Test {
             if self.config.after == After::OpenFolder {
-                if let Some(output) = self.outputs(state).first() {
+                if let Some(output) = JobView::outputs(state).first() {
                     shell::show_in_explorer(output);
                 }
             }
@@ -434,11 +439,11 @@ impl View for JobView {
         }
         let (c, t) = (ui.c, ui.t);
         let window = ui.window();
-        let problems = if state.finished { troubles(&state.reports) } else { Vec::new() };
         let good = state.finished && !state.reports.is_empty() && state.reports.iter().all(Report::is_good);
         if state.finished && self.finished_at.is_none() {
             self.on_finished(ui, &state, good);
         }
+        let problems = if state.finished { self.troubles.clone() } else { Rc::default() };
         let question = self.job.desk.question();
         let asking = question.is_some() || self.password.is_some() && state.phase == Phase::Opening && !state.finished;
         let blocked = ui.block(asking);
@@ -589,6 +594,8 @@ impl JobView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::path::PathBuf;
 
     use dz_engine::extract::Problem;
 

@@ -38,8 +38,8 @@ pub struct ExtractRequest {
     pub same_names: Option<SameNames>,
     pub without_junk: Option<bool>,
     pub selection: Option<Selection>,
-    /// The list that this was decided with. Another archive under the same name is not touched then, because the numbers in
-    /// `selection` would mean something else in there.
+    /// The list that this was decided with. What was unpacked for it does not have to be unpacked again. If there is another
+    /// archive under the same name by now, see [`ExtractRequest::is_bound`].
     pub seen: Option<Arc<ArchiveInfo>>,
     pub code_page: Option<u32>,
     pub password: Option<String>,
@@ -60,6 +60,12 @@ impl ExtractRequest {
             password: None,
             delete,
         }
+    }
+
+    /// Whether nothing but the archive in `seen` will do: the numbers in `selection` would mean something else in another one,
+    /// and nobody has agreed to delete that. Whoever only extracts all of it gets what is there by then.
+    fn is_bound(&self) -> bool {
+        self.delete || self.selection.is_some()
     }
 }
 
@@ -221,7 +227,8 @@ pub struct State {
     pub count: usize,
     /// Part of the whole queue that the current step covers.
     share: (f64, f64),
-    pub reports: Vec<Report>,
+    /// Shared, because a window asks for the state with every frame, and there can be thousands of problems in there.
+    pub reports: Arc<Vec<Report>>,
     pub finished: bool,
     pub seconds: f64,
 }
@@ -279,7 +286,7 @@ impl Job {
                 number: 0,
                 count: requests.len(),
                 share: (0.0, 0.0),
-                reports: Vec::new(),
+                reports: Arc::default(),
                 finished: false,
                 seconds: 0.0,
             }),
@@ -300,6 +307,7 @@ impl Job {
         job
     }
 
+    /// Cheap enough for every frame, however much there is to report.
     pub fn state(&self) -> State {
         lock(&self.state).clone()
     }
@@ -353,7 +361,7 @@ impl Job {
             if let Some(notify) = &notify {
                 notify(&report);
             }
-            self.change(|s| s.reports.push(report));
+            self.change(|s| Arc::make_mut(&mut s.reports).push(report));
             if cancelled || self.control().is_cancelled() {
                 break;
             }
@@ -394,9 +402,9 @@ impl Job {
 
         self.phase(Phase::Opening);
         inputs.check(number, &request.archive)?;
-        let seen = request.seen.as_deref();
+        let bound = request.seen.as_deref().filter(|_| request.is_bound());
         // Before anybody is asked for the password of another archive.
-        if seen.is_some_and(place::was_replaced) {
+        if bound.is_some_and(place::was_replaced) {
             return Err(Error::Changed);
         }
         let selected = |info: &ArchiveInfo| match &request.selection {
@@ -404,9 +412,12 @@ impl Job {
             None => info.encrypted,
         };
         // The same names have to come out of it as in that list.
-        let code_page = request.code_page.or(seen.and_then(|seen| seen.code_page));
-        let archive = self.open(&request.archive, code_page, request.password.as_deref(), passwords, selected)?;
-        if seen.is_some_and(|seen| !place::is_same_archive(seen, &archive.info)) {
+        let code_page = request.code_page.or(bound.and_then(|seen| seen.code_page));
+        let archive = match request.seen.as_ref().and_then(|seen| self.unpacked_before(request, seen)) {
+            Some(archive) => archive,
+            None => self.open(&request.archive, code_page, request.password.as_deref(), passwords, selected)?,
+        };
+        if bound.is_some_and(|seen| !place::is_same_archive(seen, &archive.info)) {
             return Err(Error::Changed);
         }
         // What was decided for this archive comes before the settings.
@@ -459,12 +470,17 @@ impl Job {
                     self.delete(for_good, tr("압축을 푸는 동안 압축파일이 바뀌어서", "the archive changed while it was being extracted"), |owner| originals::delete_same(&info.known_volumes(), for_good, owner))
                 }
                 Err(changed) => {
+                    let too_many = outcome.files > 50_000 && changed.len() == 1 && changed[0].path == outcome.output.to_string_lossy();
                     problems.extend(changed);
-                    kept(tr("풀어 놓은 파일이 그동안 바뀌어서", "the extracted files have changed in the meantime"))
+                    if too_many {
+                        kept(tr("푼 파일이 너무 많아 모두 확인할 수 없어서", "there are too many extracted files to check them all"))
+                    } else {
+                        kept(tr("풀어 놓은 파일이 그동안 바뀌어서", "the extracted files have changed in the meantime"))
+                    }
                 }
             }
         };
-        let picture = first_picture(&outcome.output);
+        let picture = first_picture(&outcome.output, outcome.placed.values());
         let warning = info.defects().into_iter().next().map(|defect| Warning::Damaged(defect.reason));
         Ok(Finished { output: outcome.output, files: outcome.files, bytes: outcome.bytes, problems, warning, original, picture })
     }
@@ -502,7 +518,7 @@ impl Job {
             Some(tr("넣지 못한 파일이 있어서", "some files could not be added").to_string())
         } else if created.left_out {
             Some(tr("빼고 압축한 파일이 있어서", "some files were left out").to_string())
-        } else if created.volumes.iter().any(|volume| request.sources.iter().any(|source| is_within(volume, source))) {
+        } else if request.delete_sources && is_any_within(&created.volumes, &request.sources) {
             // It would be deleted together with them.
             Some(tr("압축파일이 원본 폴더 안에 있어서", "the archive is inside the original folder").to_string())
         } else {
@@ -548,6 +564,22 @@ impl Job {
         };
         drop(held);
         Ok(Finished { output: created.output, files: created.files, bytes, problems, warning, original, picture: None })
+    }
+
+    /// A compressed tar had to be unpacked before anybody could see what is in it. As long as its files are certainly the
+    /// same ones, that does not have to be done again. `None` if it has to be opened like any other archive.
+    fn unpacked_before(&self, request: &ExtractRequest, seen: &Arc<ArchiveInfo>) -> Option<Archive> {
+        if !seen.has_unpacked_inner() || seen.encrypted || seen.path != request.archive {
+            return None;
+        }
+        // Stricter than `place::was_replaced`: nobody would notice here that a file is gone or cannot be told apart.
+        let is_same = seen.known_volumes().iter().all(|(path, known)| known.is_some_and(|known| Identity::of(path).is_ok_and(|now| now == known)));
+        // A volume that was missing may have come in the meantime, and then there is more to extract.
+        let has_other_volumes = || VolumeSet::find(&seen.path).parts != seen.volumes;
+        if !is_same || !request.is_bound() && has_other_volumes() {
+            return None;
+        }
+        Archive::reopen(seen, request.password.clone(), self.control()).ok()
     }
 
     /// Opens an archive and makes sure that a needed password is right.
@@ -618,45 +650,37 @@ fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
-/// Whether a path is this folder or file, or lies somewhere in it. However they are written: with other letters, as a
-/// short name or by way of a link.
-fn is_within(path: &Path, folder: &Path) -> bool {
-    let parts = |path: &Path| -> Vec<String> {
-        // What cannot be opened can at least be compared by its name.
-        let full = path.canonicalize().or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf());
-        let text = full.to_string_lossy().to_lowercase();
-        let text = match text.strip_prefix(r"\\?\unc\") {
-            Some(share) => format!(r"\\{share}"),
-            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
-        };
-        text.split(['\\', '/']).filter(|part| !part.is_empty()).map(str::to_string).collect()
+/// The names on the way to a file or folder. However the path is written, they are the same: with other letters, as a short
+/// name or by way of a link.
+fn way(path: &Path) -> Vec<String> {
+    // What cannot be opened can at least be compared by its name.
+    let full = path.canonicalize().or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf());
+    let text = full.to_string_lossy().to_lowercase();
+    let text = match text.strip_prefix(r"\\?\unc\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
     };
-    parts(path).starts_with(&parts(folder))
+    text.split(['\\', '/']).filter(|part| !part.is_empty()).map(str::to_string).collect()
 }
 
-/// The first picture someone would look at in a freshly extracted folder.
-fn first_picture(output: &Path) -> Option<PathBuf> {
-    if output.is_file() {
-        return (kind_of(&file_name(output)) == Kind::Image).then(|| output.to_path_buf());
-    }
-    let mut folders = vec![output.to_path_buf()];
-    let mut looked_at = 0;
-    while let Some(folder) = folders.pop() {
-        // One folder that cannot be read does not end the search.
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        let mut entries: Vec<(String, bool)> =
-            entries.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir()))).collect();
-        looked_at += entries.len();
-        entries.sort_by_cached_key(|(name, _)| dz_engine::names::sort_key(name));
-        if let Some((name, _)) = entries.iter().find(|(name, dir)| !dir && kind_of(name) == Kind::Image) {
-            return Some(folder.join(name));
-        }
-        if looked_at > 20_000 {
-            return None;
-        }
-        folders.extend(entries.iter().rev().filter(|(_, dir)| *dir).map(|(name, _)| folder.join(name)));
-    }
-    None
+/// Whether one of the paths is one of these folders or files, or lies somewhere in it. Windows is asked once for each of them.
+fn is_any_within(paths: &[PathBuf], folders: &[PathBuf]) -> bool {
+    let paths: Vec<_> = paths.iter().map(|path| way(path)).collect();
+    folders.iter().any(|folder| {
+        let folder = way(folder);
+        paths.iter().any(|path| path.starts_with(&folder))
+    })
+}
+
+/// The picture that someone would look at first, out of the files that were just extracted: those of a folder come before
+/// those in the folders below it. The disk does not have to be searched for that.
+fn first_picture<'a>(output: &Path, files: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    let place = |file: &Path| -> Vec<(bool, Vec<u8>)> {
+        let inside = file.strip_prefix(output).unwrap_or(file);
+        let count = inside.components().count();
+        inside.components().enumerate().map(|(at, part)| (at + 1 < count, dz_engine::names::sort_key(&part.as_os_str().to_string_lossy()))).collect()
+    };
+    files.filter(|file| kind_of(&file_name(file)) == Kind::Image).min_by_key(|file| place(file)).cloned()
 }
 
 /// As long as one of these exists, other programs go first.
@@ -755,6 +779,10 @@ pub mod tests {
         }
     }
 
+    fn first_report(job: &Job) -> Report {
+        job.state().reports[0].clone()
+    }
+
     /// Does the work, giving this answer to every question.
     fn run(request: Request, config: &Config, answer: Option<Conflict>) -> (Finished, usize) {
         let job = Job::start(vec![request], config.clone(), Waker::none(), None);
@@ -766,7 +794,7 @@ pub mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        (job.state().reports.remove(0).result.unwrap(), questions)
+        (first_report(&job).result.unwrap(), questions)
     }
 
     #[test]
@@ -821,6 +849,7 @@ pub mod tests {
     #[test]
     fn paths_are_compared_like_windows_does() {
         let dir = Folder::new();
+        let is_within = |path: &Path, folder: &Path| is_any_within(&[path.to_path_buf()], &[folder.to_path_buf()]);
         let file = dir.write("Album/Sub/a.txt", "a");
         let album = dir.0.join("album");
         let verbatim = PathBuf::from(format!(r"\\?\{}", album.display()));
@@ -869,7 +898,7 @@ pub mod tests {
             while !job.state().finished {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            job.state().reports.remove(0).result
+            first_report(&job).result
         };
         let second = || Some(Selection { indices: [1].into(), base: String::new() });
         assert_eq!(extract(second(), false).unwrap().files, 1);
@@ -882,6 +911,128 @@ pub mod tests {
             assert!(matches!(result, Err(Error::Changed)), "{result:?}");
             assert!(!dir.0.join("out").exists() && path.exists());
         }
+    }
+
+    /// "a.tar.gz" without anything being really compressed.
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let crc = data.iter().fold(!0u32, |crc, byte| (0..8).fold(crc ^ *byte as u32, |crc, _| crc >> 1 ^ if crc & 1 != 0 { 0xEDB8_8320 } else { 0 }));
+        let mut packed = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF];
+        let mut parts = data.chunks(0xFFFF).peekable();
+        while let Some(part) = parts.next() {
+            packed.push(parts.peek().is_none() as u8);
+            packed.extend((part.len() as u16).to_le_bytes());
+            packed.extend((!(part.len() as u16)).to_le_bytes());
+            packed.extend(part);
+        }
+        packed.extend((!crc).to_le_bytes());
+        packed.extend((data.len() as u32).to_le_bytes());
+        packed
+    }
+
+    #[test]
+    fn a_compressed_tar_is_unpacked_only_once() {
+        let dir = Folder::new();
+        let tar = |text: &str| gzip(&[tar_entry("a.txt", b'0', "", text.as_bytes()), tar_entry("in/b.txt", b'0', "", b"b"), vec![0; 1024]].concat());
+        let path = dir.0.join("x.tar.gz");
+        fs::write(&path, tar("first")).unwrap();
+        let look = |path: &Path| Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
+        let seen = look(&path);
+        assert!(seen.has_unpacked_inner());
+        let idle = Job::start(Vec::new(), Config::default(), Waker::none(), None);
+        let request = |delete| ExtractRequest { seen: Some(seen.clone()), destination: Some(dir.0.join("out")), ..ExtractRequest::new(path.clone(), delete) };
+        let reused = |seen: &Arc<ArchiveInfo>, path: &Path| idle.unpacked_before(&ExtractRequest::new(path.to_path_buf(), false), seen).map(|archive| archive.info.clone());
+        assert!(reused(&seen, &path).is_some_and(|info| Arc::ptr_eq(&info, &seen)));
+        // Others are opened as always, and so is this one under another name.
+        let zip = pack(&dir, &[dir.write("in/a.txt", "a")], "x.zip");
+        assert!(reused(&look(&zip), &zip).is_none() && reused(&seen, &zip).is_none());
+
+        let config = Config { delete_for_good: true, ..Config::default() };
+        let (done, _) = run(Request::Extract(request(false)), &config, None);
+        assert_eq!((done.files, done.problems.len(), done.original, path.exists()), (2, 0, Original::Untouched, true));
+        assert_eq!(dir.read("out/x/a.txt"), "first");
+        fs::remove_dir_all(dir.0.join("out")).unwrap();
+
+        // Another one under the same name is neither extracted nor deleted, and nothing comes out of one that is gone.
+        let kept = dir.0.join("kept.tar.gz");
+        fs::rename(&path, &kept).unwrap();
+        assert!(reused(&seen, &path).is_none());
+        fs::write(&path, tar("other")).unwrap();
+        assert!(reused(&seen, &path).is_none());
+        let job = Job::start(vec![Request::Extract(request(true))], config.clone(), Waker::none(), None);
+        while !job.state().finished {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(first_report(&job).result, Err(Error::Changed)) && path.exists() && !dir.0.join("out").exists());
+
+        // The right one goes after it was extracted.
+        fs::remove_file(&path).unwrap();
+        fs::rename(&kept, &path).unwrap();
+        let (done, _) = run(Request::Extract(request(true)), &config, None);
+        assert_eq!((done.files, done.original, path.exists()), (2, Original::Erased, false));
+    }
+
+    /// Extracting all of an archive that is being looked at.
+    #[test]
+    fn what_was_unpacked_for_the_list_is_extracted_unless_there_is_something_new() {
+        let dir = Folder::new();
+        let tar = |text: &str| gzip(&[tar_entry("a.txt", b'0', "", text.as_bytes()), vec![0; 1024]].concat());
+        let look = |path: &Path| Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
+        let extract = |seen: &Arc<ArchiveInfo>, selection: Option<Selection>, delete: bool| {
+            let _ = fs::remove_dir_all(dir.0.join("out"));
+            let request = ExtractRequest { selection, seen: Some(seen.clone()), destination: Some(dir.0.join("out")), ..ExtractRequest::new(seen.path.clone(), delete) };
+            let job = Job::start(vec![Request::Extract(request)], Config { delete_for_good: true, ..Config::default() }, Waker::none(), None);
+            while !job.state().finished {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            first_report(&job).result
+        };
+        let path = dir.0.join("x.tar.gz");
+        fs::write(&path, tar("first")).unwrap();
+        let seen = look(&path);
+
+        // Nobody can see from outside that something else is in there now, so the old text can only come from memory.
+        let time = path.metadata().unwrap().modified().unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::os::windows::fs::FileExt::seek_write(&file, &tar("other"), 0).unwrap();
+        file.set_modified(time).unwrap();
+        drop(file);
+        assert_eq!((extract(&seen, None, false).unwrap().files, dir.read("out/x/a.txt").as_str()), (1, "first"));
+
+        // Another one under the same name is as good, but only for whoever wants all of it and keeps it.
+        let new = dir.0.join("new");
+        fs::write(&new, tar("something new")).unwrap();
+        fs::rename(&new, &path).unwrap();
+        let done = extract(&seen, None, false).unwrap();
+        assert_eq!((done.files, done.original, dir.read("out/x/a.txt").as_str()), (1, Original::Untouched, "something new"));
+        for (selection, delete) in [(None, true), (Some(Selection { indices: [0].into(), base: String::new() }), false)] {
+            let result = extract(&seen, selection, delete);
+            assert!(matches!(result, Err(Error::Changed)), "{result:?}");
+            assert!(path.exists() && !dir.0.join("out").exists());
+        }
+
+        // The rest of a split one has come after somebody looked at it.
+        let whole = tar(&"text ".repeat(1000));
+        let (first, second) = (dir.0.join("y.tar.gz.001"), dir.0.join("y.tar.gz.002"));
+        fs::write(&first, &whole).unwrap();
+        let seen = look(&first);
+        let idle = Job::start(Vec::new(), Config::default(), Waker::none(), None);
+        let reused = |delete| idle.unpacked_before(&ExtractRequest::new(first.clone(), delete), &seen).is_some();
+        assert!(seen.has_unpacked_inner() && reused(false) && reused(true));
+        fs::write(&second, "x").unwrap();
+        assert!(!reused(false) && reused(true));
+    }
+
+    #[test]
+    fn the_first_picture_is_the_one_that_someone_would_see_first() {
+        let first = |output: &str, files: &[&str]| {
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            first_picture(Path::new(output), files.iter()).map(|found| found.to_string_lossy().into_owned())
+        };
+        // Files before folders, and numbers in their order.
+        assert_eq!(first(r"C:\o", &[r"C:\o\a\1.jpg", r"C:\o\10.jpg", r"C:\o\2.jpg", r"C:\o\1.txt"]).as_deref(), Some(r"C:\o\2.jpg"));
+        assert_eq!(first(r"C:\o", &[r"C:\o\b\1.jpg", r"C:\o\a\c\1.jpg", r"C:\o\a\d\0.jpg"]).as_deref(), Some(r"C:\o\a\c\1.jpg"));
+        assert_eq!(first(r"C:\o\1.png", &[r"C:\o\1.png"]).as_deref(), Some(r"C:\o\1.png"));
+        assert_eq!(first(r"C:\o", &[r"C:\o\1.txt"]), None);
     }
 
     #[test]
@@ -1031,8 +1182,7 @@ pub mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let reports = job.state().reports;
-        reports.into_iter().map(|report| report.result.unwrap()).collect()
+        job.state().reports.iter().map(|report| report.result.clone().unwrap()).collect()
     }
 
     fn pack(dir: &Folder, sources: &[PathBuf], name: &str) -> PathBuf {
@@ -1109,7 +1259,7 @@ pub mod tests {
             while !job.state().finished {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            match job.state().reports.remove(0) {
+            match first_report(&job) {
                 Report { result: Err(Error::Cancelled), left, .. } => assert!(left.is_empty() && archive.exists() && !dir.0.join("out").exists(), "{left:?}"),
                 Report { result: Ok(done), .. } if matches!(done.original, Original::Kept(_)) => {
                     assert!(archive.exists() && done.files == 240, "{done:?}");
@@ -1160,7 +1310,7 @@ pub mod tests {
             while !job.state().finished {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            job.state().reports.remove(0).result
+            first_report(&job).result
         };
         let zip = |text: &str| fs::read(pack(&dir, &[dir.write(&format!("in/{text}.txt"), text)], &format!("{text}.zip"))).unwrap();
         // Two archives of their own, with a gap between them.

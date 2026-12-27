@@ -9,6 +9,7 @@ use dz_engine::streams::lock;
 use dz_engine::Control;
 
 use crate::decode;
+use crate::loader::step_back;
 use crate::store::Store;
 use crate::window::Waker;
 
@@ -43,6 +44,13 @@ impl Measure {
             let _finish = finish;
             let mut woken = Instant::now();
             for (number, picture) in pictures.into_iter().enumerate() {
+                if number == urgent {
+                    step_back();
+                }
+                if number >= urgent {
+                    // The pages themselves matter more than the sizes of those far behind them.
+                    store.make_way(&stop);
+                }
                 let size = size_in(&store, picture, &stop);
                 if stop.is_cancelled() {
                     return;

@@ -2,18 +2,20 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::{c_void, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::mem::ManuallyDrop;
 use std::os::windows::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use windows_core::{implement, Interface, HRESULT};
 
-use crate::archive::{Archive, Item, OpenOptions as ArchiveOptions};
+use crate::archive::{Archive, ArchiveInfo, Item, OpenOptions as ArchiveOptions};
+use crate::codec::{self, Codec};
 use crate::crc::Crc;
 use crate::error::{os_message, Error, Result};
 use crate::extract::{when_free, Held, Problem, Progress};
@@ -23,8 +25,10 @@ use crate::trf;
 use crate::names;
 use crate::originals::Originals;
 use crate::sevenzip::*;
+use crate::spans::{Spot, Unpacker, ZipIndex};
 use crate::streams::{hresult_from_io, lock, Failure, Files, InStream, ReadAt, Sink, Target};
 use crate::util;
+use crate::zipwrite;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -176,16 +180,16 @@ pub fn password_is_valid(kind: Kind, password: &str) -> bool {
 }
 
 /// Something to put into an archive.
-struct Source {
-    path: PathBuf,
+pub(crate) struct Source {
+    pub path: PathBuf,
     /// Name inside the archive, with backslashes.
-    name: String,
-    is_dir: bool,
-    size: u64,
-    attributes: u32,
-    created: u64,
-    accessed: u64,
-    modified: u64,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub attributes: u32,
+    pub created: u64,
+    pub accessed: u64,
+    pub modified: u64,
 }
 
 #[derive(Default)]
@@ -218,8 +222,10 @@ impl Itself {
     }
 }
 
-/// `exclude` stays out without a word.
-fn scan(sources: &[PathBuf], prefix: &str, exclude: Option<&Itself>, leave_out: &[String]) -> Scan {
+/// `exclude` stays out without a word. With `quick`, length and times of a file are those that the list of its folder
+/// tells. They can be out of date if somebody still writes to the file or has done so by another of its names, so this is
+/// only for whoever asks again after opening it.
+fn scan(sources: &[PathBuf], prefix: &str, exclude: Option<&Itself>, leave_out: &[String], quick: bool) -> Scan {
     let Scan { mut found, mut failures, mut left_out, mut junk } = Scan::default();
     let mut roots = HashSet::new();
     let mut stack = Vec::new();
@@ -255,13 +261,13 @@ fn scan(sources: &[PathBuf], prefix: &str, exclude: Option<&Itself>, leave_out: 
             .chain((2..).map(|n| format!("{stem} ({n}){ext}")))
             .find(|n| roots.insert(n.to_lowercase()))
             .unwrap();
-        stack.push((path.clone(), format!("{prefix}{unique}")));
+        stack.push((path.clone(), format!("{prefix}{unique}"), None));
     }
-    while let Some((path, name)) = stack.pop() {
+    while let Some((path, name, known)) = stack.pop() {
         let mut fail = |e: &io::Error| {
             failures.push(Problem { path: path.to_string_lossy().into_owned(), reason: os_message(e) });
         };
-        let meta = match fs::symlink_metadata(&path) {
+        let meta = match known.map_or_else(|| fs::symlink_metadata(&path), Ok) {
             Ok(meta) => meta,
             Err(e) => {
                 fail(&e);
@@ -279,14 +285,14 @@ fn scan(sources: &[PathBuf], prefix: &str, exclude: Option<&Itself>, leave_out: 
         if meta.is_dir() {
             match fs::read_dir(&path) {
                 Ok(entries) => {
-                    let (mut children, errors) = split_results(entries.map(|e| e.map(|e| e.file_name())));
+                    let (mut children, errors) = split_results(entries.map(|e| e.map(|e| (e.file_name(), if quick { listed(&e) } else { None }))));
                     // What cannot be listed is missing as well.
                     errors.iter().for_each(fail);
-                    children.retain(|name| !stays_out(&path.join(name)));
+                    children.retain(|(name, _)| !stays_out(&path.join(name)));
                     // The last one comes off the stack first.
-                    children.sort_by_cached_key(|name| Reverse(names::sort_key(&name.to_string_lossy())));
-                    for child in children {
-                        stack.push((path.join(&child), format!("{name}\\{}", child.to_string_lossy())));
+                    children.sort_by_cached_key(|(name, _)| Reverse(names::sort_key(&name.to_string_lossy())));
+                    for (child, known) in children {
+                        stack.push((path.join(&child), format!("{name}\\{}", child.to_string_lossy()), known));
                     }
                 }
                 Err(e) => fail(&e),
@@ -306,15 +312,22 @@ fn scan(sources: &[PathBuf], prefix: &str, exclude: Option<&Itself>, leave_out: 
     Scan { found, failures, left_out, junk }
 }
 
-fn split_results(entries: impl Iterator<Item = io::Result<OsString>>) -> (Vec<OsString>, Vec<io::Error>) {
-    let (mut names, mut errors) = (Vec::new(), Vec::new());
+fn split_results<T>(entries: impl Iterator<Item = io::Result<T>>) -> (Vec<T>, Vec<io::Error>) {
+    let (mut good, mut errors) = (Vec::new(), Vec::new());
     for entry in entries {
         match entry {
-            Ok(name) => names.push(name),
+            Ok(entry) => good.push(entry),
             Err(e) => errors.push(e),
         }
     }
-    (names, errors)
+    (good, errors)
+}
+
+/// What the list of a folder tells about an ordinary file. Asking for every single file takes much longer. An empty file
+/// may be one that somebody is still writing to, and what is behind a link or in the cloud is not in the list.
+fn listed(entry: &fs::DirEntry) -> Option<fs::Metadata> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    entry.metadata().ok().filter(|meta| meta.is_file() && meta.len() > 0 && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
 
 /// This file or folder with everything in it, if nobody would miss any of it. A folder may be called like junk and hold
@@ -355,12 +368,18 @@ fn is_from_mac(path: &Path) -> bool {
     let read = File::open(path).and_then(|file| file.take(names::APPLE_DOUBLE.len() as u64).read_to_end(&mut start));
     read.is_ok() && (start.is_empty() || start == names::APPLE_DOUBLE)
 }
+
 /// Compressing these again costs time and saves next to nothing.
-fn is_compressed(extension: &str) -> bool {
+pub(crate) fn is_compressed(name: &str, size: u64) -> bool {
+    let extension = names::extension(name);
+    // Programmers have files with the same extension, but no large ones.
+    if extension == "ts" {
+        return size >= 1 << 20;
+    }
     matches!(
-        extension,
+        extension.as_str(),
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "heic" | "mp4" | "mkv" | "mov" | "webm" | "wmv" | "avi" | "m4v"
-            | "mp3" | "m4a" | "aac" | "ogg" | "opus" | "flac" | "zip" | "7z" | "rar" | "gz" | "xz" | "zst" | "bz2" | "cab"
+            | "m2ts" | "flv" | "mpg" | "mpeg" | "3gp" | "ogv" | "mp3" | "m4a" | "aac" | "ogg" | "opus" | "flac" | "zip" | "7z" | "rar" | "gz" | "xz" | "zst" | "bz2" | "cab"
             | "docx" | "xlsx" | "pptx" | "epub" | "apk" | "jar" | "cbz" | "cbr" | "hwpx"
     )
 }
@@ -375,7 +394,7 @@ fn compression_level(level: Level, kind: Kind, sources: &[Source]) -> u32 {
         Level::Auto => {
             let sum = |sizes: &mut dyn Iterator<Item = u64>| sizes.fold(0, u64::saturating_add);
             let total = sum(&mut sources.iter().map(|s| s.size));
-            let packed = sum(&mut sources.iter().filter(|s| is_compressed(&names::extension(&s.name))).map(|s| s.size));
+            let packed = sum(&mut sources.iter().filter(|s| is_compressed(&s.name, s.size)).map(|s| s.size));
             match kind {
                 _ if total > 0 && packed as f64 / total as f64 > 0.8 => 0,
                 // Deflate gains little from the slow levels.
@@ -414,19 +433,42 @@ fn configure(handler: &impl Interface, options: &CreateOptions, level: u32) -> R
     if options.all_times {
         list.extend(["tc", "ta"].map(|name| (name, PropVar::from_bool(true))));
     }
+    // It then takes fewer threads if there is not enough memory for all of them. Whoever chooses their number gets it.
+    let is_limited = options.kind == Kind::SevenZip && options.threads.is_none();
+    if is_limited {
+        let (total, free) = util::memory();
+        list.push(("memuse", in_bytes(memory_limit(total, free))));
+    }
     // Naming a method would turn "store" into the fastest level of that method.
     if level > 0 {
         list.extend(method_settings(options));
     }
-    let names: Vec<Vec<u16>> = list.iter().map(|(n, _)| util::wide_str(n)).collect();
-    let names: Vec<*const u16> = names.iter().map(|n| n.as_ptr()).collect();
-    let values: Vec<PropVar> = list.into_iter().map(|(_, v)| v).collect();
-    let hr = unsafe { settings.SetProperties(names.as_ptr(), values.as_ptr(), values.len() as u32) };
+    let mut hr = set_properties(&settings, &list);
+    if hr != S_OK && is_limited {
+        // An older library does not know this one.
+        list.retain(|(name, _)| *name != "memuse");
+        hr = set_properties(&settings, &list);
+    }
     if hr == S_OK {
         Ok(())
     } else {
         Err(Error::from_hresult(hr))
     }
+}
+
+/// These take the place of whatever was set before.
+fn set_properties(settings: &ISetProperties, list: &[(&str, PropVar)]) -> HRESULT {
+    let names: Vec<Vec<u16>> = list.iter().map(|(name, _)| util::wide_str(name)).collect();
+    let names: Vec<*const u16> = names.iter().map(|n| n.as_ptr()).collect();
+    // 7-Zip only looks at them, so nobody frees these copies.
+    let values: Vec<ManuallyDrop<PropVar>> = list.iter().map(|(_, value)| ManuallyDrop::new(unsafe { std::ptr::read(value) })).collect();
+    unsafe { settings.SetProperties(names.as_ptr(), values.as_ptr() as *const PropVar, values.len() as u32) }
+}
+
+/// How much memory 7-Zip may take. By itself, it goes by what is built in and not by what is free. That is never exceeded
+/// here either.
+fn memory_limit(total: u64, free: u64) -> u64 {
+    free.saturating_sub(1 << 30).max(256 << 20).min(total / 5 * 4)
 }
 
 /// A size as 7-Zip reads it.
@@ -470,16 +512,55 @@ fn method_settings(options: &CreateOptions) -> Vec<(&'static str, PropVar)> {
     list
 }
 
+/// How the contents of an archive get into it.
+enum Writer {
+    SevenZip(IOutArchive),
+    /// See [`zipwrite`].
+    Own(zipwrite::Settings),
+}
+
+/// What the writer for ordinary ZIP files needs. `None` leaves the archive to 7-Zip.
+fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite::Settings> {
+    let is_usual = options.kind == Kind::Zip && options.password.is_none() && options.volume_size.is_none() && matches!(options.method, None | Some(Method::Deflate));
+    // The codec does not let anybody choose how long the repetitions are that it looks for.
+    let codec = codec::get().filter(|_| options.word_size.is_none());
+    if !is_usual || codec.is_none() && !zipwrite::is_possible() {
+        return None;
+    }
+    let folders: HashSet<&Path> = sources.iter().map(|source| source.parent().unwrap_or(source)).collect();
+    Some(zipwrite::Settings {
+        // Every file is judged on its own, so it does not matter what the others are.
+        level: compression_level(options.level, Kind::Zip, &[]),
+        codec,
+        word_size: options.word_size,
+        auto: options.level == Level::Auto,
+        all_times: options.all_times,
+        threads: zipwrite::Settings::threads_for(options.threads),
+        one_reader: folders.iter().any(|folder| util::disk_info(folder).rotational),
+    })
+}
+
 pub fn create(sources: &[PathBuf], options: &CreateOptions, progress: &Arc<Progress>) -> Result<Created> {
+    let own = own_settings(sources, options);
+    create_with(sources, options, own, progress)
+}
+
+fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrite::Settings>, progress: &Arc<Progress>) -> Result<Created> {
     let library = Library::get().map_err(Error::Other)?;
-    let format = library.format(options.kind.extension()).ok_or(Error::NotArchive)?;
-    let handler = library.create_out(format).map_err(Error::from_hresult)?;
     // A file that already has the name of the new archive is one like any other: the archive gets another name.
-    let Scan { found, mut failures, left_out: by_name, junk } = scan(sources, "", None, &options.leave_out);
+    let Scan { found, mut failures, left_out: by_name, junk } = scan(sources, "", None, &options.leave_out, own.is_some());
     if found.is_empty() {
         return Err(Error::Other(failures.first().map_or(tr("압축할 파일이 없습니다.", "There are no files to compress.").into(), |f| f.reason.clone())));
     }
-    configure(&handler, options, compression_level(options.level, options.kind, &found))?;
+    let writer = match own {
+        Some(settings) => Writer::Own(settings),
+        None => {
+            let format = library.format(options.kind.extension()).ok_or(Error::NotArchive)?;
+            let handler = library.create_out(format).map_err(Error::from_hresult)?;
+            configure(&handler, options, compression_level(options.level, options.kind, &found))?;
+            Writer::SevenZip(handler)
+        }
+    };
     // Better now than after an hour of work.
     find_name(options, 1, progress)?;
 
@@ -487,7 +568,7 @@ pub fn create(sources: &[PathBuf], options: &CreateOptions, progress: &Arc<Progr
     let changes = Arc::new(found.into_iter().map(Change::Add).collect::<Vec<_>>());
     // Links and unreadable folders. They are not among the files.
     let left_out = failures.len();
-    let Written { mut volumes, mut seen, taken } = write_archive(&handler, changes.clone(), options, progress, &mut failures)?;
+    let Written { mut volumes, mut seen, taken } = write_archive(&writer, changes.clone(), options, progress, &mut failures)?;
     // The first volume can turn out to be the only one.
     if options.volume_size.is_some() && volumes.len() == 1 {
         let plain = volumes[0].with_extension("");
@@ -612,32 +693,171 @@ pub fn test(archive: &Archive, progress: &Arc<Progress>) -> Result<Vec<Problem>>
 type Sums = Arc<Mutex<HashMap<u32, (u64, u32)>>>;
 
 fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> Result<Vec<Problem>> {
-    let indices: Vec<u32> = archive.info.items.iter().filter(|i| !i.is_dir).map(|i| i.index).collect();
-    progress.start(archive.info.unpacked_size(), indices.len() as u64);
+    let info = &archive.info;
+    let mut files: Vec<&Item> = info.items.iter().filter(|i| !i.is_dir).collect();
+    progress.start(info.unpacked_size(), files.len() as u64);
 
-    let sink = Arc::new(TestSink {
+    let mut workers = test_workers(info, &files);
+    let mut passes = test_passes(info, &files, workers);
+    let quick = codec::get().and_then(|codec| Some((codec, ZipIndex::of(info)?)));
+    let shared = Arc::new(TestShared {
         progress: progress.clone(),
-        names: archive.info.items.iter().map(|i| (i.index, i.path.clone())).collect(),
+        names: info.items.iter().map(|i| (i.index, i.path.clone())).collect(),
         problems: Mutex::default(),
         sums,
-        current: Mutex::default(),
+        fatal: Mutex::default(),
+        whole: passes.len() == 1 && quick.is_none(),
     });
-    // When only testing, 7-Zip keeps the contents to itself.
-    archive.run(&indices, sink.sums.is_none(), sink.clone())?;
+    if let Some((codec, index)) = &quick {
+        let left = test_quickly(index, codec, &passes, workers, &shared)?;
+        files.retain(|item| left.contains(&item.index));
+        workers = test_workers(info, &files);
+        passes = test_passes(info, &files, workers);
+    }
+    let next = AtomicUsize::new(0);
+    let work = |archive: &Archive| {
+        while let Some(pass) = passes.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let sink = Arc::new(TestSink { shared: shared.clone(), completed: AtomicU64::new(0), current: Mutex::default() });
+            // When only testing, 7-Zip keeps the contents to itself.
+            if let Err(error) = archive.run(pass, shared.sums.is_none(), sink) {
+                // The others only stop because of this one.
+                lock(&shared.fatal).get_or_insert(error);
+            }
+            if lock(&shared.fatal).is_some() {
+                return;
+            }
+        }
+    };
+    let password = archive.password.clone();
+    std::thread::scope(|scope| {
+        for _ in 1..workers.min(passes.len()) {
+            // This one gets through everything alone if none of the others can start.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Ok(own) = Archive::reopen(info, password.clone(), &progress.control) {
+                    work(&own);
+                }
+            });
+        }
+        work(archive);
+    });
+    if let Some(error) = lock(&shared.fatal).take() {
+        return Err(error);
+    }
     // What came out right of a list that ends too early does not make the archive a good one.
-    let mut problems = archive.info.defects();
-    problems.append(&mut lock(&sink.problems));
+    let mut problems = info.defects();
+    let mut found = std::mem::take(&mut *lock(&shared.problems));
+    found.sort_by_key(|(index, _)| *index);
+    problems.extend(found.into_iter().map(|(_, problem)| problem));
     Ok(problems)
 }
 
-struct TestSink {
-    progress: Arc<Progress>,
-    names: std::collections::HashMap<u32, String>,
-    problems: Mutex<Vec<Problem>>,
-    sums: Option<Sums>,
-    current: Mutex<Option<Arc<Summing>>>,
+/// Tests the ordinary files of a ZIP archive without 7-Zip. Returns those that somebody still has to look at.
+fn test_quickly(index: &ZipIndex, codec: &'static Codec, passes: &[Vec<u32>], workers: usize, shared: &TestShared) -> Result<HashSet<u32>> {
+    let progress = &shared.progress;
+    index.unpack_each(codec, passes, workers, |unpacker: &mut Unpacker, index: u32, spot: &Spot| {
+        let proceed = || if progress.control.proceed() { Ok(()) } else { Err(Error::Cancelled) };
+        proceed()?;
+        shared.show(index);
+        let mut done = 0;
+        let result = unpacker.unpack(spot, |data| {
+            done += data.len() as u64;
+            progress.done.fetch_add(data.len() as u64, Ordering::Relaxed);
+            proceed()
+        })?;
+        // Only 7-Zip says what is wrong with a file, and how much of it can be read all the same.
+        if result != op_result::OK {
+            progress.done.fetch_sub(done, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if let Some(sums) = &shared.sums {
+            lock(sums).insert(index, spot.measure());
+        }
+        progress.files_done.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    })
 }
 
+/// How many can read an archive at the same time.
+fn test_workers(info: &ArchiveInfo, files: &[&Item]) -> usize {
+    let bytes = files.iter().filter_map(|i| i.size).fold(0, u64::saturating_add);
+    let (cpus, handler) = (util::cpu_count(), info.handler_name());
+    let most = match handler {
+        "zip" => (cpus / 2).min(12),
+        "Rar" | "Rar5" if !info.solid => (cpus / 2).min(8),
+        // 7-Zip uses more than one thread for each block already.
+        "7z" => (cpus / 4).min(6),
+        _ => 1,
+    };
+    // Several readers on one spinning disk only make it seek.
+    if most < 2 || files.len() < 2 || (bytes < 8 << 20 && files.len() < 200) || util::disk_info(&info.path).rotational {
+        return 1;
+    }
+    // Everyone needs a whole dictionary.
+    let unknown = if handler == "zip" { 0 } else { 64 << 20 };
+    let dictionary = files.iter().filter_map(|i| crate::extract::dictionary_size(&i.method)).max().unwrap_or(unknown);
+    let by_memory = util::memory().1 / 2 / dictionary.saturating_add(16 << 20);
+    most.min(by_memory as usize).max(1)
+}
+
+/// Splits the files into passes that can run at the same time.
+fn test_passes(info: &ArchiveInfo, files: &[&Item], workers: usize) -> Vec<Vec<u32>> {
+    if workers <= 1 {
+        return vec![files.iter().map(|i| i.index).collect()];
+    }
+    let mut passes: Vec<Vec<u32>> = Vec::new();
+    if !info.random_access() {
+        // What is in one block has to stay together. Files without one are empty.
+        let mut blocks: HashMap<Option<u32>, usize> = HashMap::new();
+        for item in files {
+            let at = *blocks.entry(item.block).or_insert(passes.len());
+            if at == passes.len() {
+                passes.push(Vec::new());
+            }
+            passes[at].push(item.index);
+        }
+        return passes;
+    }
+    let bytes = files.iter().filter_map(|i| i.size).fold(0, u64::saturating_add);
+    let target = (bytes / (workers as u64 * 6)).clamp(4 << 20, 64 << 20);
+    let mut room = 0;
+    for item in files {
+        if room == 0 || passes.last().is_none_or(|pass| pass.len() >= 512) {
+            passes.push(Vec::new());
+            room = target;
+        }
+        passes.last_mut().unwrap().push(item.index);
+        room = room.saturating_sub(item.size.unwrap_or(0));
+    }
+    passes
+}
+
+struct TestShared {
+    progress: Arc<Progress>,
+    names: HashMap<u32, String>,
+    /// By the number of the item.
+    problems: Mutex<Vec<(u32, Problem)>>,
+    sums: Option<Sums>,
+    /// What has stopped everybody.
+    fatal: Mutex<Option<Error>>,
+    /// There is only one pass, so 7-Zip's own total is the right one.
+    whole: bool,
+}
+
+impl TestShared {
+    /// Tells everybody who watches which file it is about.
+    fn show(&self, index: u32) {
+        if let Some(name) = self.names.get(&index) {
+            self.progress.set_current(name.rsplit('/').next().unwrap_or(name));
+        }
+    }
+}
+
+/// Connects one pass to what they all share.
+struct TestSink {
+    shared: Arc<TestShared>,
+    completed: AtomicU64,
+    current: Mutex<Option<Arc<Summing>>>,
+}
 /// Adds up a file and forgets it.
 #[derive(Default)]
 struct Summing(Mutex<(u64, Crc)>);
@@ -653,40 +873,40 @@ impl Target for Summing {
 
 impl Sink for TestSink {
     fn begin(&self, index: u32) -> Result<Option<Arc<dyn Target>>> {
-        if let Some(name) = self.names.get(&index) {
-            self.progress.set_current(name.rsplit('/').next().unwrap_or(name));
-        }
-        let target = self.sums.as_ref().map(|_| Arc::new(Summing::default()));
+        self.shared.show(index);
+        let target = self.shared.sums.as_ref().map(|_| Arc::new(Summing::default()));
         *lock(&self.current) = target.clone();
         Ok(target.map(|target| target as Arc<dyn Target>))
     }
 
     fn end(&self, index: u32, result: i32) -> Result<()> {
-        if let (Some(sums), Some(sum)) = (&self.sums, lock(&self.current).take()) {
+        if let (Some(sums), Some(sum)) = (&self.shared.sums, lock(&self.current).take()) {
             let (size, crc) = *lock(&sum.0);
             lock(sums).insert(index, (size, crc.value()));
         }
         if result != op_result::OK {
-            let path = self.names.get(&index).cloned().unwrap_or_default();
-            lock(&self.problems).push(Problem { path, reason: crate::error::describe_result(result).into() });
+            let path = self.shared.names.get(&index).cloned().unwrap_or_default();
+            lock(&self.shared.problems).push((index, Problem { path, reason: crate::error::describe_result(result).into() }));
         }
-        self.progress.files_done.fetch_add(1, Ordering::Relaxed);
+        self.shared.progress.files_done.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn total(&self, bytes: u64) {
-        self.progress.total.store(bytes, Ordering::Relaxed);
+        if self.shared.whole {
+            self.shared.progress.total.store(bytes, Ordering::Relaxed);
+        }
     }
 
     fn completed(&self, bytes: u64) {
-        self.progress.done.store(bytes, Ordering::Relaxed);
+        let before = self.completed.fetch_max(bytes, Ordering::Relaxed);
+        self.shared.progress.done.fetch_add(bytes.saturating_sub(before), Ordering::Relaxed);
     }
 
     fn proceed(&self) -> bool {
-        self.progress.control.proceed()
+        self.shared.progress.control.proceed() && lock(&self.shared.fatal).is_none()
     }
 }
-
 /// Adds files to and removes items from an existing archive. The original is only replaced once the
 /// new version is complete, and not at all if a file cannot be read that should replace one in the archive.
 /// `leave_out` is the same as for new archives.
@@ -726,7 +946,7 @@ pub fn modify(
     let prefix = if folder.is_empty() { String::new() } else { format!("{}\\", folder.replace('/', "\\")) };
     let mut itself = Itself { place: Protected::default(), size: info.packed_size };
     itself.place.add(&info.path);
-    let Scan { found, mut failures, .. } = scan(add, &prefix, Some(&itself), leave_out);
+    let Scan { found, mut failures, .. } = scan(add, &prefix, Some(&itself), leave_out, false);
     // A new file replaces the one with the same name.
     let staying: Vec<&Item> = info.items.iter().filter(|i| !remove.contains(&i.index)).collect();
     let (replaced, replacements) = find_replaced(&staying, &found)?;
@@ -743,8 +963,9 @@ pub fn modify(
 
     let temporary = info.path.with_file_name(format!("~dz-{}.tmp", util::unique_id()));
     let options = CreateOptions { output: temporary.clone(), ..options };
-    let temporary = write_archive(&handler, Arc::new(changes), &options, progress, &mut failures)?.volumes.remove(0);
-    drop(handler);
+    let writer = Writer::SevenZip(handler);
+    let temporary = write_archive(&writer, Arc::new(changes), &options, progress, &mut failures)?.volumes.remove(0);
+    drop(writer);
     let give_up = |error: Error| {
         let _ = fs::remove_file(&temporary);
         Err(error)
@@ -827,22 +1048,26 @@ struct Written {
     taken: HashMap<u32, Taken>,
 }
 
-/// A file as it was when 7-Zip began to read it.
-struct Taken {
-    size: u64,
-    identity: Option<Identity>,
-    sum: Arc<Mutex<Sum>>,
+/// A file as it was when somebody began to read it for the archive.
+pub(crate) struct Taken {
+    pub size: u64,
+    pub identity: Option<Identity>,
+    pub sum: Arc<Mutex<Sum>>,
 }
 
 /// The checksum of the beginning of a file, as far as it has been read. It does not matter whether some of it is read
 /// more than once.
 #[derive(Default)]
-struct Sum {
+pub(crate) struct Sum {
     crc: Crc,
     length: u64,
 }
 
 impl Sum {
+    pub fn known(crc: u32, length: u64) -> Sum {
+        Sum { crc: Crc::from_value(crc), length }
+    }
+
     fn add(&mut self, data: &[u8], offset: u64) {
         let known = self.length.checked_sub(offset).and_then(|known| usize::try_from(known).ok());
         if let Some(new) = known.and_then(|known| data.get(known..)) {
@@ -852,7 +1077,7 @@ impl Sum {
     }
 
     /// Of a whole file of this size.
-    fn of(&self, size: u64) -> Option<u32> {
+    pub fn of(&self, size: u64) -> Option<u32> {
         (self.length == size).then(|| self.crc.value())
     }
 }
@@ -875,37 +1100,12 @@ impl ReadAt for Summed {
     }
 }
 
-/// Runs the update and moves the result to its final name. Leaves nothing behind on failure.
-fn write_archive(
-    handler: &IOutArchive,
-    changes: Arc<Vec<Change>>,
-    options: &CreateOptions,
-    progress: &Arc<Progress>,
-    failures: &mut Vec<Problem>,
-) -> Result<Written> {
-    let folder = options.output.parent().unwrap_or(Path::new("")).to_path_buf();
-    let total = changes.iter().map(|c| if let Change::Add(s) = c { s.size } else { 0 }).fold(0, u64::saturating_add);
-    let files = changes.iter().filter(|c| matches!(c, Change::Add(s) if !s.is_dir)).count();
-    progress.start(total, files as u64);
-
-    let base = folder.join(format!("~dz-{}", util::unique_id()));
+/// Has 7-Zip write the archive.
+fn update(handler: &IOutArchive, changes: Arc<Vec<Change>>, options: &CreateOptions, progress: &Arc<Progress>, output: &Arc<Mutex<Volumes>>) -> Result<zipwrite::Finished> {
     let count = changes.len() as u32;
     let failure = Arc::new(Failure::default());
     let unreadable = Arc::new(Mutex::new(Vec::new()));
     let taken = Arc::new(Mutex::new(HashMap::new()));
-    let output = Arc::new(Mutex::new(Volumes {
-        base,
-        limit: options.volume_size.filter(|s| *s > 0),
-        parts: Vec::new(),
-        position: 0,
-        size: 0,
-    }));
-    let discard = |error: Error| {
-        let mut volumes = lock(&output);
-        let paths: Vec<_> = volumes.parts.drain(..).map(|(_, path)| path).collect();
-        paths.iter().for_each(|p| drop(fs::remove_file(p)));
-        Err(error)
-    };
     let hr = {
         let stream = IOutStream::from(ArchiveStream { volumes: output.clone(), failure: failure.clone() });
         let callback = IArchiveUpdateCallback::from(UpdateCallback {
@@ -919,16 +1119,57 @@ fn write_archive(
         unsafe { handler.UpdateItems(stream.as_raw(), count, callback.as_raw()) }
     };
     if let Some(error) = failure.take() {
-        return discard(error);
+        return Err(error);
     }
     if hr != S_OK {
-        return discard(match Error::from_hresult(hr) {
-            Error::OutOfMemory => Error::Other(tr("메모리가 부족해서 압축하지 못했습니다. 사전 크기를 줄이거나 압축률을 낮춰 보세요.", "There was not enough memory to compress. Try a smaller dictionary or a lower compression level.").into()),
-            error => error,
-        });
+        return Err(Error::from_hresult(hr));
     }
-    failures.append(&mut lock(&unreadable));
+    let (taken, unreadable) = (std::mem::take(&mut *lock(&taken)), std::mem::take(&mut *lock(&unreadable)));
+    Ok(zipwrite::Finished { taken, unreadable })
+}
 
+/// Writes the archive and moves it to its final name. Leaves nothing behind on failure.
+fn write_archive(
+    writer: &Writer,
+    changes: Arc<Vec<Change>>,
+    options: &CreateOptions,
+    progress: &Arc<Progress>,
+    failures: &mut Vec<Problem>,
+) -> Result<Written> {
+    let folder = options.output.parent().unwrap_or(Path::new("")).to_path_buf();
+    let total = changes.iter().map(|c| if let Change::Add(s) = c { s.size } else { 0 }).fold(0, u64::saturating_add);
+    let files = changes.iter().filter(|c| matches!(c, Change::Add(s) if !s.is_dir)).count();
+    progress.start(total, files as u64);
+
+    let base = folder.join(format!("~dz-{}", util::unique_id()));
+    let output = Arc::new(Mutex::new(Volumes {
+        base,
+        limit: options.volume_size.filter(|s| *s > 0),
+        parts: Vec::new(),
+        position: 0,
+        size: 0,
+    }));
+    let result = match writer {
+        Writer::SevenZip(handler) => update(handler, changes, options, progress, &output),
+        Writer::Own(settings) => {
+            // The position in the list stays the same, because everything in a new archive is new.
+            let sources: Vec<&Source> = changes.iter().filter_map(|c| if let Change::Add(source) = c { Some(source) } else { None }).collect();
+            zipwrite::write(&sources, settings, &mut &*output, progress)
+        }
+    };
+    let zipwrite::Finished { mut taken, mut unreadable } = match result {
+        Ok(finished) => finished,
+        Err(error) => {
+            let mut volumes = lock(&output);
+            let paths: Vec<_> = volumes.parts.drain(..).map(|(_, path)| path).collect();
+            paths.iter().for_each(|p| drop(fs::remove_file(p)));
+            return Err(match error {
+                Error::OutOfMemory => Error::Other(tr("메모리가 부족해서 압축하지 못했습니다. 사전 크기를 줄이거나 압축률을 낮춰 보세요.", "There was not enough memory to compress. Try a smaller dictionary or a lower compression level.").into()),
+                error => error,
+            });
+        }
+    };
+    failures.append(&mut unreadable);
     let written = std::mem::take(&mut lock(&output).parts);
     let mut seen = Vec::with_capacity(written.len());
     let mut paths = Vec::with_capacity(written.len());
@@ -953,7 +1194,7 @@ fn write_archive(
             _ => (0..volumes).map(|i| folder.join(volume_name(&name, i))).collect(),
         };
         let Some((done, e)) = paths.iter().zip(&targets).enumerate().find_map(|(i, (path, target))| Some((i, util::rename_new(path, target).err()?))) else {
-            let taken = std::mem::take(&mut *lock(&taken));
+            let taken = std::mem::take(&mut taken);
             let seen = seen.iter().zip(&targets).map(|(seen, target)| seen.map(|seen| seen.moved_to(target))).collect();
             return Ok(Written { volumes: targets, seen, taken });
         };
@@ -1053,6 +1294,21 @@ impl Volumes {
     }
 }
 
+fn cannot_write(base: &Path, error: &io::Error) -> Error {
+    match Error::io(tr("압축파일을 쓰지", "write the archive"), base, error) {
+        Error::NoSpace { .. } => Error::NoSpace { needed: 0, free: 0 },
+        _ => Error::Other(trf!("압축파일을 쓰지 못했습니다.\n{}", "Could not write the archive.\n{}", os_message(error))),
+    }
+}
+
+impl zipwrite::Output for &Mutex<Volumes> {
+    fn write_at(&mut self, data: &[u8], position: u64) -> Result<()> {
+        let mut volumes = lock(self);
+        volumes.position = position;
+        volumes.write(data).map_err(|e| cannot_write(&volumes.base, &e))
+    }
+}
+
 #[implement(IOutStream)]
 struct ArchiveStream {
     volumes: Arc<Mutex<Volumes>>,
@@ -1061,11 +1317,7 @@ struct ArchiveStream {
 
 impl ArchiveStream {
     fn report(&self, error: io::Error) -> HRESULT {
-        let volumes = lock(&self.volumes);
-        let error = match Error::io(tr("압축파일을 쓰지", "write the archive"), &volumes.base, &error) {
-            Error::NoSpace { .. } => Error::NoSpace { needed: 0, free: 0 },
-            _ => Error::Other(trf!("압축파일을 쓰지 못했습니다.\n{}", "Could not write the archive.\n{}", os_message(&error))),
-        };
+        let error = cannot_write(&lock(&self.volumes).base, &error);
         self.failure.raise(error)
     }
 }
@@ -1257,6 +1509,7 @@ impl ICryptoGetTextPassword2_Impl for UpdateCallback_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::tests::{both_ways, with_codec};
 
     fn volumes(limit: u64) -> (PathBuf, Volumes) {
         let dir = std::env::temp_dir().join(format!("dz-parts-{}", util::unique_id()));
@@ -1300,5 +1553,254 @@ mod tests {
         sum.add(&data[..50], 0);
         sum.add(&data[60..], 60);
         assert_eq!(sum.of(200), None);
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let path = std::env::temp_dir().join(format!("dz-{name}-{}", util::unique_id()));
+            fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+
+        fn write(&self, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, data).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = util::remove_tree(&self.0);
+        }
+    }
+
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        };
+        (0..len.div_ceil(8)).flat_map(|_| next()).take(len).collect()
+    }
+
+    /// Everything that somebody can see of an archive.
+    fn listing(path: &Path) -> Vec<String> {
+        let archive = Archive::open(path, &ArchiveOptions::default()).unwrap();
+        let show = |i: &Item| format!("{} {} {:?} {:?} {:?} {:?} {:?} {:x} {}", i.path, i.is_dir, i.size, i.crc, i.modified, i.created, i.accessed, i.attributes, i.encrypted);
+        archive.info.items.iter().map(show).collect()
+    }
+
+    #[test]
+    fn both_writers_make_the_same_archive() {
+        both_ways(|_| compare_writers());
+    }
+
+    fn compare_writers() {
+        let dir = Folder::new("both-writers");
+        dir.write("in/한글 폴더/문서.txt", "안녕하세요 ".repeat(9000));
+        dir.write("in/plain.txt", "abc");
+        dir.write("in/empty.txt", "");
+        dir.write("in/large.bin", [noise(5_000_000, 3), vec![b'x'; 5_000_000]].concat());
+        fs::create_dir_all(dir.0.join("in/nothing in here")).unwrap();
+        let old = fs::File::options().write(true).open(dir.write("in/old.txt", "old")).unwrap();
+        old.set_modified(SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(9 * 365 * 86_400)).unwrap();
+        drop(old);
+        let mut permissions = fs::metadata(dir.0.join("in/plain.txt")).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(dir.0.join("in/plain.txt"), permissions).unwrap();
+        let sources = [dir.0.join("in")];
+        for (level, all_times) in [(Level::Store, false), (Level::Store, true), (Level::Auto, true), (Level::Best, false)] {
+            let make = |name: &str, own: bool| {
+                let options = CreateOptions { level, all_times, ..CreateOptions::new(dir.0.join(format!("{name}-{level:?}-{all_times}.zip")), Kind::Zip) };
+                let settings = own_settings(&sources, &options).filter(|_| own);
+                assert_eq!(settings.is_some(), own);
+                let created = create_with(&sources, &options, settings, &Arc::default()).unwrap();
+                assert_eq!((created.files, created.failures.len()), (5, 0));
+                assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]), "{level:?} {own}");
+                created.output
+            };
+            let (ours, theirs) = (make("own", true), make("7zip", false));
+            assert_eq!(listing(&ours), listing(&theirs), "{level:?} {all_times}");
+            if level == Level::Store {
+                assert!(fs::read(&ours).unwrap() == fs::read(&theirs).unwrap(), "{all_times}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_ordinary_zip_files_are_written_here() {
+        let own = |change: &dyn Fn(&mut CreateOptions)| {
+            let mut options = CreateOptions::new(PathBuf::from("x.zip"), Kind::Zip);
+            change(&mut options);
+            own_settings(&[], &options)
+        };
+        assert!(own(&|_| ()).is_some_and(|s| s.auto && s.level == 3) && own(&|o| o.method = Some(Method::Deflate)).is_some());
+        assert!(own(&|o| o.level = Level::Best).is_some_and(|s| !s.auto && s.level == 9) && own(&|o| o.threads = Some(1)).is_some_and(|s| s.threads == 1));
+        assert!(own(&|o| o.kind = Kind::SevenZip).is_none() && own(&|o| o.password = Some("a".into())).is_none());
+        assert!(own(&|o| o.volume_size = Some(1 << 20)).is_none() && own(&|o| o.method = Some(Method::Lzma)).is_none());
+    }
+
+    #[test]
+    fn some_files_are_compressed_already() {
+        for (name, size, expected) in [("a.JPG", 1, true), ("b\\clip.m2ts", 1, true), ("c.3gp", 1, true), ("c.txt", 1 << 30, false), ("main.ts", 5000, false), ("film.ts", 1 << 20, true), ("ts", 1 << 30, false)] {
+            assert_eq!(is_compressed(name, size), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn memory_is_left_for_others() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(memory_limit(4 * GB, 3 * GB), 2 * GB);
+        assert_eq!(memory_limit(4 * GB, GB / 2), 256 << 20);
+        // Never more than 7-Zip would take by itself.
+        assert_eq!(memory_limit(10 * GB, 10 * GB), 8 * GB);
+        // 7-Zip knows what this means.
+        let library = Library::get().unwrap();
+        let handler = library.create_out(library.format("7z").unwrap()).unwrap();
+        let settings: ISetProperties = handler.cast().unwrap();
+        assert_eq!(set_properties(&settings, &[("x", PropVar::from_u32(5)), ("memuse", in_bytes(256 << 20))]), S_OK);
+        assert_ne!(set_properties(&settings, &[("memuse", PropVar::from_text("much"))]), S_OK);
+        assert_ne!(set_properties(&settings, &[("nonsense", in_bytes(1))]), S_OK);
+    }
+
+    #[test]
+    fn a_quick_look_finds_the_same() {
+        let dir = Folder::new("quick-scan");
+        for name in ["in/b/2.txt", "in/b/10.txt", "in/a.txt", "in/Thumbs.db", "in/c/d/e.txt"] {
+            dir.write(name, name);
+        }
+        dir.write("in/empty.txt", "");
+        let look = |quick: bool| {
+            let scan = scan(&[dir.0.join("in")], "", None, &["thumbs.db".into()], quick);
+            assert!(scan.failures.is_empty() && !scan.left_out && scan.junk.files.len() == 1);
+            scan.found.into_iter().map(|s| (s.path, s.name, s.is_dir, s.size, s.attributes, s.created, s.modified)).collect::<Vec<_>>()
+        };
+        assert_eq!((look(true).len(), look(true)), (9, look(false)));
+    }
+
+    /// Somebody has written to the file by another of its names, which the list of the folder does not know about.
+    #[test]
+    fn old_lists_do_no_harm() {
+        let dir = Folder::new("hard-link");
+        let first = dir.write("in/first.txt", "short");
+        fs::create_dir_all(dir.0.join("elsewhere")).unwrap();
+        fs::hard_link(&first, dir.0.join("elsewhere/second.txt")).unwrap();
+        let data = "longer ".repeat(1_000_000);
+        dir.write("elsewhere/second.txt", &data);
+        let created = create(&[dir.0.join("in")], &CreateOptions::new(dir.0.join("x.zip"), Kind::Zip), &Arc::default()).unwrap();
+        assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]));
+        let archive = Archive::open(&created.output, &ArchiveOptions::default()).unwrap();
+        let item = archive.info.items.iter().find(|i| !i.is_dir).unwrap();
+        let meta = first.symlink_metadata().unwrap();
+        assert_eq!((item.size, item.modified), (Some(data.len() as u64), Some(meta.last_write_time())));
+        drop(archive);
+        created.originals.delete(true, None).unwrap();
+        assert!(!first.exists());
+    }
+
+    #[test]
+    fn dictionaries_are_recognized() {
+        for (method, expected) in [
+            ("LZMA2:26", Some(64 << 20)),
+            ("BCJ2 LZMA:48m:lc3", Some(48 << 20)),
+            ("PPMD:o6:mem24", Some(16 << 20)),
+            ("PPMD:o32:mem192m 7zAES:19", Some(192 << 20)),
+            ("LZMA2:1536k", Some(1536 << 10)),
+            ("v6:m3:32M", Some(32 << 20)),
+            ("m3:22", Some(4 << 20)),
+            ("LZMA2:99", Some(u64::MAX)),
+            ("Copy", None),
+            ("Deflate", None),
+            ("", None),
+        ] {
+            assert_eq!(crate::extract::dictionary_size(method), expected, "{method}");
+        }
+    }
+
+    /// Whoever looks at an archive, and however many at once, it is the same that is wrong with it.
+    #[test]
+    fn testing_together_finds_the_same_as_alone() {
+        both_ways(|_| test_together());
+    }
+
+    /// Whoever writes an archive and whoever checks it, they agree on what is in there.
+    #[test]
+    fn archives_are_checked_the_same_with_and_without_the_codec() {
+        let dir = Folder::new("check-both");
+        dir.write("in/large.txt", "some words that repeat themselves ".repeat(400_000));
+        dir.write("in/noise.bin", noise(5_000_000, 5));
+        dir.write("in/empty.txt", "");
+        for i in 0..250 {
+            dir.write(&format!("in/sub/{i}.txt"), format!("{i} ").repeat(i));
+        }
+        let make = |name: &str| create(&[dir.0.join("in")], &CreateOptions::new(dir.0.join(name), Kind::Zip), &Arc::default()).unwrap();
+        for created in [make("without.zip"), with_codec(|| make("with.zip"))] {
+            let archive = Archive::open(&created.output, &ArchiveOptions::default()).unwrap();
+            let sums = || {
+                let sums = Sums::default();
+                assert_eq!(run_test(&archive, &Arc::default(), Some(sums.clone())), Ok(vec![]));
+                let sums = std::mem::take(&mut *lock(&sums));
+                sums
+            };
+            let (theirs, ours) = (sums(), with_codec(sums));
+            assert!(theirs.len() == 253 && theirs == ours);
+            drop(archive);
+            both_ways(|_| {
+                let progress = Arc::<Progress>::default();
+                let (problems, held) = verify_and_hold(&created, None, &progress).unwrap();
+                assert_eq!((problems, held.files.len(), progress.fraction()), (vec![], 1, 1.0));
+                assert_eq!(progress.files_done.load(Ordering::Relaxed), 253);
+                assert!(fs::write(&created.output, "x").is_err());
+            });
+            // Something else than what went in, although the archive as such is fine.
+            let mut other = created.clone();
+            let content = other.contents.iter_mut().find(|c| c.path == "in/large.txt").unwrap();
+            content.crc = content.crc.map(|crc| crc ^ 1);
+            both_ways(|_| assert_eq!(verify_created(&other, None, &Arc::default()).unwrap().len(), 1));
+        }
+    }
+
+    fn test_together() {
+        let dir = Folder::new("test-together");
+        let files: Vec<usize> = (0..300).collect();
+        util::for_each_parallel(&files, 8, |i| drop(dir.write(&format!("in/{i:03}.bin"), noise(40_000, *i as u64 + 1))));
+        for (kind, solid) in [(Kind::Zip, None), (Kind::SevenZip, Some(1 << 20)), (Kind::SevenZip, Some(0))] {
+            let options = CreateOptions { level: Level::Store, solid, ..CreateOptions::new(dir.0.join(format!("x.{}", kind.extension())), kind) };
+            let created = create(&[dir.0.join("in")], &options, &Arc::default()).unwrap();
+            let progress = Arc::<Progress>::default();
+            assert_eq!(verify_created(&created, None, &progress), Ok(vec![]));
+            assert_eq!((progress.files_done.load(Ordering::Relaxed), progress.fraction()), (300, 1.0), "{kind:?}");
+
+            let mut bytes = fs::read(&created.output).unwrap();
+            for at in [1_000_000, 5_000_000, 9_000_000] {
+                bytes[at] ^= 1;
+            }
+            fs::remove_file(&created.output).unwrap();
+            let path = dir.write(&format!("bad.{}", kind.extension()), bytes);
+            let archive = Archive::open(&path, &ArchiveOptions::default()).unwrap();
+            let items: Vec<&Item> = archive.info.items.iter().filter(|i| !i.is_dir).collect();
+            for workers in [1, 2, 7] {
+                let mut all = test_passes(&archive.info, &items, workers).concat();
+                all.sort();
+                assert_eq!(all, items.iter().map(|i| i.index).collect::<Vec<_>>());
+            }
+            if util::cpu_count() >= 8 && kind == Kind::Zip && !util::disk_info(&path).rotational {
+                assert!(test_workers(&archive.info, &items) > 1);
+            }
+            for sums in [None, Some(Sums::default())] {
+                let problems = run_test(&archive, &Arc::default(), sums.clone()).unwrap();
+                assert!(problems.len() == 3 && problems.is_sorted_by_key(|p| p.path.clone()), "{kind:?}: {problems:?}");
+                assert!(sums.is_none_or(|sums| lock(&sums).len() == 300));
+            }
+            let stopped = Arc::<Progress>::default();
+            stopped.control.cancel();
+            assert_eq!(run_test(&archive, &stopped, None), Err(Error::Cancelled));
+        }
     }
 }

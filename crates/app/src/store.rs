@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,11 +20,23 @@ const LARGEST: usize = 512 << 20;
 
 pub type Bytes = Arc<Vec<u8>>;
 
-pub struct Store(Arc<Inner>, #[cfg(test)] std::sync::atomic::AtomicUsize);
+/// Hears of every picture that has come out of a solid archive, and says whether it wants to hear of more.
+pub type Listener = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// A part of the free memory, of which one gigabyte is left to everybody else.
+pub fn affordable(share: u64, least: usize, most: usize) -> usize {
+    part_of(util::memory().1, share, least, most)
+}
+
+fn part_of(free: u64, share: u64, least: usize, most: usize) -> usize {
+    (free.saturating_sub(1 << 30) / share).clamp(least as u64, most as u64) as usize
+}
+
+pub struct Store(Arc<Inner>, #[cfg(test)] AtomicUsize);
 
 enum Inner {
     /// Pictures are numbered by their position in this list.
-    Files(Vec<PathBuf>),
+    Files(Vec<PathBuf>, Option<Turn>),
     /// Pictures are numbered by their index in the archive.
     Archive(Box<Shelf>),
     /// The pages of a PDF file, which only become pictures when they are needed.
@@ -36,9 +49,40 @@ struct Shelf {
     control: Arc<Control>,
     /// Open archives that no thread is using right now.
     idle: Mutex<Vec<Handle>>,
-    /// Several threads reading at once would make a hard disk seek back and forth.
-    one_reader: Option<Mutex<()>>,
+    one_reader: Option<Turn>,
     solid: Option<Solid>,
+}
+
+/// Several threads reading at once would make a hard disk seek back and forth, so they take turns there.
+#[derive(Default)]
+struct Turn {
+    reading: Mutex<()>,
+    /// Whole pictures that are being read or waited for.
+    pictures: AtomicUsize,
+}
+
+impl Turn {
+    /// `None` for disks that do not mind.
+    fn on(path: &Path) -> Option<Turn> {
+        util::disk_info(path).rotational.then(Turn::default)
+    }
+
+    fn read<T>(own: Option<&Turn>, is_whole: bool, read: impl FnOnce() -> T) -> T {
+        /// Also when reading breaks off.
+        struct Leave<'a>(&'a AtomicUsize);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let Some(turn) = own else { return read() };
+        let _leave = is_whole.then(|| {
+            turn.pictures.fetch_add(1, Ordering::Relaxed);
+            Leave(&turn.pictures)
+        });
+        let _turn = lock(&turn.reading);
+        read()
+    }
 }
 
 /// 7-Zip's objects may move between threads as long as only one uses them at a time.
@@ -52,6 +96,8 @@ struct Solid {
     /// Also needed by the window, so nobody reads or writes files while holding it.
     state: Mutex<SolidState>,
     arrived: Condvar,
+    /// Must not be called while holding the state, because they ask for it.
+    listeners: Mutex<Vec<Listener>>,
     /// Pictures that do not fit into memory are in a file that vanishes with the process. The number is its length.
     spill: Mutex<Option<(Arc<File>, u64)>>,
 }
@@ -84,16 +130,18 @@ impl Store {
     /// How many pictures have been read as a whole.
     #[cfg(test)]
     pub fn reads(&self) -> usize {
-        self.1.load(std::sync::atomic::Ordering::Relaxed)
+        self.1.load(Ordering::Relaxed)
     }
 
+    /// All of them are on the same disk.
     pub fn files(files: Vec<PathBuf>) -> Store {
-        Store::new(Inner::Files(files))
+        let turn = files.first().and_then(|file| Turn::on(file));
+        Store::new(Inner::Files(files, turn))
     }
 
     /// `pictures` are the item indices that may be asked for.
     pub fn archive(info: Arc<ArchiveInfo>, password: Option<String>, pictures: &[u32]) -> Store {
-        let solid = (!info.random_access()).then(|| {
+        let solid = (!info.is_random_access_read()).then(|| {
             let wanted: HashSet<u32> = pictures.iter().copied().collect();
             let mut blocks: HashMap<Option<u32>, Vec<u32>> = HashMap::new();
             let mut block_of = HashMap::new();
@@ -102,9 +150,9 @@ impl Store {
                 block_of.insert(item.index, item.block);
             }
             blocks.values_mut().for_each(|b| b.sort_unstable());
-            Solid { blocks, block_of, state: Mutex::default(), arrived: Condvar::new(), spill: Mutex::default() }
+            Solid::new(blocks, block_of)
         });
-        let one_reader = util::disk_info(&info.path).rotational.then(Mutex::default);
+        let one_reader = Turn::on(&info.path);
         let shelf = Shelf { info, password, control: Arc::default(), idle: Mutex::default(), one_reader, solid };
         Store::new(Inner::Archive(Box::new(shelf)))
     }
@@ -129,7 +177,27 @@ impl Store {
     pub fn is_ready(&self, picture: u32) -> bool {
         match &*self.0 {
             Inner::Archive(shelf) => shelf.solid.as_ref().is_none_or(|s| lock(&s.state).found.contains_key(&picture)),
-            Inner::Files(_) | Inner::Pages(_) => true,
+            Inner::Files(..) | Inner::Pages(_) => true,
+        }
+    }
+
+    /// Has somebody told as soon as [`Store::is_ready`] may have another answer.
+    pub fn listen(&self, listener: Listener) {
+        let Inner::Archive(shelf) = &*self.0 else { return };
+        if let Some(solid) = &shelf.solid {
+            lock(&solid.listeners).push(listener);
+        }
+    }
+
+    /// Whoever is in no hurry lets others go first who want to read whole pictures from the same hard disk.
+    pub fn make_way(&self, stop: &Control) {
+        let turn = match &*self.0 {
+            Inner::Files(_, turn) => turn.as_ref(),
+            Inner::Archive(shelf) => shelf.one_reader.as_ref(),
+            Inner::Pages(_) => None,
+        };
+        while turn.is_some_and(|turn| turn.pictures.load(Ordering::Relaxed) > 0) && !stop.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -155,7 +223,7 @@ impl Store {
     /// Reading only the beginning of a picture saves reading the rest of it.
     pub fn has_starts(&self) -> bool {
         match &*self.0 {
-            Inner::Files(_) => true,
+            Inner::Files(..) => true,
             Inner::Archive(shelf) => shelf.solid.is_none(),
             Inner::Pages(_) => false,
         }
@@ -164,12 +232,12 @@ impl Store {
     /// At least the first `count` bytes of a picture, if it has so many. Otherwise the same as [`Store::read`].
     pub fn read_start(&self, picture: u32, count: usize, stop: &Control) -> Option<Bytes> {
         match &*self.0 {
-            Inner::Files(files) => {
+            Inner::Files(files, turn) => Turn::read(turn.as_ref(), false, || {
                 let mut data = Vec::with_capacity(count);
                 File::open(files.get(picture as usize)?).ok()?.take(count as u64).read_to_end(&mut data).ok()?;
                 Some(Arc::new(data))
-            }
-            Inner::Archive(shelf) if shelf.solid.is_none() => shelf.read_with(|archive| archive.read_start(picture, count).ok()),
+            }),
+            Inner::Archive(shelf) if shelf.solid.is_none() => shelf.read_with(false, |archive| archive.read_start(picture, count).ok()),
             _ => self.read(picture, stop),
         }
     }
@@ -177,18 +245,19 @@ impl Store {
     /// Blocks until the picture is there. `None` if it cannot be read or `stop` was cancelled.
     pub fn read(&self, picture: u32, stop: &Control) -> Option<Bytes> {
         #[cfg(test)]
-        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.1.fetch_add(1, Ordering::Relaxed);
         match &*self.0 {
-            Inner::Files(files) => {
+            Inner::Files(files, turn) => Turn::read(turn.as_ref(), true, || {
                 let path = files.get(picture as usize)?;
-                if path.metadata().ok()?.len() > LARGEST as u64 {
+                // Whoever has waited for a turn may not be needed any more.
+                if stop.is_cancelled() || path.metadata().ok()?.len() > LARGEST as u64 {
                     return None;
                 }
                 std::fs::read(path).ok().map(Arc::new)
-            }
+            }),
             Inner::Pages(pdf) => pdf.picture(picture, stop).map(Arc::new),
             Inner::Archive(shelf) => match &shelf.solid {
-                None => shelf.read_with(|archive| archive.read(picture, LARGEST).ok()),
+                None => shelf.read_with(true, |archive| archive.read(picture, LARGEST).ok()),
                 Some(solid) => {
                     self.request(picture);
                     let mut state = lock(&solid.state);
@@ -217,16 +286,17 @@ impl Drop for Store {
 }
 
 impl Shelf {
-    fn read_with(&self, read: impl FnOnce(&Archive) -> Option<Vec<u8>>) -> Option<Bytes> {
-        let _turn = self.one_reader.as_ref().map(lock);
-        let idle = lock(&self.idle).pop();
-        let handle = match idle {
-            Some(handle) => handle,
-            None => Handle(Archive::reopen(&self.info, self.password.clone(), &self.control).ok()?),
-        };
-        let data = read(&handle.0);
-        lock(&self.idle).push(handle);
-        data.map(Arc::new)
+    fn read_with(&self, is_whole: bool, read: impl FnOnce(&Archive) -> Option<Vec<u8>>) -> Option<Bytes> {
+        Turn::read(self.one_reader.as_ref(), is_whole, || {
+            let idle = lock(&self.idle).pop();
+            let handle = match idle {
+                Some(handle) => handle,
+                None => Handle(Archive::reopen(&self.info, self.password.clone(), &self.control).ok()?),
+            };
+            let data = read(&handle.0);
+            lock(&self.idle).push(handle);
+            data.map(Arc::new)
+        })
     }
 
     /// Works through the requested blocks of a solid archive.
@@ -260,16 +330,29 @@ impl Shelf {
             for picture in pictures {
                 state.found.entry(*picture).or_insert(Piece::Missing);
             }
-            solid.arrived.notify_all();
+            drop(state);
+            solid.tell();
         }
     }
 }
 
 impl Solid {
+    fn new(blocks: HashMap<Option<u32>, Vec<u32>>, block_of: HashMap<u32, Option<u32>>) -> Solid {
+        Solid { blocks, block_of, state: Mutex::default(), arrived: Condvar::new(), listeners: Mutex::default(), spill: Mutex::default() }
+    }
+
+    /// Something has come out, or is not going to.
+    fn tell(&self) {
+        self.arrived.notify_all();
+        lock(&self.listeners).retain(|listener| listener());
+    }
+
     fn keep(&self, picture: u32, data: Option<Vec<u8>>) {
-        let memory_limit = (util::memory().0 / 16).clamp(256 << 20, 1536 << 20) as usize;
+        let free = util::memory().1;
         let fits = |length: usize| {
             let mut state = lock(&self.state);
+            // What is in there already was free before, so the limit does not shrink while it is being used.
+            let memory_limit = part_of(free + state.in_memory as u64, 4, 64 << 20, 1536 << 20);
             let fits = state.in_memory + length <= memory_limit;
             state.in_memory += if fits { length } else { 0 };
             fits
@@ -280,7 +363,7 @@ impl Solid {
             Some(data) => self.write_out(&data).unwrap_or(Piece::Missing),
         };
         lock(&self.state).found.insert(picture, piece);
-        self.arrived.notify_all();
+        self.tell();
     }
 
     fn write_out(&self, data: &[u8]) -> Option<Piece> {
@@ -322,7 +405,10 @@ impl Piece {
         match self {
             Piece::Memory(data) => Some(data),
             Piece::Disk { file, offset, length } => {
-                let mut data = vec![0; length];
+                // There may not be enough memory, which would end the program with `vec!`.
+                let mut data = Vec::new();
+                data.try_reserve_exact(length).ok()?;
+                data.resize(length, 0);
                 let mut done = 0;
                 while done < length {
                     match file.seek_read(&mut data[done..], offset + done as u64) {
@@ -368,6 +454,7 @@ mod tests {
             let find = |n: usize| info.items.iter().find(|i| i.path == format!("{n:02}.jpg")).unwrap().index;
             let all: Vec<u32> = info.items.iter().map(|i| i.index).collect();
             let store = Store::archive(info.clone(), None, &all);
+            assert_eq!(store.has_starts(), info.is_random_access_read());
             for n in [11, 0, 7, 7, 3] {
                 for count in [100, 1 << 20] {
                     let start = store.read_start(find(n), count, &stop).unwrap();
@@ -383,8 +470,7 @@ mod tests {
 
     #[test]
     fn overflow_goes_to_disk() {
-        let solid =
-            Solid { blocks: HashMap::new(), block_of: HashMap::new(), state: Mutex::default(), arrived: Condvar::new(), spill: Mutex::default() };
+        let solid = Solid::new(HashMap::new(), HashMap::new());
         let first = solid.write_out(&[1; 1000]).unwrap();
         let second = solid.write_out(&[2; 500]).unwrap();
         // The window can go on while a picture comes from the disk.
@@ -397,5 +483,52 @@ mod tests {
         // Whoever still has a piece can read it, even when the archive has been closed.
         drop(solid);
         assert_eq!(*first.fetch().unwrap(), vec![1; 1000]);
+    }
+
+    #[test]
+    fn listeners_hear_of_pictures_until_they_have_enough() {
+        let solid = Arc::new(Solid::new(HashMap::new(), HashMap::new()));
+        let heard = Arc::new(AtomicUsize::new(0));
+        let (own, state) = (heard.clone(), Arc::downgrade(&solid));
+        lock(&solid.listeners).push(Box::new(move || {
+            // Whoever is told looks at once whether it is there, so nothing may be locked any more.
+            let found = state.upgrade().unwrap().state.try_lock().unwrap().found.len();
+            own.store(found, Ordering::Relaxed);
+            found < 2
+        }));
+        for picture in 0..3 {
+            solid.keep(picture, Some(vec![7; 10]));
+        }
+        assert_eq!((heard.load(Ordering::Relaxed), lock(&solid.listeners).len()), (2, 0));
+    }
+
+    #[test]
+    fn some_memory_is_left_to_others() {
+        let mb = 1u64 << 20;
+        let part = |free: u64| part_of(free * mb, 4, 64 << 20, 1536 << 20) as u64 / mb;
+        assert_eq!([0, 1024, 1200, 2048, 5120, 64 << 10].map(part), [64, 64, 64, 256, 1024, 1536]);
+    }
+
+    /// Reading sizes in advance must not keep anybody from seeing a page.
+    #[test]
+    fn whoever_is_in_no_hurry_waits_for_whole_pictures() {
+        let (turn, stop) = (Turn::default(), Control::default());
+        turn.pictures.store(1, Ordering::Relaxed);
+        let store = Store::new(Inner::Files(vec![PathBuf::from("nothing")], Some(turn)));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| store.make_way(&stop));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            let Inner::Files(_, Some(turn)) = &*store.0 else { unreachable!() };
+            turn.pictures.store(0, Ordering::Relaxed);
+            waiting.join().unwrap();
+            // Those who read are counted, and leave when they are done.
+            Turn::read(Some(turn), true, || assert_eq!(turn.pictures.load(Ordering::Relaxed), 1));
+            Turn::read(Some(turn), false, || assert_eq!(turn.pictures.load(Ordering::Relaxed), 0));
+        });
+        assert!(store.read(0, &stop).is_none());
+        store.make_way(&stop);
+        // Everybody else goes on at once.
+        Store::files(vec![PathBuf::new()]).make_way(&stop);
     }
 }

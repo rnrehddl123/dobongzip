@@ -445,16 +445,32 @@ impl Book {
 pub struct Files {
     numbers: HashMap<String, u32>,
     read: Box<dyn Fn(u32) -> Option<Bytes> + Send + Sync>,
+    /// Reads only the beginning, if there is a way to do that. See [`Files::with_starts`].
+    read_start: Option<ReadStart>,
+    /// The sizes of pictures in pixels, as far as anybody has asked for them.
+    sizes: Mutex<HashMap<u32, (f32, f32)>>,
     /// Drawings that stand in the middle of a document instead of having a file, and the paths of the documents.
     drawings: Mutex<Vec<(String, Bytes)>>,
 }
+
+type ReadStart = Box<dyn Fn(u32, usize) -> Option<Bytes> + Send + Sync>;
+
+/// Pictures tell their size somewhere in here, unless a photo has a large preview or color profile in front of it.
+const START: usize = 64 << 10;
 
 /// The numbers of these drawings begin here.
 const DRAWN: u32 = 1 << 31;
 
 impl Files {
     pub fn new(paths: impl Iterator<Item = (String, u32)>, read: impl Fn(u32) -> Option<Bytes> + Send + Sync + 'static) -> Files {
-        Files { numbers: paths.map(|(path, number)| (key(&path), number)).collect(), read: Box::new(read), drawings: Mutex::default() }
+        let numbers = paths.map(|(path, number)| (key(&path), number)).collect();
+        Files { numbers, read: Box::new(read), read_start: None, sizes: Mutex::default(), drawings: Mutex::default() }
+    }
+
+    /// Finds out the sizes of pictures without reading all of them. `read_start` gets the number of a file and has to return
+    /// at least so many bytes from its beginning, or everything if there are fewer.
+    pub fn with_starts(self, read_start: impl Fn(u32, usize) -> Option<Bytes> + Send + Sync + 'static) -> Files {
+        Files { read_start: Some(Box::new(read_start)), ..self }
     }
 
     /// For something that is a single file itself.
@@ -475,9 +491,29 @@ impl Files {
 
     /// The size of a picture in pixels, as far as that is known without looking at all of it.
     pub fn size_of(&self, number: u32) -> Option<(f32, f32)> {
-        let data = self.read(number)?;
-        let drawing = Drawing::read(&data).map(|drawing| drawing.size());
-        drawing.or_else(|| decode::size_of(&data).map(|(w, h)| (w as f32, h as f32)))
+        if let Some(size) = lock(&self.sizes).get(&number) {
+            return Some(*size);
+        }
+        let size = self.find_size(number)?;
+        lock(&self.sizes).insert(number, size);
+        Some(size)
+    }
+
+    fn find_size(&self, number: u32) -> Option<(f32, f32)> {
+        let told = |data: &[u8]| decode::size_of(data).map(|(w, h)| (w as f32, h as f32));
+        let start = match &self.read_start {
+            Some(read_start) if number < DRAWN => Some(read_start(number, START)?),
+            _ => None,
+        };
+        if let Some(size) = start.as_ref().and_then(|start| told(start)) {
+            return Some(size);
+        }
+        // Drawings are needed as a whole, and so are photos with too much in front of their size.
+        let data = match start.filter(|start| start.len() < START) {
+            Some(whole) => whole,
+            None => self.read(number)?,
+        };
+        Drawing::read(&data).map(|drawing| drawing.size()).or_else(|| told(&data))
     }
 
     /// Gives a number to a drawing that stands in a document.
@@ -2613,6 +2649,35 @@ pub mod tests {
         assert_eq!([DRAWN, 4, 9].map(|file| files.path(file)), ["a.svg", "c.gif", ""]);
         // Whoever shows photos could not show these.
         assert_eq!(book.only_pictures(), None);
+    }
+
+    #[test]
+    fn pictures_are_not_read_for_their_size() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let long = |start: &[u8]| [start, &vec![7; 2 * START]].concat();
+        let svg = |length: usize| format!("<svg width='30' height='20'>{}</svg>", " ".repeat(length)).into_bytes();
+        // The size of the second photo comes after a preview.
+        let preview = [[0xFF, 0xE2, 0xF0, 0x00].as_slice(), &[7; 0xF000 - 2]].concat();
+        let size = b"\xFF\xC0\0\x0B\x08\x01\x2C\x02\x58\x03";
+        let contents = [
+            long(b"GIF89a\x05\0\x04\0"),
+            long(&[b"\xFF\xD8".as_slice(), size].concat()),
+            long(&[b"\xFF\xD8".as_slice(), &preview, &preview, size].concat()),
+            svg(10),
+            svg(2 * START),
+        ];
+        let (contents, reads) = (Arc::new(contents), Arc::new(AtomicUsize::new(0)));
+        let (all, starts, own) = (contents.clone(), contents.clone(), reads.clone());
+        let files = Files::new(std::iter::empty(), move |number| {
+            own.fetch_add(1, Ordering::Relaxed);
+            all.get(number as usize).cloned().map(Arc::new)
+        });
+        let files = files.with_starts(move |number, count| starts.get(number as usize).map(|data| Arc::new(data[..count.min(data.len())].to_vec())));
+        for (number, size, wanted) in [(0, Some((5.0, 4.0)), 0), (1, Some((600.0, 300.0)), 0), (2, Some((600.0, 300.0)), 1), (3, Some((30.0, 20.0)), 0), (4, Some((30.0, 20.0)), 1), (9, None, 0)] {
+            assert_eq!((files.size_of(number), reads.swap(0, Ordering::Relaxed)), (size, wanted), "{number}");
+            // Once is enough.
+            assert_eq!((files.size_of(number), reads.swap(0, Ordering::Relaxed)), (size, 0), "{number}");
+        }
     }
 
     #[test]

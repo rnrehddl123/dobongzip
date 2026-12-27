@@ -1,6 +1,6 @@
 //! Raw 7-Zip interfaces and the loader for the bundled 7z.dll.
 //!
-//! Declarations follow CPP/7zip/{IStream,IProgress,IPassword}.h and Archive/IArchive.h (26.06).
+//! Declarations follow CPP/7zip/{IStream,IProgress,IPassword,ICoder}.h and Archive/IArchive.h (26.06).
 //! Interface pointers are plain `*mut c_void` so that reference ownership stays explicit.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use windows::Win32::Foundation::SysAllocStringLen;
+use windows::Win32::Foundation::{SysAllocStringLen, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
@@ -57,6 +57,27 @@ pub unsafe trait IOutStream: ISequentialOutStream {
 #[interface("23170F69-40C1-278A-0000-000300060000")]
 pub unsafe trait IStreamGetSize: IUnknown {
     pub fn GetSize(&self, size: *mut u64) -> HRESULT;
+}
+
+// ---- compression methods without an archive around them ----
+
+#[interface("23170F69-40C1-278A-0000-000400050000")]
+pub unsafe trait ICompressCoder: IUnknown {
+    pub fn Code(&self, input: *mut c_void, output: *mut c_void, in_size: *const u64, out_size: *const u64, progress: *mut c_void) -> HRESULT;
+}
+
+#[interface("23170F69-40C1-278A-0000-000400200000")]
+pub unsafe trait ICompressSetCoderProperties: IUnknown {
+    pub fn SetCoderProperties(&self, ids: *const u32, values: *const PropVar, count: u32) -> HRESULT;
+}
+
+pub mod coder_prop {
+    pub const NUM_FAST_BYTES: u32 = 8;
+    pub const LEVEL: u32 = 15;
+}
+
+pub mod method_id {
+    pub const DEFLATE: u64 = 0x04_0108;
 }
 
 // ---- progress, passwords ----
@@ -383,9 +404,19 @@ type CreateObjectFn = unsafe extern "system" fn(*const GUID, *const GUID, *mut *
 type CountFn = unsafe extern "system" fn(*mut u32) -> HRESULT;
 type PropertyFn = unsafe extern "system" fn(u32, u32, *mut PropVar) -> HRESULT;
 
+type CreateCoderFn = unsafe extern "system" fn(u32, *const GUID, *mut *mut c_void) -> HRESULT;
+
 pub struct Library {
     create: CreateObjectFn,
     pub formats: Vec<Format>,
+    /// `None` if another library than the built-in one does not have them.
+    encoders: Option<Encoders>,
+}
+
+struct Encoders {
+    create: CreateCoderFn,
+    /// The method of every encoder, and its number in the library.
+    list: Vec<(u64, u32)>,
 }
 
 static OTHER: OnceLock<PathBuf> = OnceLock::new();
@@ -431,7 +462,7 @@ impl Library {
                 return Err(missing());
             }
             let formats = (0..n).filter_map(|i| read_format(property, i)).collect();
-            Ok(Library { create, formats })
+            Ok(Library { create, formats, encoders: read_encoders(module) })
         }
     }
 
@@ -447,6 +478,21 @@ impl Library {
         self.create(format)
     }
 
+    /// Compresses with nothing but this method (see [`method_id`]). Not every library can do that, so there has to be
+    /// another way as well.
+    pub fn create_encoder(&self, method_id: u64) -> Result<ICompressCoder, HRESULT> {
+        let encoders = self.encoders.as_ref().ok_or(E_NOTIMPL)?;
+        let (_, index) = encoders.list.iter().find(|(id, _)| *id == method_id).ok_or(E_NOTIMPL)?;
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            let hr = (encoders.create)(*index, &ICompressCoder::IID, &mut raw);
+            if hr.is_err() || raw.is_null() {
+                return Err(if hr.is_err() { hr } else { E_FAIL });
+            }
+            Ok(ICompressCoder::from_raw(raw))
+        }
+    }
+
     fn create<T: Interface>(&self, format: &Format) -> Result<T, HRESULT> {
         let mut raw = std::ptr::null_mut();
         unsafe {
@@ -457,6 +503,25 @@ impl Library {
             Ok(T::from_raw(raw))
         }
     }
+}
+
+unsafe fn read_encoders(module: HMODULE) -> Option<Encoders> {
+    const ID: u32 = 0;
+    const ENCODER: u32 = 3;
+    let create: CreateCoderFn = std::mem::transmute(GetProcAddress(module, s!("CreateEncoder"))?);
+    let count: CountFn = std::mem::transmute(GetProcAddress(module, s!("GetNumberOfMethods"))?);
+    let property: PropertyFn = std::mem::transmute(GetProcAddress(module, s!("GetMethodProperty"))?);
+    let mut n = 0;
+    if count(&mut n).is_err() {
+        return None;
+    }
+    let get = |index: u32, id: u32| {
+        let mut value = PropVar::default();
+        let _ = property(index, id, &mut value);
+        value
+    };
+    let list = (0..n).filter(|i| !get(*i, ENCODER).is_empty()).filter_map(|i| Some((get(i, ID).as_u64()?, i))).collect();
+    Some(Encoders { create, list })
 }
 
 /// Every file extension the engine can open, plus the volume suffixes.
@@ -566,6 +631,16 @@ mod tests {
             use_library(path.into());
             assert_eq!(OTHER.get(), None, "{path}");
         }
+    }
+
+    #[test]
+    fn encoders_are_found_by_their_method() {
+        let library = Library::get().unwrap();
+        assert!(library.create_encoder(method_id::DEFLATE).is_ok());
+        assert_eq!(library.create_encoder(0x7777_7777).err(), Some(E_NOTIMPL));
+        // Another library may only know archives.
+        let other = Library { create: library.create, formats: Vec::new(), encoders: None };
+        assert_eq!(other.create_encoder(method_id::DEFLATE).err(), Some(E_NOTIMPL));
     }
 
     #[test]

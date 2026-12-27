@@ -1964,6 +1964,9 @@ impl View for App {
                     ui.caption_buttons(BAR, in_window, in_window);
                 }
             }
+        } else if let Some(shelf) = &mut self.shelf {
+            // What lies above needs the disk, the processor and the memory for itself.
+            shelf.rest();
         }
         ui.block(modal);
         let below = if self.passing { !self.before.is_empty() } else { self.has_page() };

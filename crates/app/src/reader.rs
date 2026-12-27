@@ -55,7 +55,9 @@ impl Volume {
     pub fn read(info: &ArchiveInfo, store: &Arc<Store>) -> Result<Volume, Fault> {
         let own = store.clone();
         let paths = info.items.iter().filter(|item| !item.is_dir).map(|item| (item.path.clone(), item.index));
-        let files = Arc::new(Files::new(paths, move |number| own.read(number, &Control::default())));
+        let files = Files::new(paths, move |number| own.read(number, &Control::default()));
+        let own = store.clone();
+        let files = Arc::new(files.with_starts(move |number, count| own.read_start(number, count, &Control::default())));
         // Whatever is wrong with a book, its archive can be opened all the same.
         let book = catch_unwind(AssertUnwindSafe(|| Book::read(&files))).unwrap_or(Err(Fault::Empty))?;
         let print = comic::print_of(&Origin::Archive(info.path.clone()));

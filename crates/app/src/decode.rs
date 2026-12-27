@@ -2,6 +2,7 @@
 
 use std::alloc::{alloc_zeroed, Layout};
 
+use dz_engine::util;
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Imaging::*;
@@ -44,8 +45,18 @@ impl Drop for ImagingThread {
     }
 }
 
-#[allow(non_upper_case_globals)]
 pub fn decode(data: &[u8], detail: Detail) -> Result<Decoded> {
+    decode_mode(data, detail, true)
+}
+
+/// Only the first picture of an animation, in no more detail than asked for. For those that nobody is looking at yet: all
+/// of the others together may need hundreds of megabytes. Everything else is the same as with [`decode`].
+pub fn decode_still(data: &[u8], detail: Detail) -> Result<Decoded> {
+    decode_mode(data, detail, false)
+}
+
+#[allow(non_upper_case_globals)]
+fn decode_mode(data: &[u8], detail: Detail, animate: bool) -> Result<Decoded> {
     unsafe {
         let wic = wic()?;
         let stream = wic.CreateStream()?;
@@ -54,10 +65,12 @@ pub fn decode(data: &[u8], detail: Detail) -> Result<Decoded> {
         let moves = !matches!(detail, Detail::Thumb(_)) && decoder.GetFrameCount()? > 1;
         let format = decoder.GetContainerFormat()?;
         let animation = match format {
-            GUID_ContainerFormatGif if moves => gif_animation(&wic, &decoder).ok(),
-            GUID_ContainerFormatWebp if moves => webp_animation(&wic, &decoder).ok(),
+            GUID_ContainerFormatGif if moves && animate => gif_animation(&wic, &decoder).ok(),
+            GUID_ContainerFormatWebp if moves && animate => webp_animation(&wic, &decoder).ok(),
             _ => None,
         };
+        // Animations have no margins, so a picture that stands in for one must not have any either.
+        let stands_in = !animate && moves && matches!(format, GUID_ContainerFormatGif | GUID_ContainerFormatWebp);
         if let Some(animation) = animation {
             return Ok(animation);
         }
@@ -78,8 +91,8 @@ pub fn decode(data: &[u8], detail: Detail) -> Result<Decoded> {
         match detail {
             Detail::Thumb(side) => pixels = shortened(pixels, side),
             // The margins are only looked up in the version that fits into the window.
-            Detail::Fit(..) => content = without_margins(&pixels),
-            Detail::Width(_) | Detail::Full => {}
+            Detail::Fit(..) if !stands_in => content = without_margins(&pixels),
+            Detail::Fit(..) | Detail::Width(_) | Detail::Full => {}
         }
         Ok(Decoded { width, height, frames: vec![(pixels, 0.0)], content, is_ink: false })
     }
@@ -443,18 +456,21 @@ fn without_margins(pixels: &Pixels) -> Option<Rect> {
 
 // ---- animations ----
 
-/// All frames together have to fit into memory. Otherwise there is only a still picture.
-const MOST_FRAMES: usize = 768 << 20;
+/// How many bytes all frames together may take up if this much memory is free. Otherwise there is only a still picture.
+fn most_frames(free: u64) -> usize {
+    // The rest of the computer needs some as well, and there may be several animations at once.
+    (free.saturating_sub(1 << 30) / 4).clamp(64 << 20, 768 << 20) as usize
+}
 
-fn is_too_large(width: u32, height: u32, count: u32) -> bool {
+fn is_too_large(width: u32, height: u32, count: u32, most: usize) -> bool {
     // These numbers come out of the file and may be anything.
-    width as u128 * height as u128 * count as u128 * 4 > MOST_FRAMES as u128
+    width as u128 * height as u128 * count as u128 * 4 > most as u128
 }
 
 /// Counts what the frames take up, because each of them may be larger than the first one.
-fn add_frame(used: &mut usize, frame: usize) -> Result<()> {
+fn add_frame(used: &mut usize, frame: usize, most: usize) -> Result<()> {
     *used = used.saturating_add(frame);
-    if *used > MOST_FRAMES { Err(E_OUTOFMEMORY.into()) } else { Ok(()) }
+    if *used > most { Err(E_OUTOFMEMORY.into()) } else { Ok(()) }
 }
 
 /// A copy, if there is enough memory for it.
@@ -470,7 +486,8 @@ unsafe fn webp_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) 
     let count = decoder.GetFrameCount()?;
     let (mut width, mut height) = (0, 0);
     decoder.GetFrame(0)?.GetSize(&mut width, &mut height)?;
-    if is_too_large(width, height, count) {
+    let most = most_frames(util::memory().1);
+    if is_too_large(width, height, count, most) {
         return Err(E_FAIL.into());
     }
     let (mut frames, mut used) = (Vec::with_capacity(count as usize), 0);
@@ -479,7 +496,7 @@ unsafe fn webp_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) 
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
         // Before there are any pixels.
-        add_frame(&mut used, (width as usize).saturating_mul(height as usize).saturating_mul(4))?;
+        add_frame(&mut used, (width as usize).saturating_mul(height as usize).saturating_mul(4), most)?;
         let delay = frame.GetMetadataQueryReader().ok().and_then(|r| number(&r, w!("/ANMF/FrameDuration"))).unwrap_or(0);
         // Like browsers do it.
         let seconds = if delay <= 10 { 0.1 } else { delay as f32 / 1000.0 };
@@ -496,7 +513,7 @@ unsafe fn gif_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -
     first.GetSize(&mut width, &mut height)?;
     let width = number(&whole, w!("/logscrdesc/Width")).filter(|w| *w > 0).unwrap_or(width);
     let height = number(&whole, w!("/logscrdesc/Height")).filter(|h| *h > 0).unwrap_or(height);
-    if is_too_large(width, height, count) {
+    if is_too_large(width, height, count, most_frames(util::memory().1)) {
         return Err(E_FAIL.into());
     }
     let row = width as usize * 4;
@@ -572,6 +589,27 @@ mod tests {
         assert_eq!(pixel(1, 2, 1), [0, 255, 0, 255]);
         assert_eq!(pixel(1, 1, 1), [0, 0, 255, 255]);
         assert_eq!((decoded.frames[0].1, decoded.frames[1].1), (0.2, 0.05));
+    }
+
+    #[test]
+    fn a_still_picture_is_the_first_of_an_animation() {
+        setup();
+        for detail in [Detail::Full, Detail::Fit(100, 100), Detail::Width(100), Detail::Thumb(100)] {
+            let still = decode_still(GIF, detail).unwrap();
+            assert_eq!((still.width, still.height, still.frames.len(), still.content), (4, 2, 1, None), "{detail:?}");
+            // The green pixel only comes with the second one.
+            assert_eq!(still.frames[0].0.data, [0, 0, 255, 255].repeat(8));
+        }
+        // It is as small as wanted, unlike the animation.
+        let sizes = [decode_still, decode].map(|decode| decode(GIF, Detail::Fit(2, 2)).unwrap().frames.iter().map(|(p, _)| p.width).collect::<Vec<_>>());
+        assert_eq!(sizes, [vec![2], vec![4, 4]]);
+        assert!(decode_still(b"not a picture", Detail::Full).is_err());
+    }
+
+    #[test]
+    fn animations_leave_memory_to_others() {
+        const GB: u64 = 1 << 30;
+        assert_eq!([0, GB, 2 * GB, 3 * GB, 4 * GB, 64 * GB].map(|free| most_frames(free) >> 20), [64, 64, 256, 512, 768, 768]);
     }
 
     /// Frames may claim to lie anywhere, also beside and below the picture.
@@ -809,13 +847,14 @@ mod tests {
 
     #[test]
     fn numbers_from_files_may_be_anything() {
-        assert!(!is_too_large(1000, 1000, 100));
-        assert!(is_too_large(1000, 1000, 400));
+        const MOST: usize = 768 << 20;
+        assert!(!is_too_large(1000, 1000, 100, MOST));
+        assert!(is_too_large(1000, 1000, 400, MOST));
         // With 64 bits this would come out as zero.
-        assert!(is_too_large(1 << 24, 1 << 24, 1 << 14) && is_too_large(u32::MAX, u32::MAX, u32::MAX));
+        assert!(is_too_large(1 << 24, 1 << 24, 1 << 14, MOST) && is_too_large(u32::MAX, u32::MAX, u32::MAX, MOST));
         let mut used = 0;
-        assert!((0..3).all(|_| add_frame(&mut used, 256 << 20).is_ok()) && add_frame(&mut used, 4).is_err());
-        assert!(add_frame(&mut 5, usize::MAX).is_err());
+        assert!((0..3).all(|_| add_frame(&mut used, 256 << 20, MOST).is_ok()) && add_frame(&mut used, 4, MOST).is_err());
+        assert!(add_frame(&mut 5, usize::MAX, MOST).is_err());
         assert_eq!(copied(&[1, 2]).unwrap(), [1, 2]);
         assert_eq!(zeroed(3).unwrap(), [0; 3]);
         assert!(zeroed(0).is_none() && zeroed(usize::MAX).is_none() && zeroed(isize::MAX as usize).is_none());

@@ -163,9 +163,69 @@ impl ReadAt for Files {
     }
 }
 
+/// Memory is taken in pieces of this size. However much follows, nothing that is there already has to be moved.
+const PIECE: usize = 1 << 20;
+
+/// Data that grows without anybody knowing how large it gets.
+#[derive(Default)]
+pub struct Pieces {
+    /// Every piece but the last one is full.
+    pieces: Vec<Vec<u8>>,
+    size: usize,
+}
+
+impl Pieces {
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// False if Windows has no more memory to give. Then nothing has been added.
+    pub fn add(&mut self, mut data: &[u8]) -> bool {
+        let missing = (self.size + data.len()).div_ceil(PIECE) - self.pieces.len();
+        let mut fresh = Vec::new();
+        if self.pieces.try_reserve(missing).is_err() || fresh.try_reserve_exact(missing).is_err() {
+            return false;
+        }
+        for _ in 0..missing {
+            let mut piece = Vec::new();
+            if piece.try_reserve_exact(PIECE).is_err() {
+                return false;
+            }
+            fresh.push(piece);
+        }
+        let mut at = self.size / PIECE;
+        self.pieces.append(&mut fresh);
+        self.size += data.len();
+        while !data.is_empty() {
+            let piece = &mut self.pieces[at];
+            let (now, later) = data.split_at(data.len().min(PIECE - piece.len()));
+            piece.extend_from_slice(now);
+            data = later;
+            at += 1;
+        }
+        true
+    }
+
+    pub fn write_to(&self, file: &mut impl io::Write) -> io::Result<()> {
+        self.pieces.iter().try_for_each(|piece| file.write_all(piece))
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> usize {
+        let mut done = 0;
+        while done < buffer.len() {
+            let Some(at) = offset.checked_add(done as u64).filter(|at| *at < self.size as u64) else { break };
+            let piece = &self.pieces[at as usize / PIECE][at as usize % PIECE..];
+            let count = piece.len().min(buffer.len() - done);
+            buffer[done..done + count].copy_from_slice(&piece[..count]);
+            done += count;
+        }
+        done
+    }
+}
+
 /// Decompressed inner archive (the .tar of a .tar.gz) kept in memory or in a temporary file.
 pub enum Spill {
-    Memory(Vec<u8>),
+    Memory(Pieces),
     /// Deleted by the system when the last handle closes.
     Disk(File, u64),
 }
@@ -173,19 +233,14 @@ pub enum Spill {
 impl ReadAt for Spill {
     fn size(&self) -> u64 {
         match self {
-            Spill::Memory(data) => data.len() as u64,
+            Spill::Memory(data) => data.size() as u64,
             Spill::Disk(_, size) => *size,
         }
     }
 
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         match self {
-            Spill::Memory(data) => {
-                let rest = data.get(offset as usize..).unwrap_or(&[]);
-                let n = rest.len().min(buffer.len());
-                buffer[..n].copy_from_slice(&rest[..n]);
-                Ok(n)
-            }
+            Spill::Memory(data) => Ok(data.read_at(buffer, offset)),
             Spill::Disk(file, _) => file.seek_read(buffer, offset),
         }
     }
@@ -423,6 +478,12 @@ impl ExtractCallback {
 
 const ASK_SKIP: i32 = 2;
 
+/// How large a dictionary may be. 7-Zip only asks about enormous ones. Up to half of the memory, Windows can make room by
+/// itself. More has to be free already, and some always stays for everything else.
+fn largest_dictionary(total: u64, free: u64) -> u64 {
+    (total / 4 * 3).min(free.max(total / 2))
+}
+
 impl IProgress_Impl for ExtractCallback_Impl {
     unsafe fn SetTotal(&self, total: u64) -> HRESULT {
         self.failure.guard(|| {
@@ -505,8 +566,9 @@ impl IArchiveRequestMemoryUseCallback_Impl for ExtractCallback_Impl {
         if allowed.is_null() || answer.is_null() {
             return E_POINTER;
         }
-        // RAR7 dictionaries can ask for tens of gigabytes. Allow what fits in physical memory.
-        if required <= crate::util::memory().0 / 4 * 3 {
+        // RAR7 dictionaries can ask for tens of gigabytes.
+        let (total, free) = crate::util::memory();
+        if required <= largest_dictionary(total, free) {
             *allowed = (*allowed).max(required);
             *answer = ALLOW;
             S_OK
@@ -625,11 +687,46 @@ impl ICryptoGetTextPassword_Impl for OpenCallback_Impl {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dictionaries_have_to_fit_into_the_memory() {
+        const GB: u64 = 1 << 30;
+        for (total, free, expected) in [(8, 1, 4), (8, 5, 5), (8, 7, 6), (16, 2, 8), (64, 60, 48)] {
+            assert_eq!(largest_dictionary(total * GB, free * GB), expected * GB, "{free} of {total}");
+        }
+    }
+
+    #[test]
+    fn pieces_are_read_across_their_borders() {
+        let data: Vec<u8> = (0..PIECE * 3 + 5).map(|i| (i % 251) as u8).collect();
+        let mut pieces = Pieces::default();
+        assert!(pieces.add(&[]) && pieces.read_at(&mut [0; 4], 0) == 0);
+        // Ends right at a border once.
+        let mut rest = data.as_slice();
+        for count in [7, PIECE - 7, 1, PIECE * 2, 4] {
+            assert!(pieces.add(&rest[..count]));
+            rest = &rest[count..];
+        }
+        assert!(rest.is_empty() && pieces.size() == data.len());
+        assert!(pieces.pieces.len() == 4 && pieces.pieces.iter().all(|p| p.capacity() == PIECE));
+        for (at, count) in [(0, data.len() + 9), (PIECE - 1, 2), (PIECE, PIECE + 1), (data.len() - 1, 5), (data.len(), 5)] {
+            let mut buffer = vec![0; count];
+            let n = pieces.read_at(&mut buffer, at as u64);
+            assert_eq!(n, count.min(data.len() - at), "{at}");
+            assert!(buffer[..n] == data[at..at + n], "{at}");
+        }
+        assert_eq!(pieces.read_at(&mut [0; 4], u64::MAX), 0);
+        let mut written = Vec::new();
+        pieces.write_to(&mut written).unwrap();
+        assert!(written == data);
+    }
+
     /// Reads through the COM interface with many sizes and seeks, and compares with the source.
     #[test]
     fn reads_match_the_source() {
         let data: Vec<u8> = (0..1_000_003u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
-        let stream = IInStream::from(InStream::new(Arc::new(Spill::Memory(data.clone())), 300 << 10));
+        let mut pieces = Pieces::default();
+        assert!(pieces.add(&data));
+        let stream = IInStream::from(InStream::new(Arc::new(Spill::Memory(pieces)), 300 << 10));
         let mut position = 0usize;
         let mut seed = 12345u32;
         let mut next = |limit: u32| {

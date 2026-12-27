@@ -1,0 +1,1550 @@
+//! Writes new ZIP files on several processors at once. The compression itself is that of the [`crate::codec`], or of 7z.dll
+//! if there is none.
+//!
+//! 7-Zip compresses every file on a single processor. Here, large files are cut into pieces that become one Deflate stream
+//! again, so that every program can read them. What nothing is gained from is stored as it is.
+//!
+//! Whoever is free takes the next piece of work, and everything gets into the archive in the order it was taken in. Nobody
+//! runs far ahead of that, so there is never more than a few pieces per processor in memory.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::File;
+use std::io;
+use std::ops::Range;
+use std::os::windows::fs::{FileExt, MetadataExt};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows_core::{implement, Interface, HRESULT};
+
+use crate::codec::{Codec, Deflater};
+use crate::crc::Crc;
+use crate::create::{is_compressed, Source, Sum, Taken};
+use crate::error::{os_message, Error, Result};
+use crate::extract::{Problem, Progress};
+use crate::identity::Identity;
+use crate::sevenzip::*;
+use crate::streams::{hresult_from_io, lock, Control, Failure};
+use crate::util;
+
+/// Larger files are cut into pieces of this size. Looking back only 32 KB, Deflate loses next to nothing at the borders.
+const CHUNK: usize = 4 << 20;
+/// So far does Deflate look back. The codec can do that beyond the beginning of a piece.
+const WINDOW: usize = 32 << 10;
+/// So much of a file tells whether compressing it is worth it.
+const SAMPLE: usize = 1 << 20;
+/// Smaller files are not worth asking.
+const SAMPLED: usize = 256 << 10;
+/// Small files are handed out together, because most of them are done in no time.
+const BATCH: usize = 32;
+/// Every compressor needs a few megabytes for itself, besides the pieces that it works on.
+const WORKER_MEMORY: u64 = 32 << 20;
+
+pub(crate) struct Settings {
+    /// As 7-Zip counts them. With 0, everything is stored.
+    pub level: u32,
+    /// Compresses instead of 7-Zip. It does not care about the word size.
+    pub codec: Option<&'static Codec>,
+    pub word_size: Option<u32>,
+    /// Stores what is compressed already, without trying anything else.
+    pub auto: bool,
+    /// Tells when files were created and opened as well.
+    pub all_times: bool,
+    pub threads: usize,
+    /// The files are on a disk that has to move its head for each of them.
+    pub one_reader: bool,
+}
+
+impl Settings {
+    /// How many can work at the same time without filling the memory.
+    pub fn threads_for(wanted: Option<u32>) -> usize {
+        let cpus = util::cpu_count();
+        let wanted = wanted.map_or(cpus, |threads| (threads as usize).min(cpus));
+        wanted.min((util::memory().1 / 2 / WORKER_MEMORY) as usize).max(1)
+    }
+}
+
+/// Where the archive goes.
+pub(crate) trait Output {
+    fn write_at(&mut self, data: &[u8], position: u64) -> Result<()>;
+}
+
+#[derive(Default)]
+pub(crate) struct Finished {
+    /// By the position of the source.
+    pub taken: HashMap<u32, Taken>,
+    /// Files that could not be opened. They are not in the archive.
+    pub unreadable: Vec<Problem>,
+}
+
+/// Whether the engine can do what is needed here without the codec.
+pub(crate) fn is_possible() -> bool {
+    Library::get().is_ok_and(|library| library.create_encoder(method_id::DEFLATE).is_ok())
+}
+
+pub(crate) fn write(sources: &[&Source], settings: &Settings, output: &mut dyn Output, progress: &Progress) -> Result<Finished> {
+    let job = Job {
+        sources,
+        settings,
+        progress,
+        window: settings.threads as u64 + 2,
+        feed: Mutex::default(),
+        state: Mutex::default(),
+        changed: Condvar::new(),
+        failure: Failure::default(),
+    };
+    let mut archive = Archive {
+        output: Buffered { output, data: Vec::new(), start: 0 },
+        sources,
+        all_times: settings.all_times,
+        all: Vec::new(),
+        current: None,
+        finished: Finished::default(),
+        progress,
+    };
+    std::thread::scope(|scope| {
+        // Short of memory, Windows may give fewer threads than that.
+        let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, || job.guard(|| job.work())).is_ok();
+        let started = if settings.threads > 1 { (0..settings.threads).filter(start).count() } else { 0 };
+        job.guard(|| if started > 0 { job.collect(&mut archive) } else { job.work_alone(&mut archive) });
+    });
+    if let Some(error) = job.failure.take() {
+        return Err(error);
+    }
+    archive.finish()
+}
+
+// ---- handing out the work ----
+
+struct Job<'a> {
+    sources: &'a [&'a Source],
+    settings: &'a Settings,
+    progress: &'a Progress,
+    /// So many pieces of work can be on their way at once.
+    window: u64,
+    /// Whoever wants both this and the state takes this one first.
+    feed: Mutex<Feed<'a>>,
+    state: Mutex<State>,
+    changed: Condvar,
+    failure: Failure,
+}
+
+#[derive(Default)]
+struct Feed<'a> {
+    /// The next source.
+    at: usize,
+    /// How much work has been handed out.
+    handed_out: u64,
+    /// The file that is being cut into pieces, and the next one of them.
+    large: Option<(Arc<Large<'a>>, u64)>,
+}
+
+#[derive(Default)]
+struct State {
+    /// What is ready for the archive, by the number of the work. `true` if that is all of it.
+    ready: HashMap<u64, (Vec<Part>, bool)>,
+    /// How much work is in the archive already, or about to be.
+    collected: u64,
+    /// How much work there is, once that is clear.
+    total: Option<u64>,
+    stopped: bool,
+}
+
+/// A file that is open for reading.
+struct Opened<'a> {
+    index: usize,
+    source: &'a Source,
+    file: File,
+    size: u64,
+    identity: Option<Identity>,
+    times: Times,
+}
+
+struct Large<'a> {
+    opened: Opened<'a>,
+    /// Whether to compress it. The first piece tells.
+    choice: OnceLock<bool>,
+    /// How the pieces end that others are waiting for, by the number of the piece. Reading that from the file once more could
+    /// lead to something else if somebody is writing to it, and then nobody could unpack the next piece.
+    ends: Mutex<HashMap<u64, Vec<u8>>>,
+}
+
+impl Large<'_> {
+    fn chunks(&self) -> u64 {
+        self.opened.size.div_ceil(CHUNK as u64).max(1)
+    }
+}
+
+enum Work<'a> {
+    Batch(Range<usize>),
+    /// What was read already while it was this one's turn.
+    Loaded(Vec<Loaded<'a>>),
+    Unreadable(Problem),
+    Chunk(Arc<Large<'a>>, u64, Option<Arc<Vec<u8>>>),
+}
+
+enum Loaded<'a> {
+    Folder(usize),
+    Unreadable(Problem),
+    Whole(Opened<'a>, Arc<Vec<u8>>),
+    /// It has grown since it was looked at first.
+    Grown(Opened<'a>),
+}
+
+/// What gets into the archive, one after the other.
+enum Part {
+    Folder(usize),
+    Unreadable(Problem),
+    Begin(Entry),
+    Data { data: Arc<Vec<u8>>, crc: u32, length: u64 },
+    End,
+}
+
+struct Entry {
+    index: usize,
+    size: u64,
+    identity: Option<Identity>,
+    times: Times,
+    compressed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Times {
+    created: u64,
+    accessed: u64,
+    modified: u64,
+}
+
+impl Opened<'_> {
+    fn entry(&self, compressed: bool) -> Entry {
+        Entry { index: self.index, size: self.size, identity: self.identity, times: self.times, compressed }
+    }
+
+    /// Less than asked for if the file has become shorter.
+    fn read(&self, offset: u64) -> Result<Arc<Vec<u8>>> {
+        let wanted = self.size.saturating_sub(offset).min(CHUNK as u64) as usize;
+        let mut data = util::try_vec(wanted).ok_or(Error::OutOfMemory)?;
+        let mut filled = 0;
+        while filled < wanted {
+            match self.file.seek_read(&mut data[filled..], offset + filled as u64) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Error::from_hresult(hresult_from_io(&e))),
+            }
+        }
+        data.truncate(filled);
+        Ok(Arc::new(data))
+    }
+}
+
+impl<'a> Job<'a> {
+    /// Tells everybody if something goes wrong, so that nobody waits for what never comes.
+    fn guard(&self, work: impl FnOnce() -> Result<()>) {
+        if self.failure.guard(work) != S_OK {
+            lock(&self.state).stopped = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait<'g>(&self, state: MutexGuard<'g, State>) -> MutexGuard<'g, State> {
+        self.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn proceed(&self) -> Result<()> {
+        if self.progress.control.proceed() { Ok(()) } else { Err(Error::Cancelled) }
+    }
+
+    fn work(&self) -> Result<()> {
+        let mut packer = Packer::new(self.settings, &self.progress.control);
+        while let Some((number, work)) = self.next()? {
+            self.run(work, &mut packer, &mut |parts, is_last| Ok(self.deliver(number, parts, is_last)))?;
+        }
+        Ok(())
+    }
+
+    /// For a single thread, or when Windows does not give any others.
+    fn work_alone(&self, archive: &mut Archive) -> Result<()> {
+        let mut packer = Packer::new(self.settings, &self.progress.control);
+        while let Some((_, work)) = self.next()? {
+            self.run(work, &mut packer, &mut |parts, _| archive.add(parts).map(|_| true))?;
+            lock(&self.state).collected += 1;
+        }
+        Ok(())
+    }
+
+    /// Puts everything into the archive in the right order.
+    fn collect(&self, archive: &mut Archive) -> Result<()> {
+        loop {
+            let parts = {
+                let mut state = lock(&self.state);
+                loop {
+                    if state.stopped || state.total == Some(state.collected) {
+                        return Ok(());
+                    }
+                    let number = state.collected;
+                    if let Some((parts, is_last)) = state.ready.remove(&number) {
+                        state.collected += is_last as u64;
+                        break parts;
+                    }
+                    state = self.wait(state);
+                }
+            };
+            self.changed.notify_all();
+            self.proceed()?;
+            archive.add(parts)?;
+        }
+    }
+
+    /// False if there is no need to carry on.
+    fn deliver(&self, number: u64, parts: Vec<Part>, is_last: bool) -> bool {
+        let mut state = lock(&self.state);
+        // What comes in several parts could be of any length, so it waits for its turn.
+        while !state.stopped && (!is_last && state.collected != number || state.ready.contains_key(&number)) {
+            state = self.wait(state);
+        }
+        if state.stopped {
+            return false;
+        }
+        state.ready.insert(number, (parts, is_last));
+        drop(state);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Waits until there is room for more. `None` when everything is handed out, or if something has gone wrong.
+    fn next(&self) -> Result<Option<(u64, Work<'a>)>> {
+        self.proceed()?;
+        let mut feed = lock(&self.feed);
+        let mut state = lock(&self.state);
+        while !state.stopped && feed.handed_out - state.collected >= self.window {
+            state = self.wait(state);
+        }
+        if state.stopped {
+            return Ok(None);
+        }
+        if feed.large.is_none() && feed.at == self.sources.len() {
+            state.total = Some(feed.handed_out);
+            drop(state);
+            self.changed.notify_all();
+            return Ok(None);
+        }
+        drop(state);
+        let mut work = self.take(&mut feed);
+        // As long as this one holds on to the feed, nobody else reads anything.
+        if self.settings.one_reader {
+            work = match work {
+                Work::Batch(range) => Work::Loaded(self.load(range)?),
+                Work::Chunk(large, number, _) => {
+                    let data = large.opened.read(number * CHUNK as u64)?;
+                    Work::Chunk(large, number, Some(data))
+                }
+                other => other,
+            };
+        }
+        let number = feed.handed_out;
+        feed.handed_out += 1;
+        Ok(Some((number, work)))
+    }
+
+    fn take(&self, feed: &mut Feed<'a>) -> Work<'a> {
+        let (large, number) = match feed.large.take() {
+            Some(next) => next,
+            None if self.sources[feed.at].size > CHUNK as u64 => {
+                feed.at += 1;
+                match self.open(feed.at - 1) {
+                    Ok(opened) => (Arc::new(Large { opened, choice: OnceLock::new(), ends: Mutex::default() }), 0),
+                    Err(problem) => return Work::Unreadable(problem),
+                }
+            }
+            None => {
+                let start = feed.at;
+                let mut bytes = 0;
+                while let Some(source) = self.sources.get(feed.at).filter(|_| feed.at - start < BATCH) {
+                    bytes += source.size;
+                    if bytes > CHUNK as u64 {
+                        break;
+                    }
+                    feed.at += 1;
+                }
+                return Work::Batch(start..feed.at);
+            }
+        };
+        if number + 1 < large.chunks() {
+            feed.large = Some((large.clone(), number + 1));
+        }
+        Work::Chunk(large, number, None)
+    }
+
+    /// Files in use elsewhere can often still be read, so this shares as much as possible.
+    fn open(&self, index: usize) -> std::result::Result<Opened<'a>, Problem> {
+        let source = self.sources[index];
+        let name = &source.name;
+        self.progress.set_current(name.rsplit('\\').next().unwrap_or(name));
+        let opened = File::open(&source.path).and_then(|file| {
+            // The list of a folder can be out of date, but not this.
+            let meta = file.metadata()?;
+            let times = Times { created: meta.creation_time(), accessed: meta.last_access_time(), modified: meta.last_write_time() };
+            Ok(Opened { index, source, size: meta.len(), identity: Identity::of_file(&file).ok(), times, file })
+        });
+        opened.map_err(|e| {
+            self.progress.done.fetch_add(source.size, Ordering::Relaxed);
+            Problem { path: source.path.to_string_lossy().into_owned(), reason: os_message(&e) }
+        })
+    }
+
+    fn load(&self, range: Range<usize>) -> Result<Vec<Loaded<'a>>> {
+        let load = |index: usize| {
+            if self.sources[index].is_dir {
+                return Ok(Loaded::Folder(index));
+            }
+            if self.progress.control.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            Ok(match self.open(index) {
+                Err(problem) => Loaded::Unreadable(problem),
+                Ok(opened) if opened.size > CHUNK as u64 => Loaded::Grown(opened),
+                Ok(opened) => {
+                    let data = opened.read(0)?;
+                    Loaded::Whole(opened, data)
+                }
+            })
+        };
+        range.map(load).collect()
+    }
+
+    /// Hands over what comes of it in one or more steps, until `emit` says that nobody wants any more.
+    fn run(&self, work: Work, packer: &mut Packer, emit: &mut dyn FnMut(Vec<Part>, bool) -> Result<bool>) -> Result<()> {
+        let done = |bytes: usize| self.progress.done.fetch_add(bytes as u64, Ordering::Relaxed);
+        let loaded = match work {
+            Work::Batch(range) => self.load(range)?,
+            Work::Loaded(loaded) => loaded,
+            Work::Unreadable(problem) => vec![Loaded::Unreadable(problem)],
+            Work::Chunk(large, number, data) => {
+                let data = data.map_or_else(|| large.opened.read(number * CHUNK as u64), Ok)?;
+                if number == 0 {
+                    let _ = large.choice.set(packer.is_worth_it(large.opened.source, large.opened.size, &data)?);
+                    self.tell();
+                }
+                let Some(compressed) = self.wait_for(|| large.choice.get().copied()) else { return Ok(()) };
+                let is_last = number + 1 == large.chunks();
+                let mut before = Vec::new();
+                if compressed && self.settings.codec.is_some() {
+                    // This one comes first, so that nobody has to wait for more than reading.
+                    if !is_last {
+                        lock(&large.ends).insert(number, end_of(&data).to_vec());
+                        self.tell();
+                    }
+                    if number > 0 {
+                        let Some(end) = self.wait_for(|| lock(&large.ends).remove(&(number - 1))) else { return Ok(()) };
+                        before = end;
+                    }
+                }
+                let mut parts = Vec::new();
+                if number == 0 {
+                    parts.push(Part::Begin(large.opened.entry(compressed)));
+                }
+                parts.push(packer.pack_chunk(&before, &data, compressed, is_last)?);
+                if is_last {
+                    parts.push(Part::End);
+                }
+                done(data.len());
+                return emit(parts, true).map(drop);
+            }
+        };
+        let mut parts = Vec::with_capacity(loaded.len() * 3);
+        for item in loaded {
+            match item {
+                Loaded::Folder(index) => parts.push(Part::Folder(index)),
+                Loaded::Unreadable(problem) => parts.push(Part::Unreadable(problem)),
+                Loaded::Whole(opened, data) => {
+                    let packed = packer.pack_whole(opened.source, &data)?;
+                    parts.push(Part::Begin(opened.entry(packed.is_some())));
+                    parts.push(Part::Data { crc: sum_of(&data), length: data.len() as u64, data: packed.unwrap_or_else(|| data.clone()) });
+                    parts.push(Part::End);
+                    done(data.len());
+                }
+                // Nobody knows by how much, so it goes into the archive piece by piece.
+                Loaded::Grown(opened) => {
+                    let (mut compressed, mut before) = (true, Vec::new());
+                    let count = opened.size.div_ceil(CHUNK as u64);
+                    for number in 0..count {
+                        self.proceed()?;
+                        let data = opened.read(number * CHUNK as u64)?;
+                        if number == 0 {
+                            compressed = packer.is_worth_it(opened.source, opened.size, &data)?;
+                            parts.push(Part::Begin(opened.entry(compressed)));
+                        }
+                        parts.push(packer.pack_chunk(&before, &data, compressed, number + 1 == count)?);
+                        before = end_of(&data).to_vec();
+                        done(data.len());
+                        if !emit(std::mem::take(&mut parts), false)? {
+                            return Ok(());
+                        }
+                    }
+                    parts.push(Part::End);
+                }
+            }
+        }
+        emit(parts, true).map(drop)
+    }
+
+    /// Waits for something that another one finds out, who then has to [`Job::tell`]. `None` if something has gone wrong
+    /// there.
+    fn wait_for<T>(&self, look: impl Fn() -> Option<T>) -> Option<T> {
+        let mut state = lock(&self.state);
+        loop {
+            match look() {
+                None if state.stopped => return None,
+                None => state = self.wait(state),
+                found => return found,
+            }
+        }
+    }
+
+    fn tell(&self) {
+        // Between looking and waiting, the others must not miss this.
+        drop(lock(&self.state));
+        self.changed.notify_all();
+    }
+}
+
+/// As much of it as the next piece can look back to.
+fn end_of(data: &[u8]) -> &[u8] {
+    &data[data.len().saturating_sub(WINDOW)..]
+}
+
+fn sum_of(data: &[u8]) -> u32 {
+    let mut crc = Crc::default();
+    crc.update(data);
+    crc.value()
+}
+
+// ---- compressing ----
+
+struct Packer<'a> {
+    settings: &'a Settings,
+    control: &'a Arc<Control>,
+    /// Only when there is something to compress. It is used again and again.
+    encoder: Option<ICompressCoder>,
+    /// The same for the codec, with room for what comes out of it.
+    deflater: Option<(Deflater, Vec<u8>)>,
+}
+
+/// The level of the codec for one of 7-Zip. Its first one is hardly faster than the second, and what comes out of it is much
+/// larger. The fifth gets about as far as the third of 7-Zip.
+fn codec_level(level: u32) -> i32 {
+    match level {
+        0..=2 => 2,
+        3..=4 => 5,
+        5..=6 => 6,
+        level => level.min(9) as i32,
+    }
+}
+
+impl<'a> Packer<'a> {
+    fn new(settings: &'a Settings, control: &'a Arc<Control>) -> Self {
+        Packer { settings, control, encoder: None, deflater: None }
+    }
+
+    /// Whether it makes sense to try at all.
+    fn is_tried(&self, source: &Source, size: u64) -> bool {
+        self.settings.level > 0 && size > 0 && !(self.settings.auto && is_compressed(&source.name, size))
+    }
+
+    /// How large the result may be for a file of this size.
+    fn limit(&self, size: usize) -> usize {
+        // Saving less than two percent is not worth the time that it takes to extract that.
+        if self.settings.auto && size >= SAMPLED { size - size.div_ceil(50) } else { size.saturating_sub(1) }
+    }
+
+    /// For a file that is cut into pieces, by the first one of them.
+    fn is_worth_it(&mut self, source: &Source, size: u64, first: &Arc<Vec<u8>>) -> Result<bool> {
+        if !self.is_tried(source, size) || !self.settings.auto {
+            return Ok(self.is_tried(source, size));
+        }
+        let sample = first.len().min(SAMPLE);
+        Ok(sample > 0 && self.pack(&[], first, sample, true, self.limit(sample))?.is_some())
+    }
+
+    /// `None` if the file is better stored as it is.
+    fn pack_whole(&mut self, source: &Source, data: &Arc<Vec<u8>>) -> Result<Option<Arc<Vec<u8>>>> {
+        let size = data.len();
+        if !self.is_tried(source, size as u64) || self.settings.auto && size > SAMPLE && self.pack(&[], data, SAMPLE, true, self.limit(SAMPLE))?.is_none() {
+            return Ok(None);
+        }
+        Ok(self.pack(&[], data, size, true, self.limit(size))?.map(Arc::new))
+    }
+
+    /// A piece of a file, and how the one before it ends. All of them but the last one end so that another one can follow.
+    fn pack_chunk(&mut self, before: &[u8], data: &Arc<Vec<u8>>, compressed: bool, is_last: bool) -> Result<Part> {
+        let (crc, length) = (sum_of(data), data.len() as u64);
+        let packed = if compressed {
+            Arc::new(self.pack(before, data, data.len(), is_last, stored_size(data.len()))?.map_or_else(|| stored(data, is_last), Ok)?)
+        } else {
+            data.clone()
+        };
+        Ok(Part::Data { data: packed, crc, length })
+    }
+
+    /// The first `len` bytes as a Deflate stream, or as a part of one that others can follow. `None` if it gets longer than
+    /// `most`.
+    fn pack(&mut self, before: &[u8], data: &Arc<Vec<u8>>, len: usize, is_last: bool, most: usize) -> Result<Option<Vec<u8>>> {
+        if let Some(codec) = self.settings.codec {
+            if self.control.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            // If something is wrong with it, 7-Zip can still do it.
+            if let Ok(packed) = self.deflate(codec, before, &data[..len], is_last, most) {
+                return Ok(packed);
+            }
+            self.deflater = None;
+        }
+        let packed = self.encode(data, len)?;
+        let packed = if is_last { Some(packed) } else { open_end(packed) };
+        Ok(packed.filter(|packed| packed.len() <= most))
+    }
+
+    fn deflate(&mut self, codec: &'static Codec, before: &[u8], data: &[u8], is_last: bool, most: usize) -> Result<Option<Vec<u8>>> {
+        if self.deflater.is_none() {
+            self.deflater = Some((codec.deflater(codec_level(self.settings.level))?, Vec::new()));
+        }
+        let (deflater, room) = self.deflater.as_mut().unwrap();
+        // One byte has to be left over.
+        if room.len() <= most {
+            room.try_reserve_exact(most + 1 - room.len()).map_err(|_| Error::OutOfMemory)?;
+            room.resize(most + 1, 0);
+        }
+        let Some(size) = deflater.compress(before, data, is_last, &mut room[..most + 1])? else { return Ok(None) };
+        // Many of these are waiting for their turn at the same time, so they do not take more memory than they need.
+        let mut packed = Vec::new();
+        packed.try_reserve_exact(size).map_err(|_| Error::OutOfMemory)?;
+        packed.extend_from_slice(&room[..size]);
+        Ok(Some(packed))
+    }
+
+    /// The first `len` bytes as a complete Deflate stream by 7-Zip.
+    fn encode(&mut self, data: &Arc<Vec<u8>>, len: usize) -> Result<Vec<u8>> {
+        let fail = |code: HRESULT| Error::from_hresult(code);
+        if self.encoder.is_none() {
+            let encoder = Library::get().map_err(Error::Other)?.create_encoder(method_id::DEFLATE).map_err(fail)?;
+            let properties: ICompressSetCoderProperties = encoder.cast().map_err(|e| fail(e.code()))?;
+            let mut ids = vec![coder_prop::LEVEL];
+            let mut values = vec![PropVar::from_u32(self.settings.level)];
+            if let Some(word) = self.settings.word_size {
+                ids.push(coder_prop::NUM_FAST_BYTES);
+                values.push(PropVar::from_u32(word.clamp(3, 258)));
+            }
+            let code = unsafe { properties.SetCoderProperties(ids.as_ptr(), values.as_ptr(), ids.len() as u32) };
+            if code != S_OK {
+                return Err(fail(code));
+            }
+            self.encoder = Some(encoder);
+        }
+        let encoder = self.encoder.as_ref().unwrap();
+        let packed = Arc::new(Mutex::new(Vec::new()));
+        // 7-Zip does not care how much it is told to read. It stops where the stream ends.
+        let input = ISequentialInStream::from(ChunkReader { data: data.clone(), end: len, at: AtomicUsize::new(0), control: self.control.clone() });
+        let output = ISequentialOutStream::from(ChunkWriter { data: packed.clone() });
+        let code = unsafe { encoder.Code(input.as_raw(), output.as_raw(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) };
+        if code != S_OK {
+            // What it was used for last is still in there somewhere.
+            self.encoder = None;
+            return Err(if self.control.is_cancelled() { Error::Cancelled } else { fail(code) });
+        }
+        let packed = std::mem::take(&mut *lock(&packed));
+        Ok(packed)
+    }
+}
+
+/// The beginning of a piece, as if there was nothing behind it.
+#[implement(ISequentialInStream)]
+struct ChunkReader {
+    data: Arc<Vec<u8>>,
+    end: usize,
+    at: AtomicUsize,
+    control: Arc<Control>,
+}
+
+impl ISequentialInStream_Impl for ChunkReader_Impl {
+    unsafe fn Read(&self, data: *mut c_void, size: u32, processed: *mut u32) -> HRESULT {
+        if !processed.is_null() {
+            *processed = 0;
+        }
+        if size > 0 && data.is_null() {
+            return E_POINTER;
+        }
+        if self.control.is_cancelled() {
+            return E_ABORT;
+        }
+        let at = self.at.load(Ordering::Relaxed);
+        let rest = &self.data[at..self.end];
+        let count = rest.len().min(size as usize);
+        std::ptr::copy_nonoverlapping(rest.as_ptr(), data as *mut u8, count);
+        self.at.store(at + count, Ordering::Relaxed);
+        if !processed.is_null() {
+            *processed = count as u32;
+        }
+        S_OK
+    }
+}
+
+#[implement(ISequentialOutStream)]
+struct ChunkWriter {
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl ISequentialOutStream_Impl for ChunkWriter_Impl {
+    unsafe fn Write(&self, data: *const c_void, size: u32, processed: *mut u32) -> HRESULT {
+        if !processed.is_null() {
+            *processed = 0;
+        }
+        if size == 0 {
+            return S_OK;
+        }
+        if data.is_null() {
+            return E_POINTER;
+        }
+        let mut packed = lock(&self.data);
+        if packed.try_reserve(size as usize).is_err() {
+            return E_OUTOFMEMORY;
+        }
+        packed.extend_from_slice(std::slice::from_raw_parts(data as *const u8, size as usize));
+        if !processed.is_null() {
+            *processed = size;
+        }
+        S_OK
+    }
+}
+
+// ---- putting Deflate streams together ----
+
+/// The most that a stored block can hold.
+const STORED_BLOCK: usize = 0xFFFF;
+
+fn stored_size(len: usize) -> usize {
+    len + len.div_ceil(STORED_BLOCK).max(1) * 5
+}
+
+/// Data that does not get any smaller, in the form of a Deflate stream all the same. It ends at a whole byte.
+fn stored(data: &[u8], is_last: bool) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(stored_size(data.len())).map_err(|_| Error::OutOfMemory)?;
+    let count = data.len().div_ceil(STORED_BLOCK).max(1);
+    for number in 0..count {
+        let block = &data[number * STORED_BLOCK..data.len().min((number + 1) * STORED_BLOCK)];
+        let len = block.len() as u16;
+        out.push((is_last && number + 1 == count) as u8);
+        out.extend(len.to_le_bytes());
+        out.extend((!len).to_le_bytes());
+        out.extend(block);
+    }
+    Ok(out)
+}
+
+/// Turns a finished Deflate stream into one that others can follow, beginning at a whole byte. `None` if it is not what it
+/// should be.
+fn open_end(mut stream: Vec<u8>) -> Option<Vec<u8>> {
+    let (last_block, end) = last_block(&stream)?;
+    // What the encoder has filled the last byte with is not needed any more.
+    if end.div_ceil(8) != stream.len() {
+        return None;
+    }
+    stream[last_block / 8] &= !(1 << (last_block % 8));
+    let used = end % 8;
+    if used > 0 {
+        *stream.last_mut()? &= (1 << used) - 1;
+    }
+    // An empty stored block: three bits that are zero, whatever is missing to a whole byte, and the length twice. There is
+    // no room for the three bits if only one or two are left.
+    if used == 0 || used > 5 {
+        stream.push(0);
+    }
+    stream.extend([0, 0, 0xFF, 0xFF]);
+    Some(stream)
+}
+
+/// Reads bits, the lowest one of a byte first. Behind the end there are zeros.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    /// At least 57 of them are right.
+    fn peek(&self) -> u64 {
+        let rest = self.data.get(self.at / 8..).unwrap_or(&[]);
+        let value = match rest.first_chunk::<8>() {
+            Some(bytes) => u64::from_le_bytes(*bytes),
+            None => rest.iter().rev().fold(0, |value, byte| value << 8 | *byte as u64),
+        };
+        value >> (self.at % 8)
+    }
+
+    fn take(&mut self, count: usize) -> usize {
+        let value = self.peek() & ((1 << count) - 1);
+        self.at += count;
+        value as usize
+    }
+}
+
+/// Finds the symbol for the next bits. An entry holds the symbol and the length of its code, or 0 if there is no such code.
+struct Table {
+    entries: Vec<u16>,
+    mask: usize,
+}
+
+impl Table {
+    fn new(lengths: &[u8]) -> Table {
+        let longest = lengths.iter().copied().max().unwrap_or(0) as u32;
+        let mut entries = vec![0; 1 << longest];
+        let mut code = 0u32;
+        for length in 1..=longest {
+            code <<= 1;
+            for (symbol, _) in lengths.iter().enumerate().filter(|(_, l)| **l as u32 == length) {
+                // Codes are the only thing that is written with the highest bit first.
+                let first = (code.reverse_bits() >> (32 - length)) as usize;
+                entries.iter_mut().skip(first).step_by(1 << length).for_each(|entry| *entry = (symbol as u16) << 4 | length as u16);
+                code += 1;
+            }
+        }
+        Table { mask: entries.len() - 1, entries }
+    }
+
+    fn next(&self, bits: &mut Bits) -> Option<usize> {
+        let entry = self.entries[bits.peek() as usize & self.mask] as usize;
+        bits.at += entry & 15;
+        (entry != 0).then_some(entry >> 4)
+    }
+}
+
+/// Goes through a whole Deflate stream without unpacking anything. Tells at which bit its last block begins and where that
+/// ends.
+fn last_block(stream: &[u8]) -> Option<(usize, usize)> {
+    const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    let mut bits = Bits { data: stream, at: 0 };
+    loop {
+        let start = bits.at;
+        if start >= stream.len() * 8 {
+            return None;
+        }
+        let is_last = bits.take(1) == 1;
+        match bits.take(2) {
+            0 => {
+                bits.at = bits.at.next_multiple_of(8);
+                let (len, check) = (bits.take(16), bits.take(16));
+                if len ^ check != 0xFFFF {
+                    return None;
+                }
+                bits.at += len * 8;
+            }
+            kind @ (1 | 2) => {
+                let (symbols, distances) = if kind == 1 { usual_tables() } else { &read_tables(&mut bits)? };
+                loop {
+                    let symbol = symbols.next(&mut bits)?;
+                    // Behind the end, there may be codes for ever.
+                    if bits.at > stream.len() * 8 {
+                        return None;
+                    }
+                    if symbol < 256 {
+                        continue;
+                    }
+                    if symbol == 256 {
+                        break;
+                    }
+                    bits.at += *LENGTH_BITS.get(symbol - 257)? as usize;
+                    let distance = distances.next(&mut bits)?;
+                    if distance > 29 {
+                        return None;
+                    }
+                    bits.at += (distance / 2).saturating_sub(1);
+                }
+            }
+            _ => return None,
+        }
+        if bits.at > stream.len() * 8 {
+            return None;
+        }
+        if is_last {
+            return Some((start, bits.at));
+        }
+    }
+}
+
+/// The codes that every program knows.
+fn usual_tables() -> &'static (Table, Table) {
+    static TABLES: OnceLock<(Table, Table)> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut lengths = [8; 288];
+        lengths[144..256].fill(9);
+        lengths[256..280].fill(7);
+        (Table::new(&lengths), Table::new(&[5; 30]))
+    })
+}
+
+/// The codes of a block that brings its own ones.
+fn read_tables(bits: &mut Bits) -> Option<(Table, Table)> {
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let (symbols, distances, count) = (bits.take(5) + 257, bits.take(5) + 1, bits.take(4) + 4);
+    let mut lengths = [0; 19];
+    for at in &ORDER[..count] {
+        lengths[*at] = bits.take(3) as u8;
+    }
+    let table = Table::new(&lengths);
+    let mut lengths: Vec<u8> = Vec::with_capacity(symbols + distances);
+    while lengths.len() < symbols + distances {
+        let (length, count) = match table.next(bits)? {
+            16 => (*lengths.last()?, 3 + bits.take(2)),
+            17 => (0, 3 + bits.take(3)),
+            18 => (0, 11 + bits.take(7)),
+            length => (length as u8, 1),
+        };
+        lengths.extend(std::iter::repeat_n(length, count));
+    }
+    if lengths.len() != symbols + distances {
+        return None;
+    }
+    let distances = lengths.split_off(symbols);
+    Some((Table::new(&lengths), Table::new(&distances)))
+}
+
+// ---- the archive ----
+
+/// Collects small pieces before they go to the disk.
+struct Buffered<'a> {
+    output: &'a mut dyn Output,
+    data: Vec<u8>,
+    /// Where in the archive the collected data begins.
+    start: u64,
+}
+
+impl Buffered<'_> {
+    const LIMIT: usize = 1 << 20;
+
+    fn position(&self) -> u64 {
+        self.start + self.data.len() as u64
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        if self.data.len() + data.len() > Self::LIMIT {
+            self.flush()?;
+        }
+        if data.len() >= Self::LIMIT {
+            self.output.write_at(data, self.start)?;
+            self.start += data.len() as u64;
+        } else {
+            self.data.extend_from_slice(data);
+        }
+        Ok(())
+    }
+
+    /// Replaces something that was written before.
+    fn replace(&mut self, position: u64, data: &[u8]) -> Result<()> {
+        if position < self.start {
+            self.flush()?;
+            return self.output.write_at(data, position);
+        }
+        let at = (position - self.start) as usize;
+        self.data[at..at + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.data.is_empty() {
+            self.output.write_at(&self.data, self.start)?;
+            self.start += self.data.len() as u64;
+            self.data.clear();
+        }
+        Ok(())
+    }
+}
+
+/// From here on, a number does not fit into 32 bits, or means that it is somewhere else.
+const TOO_LARGE: u64 = 0xFFFF_FFFF;
+
+/// What both lists of a ZIP file tell about an item.
+#[derive(Default)]
+struct Record {
+    index: usize,
+    is_dir: bool,
+    compressed: bool,
+    crc: u32,
+    packed: u64,
+    size: u64,
+    offset: u64,
+    attributes: u32,
+    times: Times,
+    /// There is room for large numbers before the data.
+    has_room: bool,
+}
+
+struct Archive<'a> {
+    output: Buffered<'a>,
+    sources: &'a [&'a Source],
+    all_times: bool,
+    all: Vec<Record>,
+    /// The file that is being written, and what is known about it.
+    current: Option<(Record, Taken)>,
+    finished: Finished,
+    progress: &'a Progress,
+}
+
+/// With slashes, and one at the end of a folder.
+fn stored_name(source: &Source) -> String {
+    let name = source.name.replace('\\', "/");
+    if source.is_dir && !name.ends_with('/') { name + "/" } else { name }
+}
+
+/// A number as it is, or the sign that it is somewhere else.
+fn short(number: u64) -> [u8; 4] {
+    (number.min(TOO_LARGE) as u32).to_le_bytes()
+}
+
+impl Record {
+    /// What both lists have in common, from the version to the checksum.
+    fn start(&self, name: &str, is_large: bool) -> Vec<u8> {
+        let version: u16 = if is_large { 45 } else if self.is_dir || self.compressed { 20 } else { 10 };
+        // Names are always written as UTF-8. Only this says so.
+        let flags: u16 = if name.is_ascii() { 0 } else { 0x0800 };
+        let method: u16 = if self.compressed { 8 } else { 0 };
+        let mut out = Vec::with_capacity(100 + name.len());
+        for number in [version, flags, method] {
+            out.extend(number.to_le_bytes());
+        }
+        out.extend(dos_time(self.times.modified).to_le_bytes());
+        out.extend(self.crc.to_le_bytes());
+        out
+    }
+
+    fn local(&self, name: &str) -> Vec<u8> {
+        let mut out = b"PK\x03\x04".to_vec();
+        out.extend(self.start(name, self.has_room));
+        let (packed, size) = if self.has_room { (TOO_LARGE, TOO_LARGE) } else { (self.packed, self.size) };
+        out.extend(short(packed));
+        out.extend(short(size));
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend((if self.has_room { 20u16 } else { 0 }).to_le_bytes());
+        out.extend(name.as_bytes());
+        if self.has_room {
+            out.extend([1, 0, 16, 0]);
+            out.extend(self.size.to_le_bytes());
+            out.extend(self.packed.to_le_bytes());
+        }
+        out
+    }
+
+    fn central(&self, name: &str) -> Vec<u8> {
+        let large: Vec<u64> = [self.size, self.packed, self.offset].into_iter().filter(|n| *n >= TOO_LARGE).collect();
+        let mut extra = Vec::new();
+        if !large.is_empty() {
+            extra.extend([1, 0, large.len() as u8 * 8, 0]);
+            large.iter().for_each(|number| extra.extend(number.to_le_bytes()));
+        }
+        // The exact times. The other one only counts every second second.
+        let times = [self.times.modified, self.times.accessed, self.times.created];
+        if times != [0; 3] {
+            extra.extend([0x0A, 0, 32, 0, 0, 0, 0, 0, 1, 0, 24, 0]);
+            times.iter().for_each(|time| extra.extend(time.to_le_bytes()));
+        }
+        let mut out = b"PK\x01\x02".to_vec();
+        out.extend([63, 0]); // the version of the format that was used for writing this, on Windows
+        out.extend(self.start(name, !large.is_empty()));
+        out.extend(short(self.packed));
+        out.extend(short(self.size));
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend((extra.len() as u16).to_le_bytes());
+        out.extend([0; 6]); // no comment, first disk, no internal attributes
+        out.extend(self.attributes.to_le_bytes());
+        out.extend(short(self.offset));
+        out.extend(name.as_bytes());
+        out.extend(extra);
+        out
+    }
+}
+
+windows_core::link!("kernel32.dll" "system" fn FileTimeToDosDateTime(time: *const FILETIME, date: *mut u16, clock: *mut u16) -> windows_core::BOOL);
+
+/// Local time as DOS has kept it, which is every second second since 1980. This is how 7-Zip does it as well.
+fn dos_time(modified: u64) -> u32 {
+    const FIRST: u32 = 0x0021_0000;
+    const LAST: u32 = 0xFF9F_BF7D;
+    let split = |time: u64| FILETIME { dwLowDateTime: time as u32, dwHighDateTime: (time >> 32) as u32 };
+    let mut local = FILETIME::default();
+    let known = unsafe { FileTimeToLocalFileTime(&split(modified), &mut local) }.is_ok();
+    let local = (local.dwHighDateTime as u64) << 32 | local.dwLowDateTime as u64;
+    // Near the beginning and the end of time there is no other one than the universal one.
+    let local = if known && local.abs_diff(modified) <= 1 << 41 { local } else { modified };
+    let (mut date, mut clock) = (0, 0);
+    if unsafe { FileTimeToDosDateTime(&split(local), &mut date, &mut clock) }.as_bool() {
+        (date as u32) << 16 | clock as u32
+    } else if local >> 32 >= 0x01C0_0000 {
+        LAST
+    } else {
+        FIRST
+    }
+}
+impl Archive<'_> {
+    fn add(&mut self, parts: Vec<Part>) -> Result<()> {
+        parts.into_iter().try_for_each(|part| self.add_part(part))
+    }
+
+    fn begin(&mut self, mut record: Record) -> Result<Record> {
+        let source = self.sources[record.index];
+        record.offset = self.output.position();
+        record.attributes = source.attributes;
+        if !self.all_times {
+            (record.times.created, record.times.accessed) = (0, 0);
+        }
+        let name = stored_name(source);
+        if name.len() > 0xFFFF {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        self.output.write(&record.local(&name))?;
+        Ok(record)
+    }
+
+    fn add_part(&mut self, part: Part) -> Result<()> {
+        match part {
+            Part::Folder(index) => {
+                let source = self.sources[index];
+                let times = Times { created: source.created, accessed: source.accessed, modified: source.modified };
+                let record = self.begin(Record { index, is_dir: true, times, ..Default::default() })?;
+                self.all.push(record);
+            }
+            Part::Unreadable(problem) => self.finished.unreadable.push(problem),
+            Part::Begin(Entry { index, size, identity, times, compressed }) => {
+                // Even if nothing at all is gained, it does not get much larger.
+                let has_room = size.saturating_add(size / 1000 + 1024) >= TOO_LARGE;
+                let record = self.begin(Record { index, compressed, times, has_room, ..Default::default() })?;
+                self.current = Some((record, Taken { size, identity, sum: Arc::default() }));
+            }
+            Part::Data { data, crc, length } => {
+                if let Some((record, _)) = &mut self.current {
+                    record.crc = Crc::combine(record.crc, crc, length);
+                    record.packed += data.len() as u64;
+                    record.size += length;
+                    self.output.write(&data)?;
+                }
+            }
+            Part::End => {
+                if let Some((record, mut taken)) = self.current.take() {
+                    // Only now all of it is known.
+                    let name = stored_name(self.sources[record.index]);
+                    self.output.replace(record.offset, &record.local(&name))?;
+                    taken.sum = Arc::new(Mutex::new(Sum::known(record.crc, record.size)));
+                    self.finished.taken.insert(record.index as u32, taken);
+                    self.all.push(record);
+                    self.progress.files_done.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Finished> {
+        let start = self.output.position();
+        for record in &self.all {
+            self.output.write(&record.central(&stored_name(self.sources[record.index])))?;
+        }
+        let end = self.output.position();
+        let (count, size) = (self.all.len() as u64, end - start);
+        let mut last = Vec::new();
+        if count >= 0xFFFF || size >= TOO_LARGE || start >= TOO_LARGE {
+            last.extend(b"PK\x06\x06");
+            last.extend(44u64.to_le_bytes());
+            last.extend([45, 0, 45, 0]);
+            last.extend([0; 8]); // everything is on the first disk
+            for number in [count, count, size, start] {
+                last.extend(number.to_le_bytes());
+            }
+            last.extend(b"PK\x06\x07\0\0\0\0");
+            last.extend(end.to_le_bytes());
+            last.extend(1u32.to_le_bytes());
+        }
+        last.extend(b"PK\x05\x06\0\0\0\0");
+        for _ in 0..2 {
+            last.extend((count.min(0xFFFF) as u16).to_le_bytes());
+        }
+        last.extend(short(size));
+        last.extend(short(start));
+        last.extend([0, 0]);
+        self.output.write(&last)?;
+        self.output.flush()?;
+        Ok(self.finished)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::tests::{both_ways, with_codec};
+    use crate::{Archive as Opener, OpenOptions};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let path = std::env::temp_dir().join(format!("dz-zipwrite-{name}-{}", util::unique_id()));
+            fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+
+        /// The size can be another one than that of the file, as if it had changed in the meantime.
+        fn source(&self, name: &str, data: &[u8], size: u64) -> Source {
+            fs::write(self.0.join(name), data).unwrap();
+            source(&self.0.join(name), name, size)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = util::remove_tree(&self.0);
+        }
+    }
+
+    fn source(path: &Path, name: &str, size: u64) -> Source {
+        Source { path: path.into(), name: name.into(), is_dir: false, size, attributes: 0x20, created: 0, accessed: 0, modified: 0 }
+    }
+
+    impl Output for Vec<u8> {
+        fn write_at(&mut self, data: &[u8], position: u64) -> Result<()> {
+            let (start, end) = (position as usize, position as usize + data.len());
+            self.resize(self.len().max(end), 0);
+            self[start..end].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    fn settings(level: u32, auto: bool, threads: usize) -> Settings {
+        Settings { level, codec: crate::codec::tests::get(), word_size: None, auto, all_times: false, threads, one_reader: false }
+    }
+
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        };
+        (0..len.div_ceil(8)).flat_map(|_| next()).take(len).collect()
+    }
+
+    /// Words in no particular order, which compress about as well as real text.
+    fn text(len: usize, seed: u64) -> Vec<u8> {
+        let words = ["도봉산 ", "archive ", "the ", "압축 ", "file ", "0123 ", "\r\n", "of ", "folder ", "a "];
+        noise(len, seed).iter().flat_map(|b| words[*b as usize % 10].bytes().chain((b % 7 == 0).then_some(*b))).take(len).collect()
+    }
+
+    fn pack(sources: &[Source], settings: &Settings) -> (Vec<u8>, Finished) {
+        let mut out = Vec::new();
+        let progress = Progress::default();
+        progress.start(sources.iter().map(|s| s.size).sum(), sources.len() as u64);
+        let finished = write(&sources.iter().collect::<Vec<_>>(), settings, &mut out, &progress).unwrap();
+        (out, finished)
+    }
+
+    /// Lets 7-Zip and the codec read the archive and compares everything. Returns the methods.
+    fn check(dir: &Folder, archive: &[u8], expected: &[(&str, &[u8])]) -> Vec<String> {
+        let path = dir.0.join(format!("{}.zip", util::unique_id()));
+        fs::write(&path, archive).unwrap();
+        let opened = Opener::open(&path, &OpenOptions::default()).unwrap();
+        assert_eq!(opened.info.items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), expected.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+        assert!(!opened.info.damaged);
+        both_ways(|_| assert_eq!(crate::create::test(&opened, &Arc::default()), Ok(vec![])));
+        for (item, (name, data)) in opened.info.items.iter().zip(expected) {
+            assert!(opened.read(item.index, 1 << 30).unwrap() == *data, "{name}");
+            assert_eq!((item.size, item.crc), (Some(data.len() as u64), Some(sum_of(data))), "{name}");
+        }
+        opened.info.items.iter().map(|i| i.method.to_string()).collect()
+    }
+
+    fn encode(data: &[u8], level: u32) -> Vec<u8> {
+        let (settings, control) = (settings(level, false, 1), Arc::default());
+        Packer::new(&settings, &control).encode(&Arc::new(data.to_vec()), data.len()).unwrap()
+    }
+
+    /// Has 7-Zip unpack a Deflate stream, by way of a gzip file.
+    fn unpacks_to(dir: &Folder, stream: &[u8], data: &[u8]) -> bool {
+        let path = dir.0.join("x.gz");
+        fs::write(&path, [&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF], stream, &sum_of(data).to_le_bytes(), &(data.len() as u32).to_le_bytes()].concat()).unwrap();
+        let archive = Opener::open(&path, &OpenOptions::default()).unwrap();
+        crate::create::test(&archive, &Arc::default()) == Ok(vec![]) && archive.read(0, 1 << 30).unwrap() == data
+    }
+
+    /// A stream can end at every bit of a byte, and in some of these cases there is no room for the next header.
+    #[test]
+    fn streams_are_put_together_at_every_bit() {
+        let dir = Folder::new("bits");
+        let mut seen = [[false; 8]; 3];
+        let tail = text(3000, 77);
+        for (round, len) in (0..).zip((1..4000).step_by(13)) {
+            // Text comes with its own codes, a few letters with the usual ones, and noise is stored.
+            let kind = round % 3;
+            let data = match kind {
+                0 => text(len + 2000, len as u64),
+                1 => text(len % 60 + 1, len as u64),
+                _ => [noise(len + 3000, len as u64), text(len % 90, 5)].concat(),
+            };
+            let stream = encode(&data, [1, 5, 9][round / 3 % 3]);
+            let (_, end) = last_block(&stream).unwrap();
+            if std::mem::replace(&mut seen[kind][end % 8], true) {
+                continue;
+            }
+            let open = open_end(stream).unwrap();
+            let joined = [open.as_slice(), &open, &stored(&data, false).unwrap(), &open, &encode(&tail, 5)].concat();
+            assert!(unpacks_to(&dir, &joined, &[&data, &data, &data, &data, tail.as_slice()].concat()), "{len}: {}", end % 8);
+        }
+        assert!((0..8).all(|bit| seen.iter().any(|kind| kind[bit])), "{seen:?}");
+        assert!(seen.iter().all(|kind| kind.contains(&true)), "{seen:?}");
+        // Nothing at all is a stream as well.
+        let nothing = open_end(encode(&[], 5)).unwrap();
+        assert!(unpacks_to(&dir, &[nothing, stored(b"x", true).unwrap()].concat(), b"x"));
+    }
+
+    #[test]
+    fn broken_streams_are_noticed() {
+        let good = encode(&text(200_000, 3), 5);
+        assert!(last_block(&good).is_some());
+        for len in (0..good.len()).step_by(997) {
+            assert_eq!(last_block(&good[..len]), None, "{len}");
+        }
+        assert_eq!(open_end([good.as_slice(), &[0]].concat()), None);
+        // Whatever comes of it, it comes to an end.
+        for seed in 0..500 {
+            let _ = open_end(noise(300, seed * 7 + 1));
+            let mut bad = good.clone();
+            bad[(seed as usize * 131) % good.len()] ^= 1 << (seed % 8);
+            let _ = open_end(bad);
+        }
+    }
+
+    #[test]
+    fn files_of_every_size_come_out_as_they_were() {
+        both_ways(|is_with| {
+            files_of_every_size();
+            assert_eq!(crate::codec::tests::get().is_some(), is_with);
+        });
+    }
+
+    fn files_of_every_size() {
+        let dir = Folder::new("sizes");
+        let sizes = [0, 1, 65_534, 65_535, 65_536, SAMPLED, SAMPLE, SAMPLE + 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK - 1, 3 * CHUNK, 3 * CHUNK + 70_000];
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (i, size) in sizes.into_iter().enumerate() {
+            files.push((format!("{size} text.txt"), text(size, i as u64 + 1)));
+            files.push((format!("{size} noise.bin"), noise(size, i as u64 + 1)));
+            files.push((format!("{size} 같은 것.bin"), vec![i as u8; size]));
+        }
+        let sources: Vec<Source> = files.iter().map(|(name, data)| dir.source(name, data, data.len() as u64)).collect();
+        let expected: Vec<(&str, &[u8])> = files.iter().map(|(name, data)| (name.as_str(), data.as_slice())).collect();
+        let mut results = Vec::new();
+        for (threads, one_reader) in [(1, false), (3, true), (util::cpu_count().max(2), false)] {
+            let (archive, finished) = pack(&sources, &Settings { one_reader, ..settings(3, true, threads) });
+            assert!(finished.unreadable.is_empty() && finished.taken.len() == files.len());
+            for (i, (name, data)) in files.iter().enumerate() {
+                let taken = &finished.taken[&(i as u32)];
+                assert_eq!((taken.size, lock(&taken.sum).of(taken.size), taken.identity), (data.len() as u64, Some(sum_of(data)), Identity::of(&dir.0.join(name)).ok()));
+            }
+            results.push(archive);
+        }
+        // It makes no difference who did what.
+        assert!(results[0] == results[1] && results[0] == results[2]);
+        for ((name, data), method) in expected.iter().zip(check(&dir, &results[0], &expected)) {
+            let is_compressed = !name.contains("noise") && data.len() > 1;
+            assert_eq!(method.contains("Deflate"), is_compressed, "{name}: {method}");
+        }
+        assert!(results[0].len() < files.iter().map(|(_, data)| data.len()).sum::<usize>() * 6 / 10);
+    }
+
+    #[test]
+    fn levels_and_names_decide_what_is_compressed() {
+        both_ways(|_| levels_and_names());
+    }
+
+    fn levels_and_names() {
+        let dir = Folder::new("levels");
+        let words = text(2 * CHUNK + 1000, 9);
+        // Not worth it by its beginning, and nothing to be gained from the second piece.
+        let late = [noise(CHUNK, 1), words.clone()].concat();
+        let early = [text(CHUNK, 2), noise(CHUNK + 5, 3)].concat();
+        let files: [(&str, &[u8]); 5] = [("a.txt", &words), ("b.MP4", &words), ("c.jpg", &words[..5000]), ("late.bin", &late), ("early.bin", &early)];
+        let sources: Vec<Source> = files.iter().map(|(name, data)| dir.source(name, data, data.len() as u64)).collect();
+        let methods = |level, auto| {
+            let (archive, _) = pack(&sources, &Settings { word_size: Some(64), ..settings(level, auto, 4) });
+            check(&dir, &archive, &files).iter().map(|m| m.contains("Deflate")).collect::<Vec<_>>()
+        };
+        assert_eq!(methods(3, true), [true, false, false, false, true]);
+        // Whoever chooses a level gets it for everything.
+        assert_eq!(methods(9, false), [true; 5]);
+        assert_eq!(methods(1, false), [true; 5]);
+        assert_eq!(methods(0, false), [false; 5]);
+    }
+
+    /// Between looking at a folder and reading its files, a lot can happen.
+    #[test]
+    fn files_that_change_in_the_meantime_are_read_as_they_are() {
+        both_ways(|_| files_that_change());
+    }
+
+    fn files_that_change() {
+        let dir = Folder::new("changed");
+        let (long, short) = (text(2 * CHUNK + 9, 4), b"now it is short".as_slice());
+        let files: [(&str, &[u8], u64); 7] = [
+            ("0.txt", b"a", 1),
+            ("grown.txt", &long, 10),
+            ("filled.txt", &long, 0),
+            ("1.txt", b"b", 1),
+            ("shrunk.txt", short, 3 * CHUNK as u64),
+            ("emptied.txt", b"", 2 * CHUNK as u64),
+            ("grown.jpg", &long, 10),
+        ];
+        let sources: Vec<Source> = files.iter().map(|(name, data, size)| dir.source(name, data, *size)).collect();
+        let expected: Vec<(&str, &[u8])> = files.iter().map(|(name, data, _)| (*name, *data)).collect();
+        for threads in [1, 8] {
+            for one_reader in [false, true] {
+                let (archive, finished) = pack(&sources, &Settings { one_reader, ..settings(5, true, threads) });
+                check(&dir, &archive, &expected);
+                assert!(finished.taken.values().all(|taken| lock(&taken.sum).of(taken.size).is_some()));
+            }
+        }
+    }
+
+    /// What the codec makes of a piece also depends on the one before it, and whoever unpacks it needs both.
+    #[test]
+    fn pieces_look_back_into_the_one_before() {
+        let dir = Folder::new("borders");
+        // Nothing in here repeats itself but what lies right before each border, and that right behind it.
+        let mut data = noise(CHUNK, 11);
+        for seed in 12..14 {
+            data.extend_from_within(data.len() - WINDOW + 300..);
+            data.extend(noise(CHUNK + 300 - WINDOW, seed));
+        }
+        data.extend_from_within(data.len() - 20_000..);
+        let sources = [dir.source("a.bin", &data, data.len() as u64), dir.source("grown.bin", &data, 5)];
+        let pack = |threads| {
+            let (archive, _) = pack(&sources, &settings(5, false, threads));
+            assert_eq!(check(&dir, &archive, &[("a.bin", &data), ("grown.bin", &data)]).iter().filter(|m| m.contains("Deflate")).count(), 2);
+            archive.len()
+        };
+        let (without, with) = (pack(4), with_codec(|| (pack(4), pack(1))));
+        assert_eq!(with.0, with.1);
+        // Twice, two borders with nearly 32 KB and the last one with 20,000 bytes.
+        let saved = 2 * (2 * (WINDOW - 300) + 20_000);
+        assert!(without - with.0 > saved * 9 / 10, "{without} {with:?} {saved}");
+    }
+
+    #[test]
+    fn what_cannot_be_opened_is_missing() {
+        let dir = Folder::new("missing");
+        let gone = |name: &str, size| source(&dir.0.join(name), name, size);
+        let sources = [gone("small", 10), dir.source("a.txt", b"a", 1), gone("large", 9 * CHUNK as u64), dir.source("b.txt", b"b", 1)];
+        let (archive, finished) = pack(&sources, &settings(3, true, 4));
+        check(&dir, &archive, &[("a.txt", b"a"), ("b.txt", b"b")]);
+        assert_eq!(finished.unreadable.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), ["small", "large"].map(|n| dir.0.join(n).to_string_lossy().into_owned()));
+        let mut taken: Vec<u32> = finished.taken.into_keys().collect();
+        taken.sort();
+        assert_eq!(taken, [1, 3]);
+    }
+
+    /// The old list can only count up to 65,535.
+    #[test]
+    fn there_can_be_many_items() {
+        let dir = Folder::new("many");
+        for count in [0xFFFE, 0xFFFF, 70_000] {
+            let sources: Vec<Source> = (0..count).map(|i| Source { is_dir: true, ..source(Path::new(""), &format!("{i}"), 0) }).collect();
+            let (archive, _) = pack(&sources, &settings(3, true, 4));
+            assert_eq!(archive.windows(4).any(|w| w == b"PK\x06\x06"), count >= 0xFFFF);
+            let path = dir.0.join(format!("{count}.zip"));
+            fs::write(&path, archive).unwrap();
+            let opened = Opener::open(&path, &OpenOptions::default()).unwrap();
+            assert!(opened.info.items.len() == count && opened.info.items.iter().all(|i| i.is_dir) && !opened.info.damaged);
+        }
+    }
+
+    #[test]
+    fn nobody_waits_for_ever() {
+        both_ways(|_| everybody_stops());
+    }
+
+    fn everybody_stops() {
+        struct Full(usize);
+        impl Output for Full {
+            fn write_at(&mut self, data: &[u8], _: u64) -> Result<()> {
+                self.0 = self.0.checked_sub(data.len()).ok_or(Error::NoSpace { needed: 0, free: 0 })?;
+                Ok(())
+            }
+        }
+        struct Broken;
+        impl Output for Broken {
+            fn write_at(&mut self, _: &[u8], _: u64) -> Result<()> {
+                panic!("on purpose")
+            }
+        }
+        let dir = Folder::new("stopped");
+        let mut sources: Vec<Source> = (0..40).map(|i| dir.source(&format!("{i}.bin"), &noise(200_000, i), 200_000)).collect();
+        sources.push(dir.source("large.bin", &noise(5 * CHUNK, 5), 5 * CHUNK as u64));
+        let list: Vec<&Source> = sources.iter().collect();
+        for threads in [1, 2, 16] {
+            let settings = settings(3, false, threads);
+            assert_eq!(write(&list, &settings, &mut Full(3 << 20), &Progress::default()).err(), Some(Error::NoSpace { needed: 0, free: 0 }));
+            assert!(matches!(write(&list, &settings, &mut Broken, &Progress::default()).err(), Some(Error::Other(_))));
+            // Cancelled before it begins, in the middle, and while it is paused.
+            let progress = Progress::default();
+            progress.control.cancel();
+            assert_eq!(write(&list, &settings, &mut Vec::new(), &progress).err(), Some(Error::Cancelled));
+            for is_paused in [false, true] {
+                let progress = Progress::default();
+                let result = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while progress.done.load(Ordering::Relaxed) < 2_000_000 {
+                            std::thread::yield_now();
+                        }
+                        progress.control.set_paused(is_paused);
+                        std::thread::sleep(std::time::Duration::from_millis(if is_paused { 50 } else { 0 }));
+                        progress.control.cancel();
+                    });
+                    write(&list, &settings, &mut Vec::new(), &progress).map(drop)
+                });
+                // On a busy computer it may have been too late.
+                assert!(matches!(result, Ok(()) | Err(Error::Cancelled)), "{result:?}");
+            }
+        }
+    }
+
+    /// Takes a while and more than 4 GB of disk space: cargo test --release -- --ignored beyond_four
+    #[test]
+    #[ignore]
+    fn files_beyond_four_gigabytes() {
+        struct Disk(File);
+        impl Output for Disk {
+            fn write_at(&mut self, mut data: &[u8], mut position: u64) -> Result<()> {
+                while !data.is_empty() {
+                    let count = self.0.seek_write(data, position).unwrap();
+                    (data, position) = (&data[count..], position + count as u64);
+                }
+                Ok(())
+            }
+        }
+        let dir = Folder::new("huge");
+        let size = (4u64 << 30) + 12_345;
+        File::create(dir.0.join("zeros.bin")).unwrap().set_len(size).unwrap();
+        let huge = |name: &str| source(&dir.0.join("zeros.bin"), name, size);
+        // Large once by its size, once by both sizes, and the last one by where it is.
+        let sources = [huge("packed.bin"), huge("stored.mp4"), dir.source("last.txt", b"last", 4)];
+        let path = dir.0.join("huge.zip");
+        let mut output = Disk(File::create(&path).unwrap());
+        write(&sources.iter().collect::<Vec<_>>(), &settings(1, true, util::cpu_count()), &mut output, &Progress::default()).unwrap();
+        drop(output);
+        let archive = Opener::open(&path, &OpenOptions::default()).unwrap();
+        let sizes: Vec<_> = archive.info.items.iter().map(|i| (i.size.unwrap(), i.packed.unwrap() >= 4 << 30)).collect();
+        assert_eq!(sizes, [(size, false), (size, true), (4, false)]);
+        assert_eq!(crate::create::test(&archive, &Arc::default()), Ok(vec![]));
+        assert_eq!(archive.read(2, 100).unwrap(), b"last");
+    }
+}

@@ -1,12 +1,14 @@
 //! Puts the pages of a book on the screen, and knows which letter is where.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush;
 
 use dz_engine::lang::tr;
+use dz_engine::util;
 
 use crate::epub::{Block, Book, Files, Kind, Run, Text};
 use crate::gfx::{Align, Canvas, Color, Rect};
@@ -23,6 +25,9 @@ const MOST: usize = 400;
 const MARKER: u32 = u32::MAX;
 /// The room for that, in ems.
 const MARKER_WIDTH: f32 = 5.0;
+
+/// Chapter, block and cell.
+type Place = (usize, usize, u32);
 
 /// Letters on a ground of another color, by their places in the chapter.
 #[derive(Clone, Copy)]
@@ -42,8 +47,9 @@ pub struct Printer {
     /// What the paragraphs were set for: the form, the graphics device and the color of links.
     state: Option<(Form, u64, Color)>,
     links: Option<ID2D1SolidColorBrush>,
-    /// By chapter, block and cell.
-    settings: HashMap<(usize, usize, u32), Option<Rc<Set>>>,
+    /// With the number of the drawing that has needed it last.
+    settings: HashMap<Place, (u64, Option<Rc<Set>>)>,
+    drawings: u64,
 }
 
 struct Set {
@@ -62,10 +68,28 @@ struct Placed<'a> {
     width: f32,
 }
 
+/// How many bytes pictures may take up that cannot be seen at the moment, if this much memory is free. Without a graphics
+/// card of its own, a computer keeps them in there as well.
+fn room_for_pictures(free: u64) -> usize {
+    (free / 16).clamp(64 << 20, 256 << 20) as usize
+}
+
+/// Forgets what has not been needed for the longest time, until about `keep` are left. What was needed at the same time
+/// stays or goes together.
+fn thin_out<K: Eq + Hash, V>(known: &mut HashMap<K, (u64, V)>, keep: usize) {
+    if keep == 0 || known.len() <= keep {
+        return;
+    }
+    let mut ages: Vec<u64> = known.values().map(|(used, _)| *used).collect();
+    let first = ages.len() - keep;
+    let oldest = *ages.select_nth_unstable(first).1;
+    known.retain(|_, (used, _)| *used >= oldest);
+}
+
 impl Printer {
     pub fn new(book: Arc<Book>, files: Arc<Files>, waker: Waker) -> Printer {
-        let pictures = Loader::new(files, 2, 256 << 20, waker);
-        Printer { book, pictures, whole: Detail::Full, scale: 1.0, state: None, links: None, settings: HashMap::new() }
+        let pictures = Loader::new(files, 2, room_for_pictures(util::memory().1), waker);
+        Printer { book, pictures, whole: Detail::Full, scale: 1.0, state: None, links: None, settings: HashMap::new(), drawings: 0 }
     }
 
     /// To be called once per frame before anything is drawn.
@@ -82,20 +106,26 @@ impl Printer {
 
     fn prepare(&mut self, c: &Canvas, form: &Form, links: Color) {
         let state = Some((*form, c.generation(), links));
-        if self.state != state || self.settings.len() > MOST {
+        if self.state != state {
             self.settings.clear();
             self.links = c.brush(links);
             self.state = state;
+        } else if self.settings.len() > MOST {
+            // Setting everything anew at once would make turning the page stutter.
+            thin_out(&mut self.settings, MOST * 3 / 4);
         }
+        self.drawings += 1;
     }
 
-    fn set(&mut self, key: (usize, usize, u32), text: &Text, width: f32, manner: &Manner) -> Option<Rc<Set>> {
+    fn set(&mut self, key: Place, text: &Text, width: f32, manner: &Manner) -> Option<Rc<Set>> {
         let (links, fonts) = (self.links.as_ref(), &self.book.fonts);
         let set = || {
             let setting = Setting::new(text, width, manner, fonts, links).ok()?;
             Some(Rc::new(Set { lines: setting.lines().len() as u32, setting }))
         };
-        self.settings.entry(key).or_insert_with(set).clone()
+        let (used, set) = self.settings.entry(key).or_insert_with(|| (0, set()));
+        *used = self.drawings;
+        set.clone()
     }
 
     /// The texts of a piece. `corner` is the upper left corner of the page.
@@ -311,5 +341,31 @@ impl Printer {
         let beside = |p: &&Placed| (p.corner.0 - point.0).max(point.0 - p.corner.0 - p.width).max(0.0);
         let placed = texts.iter().min_by(|a, b| beside(a).total_cmp(&beside(b)))?;
         Some(placed.at + placed.set.setting.gap_at((point.0 - placed.corner.0, y - placed.corner.1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_leave_memory_to_others() {
+        const GB: u64 = 1 << 30;
+        assert_eq!([0, GB, 2 * GB, 4 * GB, 64 * GB].map(|free| room_for_pictures(free) >> 20), [64, 64, 128, 256, 256]);
+    }
+
+    #[test]
+    fn only_the_oldest_are_forgotten() {
+        // Ten in every drawing.
+        let mut known: HashMap<u32, (u64, ())> = (0..100).map(|n| (n, (n as u64 / 10, ()))).collect();
+        thin_out(&mut known, 100);
+        assert_eq!(known.len(), 100);
+        thin_out(&mut known, 75);
+        // All or none of the same drawing.
+        assert!(known.len() == 80 && (20..100).all(|n| known.contains_key(&n)));
+        // Whatever is on the page right now stays, even if that is a lot.
+        known.values_mut().for_each(|(used, _)| *used = 50);
+        thin_out(&mut known, 10);
+        assert_eq!(known.len(), 80);
     }
 }

@@ -1,19 +1,26 @@
 //! Decodes pictures on background threads and keeps them on the GPU, as thumbnails or in full. Faded scans can be improved
 //! on the way.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dz_engine::streams::lock;
 use dz_engine::util::cpu_count;
 use dz_engine::Control;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
-use crate::decode::{decode, Decoded, ImagingThread};
+use crate::decode::{decode, decode_still, Decoded, ImagingThread};
 use crate::gfx::{self, Canvas, Color, Image, Rect};
 use crate::polish::{Look, Polisher};
-use crate::store::Store;
+use crate::store::{Listener, Store};
 use crate::window::Waker;
+
+/// Handing pictures over to the graphics card holds up the window, so the rest waits for the next frame after that.
+const PATIENCE: Duration = Duration::from_millis(3);
+/// No more pictures are decoded while so many bytes of them wait for the window.
+const MOST_WAITING: usize = 64 << 20;
 
 /// How much of a picture is needed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -39,8 +46,19 @@ pub trait Source: Send + Sync {
     /// Begins to make a picture ready.
     fn request(&self, _: u32) {}
 
+    /// Has somebody told as soon as another picture is ready.
+    fn listen(&self, _: Listener) {}
+
     /// Blocks until the picture is there. `None` if there is none, or if `stop` was cancelled.
     fn load(&self, picture: u32, detail: Detail, stop: &Control) -> Option<Decoded>;
+
+    /// The same, but of what moves only the beginning. Also says whether it would move.
+    fn load_still(&self, picture: u32, detail: Detail, stop: &Control) -> Option<(Decoded, bool)> {
+        let mut decoded = self.load(picture, detail, stop)?;
+        let would_move = decoded.frames.len() > 1;
+        decoded.frames.truncate(1);
+        Some((decoded, would_move))
+    }
 }
 
 impl Source for Store {
@@ -58,6 +76,59 @@ impl Source for Store {
             None => self.read(picture, stop).and_then(|data| decode(&data, detail).ok()),
         }
     }
+
+    fn listen(&self, listener: Listener) {
+        self.listen(listener);
+    }
+
+    fn load_still(&self, picture: u32, detail: Detail, stop: &Control) -> Option<(Decoded, bool)> {
+        if self.pdf().is_some() {
+            return Some((self.load(picture, detail, stop)?, false));
+        }
+        let data = self.read(picture, stop)?;
+        let would_move = moves(&data);
+        let decoded = if would_move { decode_still(&data, detail) } else { decode(&data, detail) };
+        Some((decoded.ok()?, would_move))
+    }
+}
+
+/// Whether a file holds an animation, without decoding any of it.
+fn moves(data: &[u8]) -> bool {
+    match data {
+        [b'R', b'I', b'F', b'F', ..] => data.get(12..16) == Some(b"VP8X") && data.get(20).is_some_and(|flags| flags & 2 != 0),
+        [b'G', b'I', b'F', b'8', ..] => has_second_frame(data).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// `None` if a GIF ends before that is clear.
+fn has_second_frame(data: &[u8]) -> Option<bool> {
+    let byte = |at: usize| data.get(at).map(|b| *b as usize);
+    // Colors may follow, two of them at least.
+    let colors = |flags: usize| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
+    let mut at = 13 + colors(byte(10)?);
+    let mut frames = 0;
+    loop {
+        match byte(at)? {
+            0x21 => at += 2,
+            0x2C if frames == 1 => return Some(true),
+            0x2C => {
+                frames += 1;
+                at += 11 + colors(byte(at + 9)?);
+            }
+            _ => return Some(false),
+        }
+        // Everything else comes in blocks with their length in front. An empty one is the last.
+        while byte(at)? != 0 {
+            at += 1 + byte(at)?;
+        }
+        at += 1;
+    }
+}
+
+/// The window and whatever else the user does go first.
+pub fn step_back() {
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
 /// A decoded picture on the GPU.
@@ -71,6 +142,8 @@ pub struct Picture {
     pub content: Option<Rect>,
     /// Black on nothing at all, like letters.
     pub is_ink: bool,
+    /// It would move, but only its beginning was asked for.
+    pub is_stopped: bool,
     frames: Vec<Frame>,
     bytes: usize,
     used: u64,
@@ -90,6 +163,10 @@ struct Tile {
     area: Rect,
 }
 
+fn bytes_of(decoded: &Decoded) -> usize {
+    decoded.frames.iter().map(|(p, _)| p.data.len()).sum()
+}
+
 impl Picture {
     fn upload(c: &Canvas, decoded: &Decoded) -> Option<Picture> {
         let mut frames = Vec::new();
@@ -105,10 +182,10 @@ impl Picture {
             }
             frames.push(Frame { tiles, seconds: *seconds });
         }
-        let bytes = decoded.frames.iter().map(|(p, _)| p.data.len()).sum();
+        let bytes = bytes_of(decoded);
         let reduced = decoded.frames.first().is_some_and(|(p, _)| p.width < decoded.width || p.height < decoded.height);
         let Decoded { width, height, content, is_ink, .. } = *decoded;
-        Some(Picture { width, height, reduced, content, is_ink, frames, bytes, used: 0, look: 0 })
+        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, frames, bytes, used: 0, look: 0 })
     }
 
     /// Frame to show after some time, and how long it stays.
@@ -180,14 +257,51 @@ pub struct Preview {
 
 #[derive(Default)]
 struct Shelf {
-    /// Most important first.
-    wanted: Vec<Key>,
+    /// Most important first, and whether it may move.
+    wanted: Vec<(Key, bool)>,
     /// Being decoded, or waiting to be picked up by the window.
     in_work: HashSet<Key>,
-    /// With the number of the look that was wanted when the work began.
-    results: Vec<(Key, u32, Option<Decoded>)>,
+    results: Vec<Done>,
+    /// Bytes of the results.
+    waiting: usize,
     look: Option<Look>,
     look_number: u32,
+}
+
+/// What a worker has made.
+struct Done {
+    key: Key,
+    /// The number of the look that was wanted when the work began.
+    look: u32,
+    decoded: Option<Decoded>,
+    is_stopped: bool,
+    bytes: usize,
+}
+
+impl Shelf {
+    fn wants(&self, key: &Key) -> bool {
+        self.wanted.iter().any(|(k, _)| k == key)
+    }
+
+    /// Whoever has scrolled on or turned the page in the meantime can do without it. That something is broken is worth
+    /// knowing all the same.
+    fn is_in_vain(&self, done: &Done) -> bool {
+        let is_for_now = matches!(done.key.1, Detail::Full) || matches!(done.key.1, Detail::Thumb(_)) && done.decoded.is_some();
+        is_for_now && !self.wants(&done.key)
+    }
+}
+
+/// What the window would like to have, whether it is there already or not.
+#[derive(Default)]
+struct Wish {
+    /// Can be seen, so it is needed whatever it takes.
+    urgent: Vec<Key>,
+    /// As much of this as there is room for, most important first.
+    ahead: Vec<Key>,
+    /// Pictures that may move. `None` stands for all of them.
+    moving: Option<Vec<u32>>,
+    /// There was no room for these after all. Without this they would be loaded again and again.
+    refused: HashSet<Key>,
 }
 
 struct Shared {
@@ -199,12 +313,18 @@ struct Shared {
     polisher: Polisher,
     /// Some pages that show what a book is printed on.
     samples: OnceLock<Vec<u32>>,
+    /// So many bytes may wait for the window.
+    most_waiting: usize,
 }
 
 pub struct Loader {
     shared: Arc<Shared>,
     /// `None` for files that Windows cannot decode.
     pictures: HashMap<Key, Option<Picture>>,
+    /// In which details there is something about a picture, so that nobody has to look through all of them.
+    details: HashMap<u32, Vec<Detail>>,
+    /// How large still pictures have turned out to be, also those that are gone.
+    sizes: HashMap<Key, usize>,
     bytes: usize,
     budget: usize,
     frame: u64,
@@ -213,18 +333,45 @@ pub struct Loader {
     look: Option<Look>,
     /// Pictures with another number are only shown until there are new ones.
     look_number: u32,
+    wish: RefCell<Wish>,
 }
 
 impl Loader {
     /// `budget` limits the graphics memory for pictures that are not visible at the moment.
     pub fn new(source: Arc<dyn Source>, threads: usize, budget: usize, waker: Waker) -> Loader {
-        let (shelf, wake_workers, control) = (Mutex::default(), Condvar::new(), Arc::default());
-        let shared = Arc::new(Shared { source, shelf, wake_workers, control, waker, polisher: Polisher::default(), samples: OnceLock::new() });
+        let shared = Arc::new(Shared {
+            source,
+            shelf: Mutex::default(),
+            wake_workers: Condvar::new(),
+            control: Arc::default(),
+            waker,
+            polisher: Polisher::default(),
+            samples: OnceLock::new(),
+            most_waiting: (budget / 2).min(MOST_WAITING),
+        });
+        let listening = Arc::downgrade(&shared);
+        shared.source.listen(Box::new(move || {
+            let Some(shared) = listening.upgrade() else { return false };
+            shared.wake();
+            true
+        }));
         for _ in 0..threads.min(cpu_count()).max(1) {
             let shared = shared.clone();
             std::thread::spawn(move || shared.work());
         }
-        Loader { shared, pictures: HashMap::new(), bytes: 0, budget, frame: 0, generation: 0, look: None, look_number: 0 }
+        Loader {
+            shared,
+            pictures: HashMap::new(),
+            details: HashMap::new(),
+            sizes: HashMap::new(),
+            bytes: 0,
+            budget,
+            frame: 0,
+            generation: 0,
+            look: None,
+            look_number: 0,
+            wish: RefCell::default(),
+        }
     }
 
     /// From now on, pictures are improved like this, or stay what they are. Those that are there already are loaded again
@@ -240,73 +387,182 @@ impl Loader {
         (shelf.look, shelf.look_number) = (look, self.look_number);
     }
 
-    /// Takes over finished pictures. Call once per frame before anything is drawn.
+    fn put(&mut self, key: Key, picture: Option<Picture>) {
+        self.take(&key);
+        if let Some(picture) = &picture {
+            self.bytes += picture.bytes;
+            // What moves would be much smaller if it did not.
+            if picture.frames.len() == 1 {
+                self.sizes.insert(key, picture.bytes);
+            }
+        }
+        self.details.entry(key.0).or_default().push(key.1);
+        self.pictures.insert(key, picture);
+    }
+
+    fn take(&mut self, key: &Key) -> Option<Option<Picture>> {
+        let picture = self.pictures.remove(key)?;
+        self.bytes -= picture.as_ref().map_or(0, |p| p.bytes);
+        if let Some(details) = self.details.get_mut(&key.0) {
+            details.retain(|detail| *detail != key.1);
+            if details.is_empty() {
+                self.details.remove(&key.0);
+            }
+        }
+        Some(picture)
+    }
+
+    /// Lets go of everything that `keep` does not want.
+    fn retain(&mut self, keep: impl Fn(&Option<Picture>) -> bool) {
+        let gone: Vec<Key> = self.pictures.iter().filter(|(_, p)| !keep(p)).map(|(k, _)| *k).collect();
+        for key in gone {
+            self.take(&key);
+        }
+    }
+
+    /// All there is about one picture.
+    fn versions(&self, id: u32) -> impl Iterator<Item = (Key, &Option<Picture>)> {
+        let details = self.details.get(&id).map_or(&[][..], Vec::as_slice);
+        details.iter().filter_map(move |detail| Some(((id, *detail), self.pictures.get(&(id, *detail))?)))
+    }
+
+    /// Takes over finished pictures. Call once per frame before anything is drawn, if possible after [`Loader::want`].
     pub fn update(&mut self, c: &Canvas) {
         self.frame += 1;
+        let mut has_changed = false;
         if std::mem::replace(&mut self.generation, c.generation()) != c.generation() {
             // After a restart of the graphics driver everything has to be loaded again, also what could not be put
             // there while it was gone.
-            self.pictures.retain(|_, p| p.as_ref().and_then(Picture::image).is_some_and(|i| c.owns(i)));
-            self.bytes = self.pictures.values().flatten().map(|p| p.bytes).sum();
+            self.retain(|p| p.as_ref().and_then(Picture::image).is_some_and(|i| c.owns(i)));
+            has_changed = true;
         }
-        let results = {
+        let (results, _in_vain) = {
             let mut shelf = lock(&self.shared.shelf);
-            let mut results = std::mem::take(&mut shelf.results);
-            for (key, ..) in &results {
-                shelf.in_work.remove(key);
-            }
+            let was_full = std::mem::take(&mut shelf.waiting) >= self.shared.most_waiting;
+            let results = std::mem::take(&mut shelf.results);
             // Those that somebody wanted to look different by now have to be made once more.
-            if results.iter().any(|(_, look, _)| *look != self.look_number) {
+            let is_late = |done: &Done| done.look != self.look_number;
+            if was_full || results.iter().any(is_late) {
                 self.shared.wake_workers.notify_all();
             }
-            // Whoever has turned the page in the meantime can do without hundreds of megabytes for the last one.
-            results.retain(|(key, look, _)| *look == self.look_number && (key.1 != Detail::Full || shelf.wanted.contains(key)));
-            // Otherwise they would be decoded once more before the next list of wishes comes.
-            shelf.wanted.retain(|k| !results.iter().any(|(key, ..)| key == k));
-            results
+            let has_no_room = |done: &Done| !shelf.wants(&done.key) && self.bytes + done.bytes > self.budget;
+            let (in_vain, mut results): (Vec<Done>, Vec<Done>) =
+                results.into_iter().partition(|done| is_late(done) || shelf.is_in_vain(done) || has_no_room(done));
+            results.sort_by_cached_key(|done| shelf.wanted.iter().position(|(k, _)| *k == done.key).unwrap_or(usize::MAX));
+            for done in &in_vain {
+                shelf.in_work.remove(&done.key);
+            }
+            (results, in_vain)
         };
-        for (key, look, decoded) in results {
-            let mut picture = decoded.and_then(|d| Picture::upload(c, &d));
-            if let Some(picture) = &mut picture {
-                (picture.used, picture.look) = (self.frame, look);
-                self.bytes += picture.bytes;
-            }
-            if let Some(Some(old)) = self.pictures.insert(key, picture) {
-                self.bytes -= old.bytes;
-            }
-            self.forget_old(key.0);
+        if !results.is_empty() {
+            self.take_over(c, results);
+            has_changed = true;
         }
-
         if self.bytes > self.budget {
             self.evict();
+        }
+        // There may be room for others now, or less than it seemed.
+        if has_changed {
+            self.refill();
+        }
+    }
+
+    /// Puts pictures on the GPU as long as nobody notices.
+    fn take_over(&mut self, c: &Canvas, results: Vec<Done>) {
+        let begin = Instant::now();
+        let mut finished = Vec::new();
+        let mut results = results.into_iter();
+        for Done { key, look, decoded, is_stopped, .. } in results.by_ref() {
+            let picture = decoded.and_then(|d| Picture::upload(c, &d));
+            // Nobody has seen it yet, so if there is no room for it after all, it may go at once.
+            let used = self.frame.saturating_sub(2);
+            self.put(key, picture.map(|p| Picture { used, look, is_stopped, ..p }));
+            self.forget_old(key.0);
+            finished.push(key);
+            if begin.elapsed() >= PATIENCE {
+                break;
+            }
+        }
+        let mut rest: Vec<Done> = results.collect();
+        let is_over = rest.is_empty();
+        let mut shelf = lock(&self.shared.shelf);
+        for key in &finished {
+            shelf.in_work.remove(key);
+        }
+        // Otherwise they would be decoded once more before the next list of wishes comes.
+        shelf.wanted.retain(|(key, _)| !finished.contains(key));
+        shelf.waiting += rest.iter().map(|done| done.bytes).sum::<usize>();
+        rest.append(&mut shelf.results);
+        shelf.results = rest;
+        drop(shelf);
+        if !is_over {
+            self.shared.waker.wake();
         }
     }
 
     /// A picture that looks as it should is there now. The same one in other sizes must not be shown in its place, unless
     /// that size is just being made as well.
     fn forget_old(&mut self, id: u32) {
-        let shelf = lock(&self.shared.shelf);
-        let (bytes, look) = (&mut self.bytes, self.look_number);
-        self.pictures.retain(|key, picture| {
-            let is_old = key.0 == id && picture.as_ref().is_some_and(|p| p.look != look) && !shelf.wanted.contains(key);
-            if is_old {
-                *bytes -= picture.as_ref().map_or(0, |p| p.bytes);
-            }
-            !is_old
-        });
+        let is_old = |p: &Option<Picture>| p.as_ref().is_some_and(|p| p.look != self.look_number);
+        let mut old: Vec<Key> = self.versions(id).filter(|(_, p)| is_old(p)).map(|(key, _)| key).collect();
+        if !old.is_empty() {
+            let shelf = lock(&self.shared.shelf);
+            old.retain(|key| !shelf.wants(key));
+        }
+        for key in old {
+            self.take(&key);
+        }
     }
 
+    /// Makes room. What nobody asks for goes first, and then what is least likely to be needed soon.
     fn evict(&mut self) {
-        let mut by_age: Vec<(u64, Key)> = self.pictures.iter().filter_map(|(k, p)| Some((p.as_ref()?.used, *k))).collect();
-        by_age.sort_unstable_by_key(|(used, _)| *used);
-        for (used, key) in by_age {
-            if self.bytes <= self.budget * 3 / 4 || used + 2 > self.frame {
+        let mut wish = self.wish.take();
+        let wished: HashSet<Key> = wish.urgent.iter().chain(&wish.ahead).copied().collect();
+        self.evict_oldest(self.budget * 3 / 4, |key, used, frame| !wished.contains(key) && used + 2 <= frame);
+        for key in wish.ahead.iter().rev() {
+            if self.bytes <= self.budget {
                 break;
             }
-            if let Some(Some(picture)) = self.pictures.remove(&key) {
-                self.bytes -= picture.bytes;
+            let is_hidden = matches!(self.pictures.get(key), Some(Some(p)) if p.used + 2 <= self.frame);
+            if is_hidden && !wish.urgent.contains(key) {
+                self.take(key);
+                wish.refused.insert(*key);
             }
         }
+        self.wish.replace(wish);
+    }
+
+    fn evict_oldest(&mut self, most: usize, may_go: impl Fn(&Key, u64, u64) -> bool) {
+        let mut by_age: Vec<(u64, Key)> = self.pictures.iter().filter_map(|(k, p)| Some((p.as_ref()?.used, *k))).collect();
+        by_age.retain(|(used, key)| may_go(key, *used, self.frame));
+        by_age.sort_unstable_by_key(|(used, _)| *used);
+        for (_, key) in by_age {
+            if self.bytes <= most {
+                break;
+            }
+            self.take(&key);
+        }
+    }
+
+    /// Lets go of the oldest pictures until the others take up no more than this.
+    pub fn trim(&mut self, budget: usize) {
+        self.evict_oldest(budget, |_, _, _| true);
+    }
+
+    /// Nobody can see any of it for a while. Goes on with the next [`Loader::want`].
+    pub fn pause(&mut self, budget: usize) {
+        self.want(std::iter::empty());
+        let results = {
+            let mut shelf = lock(&self.shared.shelf);
+            let results = std::mem::take(&mut shelf.results);
+            for done in &results {
+                shelf.in_work.remove(&done.key);
+            }
+            shelf.waiting = 0;
+            results
+        };
+        drop(results);
+        self.trim(budget);
     }
 
     /// `Err` means that there will never be one, `Ok(None)` that it is on its way.
@@ -321,6 +577,15 @@ impl Loader {
         }
     }
 
+    /// The same for somebody who does not draw it, so it may still go away if there is no room.
+    pub fn peek(&self, key: Key) -> Result<Option<&Picture>, ()> {
+        match self.pictures.get(&key) {
+            Some(Some(picture)) => Ok(Some(picture)),
+            Some(None) => Err(()),
+            None => Ok(None),
+        }
+    }
+
     /// The sharpest version that is there already.
     pub fn best(&mut self, id: u32) -> Option<&Picture> {
         let rank = |d: &Detail| match d {
@@ -329,27 +594,19 @@ impl Loader {
             Detail::Width(w) => *w,
             Detail::Thumb(_) => 0,
         };
-        let key = self
-            .pictures
-            .iter()
-            .filter(|(k, p)| k.0 == id && p.is_some() && !matches!(k.1, Detail::Thumb(_)))
-            .max_by_key(|(k, _)| rank(&k.1))
-            .map(|(k, _)| *k)?;
+        let there = self.versions(id).filter(|(key, p)| p.is_some() && !matches!(key.1, Detail::Thumb(_)));
+        let key = there.max_by_key(|(key, _)| rank(&key.1))?.0;
         self.get(key).ok().flatten()
     }
 
     /// The largest thumbnail that is there already, whatever size was asked for.
     pub fn small(&mut self, id: u32) -> Option<&Picture> {
-        let key = self
-            .pictures
-            .iter()
-            .filter_map(|(k, p)| match k.1 {
-                Detail::Thumb(side) if k.0 == id && p.is_some() => Some((side, *k)),
-                _ => None,
-            })
-            .max_by_key(|(side, _)| *side)?
-            .1;
-        self.get(key).ok().flatten()
+        let side = |(key, picture): (Key, &Option<Picture>)| match key.1 {
+            Detail::Thumb(side) if picture.is_some() => Some(side),
+            _ => None,
+        };
+        let side = self.versions(id).filter_map(side).max()?;
+        self.get((id, Detail::Thumb(side))).ok().flatten()
     }
 
     pub fn has(&self, key: Key) -> bool {
@@ -358,13 +615,13 @@ impl Loader {
 
     /// Windows cannot decode this one. If only the largest version is too much, the others will do.
     pub fn is_broken(&self, id: u32) -> bool {
-        let mut versions = self.pictures.iter().filter(|(k, _)| k.0 == id).peekable();
+        let mut versions = self.versions(id).peekable();
         versions.peek().is_some() && versions.all(|(_, p)| p.is_none())
     }
 
     /// Tries them again: Windows may know more formats by now.
     pub fn forget_broken(&mut self) {
-        self.pictures.retain(|_, p| p.is_some());
+        self.retain(Option::is_some);
     }
 
     /// Takes over pictures from a loader for an older version of the same listing.
@@ -372,16 +629,50 @@ impl Loader {
         self.generation = old.generation;
         for ((id, detail), picture) in old.pictures.drain() {
             if let Some(id) = new_id(id) {
-                self.bytes += picture.as_ref().map_or(0, |p| p.bytes);
-                self.pictures.insert((id, detail), picture.map(|p| Picture { used: 0, ..p }));
+                self.put((id, detail), picture.map(|p| Picture { used: 0, ..p }));
             }
         }
     }
 
     /// Says which pictures are needed now, most important first.
     pub fn want(&self, keys: impl Iterator<Item = Key>) {
-        let is_there = |key: &Key| self.pictures.get(key).is_some_and(|p| p.as_ref().is_none_or(|p| p.look == self.look_number));
-        let missing: Vec<Key> = keys.filter(|k| !is_there(k)).collect();
+        self.wish(keys.collect(), Vec::new(), None);
+    }
+
+    /// The same if some of them are only needed later, for which there may not be room enough. No picture may be in both
+    /// lists. Only those in `moving` move, of all others the beginning will do.
+    pub fn want_near(&self, urgent: Vec<Key>, ahead: Vec<Key>, moving: Vec<u32>) {
+        self.wish(urgent, ahead, Some(moving));
+    }
+
+    fn wish(&self, urgent: Vec<Key>, ahead: Vec<Key>, moving: Option<Vec<u32>>) {
+        let mut wish = self.wish.borrow_mut();
+        if (&wish.urgent, &wish.ahead, &wish.moving) != (&urgent, &ahead, &moving) {
+            *wish = Wish { urgent, ahead, moving, refused: HashSet::new() };
+        }
+        drop(wish);
+        self.refill();
+    }
+
+    /// Has the workers make what is missing, as far as there is room for it.
+    fn refill(&self) {
+        let wish = self.wish.borrow();
+        let may_move = |key: &Key| wish.moving.as_ref().is_none_or(|moving| moving.contains(&key.0));
+        let is_right = |key: &Key, p: &Picture| p.look == self.look_number && !(p.is_stopped && may_move(key));
+        let is_there = |key: &Key| self.pictures.get(key).is_some_and(|p| p.as_ref().is_none_or(|p| is_right(key, p)));
+        // Pictures of the same place are of similar size.
+        let usual = self.bytes.checked_div(self.pictures.values().flatten().count()).unwrap_or(self.budget / 8);
+        let size = |key: &Key| match self.pictures.get(key) {
+            Some(picture) => picture.as_ref().map_or(0, |p| p.bytes),
+            None => self.sizes.get(key).copied().unwrap_or(usual),
+        };
+        let mut used: usize = wish.urgent.iter().map(size).sum();
+        let has_room = |key: &&Key| {
+            used += size(key);
+            used <= self.budget
+        };
+        let ahead = wish.ahead.iter().take_while(has_room).filter(|key| !wish.refused.contains(key));
+        let missing: Vec<(Key, bool)> = wish.urgent.iter().chain(ahead).filter(|key| !is_there(key)).map(|key| (*key, may_move(key))).collect();
         let mut shelf = lock(&self.shared.shelf);
         if shelf.wanted != missing {
             shelf.wanted = missing;
@@ -398,30 +689,44 @@ impl Loader {
 impl Drop for Loader {
     fn drop(&mut self) {
         self.shared.control.cancel();
-        // Taking the lock makes sure that no worker is just about to go to sleep.
-        drop(lock(&self.shared.shelf));
-        self.shared.wake_workers.notify_all();
+        self.shared.wake();
     }
 }
 
+/// Something to do for a worker.
+struct Order {
+    key: Key,
+    may_move: bool,
+    look: Option<Look>,
+    look_number: u32,
+}
+
 impl Shared {
-    /// Waits for something to do, and says how it should look. `None` when the window is gone.
-    fn next(&self) -> Option<(Key, u32, Option<Look>)> {
+    fn wake(&self) {
+        // Taking the lock makes sure that no worker is just about to go to sleep.
+        drop(lock(&self.shelf));
+        self.wake_workers.notify_all();
+    }
+
+    /// Waits for something to do. `None` when the window is gone.
+    fn next(&self) -> Option<Order> {
         let mut shelf = lock(&self.shelf);
         loop {
             if self.control.is_cancelled() {
                 return None;
             }
-            let Shelf { wanted, in_work, look, look_number, .. } = &mut *shelf;
-            let open: Vec<Key> = wanted.iter().copied().filter(|k| !in_work.contains(k)).take(256).collect();
+            let Shelf { wanted, in_work, waiting, look, look_number, .. } = &mut *shelf;
+            let is_full = *waiting >= self.most_waiting;
+            let open: Vec<(Key, bool)> = wanted.iter().copied().filter(|(k, _)| !is_full && !in_work.contains(k)).take(256).collect();
             // In solid archives, take what has come out already before waiting for something else.
-            if let Some(key) = open.iter().copied().find(|k| self.source.is_ready(k.0)) {
+            if let Some((key, may_move)) = open.iter().copied().find(|(k, _)| self.source.is_ready(k.0)) {
                 in_work.insert(key);
-                return Some((key, *look_number, *look));
+                return Some(Order { key, may_move, look: *look, look_number: *look_number });
             }
-            shelf = if let Some(key) = open.first() {
+            shelf = if let Some((key, _)) = open.first() {
                 self.source.request(key.0);
-                self.wake_workers.wait_timeout(shelf, Duration::from_millis(30)).unwrap_or_else(|e| e.into_inner()).0
+                // The source tells when there is something. This is only for those that do not.
+                self.wake_workers.wait_timeout(shelf, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0
             } else {
                 self.wake_workers.wait(shelf).unwrap_or_else(|e| e.into_inner())
             };
@@ -429,19 +734,34 @@ impl Shared {
     }
 
     fn work(&self) {
+        step_back();
         let _imaging = ImagingThread::new();
-        while let Some((key, number, look)) = self.next() {
+        while let Some(Order { key, may_move, look, look_number }) = self.next() {
             let load = |id, detail| self.source.load(id, detail, &self.control);
             let finished = || {
-                let mut decoded = load(key.0, key.1)?;
-                if let Some(look) = look {
+                // Thumbnails never move.
+                let (mut decoded, is_stopped) = match may_move || matches!(key.1, Detail::Thumb(_)) {
+                    true => (load(key.0, key.1)?, false),
+                    false => self.source.load_still(key.0, key.1, &self.control)?,
+                };
+                // It has to look the same when it begins to move.
+                if let Some(look) = look.filter(|_| !is_stopped) {
                     self.polisher.improve(&mut decoded, key, look, self.samples.get().map_or(&[], |s| s), load);
                 }
-                Some(decoded)
+                Some((decoded, is_stopped))
             };
             // A broken picture must not take the thread down with it.
-            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finished)).ok().flatten();
-            lock(&self.shelf).results.push((key, number, decoded));
+            let (decoded, is_stopped) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finished)).ok().flatten().unzip();
+            let bytes = decoded.as_ref().map_or(0, bytes_of);
+            let done = Done { key, look: look_number, decoded, is_stopped: is_stopped.unwrap_or(false), bytes };
+            let mut shelf = lock(&self.shelf);
+            if shelf.is_in_vain(&done) {
+                shelf.in_work.remove(&key);
+                continue;
+            }
+            shelf.waiting += bytes;
+            shelf.results.push(done);
+            drop(shelf);
             self.waker.wake();
         }
     }
@@ -521,5 +841,176 @@ mod tests {
         assert_eq!(loader.bytes, bytes);
         drop((loader, c));
         gfx::shutdown();
+    }
+
+    /// Whatever the window does in between, the bookkeeping has to agree with what is really there.
+    fn check(loader: &Loader) {
+        let there = loader.pictures.values().flatten().map(|p| p.bytes).sum::<usize>();
+        let listed: usize = loader.details.values().map(Vec::len).sum();
+        assert_eq!((loader.bytes, listed), (there, loader.pictures.len()));
+        assert!(loader.pictures.keys().all(|(id, detail)| loader.details[id].contains(detail)));
+    }
+
+    const SMALL: usize = 100 * 100 * 4;
+
+    #[test]
+    fn only_as_much_is_loaded_ahead_as_there_is_room_for() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        // Three pictures and a half.
+        let mut loader = Loader::new(Arc::new(Pages), 3, SMALL * 7 / 2, Waker::none());
+        let ahead: Vec<Key> = (11..30).map(|id| (id, FIT)).collect();
+        for frame in 0..400 {
+            loader.want_near(vec![(10, FIT)], ahead.clone(), Vec::new());
+            loader.update(&c);
+            // Looking at them does not keep them.
+            assert!(ahead.iter().all(|key| loader.peek(*key).is_ok()));
+            check(&loader);
+            if frame > 100 && !loader.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // It comes to rest, instead of loading the same ones again and again.
+        assert!(!loader.is_loading());
+        assert!(loader.bytes <= loader.budget && loader.has((10, FIT)) && loader.has((11, FIT)) && !loader.has((29, FIT)));
+
+        // What can be seen is there however little room there is.
+        let seen: Vec<Key> = (40..50).map(|id| (id, FIT)).collect();
+        for _ in 0..400 {
+            loader.want_near(seen.clone(), ahead.clone(), Vec::new());
+            loader.update(&c);
+            if !loader.is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(seen.iter().all(|key| loader.has(*key)));
+        check(&loader);
+
+        loader.pause(SMALL * 2);
+        assert!(loader.bytes <= SMALL * 2 && lock(&loader.shared.shelf).wanted.is_empty());
+        check(&loader);
+        drop((loader, c));
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn only_what_is_looked_at_moves() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let mut loader = Loader::new(Arc::new(Pages), 2, 64 << 20, Waker::none());
+        let mut settle = |moving: &[u32]| {
+            for _ in 0..1000 {
+                loader.want_near(vec![(1, FIT)], vec![(2, FIT)], moving.to_vec());
+                loader.update(&c);
+                if !loader.is_loading() {
+                    let picture = loader.peek((2, FIT)).unwrap().unwrap();
+                    return (picture.is_stopped, picture.frames.len());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("never got ready");
+        };
+        assert_eq!(settle(&[]), (true, 1));
+        assert_eq!(settle(&[2]), (false, 2));
+        check(&loader);
+        drop((loader, c));
+        gfx::shutdown();
+    }
+
+    /// Pictures that come out one after the other, like those of a solid archive.
+    #[derive(Default)]
+    struct Coming {
+        listener: Mutex<Option<Listener>>,
+        is_there: std::sync::atomic::AtomicBool,
+    }
+
+    impl Source for Coming {
+        fn is_ready(&self, _: u32) -> bool {
+            self.is_there.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn listen(&self, listener: Listener) {
+            *lock(&self.listener) = Some(listener);
+        }
+
+        fn load(&self, picture: u32, detail: Detail, stop: &Control) -> Option<Decoded> {
+            Pages.load(picture, detail, stop)
+        }
+    }
+
+    #[test]
+    fn workers_begin_as_soon_as_a_picture_has_come_out() {
+        let source = Arc::new(Coming::default());
+        let loader = Loader::new(source.clone(), 2, 64 << 20, Waker::none());
+        let tell = || lock(&source.listener).as_ref().unwrap()();
+        let mut waits = Vec::new();
+        for id in 0..5 {
+            source.is_there.store(false, std::sync::atomic::Ordering::Release);
+            loader.want(std::iter::once((id, FIT)));
+            // They have looked for it in vain by now, and wait.
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(lock(&loader.shared.shelf).results.len() == id as usize);
+            source.is_there.store(true, std::sync::atomic::Ordering::Release);
+            let begin = Instant::now();
+            assert!(tell());
+            while lock(&loader.shared.shelf).results.len() <= id as usize {
+                assert!(begin.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            waits.push(begin.elapsed());
+        }
+        // If nobody listened, they would only look again after half a second.
+        waits.sort();
+        assert!(waits[2] < Duration::from_millis(200), "{waits:?}");
+        // The archive may still be read when the window is gone.
+        drop(loader);
+        let gone = (0..1000).any(|_| !tell() || { std::thread::sleep(Duration::from_millis(5)); false });
+        assert!(gone);
+    }
+
+    #[test]
+    fn small_ones_that_nobody_wants_any_more_are_dropped() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let mut loader = Loader::new(Arc::new(Pages), 2, 64 << 20, Waker::none());
+        let done = |id: u32, detail| {
+            let decoded = Pages.load(id, detail, &Control::default());
+            Done { key: (id, detail), look: 0, bytes: decoded.as_ref().map_or(0, bytes_of), decoded, is_stopped: false }
+        };
+        {
+            // As if they had come out just before the list was scrolled on.
+            let mut shelf = lock(&loader.shared.shelf);
+            shelf.results = vec![done(0, Detail::Thumb(100)), done(3, Detail::Thumb(100)), done(1, FIT), done(1, Detail::Full)];
+            shelf.waiting = shelf.results.iter().map(|d| d.bytes).sum();
+            shelf.in_work = shelf.results.iter().map(|d| d.key).collect();
+        }
+        for _ in 0..4 {
+            loader.update(&c);
+        }
+        assert!(loader.small(0).is_none() && loader.has((1, FIT)) && !loader.has((1, Detail::Full)));
+        // That one is broken, and still will be when somebody comes back.
+        assert!(loader.is_broken(3) && !loader.is_loading());
+        assert_eq!(lock(&loader.shared.shelf).waiting, 0);
+        check(&loader);
+        drop((loader, c));
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn animations_are_recognized_by_their_beginning() {
+        let frame = [0x2C, 0, 0, 0, 0, 4, 0, 2, 0, 0, 2, 3, 0x84, 0x6F, 0x05, 0];
+        let note = [0x21, 0xF9, 4, 0x04, 20, 0, 0, 0];
+        let head = [b"GIF89a".as_slice(), &[4, 0, 2, 0, 0x80, 0, 0, 255, 0, 0, 0, 255, 0]].concat();
+        let gif = |parts: &[&[u8]]| [&head[..], &parts.concat(), &[0x3B]].concat();
+        assert!(!moves(&gif(&[&note, &frame])) && moves(&gif(&[&note, &frame, &note, &frame])));
+        // A frame with colors of its own.
+        let mut colorful = frame.to_vec();
+        colorful[9] = 0x80;
+        colorful.splice(10..10, [0x2C; 6]);
+        assert!(!moves(&gif(&[&colorful])) && moves(&gif(&[&colorful, &frame])));
+        let webp = |kind: &[u8], flags: u8| [b"RIFF\0\0\0\0WEBP", kind, &[10, 0, 0, 0, flags, 0, 0, 0]].concat();
+        assert!(moves(&webp(b"VP8X", 2)) && !moves(&webp(b"VP8X", 16)) && !moves(&webp(b"VP8 ", 2)));
+        // Files may end anywhere.
+        let whole = gif(&[&note, &frame, &note, &frame]);
+        assert!((0..whole.len() - 24).all(|length| !moves(&whole[..length])) && !moves(b"") && !moves(b"RIFF"));
     }
 }

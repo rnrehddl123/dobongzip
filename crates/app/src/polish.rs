@@ -1,8 +1,9 @@
 //! Makes faded scans easier to read: yellowed paper turns white, gray ink turns black, and soft lines become sharper.
 //! Only what is on the screen is changed, never a file.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use dz_engine::streams::lock;
 
@@ -188,6 +189,39 @@ pub struct Polisher {
     known: Mutex<HashMap<u32, Tones>>,
     /// What its pages have in common, as soon as there are any to tell from.
     book: Mutex<Option<Tones>>,
+    /// Nobody reads or decodes anything while holding this, or any of the others.
+    samples: Mutex<Samples>,
+    /// One more sample is done.
+    sampled: Condvar,
+}
+
+/// The search for what the pages of a book have in common. All threads that need it share the work.
+#[derive(Default)]
+struct Samples {
+    in_work: HashSet<u32>,
+    /// `None` for pages that say nothing or cannot be read.
+    done: HashMap<u32, Option<Tones>>,
+    /// Pages that could not wait for the result. They go without it from then on, so that they look the same in every size.
+    early: HashSet<u32>,
+}
+
+/// So long may a page wait for the others. After that, it is better to see it.
+const PATIENCE: Duration = Duration::from_millis(400);
+
+/// A sample that a thread has taken on. Whatever happens to that, others do not wait for it forever.
+struct Claim<'a> {
+    polisher: &'a Polisher,
+    page: u32,
+    found: Option<Tones>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut samples = lock(&self.polisher.samples);
+        samples.in_work.remove(&self.page);
+        samples.done.insert(self.page, self.found);
+        self.polisher.sampled.notify_all();
+    }
 }
 
 impl Polisher {
@@ -199,7 +233,7 @@ impl Polisher {
             return;
         }
         let own = self.tones(id, pixels);
-        let tones = match look.is_book.then(|| self.book(pages, load)).flatten() {
+        let tones = match look.is_book.then(|| self.book(id, pages, load)).flatten() {
             Some(book) => own.within(book),
             None => own.alone(),
         };
@@ -208,21 +242,51 @@ impl Polisher {
         sharpen(pixels, look.sharpness, curve.gain);
     }
 
-    /// `None` if there are no other pages, or none of them can be read right now. The next picture asks again then.
-    fn book(&self, pages: &[u32], load: impl Fn(u32, Detail) -> Option<Decoded>) -> Option<Tones> {
-        // Others wait here instead of reading the same pages.
-        let mut book = lock(&self.book);
-        if book.is_none() {
-            let load = |id: &u32| {
-                let known = lock(&self.known).get(id).copied();
-                known.or_else(|| load(*id, Detail::Fit(700, 700))?.frames.first().map(|(pixels, _)| self.tones(*id, pixels)))
+    /// What the book of a page has in common. `None` if there are no other pages, if none of them can be read right now, or
+    /// if that takes too long. The next picture goes on with it then.
+    fn book(&self, id: u32, pages: &[u32], load: impl Fn(u32, Detail) -> Option<Decoded>) -> Option<Tones> {
+        let began = Instant::now();
+        let mut samples = lock(&self.samples);
+        loop {
+            if samples.early.contains(&id) {
+                return None;
+            }
+            if let Some(book) = *lock(&self.book) {
+                return Some(book);
+            }
+            if pages.iter().all(|page| samples.done.contains_key(page)) {
+                let some: Vec<Tones> = pages.iter().filter_map(|page| samples.done[page]).collect();
+                samples.done.clear();
+                let common = (!some.is_empty()).then(|| Tones::common(&some));
+                *lock(&self.book) = common;
+                return common;
+            }
+            let left = PATIENCE.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                samples.early.insert(id);
+                return None;
+            }
+            let open = pages.iter().copied().find(|page| !samples.done.contains_key(page) && !samples.in_work.contains(page));
+            samples = match open {
+                Some(page) => {
+                    samples.in_work.insert(page);
+                    drop(samples);
+                    self.sample(page, &load);
+                    lock(&self.samples)
+                }
+                // Others are busy with the rest.
+                None => self.sampled.wait_timeout(samples, left).unwrap_or_else(PoisonError::into_inner).0,
             };
-            let some: Vec<Tones> = pages.iter().filter_map(load).filter(|tones| tones.range.is_some()).collect();
-            *book = (!some.is_empty()).then(|| Tones::common(&some));
         }
-        *book
     }
 
+    /// Takes a look at a page, which may take a while.
+    fn sample(&self, page: u32, load: &impl Fn(u32, Detail) -> Option<Decoded>) {
+        let mut claim = Claim { polisher: self, page, found: None };
+        let known = lock(&self.known).get(&page).copied();
+        let tones = known.or_else(|| load(page, Detail::Fit(700, 700))?.frames.first().map(|(pixels, _)| self.tones(page, pixels)));
+        claim.found = tones.filter(|tones| tones.range.is_some());
+    }
     fn tones(&self, id: u32, pixels: &Pixels) -> Tones {
         if let Some(tones) = lock(&self.known).get(&id) {
             return *tones;
@@ -482,6 +546,72 @@ mod tests {
             });
         }
         assert!(asked.get() == 2 && lock(&polisher.book).is_some());
+    }
+
+    /// Several threads begin with a book at the same time.
+    #[test]
+    fn samples_are_shared_and_nobody_holds_a_lock_meanwhile() {
+        let (faded, polisher) = (page([228, 214, 184], [98, 90, 74]), Polisher::default());
+        let asked = Mutex::new(Vec::new());
+        let results: Vec<Pixels> = std::thread::scope(|scope| {
+            let work = |id: u32| {
+                let mut one = decoded(faded.clone());
+                polisher.improve(&mut one, (id, Detail::Full), BOOK, &[10, 11, 12, 13], |page, _| {
+                    // This would never end if the thread had one of them already.
+                    drop((lock(&polisher.samples), lock(&polisher.book)));
+                    lock(&asked).push(page);
+                    std::thread::sleep(Duration::from_millis(20));
+                    Some(decoded(faded.clone()))
+                });
+                one.frames.remove(0).0
+            };
+            let threads: Vec<_> = (0..4).map(|id| scope.spawn(move || work(id))).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        let mut asked = asked.into_inner().unwrap();
+        asked.sort_unstable();
+        assert_eq!(asked, [10, 11, 12, 13]);
+        assert!(results.iter().all(|pixels| pixels.data == results[0].data) && lock(&polisher.book).is_some());
+    }
+
+    #[test]
+    fn a_page_does_not_wait_for_slow_samples() {
+        let polisher = Polisher::default();
+        // On its own, a face is no paper. Among pages of a book it is treated like them.
+        let face = picture(300, 400, |x, y| if (x / 4 + y / 4) % 9 == 0 { [90, 60, 50] } else { [236, 190, 160] });
+        let usual = page([224, 212, 186], [90, 82, 70]);
+        let improve = |id: u32, wait: Duration| {
+            let mut one = decoded(face.clone());
+            polisher.improve(&mut one, (id, Detail::Full), BOOK, &[10, 11, 12], |_, _| {
+                std::thread::sleep(wait);
+                Some(decoded(usual.clone()))
+            });
+            one.frames.remove(0).0
+        };
+        // It has only seen the first one, and the next picture goes on from there.
+        let first = improve(0, PATIENCE);
+        assert!(lock(&polisher.book).is_none() && lock(&polisher.samples).done.len() == 1);
+        let second = improve(1, Duration::ZERO);
+        assert!(lock(&polisher.book).is_some() && second.data != first.data);
+        // Its colors do not change any more.
+        assert!(improve(0, Duration::ZERO).data == first.data);
+    }
+
+    #[test]
+    fn a_sample_that_breaks_something_is_left_out() {
+        let polisher = Polisher::default();
+        let faded = page([228, 214, 184], [98, 90, 74]);
+        let improve = |breaks: bool| {
+            let mut one = decoded(faded.clone());
+            polisher.improve(&mut one, (0, Detail::Full), BOOK, &[1, 2], |id, _| {
+                assert!(!breaks || id != 1, "broken on purpose");
+                Some(decoded(faded.clone()))
+            });
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| improve(true))).is_err());
+        assert!(lock(&polisher.samples).in_work.is_empty());
+        improve(false);
+        assert!(lock(&polisher.book).is_some());
     }
 
     #[test]

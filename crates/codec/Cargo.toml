@@ -1,0 +1,26 @@
+[package]
+name = "dz-codec"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/rnrehddl123/dobongzip"
+description = "Deflate for DobongZip, as a library that the engine loads if it is there"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Written in Rust, without anything in C, and without dependencies of its own. Zlib license.
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+# Panics are caught before they reach the program, and that needs them to unwind.
+panic = "unwind"
+
+# It belongs to no other one.
+[workspace]

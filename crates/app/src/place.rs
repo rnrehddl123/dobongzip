@@ -110,7 +110,7 @@ impl Bundle {
 
     /// Showing single pictures does not mean reading gigabytes of other files first.
     pub fn has_quick_pictures(&self) -> bool {
-        self.info.random_access() || self.info.unpacked_size() < 1 << 30
+        self.info.is_random_access_read() || self.info.unpacked_size() < 1 << 30
     }
 
     /// Entries with everything below them, for extracting. Paths start below `base`.

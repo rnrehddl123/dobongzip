@@ -1,6 +1,7 @@
 //! Archive engine of DobongZip: a safe layer over the bundled 7z.dll.
 
 pub mod archive;
+pub mod codec;
 mod crc;
 pub mod create;
 pub mod error;
@@ -15,6 +16,7 @@ pub mod spans;
 pub mod streams;
 pub mod util;
 pub mod zipnames;
+mod zipwrite;
 
 pub use archive::{Archive, ArchiveInfo, Item, OpenOptions};
 pub use error::{Error, Result};

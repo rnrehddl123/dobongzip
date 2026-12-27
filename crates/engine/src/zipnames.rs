@@ -95,11 +95,20 @@ impl Directory {
         if directory_size > (256 << 20).min(size) {
             return Ok(None);
         }
-        let mut data = vec![0; directory_size as usize];
+        let mut data = Vec::new();
         // The stored position is wrong when the archive follows after a program. Usually nothing is between the directory
         // and the end record, which leads there as well.
         let mut likely = None;
-        for start in [directory_end.checked_sub(directory_size), Some(stored_start)].into_iter().flatten() {
+        let before_end = directory_end.checked_sub(directory_size);
+        for start in [before_end, Some(stored_start).filter(|start| before_end != Some(*start))].into_iter().flatten() {
+            // The first place may have kept its data.
+            if data.len() as u64 != directory_size {
+                data = match crate::util::try_vec(directory_size as usize) {
+                    Some(data) => data,
+                    None if likely.is_some() => break,
+                    None => return Err(std::io::ErrorKind::OutOfMemory.into()),
+                };
+            }
             if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut data).is_err() || !data.starts_with(b"PK\x01\x02") {
                 continue;
             }
@@ -109,7 +118,7 @@ impl Directory {
             let is_exact = end == data.len() && found & count.1 == count.0;
             match start.checked_sub(stored_start) {
                 Some(shift) if is_exact => return Ok(Some(Directory { data, shift, is_exact, disks })),
-                _ if likely.is_none() => likely = Some(Directory { data: data.clone(), shift: start.saturating_sub(stored_start), is_exact: false, disks }),
+                _ if likely.is_none() => likely = Some(Directory { data: std::mem::take(&mut data), shift: start.saturating_sub(stored_start), is_exact: false, disks }),
                 _ => {}
             }
         }

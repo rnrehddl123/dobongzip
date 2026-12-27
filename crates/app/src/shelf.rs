@@ -26,6 +26,7 @@ use crate::paper::opens_here;
 use crate::place::{Bundle, Place};
 use crate::player::plays_here;
 use crate::shell;
+use crate::store::affordable;
 use crate::stream;
 use crate::task::Task;
 use crate::theme::{icon, Theme, BODY, SMALL, SMALL_STRONG, TITLE};
@@ -137,6 +138,34 @@ impl Effort {
     }
 }
 
+/// How far a thumbnail has come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arrival {
+    /// Its place has been empty since this time, and still was in the frame with this number.
+    Awaited(f64, u64),
+    /// Somebody has seen that it was not there, so it comes gently, from this time on.
+    Fading(f64),
+    /// Once it has been shown, it is simply there, however often the list is scrolled back and forth.
+    There,
+}
+
+impl Arrival {
+    /// What becomes of it in the next frame, and how much of the picture can be seen then.
+    fn next(before: Option<Arrival>, has_come: bool, now: f64, frame: u64) -> (Arrival, f32) {
+        /// Nobody notices an empty place that is filled sooner.
+        const NOTICED: f64 = 0.1;
+        const SECONDS: f64 = 0.08;
+        match (before, has_come) {
+            (Some(Arrival::Awaited(since, last)), false) if last + 1 >= frame => (Arrival::Awaited(since, frame), 0.0),
+            (Some(Arrival::There | Arrival::Fading(_)), false) => (Arrival::There, 0.0),
+            (_, false) => (Arrival::Awaited(now, frame), 0.0),
+            (Some(Arrival::Awaited(since, last)), true) if last + 1 >= frame && now - since > NOTICED => (Arrival::Fading(now), 0.0),
+            (Some(Arrival::Fading(since)), true) if now - since < SECONDS => (Arrival::Fading(since), ((now - since) / SECONDS) as f32),
+            (_, true) => (Arrival::There, 1.0),
+        }
+    }
+}
+
 /// What to come back to later.
 #[derive(Clone, Default)]
 pub struct Memory {
@@ -153,6 +182,12 @@ pub struct Shelf {
     waker: Waker,
     crumbs: Vec<(String, Step)>,
     thumbs: Option<Loader>,
+    /// How the thumbnails of this folder have come, by entry.
+    arrivals: HashMap<u32, Arrival>,
+    /// Counts the frames of this page.
+    frames: u64,
+    /// Something else covers all of it, so no thumbnails are made.
+    rests: bool,
     /// First picture of folders.
     covers: HashMap<u32, Option<u32>>,
     /// How much of every book was read, whether it is here or not.
@@ -244,6 +279,9 @@ impl Shelf {
             waker,
             crumbs: Vec::new(),
             thumbs: None,
+            arrivals: HashMap::new(),
+            frames: 0,
+            rests: false,
             covers: HashMap::new(),
             progress: config::progress(),
             search: Edit::quiet(),
@@ -295,6 +333,7 @@ impl Shelf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.key = id(("shelf", COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         self.slides = true;
+        self.arrivals.clear();
         self.goal = None;
         self.pressed = None;
         self.menu = None;
@@ -321,6 +360,8 @@ impl Shelf {
             fresh.adopt(thumbs, |id| ids.get(&id).copied());
             self.thumbs = Some(fresh);
         }
+        self.arrivals.clear();
+        self.rests = false;
         self.films = films(&place);
         self.first = None;
         self.content.renew(tree, folder);
@@ -468,6 +509,16 @@ impl Shelf {
         self.place.store().release();
     }
 
+    /// To be called instead of [`Shelf::frame`] while something else covers all of it.
+    pub fn rest(&mut self) {
+        if !std::mem::replace(&mut self.rests, true) {
+            if let Some(thumbs) = &mut self.thumbs {
+                // Those that were seen last stay, because they are what one comes back to.
+                thumbs.pause(room_for_thumbs() / 4);
+            }
+        }
+    }
+
     fn bundle(&self) -> Option<&Bundle> {
         match &self.place {
             Place::Archive(bundle) => Some(bundle),
@@ -487,9 +538,8 @@ impl Shelf {
 
     pub fn frame(&mut self, ui: &mut Ui, common: &mut Common) -> Option<Go> {
         let mut go = None;
-        if let Some(thumbs) = &mut self.thumbs {
-            thumbs.update(ui.c);
-        }
+        self.rests = false;
+        self.frames += 1;
         if let Some(Err(task)) = &self.forecast {
             match task.poll() {
                 Some(Ok(forecast)) => self.forecast = Some(Ok(forecast)),
@@ -623,6 +673,10 @@ impl Shelf {
         self.cells.clear();
         if count == 0 {
             self.pressed = None;
+            if let Some(thumbs) = &mut self.thumbs {
+                thumbs.want(std::iter::empty());
+                thumbs.update(ui.c);
+            }
             self.nothing(ui, view);
             return;
         }
@@ -722,12 +776,12 @@ impl Shelf {
             c.text(read, &text, SMALL_STRONG.tabular(), Align::Right, color);
         }
         let thumb = self.thumbs.as_mut().filter(|_| node.kind == Kind::Image).zip(self.place.picture_id(node_id));
-        let picture = thumb.and_then(|(thumbs, picture)| thumbs.small(picture)).and_then(|p| p.image());
+        let picture = thumb.and_then(|(thumbs, picture)| thumbs.small(picture)).and_then(|p| p.image()).cloned();
+        let shown = if node.kind == Kind::Image { self.arrival(ui, node_id, picture.is_some()) } else { 1.0 };
         match picture {
             Some(image) => {
                 let rect = slot.center(26.0, 26.0);
-                let shown = ui.glide_from(self.key ^ id(("in", node_id)), 0.0, 1.0, 0.25);
-                c.image_cover(image, rect, 5.0, 1.0, shown);
+                c.image_cover(&image, rect, 5.0, 1.0, shown);
                 self.cells.push((node_id, rect, 5.0));
             }
             None => {
@@ -775,6 +829,14 @@ impl Shelf {
         }
     }
 
+    /// How much of a thumbnail can be seen.
+    fn arrival(&mut self, ui: &mut Ui, node: u32, has_come: bool) -> f32 {
+        let (arrival, shown) = Arrival::next(self.arrivals.get(&node).copied(), has_come, ui.s.time, self.frames);
+        self.arrivals.insert(node, arrival);
+        ui.s.animating |= matches!(arrival, Arrival::Fading(_));
+        shown
+    }
+
     fn tile(&mut self, ui: &mut Ui, i: usize, rect: Rect, common: &mut Common) {
         const RADIUS: f32 = 10.0;
         let (c, t) = (ui.c, ui.t);
@@ -802,18 +864,18 @@ impl Shelf {
         } else {
             face
         };
-        let image = picture.filter(|(broken, _)| !broken).and_then(|(_, p)| self.thumbs.as_mut()?.small(p)?.image());
+        let image = picture.filter(|(broken, _)| !broken).and_then(|(_, p)| self.thumbs.as_mut()?.small(p)?.image()).cloned();
         let image_shown = image.is_some();
+        let shown = if cover.is_some() { self.arrival(ui, node_id, image_shown) } else { 1.0 };
         match image {
             Some(image) => {
-                let shown = ui.glide_from(self.key ^ id(("in", node_id)), 0.0, 1.0, 0.3);
                 if hover > 0.0 {
                     c.shadow(sheet.moved(0.0, 3.0), RADIUS, 9.0, 0.22 * hover);
                 }
                 if shown < 1.0 {
                     c.fill(sheet, RADIUS, t.text.fade(0.05));
                 }
-                c.image_cover(image, sheet, RADIUS, 1.0 + 0.045 * hover, shown);
+                c.image_cover(&image, sheet, RADIUS, 1.0 + 0.045 * hover, shown);
                 c.border(sheet, RADIUS, t.text.fade(0.08), 1.0);
                 if node.is_dir() {
                     // Number of files on a dark veil.
@@ -868,6 +930,10 @@ impl Shelf {
         let quick = gallery || self.bundle().is_none_or(Bundle::has_quick_pictures);
         let has_pictures = self.content.all.pictures > 0 || gallery;
         if locked || !quick || !has_pictures || self.released {
+            // Those that are there already stay.
+            if let Some(thumbs) = &mut self.thumbs {
+                thumbs.update(ui.c);
+            }
             return;
         }
         // Steps of 64 pixels, so that resizing the window does not load everything again.
@@ -875,18 +941,21 @@ impl Shelf {
         let tree = &self.content.tree;
         let count = self.content.rows.len();
         let ahead = (visible.end..(visible.end + visible.len()).min(count)).chain((visible.start.saturating_sub(visible.len())..visible.start).rev());
-        let mut wanted = Vec::new();
-        for i in visible.chain(ahead) {
+        let mut thumb = |i: usize| {
             let node = self.content.rows[i];
             let picture = match tree.get(node).kind {
                 Kind::Image => Some(node),
                 Kind::Folder if gallery => *self.covers.entry(node).or_insert_with(|| tree.cover(node)),
                 _ => None,
             };
-            wanted.extend(picture.and_then(|n| self.place.picture_id(n)).map(|p| (p, Detail::Thumb(side))));
-        }
+            Some((self.place.picture_id(picture?)?, Detail::Thumb(side)))
+        };
+        let seen: Vec<_> = visible.filter_map(&mut thumb).collect();
+        let ahead = ahead.filter_map(&mut thumb).filter(|key| !seen.contains(key)).collect();
         let thumbs = self.thumbs.get_or_insert_with(|| loader(&self.place, self.waker));
-        thumbs.want(wanted.into_iter());
+        // In this order, so that nothing is taken over that has just been scrolled away.
+        thumbs.want_near(seen, ahead, Vec::new());
+        thumbs.update(ui.c);
     }
 
     // ---- mouse ----
@@ -1166,8 +1235,8 @@ impl Shelf {
     fn whole(&self, bundle: &Bundle, delete: bool) -> ExtractRequest {
         ExtractRequest {
             destination: bundle.inside.is_some().then(|| target(bundle, &Config::load())),
-            // Whoever only extracts all of it gets what is there by then. It is another matter if it is deleted afterwards.
-            seen: delete.then(|| bundle.info.clone()),
+            // What was unpacked to show it does not have to be unpacked again. The job knows when it has to be the same one.
+            seen: Some(bundle.info.clone()),
             code_page: bundle.code_page,
             password: bundle.password.clone(),
             ..ExtractRequest::new(bundle.info.path.clone(), delete)
@@ -1181,7 +1250,6 @@ impl Shelf {
             layout: (nodes.len() == 1).then_some(Layout::Flat),
             destination: Some(target(bundle, &Config::load())),
             selection: Some(bundle.selection(nodes, self.content.common_folder())),
-            seen: Some(bundle.info.clone()),
             ..self.whole(bundle, false)
         }
     }
@@ -1233,11 +1301,7 @@ impl Shelf {
             (command::EXTRACT_DELETE, Place::Folder(_)) => jobs(self.chosen_archives(true)),
             (command::EXTRACT_TO, place) => {
                 let (requests, home, what) = match place {
-                    Place::Archive(bundle) if chosen.is_empty() => {
-                        // It may still be decided there that the archive is deleted.
-                        let request = ExtractRequest { seen: Some(bundle.info.clone()), ..self.whole(bundle, false) };
-                        (vec![request], bundle.home(), bundle.info.file_name())
-                    }
+                    Place::Archive(bundle) if chosen.is_empty() => (vec![self.whole(bundle, false)], bundle.home(), bundle.info.file_name()),
                     Place::Archive(bundle) => (vec![self.part(bundle)], bundle.home(), trf!("선택한 항목 {}개", chosen.len(); "{}", many(chosen.len() as u64, "selected item"))),
                     Place::Folder(folder) => {
                         let requests = self.chosen_archives(false);
@@ -1542,7 +1606,14 @@ fn films(place: &Place) -> Vec<u32> {
 }
 
 fn loader(place: &Place, waker: Waker) -> Loader {
-    Loader::new(place.store().clone(), 5, 192 << 20, waker)
+    // One processor is left to the window. More threads than that only get in the way of each other on slow disks.
+    let threads = util::cpu_count().saturating_sub(1).clamp(1, 8);
+    Loader::new(place.store().clone(), threads, room_for_thumbs(), waker)
+}
+
+/// How much graphics memory thumbnails may take up. Small computers have no other memory than the usual one for that.
+fn room_for_thumbs() -> usize {
+    affordable(16, 64 << 20, 192 << 20)
 }
 
 /// Where an archive is extracted to without asking.
@@ -1639,6 +1710,30 @@ mod tests {
 
     fn open(path: &Path) -> Arc<ArchiveInfo> {
         Archive::open(path, &OpenOptions::default()).unwrap().info.clone()
+    }
+
+    #[test]
+    fn thumbnails_only_fade_in_where_somebody_has_waited() {
+        // Whether it is there, by time and number of the frame.
+        let follow = |frames: &[(bool, f64, u64)]| {
+            let mut arrival = None;
+            let shown = |(has_come, now, frame): &(bool, f64, u64)| {
+                let (next, shown) = Arrival::next(arrival, *has_come, *now, *frame);
+                arrival = Some(next);
+                shown
+            };
+            frames.iter().map(shown).collect::<Vec<_>>()
+        };
+        // It was there from the beginning, or came at once.
+        assert_eq!(follow(&[(true, 0.0, 1)]), [1.0]);
+        assert_eq!(follow(&[(false, 0.0, 1), (true, 0.05, 2)]), [0.0, 1.0]);
+        // Nothing moves while the window waits, so there may be a long time between two frames.
+        let shown = follow(&[(false, 0.0, 1), (true, 3.0, 2), (true, 3.04, 3), (true, 3.1, 4)]);
+        assert!(shown[..2] == [0.0, 0.0] && (shown[2] - 0.5).abs() < 0.01 && shown[3] == 1.0, "{shown:?}");
+        // An empty place that was scrolled away in the meantime has not been looked at.
+        assert_eq!(follow(&[(false, 0.0, 1), (true, 3.0, 9)]), [0.0, 1.0]);
+        // Whoever has seen it once does not see it come again, even if it had to be loaded anew.
+        assert_eq!(follow(&[(true, 0.0, 1), (true, 90.0, 5000), (false, 91.0, 5001), (true, 95.0, 5002)]), [1.0, 1.0, 0.0, 1.0]);
     }
 
     #[test]

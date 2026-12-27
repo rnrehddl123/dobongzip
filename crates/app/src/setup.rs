@@ -28,6 +28,7 @@ use crate::icons::{icon_number, APP_ICON};
 use crate::registry;
 use crate::shell::{self, ShellThread};
 use crate::tree::PAPERS;
+use crate::update;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -351,7 +352,7 @@ fn remove_link(at: &Path, exe: &Path) {
 /// Old versions that were still running when they were replaced, and new ones that have done their work.
 pub fn clean_up_old() {
     std::thread::spawn(|| {
-        crate::update::clean_up();
+        update::clean_up();
         let Some(folder) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return };
         if !Places::find().is_some_and(|p| is_same_file(&p.program, &folder)) {
             return;
@@ -469,6 +470,8 @@ pub fn install(wishes: Wishes) -> Result<PathBuf, String> {
         }
         explorer::refresh();
     })?;
+    // The installed program has no other files next to it.
+    update::install_bundled_components();
     // Whoever removes it again one day may be asked again, too.
     registry::delete_value(KEY, "SetupDeclined");
     if let Some(folder) = &places.start_menu {

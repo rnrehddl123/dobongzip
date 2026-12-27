@@ -13,7 +13,7 @@ use windows::core::{implement, s, w, IUnknown, Interface, Result, HSTRING, PCWST
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, GENERIC_WRITE, HANDLE, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -445,6 +445,8 @@ struct Gpu {
     dxgi_device: IDXGIDevice1,
     dxgi_factory: IDXGIFactory2,
     dcomp: IDCompositionDevice,
+    /// There is no graphics card, so the processor has to draw everything.
+    is_software: bool,
     /// Changes when the graphics driver restarts and every bitmap is lost.
     generation: u64,
     /// Draws the pages of PDF files.
@@ -520,26 +522,37 @@ fn with_shared<T>(work: impl FnOnce(&mut Shared) -> Result<T>) -> Result<T> {
     })
 }
 
+/// The first of these drivers that works, and whether it leaves all of the work to the processor.
+unsafe fn new_device(drivers: &[D3D_DRIVER_TYPE]) -> Result<(IDXGIDevice1, bool)> {
+    let mut d3d: Option<ID3D11Device> = None;
+    let mut is_software = false;
+    for driver in drivers {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if D3D11CreateDevice(None, *driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None).is_ok() {
+            is_software = *driver == D3D_DRIVER_TYPE_WARP;
+            break;
+        }
+    }
+    let device: IDXGIDevice1 = d3d.ok_or(E_FAIL)?.cast()?;
+    // Without a driver for the graphics card, Windows offers the same renderer as if it were hardware.
+    let about = device.GetAdapter().and_then(|adapter| adapter.cast::<IDXGIAdapter1>()?.GetDesc1());
+    is_software |= about.is_ok_and(|about| about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+    Ok((device, is_software))
+}
+
 fn gpu() -> Result<Rc<Gpu>> {
     with_shared(|shared| {
         if let Some(gpu) = &shared.gpu {
             return Ok(gpu.clone());
         }
         unsafe {
-            let mut d3d: Option<ID3D11Device> = None;
-            for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-                let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-                if D3D11CreateDevice(None, driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None).is_ok() {
-                    break;
-                }
-            }
-            let dxgi_device: IDXGIDevice1 = d3d.ok_or(E_FAIL)?.cast()?;
+            let (dxgi_device, is_software) = new_device(&[D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP])?;
             dxgi_device.SetMaximumFrameLatency(1)?;
             let dxgi_factory: IDXGIFactory2 = dxgi_device.GetAdapter()?.GetParent()?;
             let device = shared.factory.CreateDevice(&dxgi_device)?;
             let dcomp = DCompositionCreateDevice(&dxgi_device)?;
             shared.generation += 1;
-            let gpu = Rc::new(Gpu { device, dxgi_device, dxgi_factory, dcomp, generation: shared.generation, pages: OnceCell::new() });
+            let gpu = Rc::new(Gpu { device, dxgi_device, dxgi_factory, dcomp, is_software, generation: shared.generation, pages: OnceCell::new() });
             shared.gpu = Some(gpu.clone());
             Ok(gpu)
         }
@@ -676,6 +689,8 @@ pub struct Canvas {
     shadows: RefCell<HashMap<(u32, u32), Image>>,
     glows: RefCell<HashMap<u32, Image>>,
     frame: Cell<u64>,
+    /// True when consecutive animated frames are too slow for high-quality cubic scaling (e.g. old integrated GPUs).
+    fast_draw: Cell<bool>,
 }
 
 fn bitmap_properties(options: D2D1_BITMAP_OPTIONS, scale: f32) -> D2D1_BITMAP_PROPERTIES1 {
@@ -759,6 +774,7 @@ impl Canvas {
                 shadows: RefCell::default(),
                 glows: RefCell::default(),
                 frame: Cell::new(1),
+                fast_draw: Cell::new(false),
             })
         }
     }
@@ -1105,6 +1121,22 @@ impl Canvas {
 
     // ---- images ----
 
+    /// Whether the processor has to draw everything, because there is no graphics card that could, or a slow integrated
+    /// GPU cannot keep up with expensive effects. Whatever moves should be simpler then.
+    pub fn is_software(&self) -> bool {
+        self.gpu.is_software || self.fast_draw.get()
+    }
+
+    /// Switches to simpler scaling when consecutive frames cannot keep up on a slow GPU.
+    pub fn set_fast_draw(&self, fast: bool) {
+        self.fast_draw.set(fast);
+    }
+
+    /// How pictures are scaled on the screen. For the processor, the best way takes about ten times as long.
+    fn smooth(&self) -> D2D1_INTERPOLATION_MODE {
+        if self.is_software() { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC }
+    }
+
     /// Longest side of a bitmap that the graphics card can hold.
     pub fn largest_image(&self) -> u32 {
         unsafe { self.dc.GetMaximumBitmapSize() }
@@ -1113,7 +1145,7 @@ impl Canvas {
     /// Draws into a rectangle that is already aligned with the pixels. `sharp` shows enlarged pixels as squares.
     pub fn image_part(&self, image: &Image, rect: Rect, opacity: f32, sharp: bool) {
         if self.owns(image) {
-            let mode = if sharp { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            let mode = if sharp { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { self.smooth() };
             unsafe { self.dc.DrawBitmap(&image.bitmap, Some(&rect.d2d()), opacity, mode, None, None) };
         }
     }
@@ -1206,7 +1238,7 @@ impl Canvas {
     pub fn image(&self, image: &Image, rect: Rect, opacity: f32) {
         if self.owns(image) {
             let rect = self.snapped(rect).d2d();
-            unsafe { self.dc.DrawBitmap(&image.bitmap, Some(&rect), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+            unsafe { self.dc.DrawBitmap(&image.bitmap, Some(&rect), opacity, self.smooth(), None, None) };
         }
     }
 
@@ -1220,7 +1252,7 @@ impl Canvas {
         let properties = D2D1_BITMAP_BRUSH_PROPERTIES1 {
             extendModeX: D2D1_EXTEND_MODE_CLAMP,
             extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            interpolationMode: self.smooth(),
         };
         let placement = D2D1_BRUSH_PROPERTIES {
             opacity,
@@ -1743,6 +1775,25 @@ pub mod tests {
         assert!(gpu().is_ok() && !has_fonts());
         with_fonts(|_| Ok(())).unwrap();
         assert!(has_fonts());
+        shutdown();
+    }
+
+    #[test]
+    fn the_processor_draws_in_a_simpler_way() {
+        assert!(unsafe { new_device(&[D3D_DRIVER_TYPE_WARP]) }.unwrap().1);
+        let c = Canvas::offscreen(40.0, 40.0, 1.0).unwrap();
+        assert_eq!(c.smooth() == D2D1_INTERPOLATION_MODE_LINEAR, c.is_software());
+        // Every way of drawing a picture has to accept that.
+        let image = c.upload(&Pixels { width: 80, height: 80, data: vec![255; 80 * 80 * 4] }).unwrap();
+        let ways: [fn(&Canvas, &Image); 3] =
+            [|c, i| c.image(i, c.whole(), 1.0), |c, i| c.image_part(i, c.whole(), 1.0, false), |c, i| c.image_cover(i, c.whole(), 0.0, 1.0, 1.0)];
+        for draw in ways {
+            c.begin(Color::BLACK);
+            draw(&c, &image);
+            c.end(false).unwrap();
+            assert_eq!(c.read_pixels().unwrap().data[(20 * 40 + 20) * 4..][..4], [255; 4]);
+        }
+        drop((image, c));
         shutdown();
     }
 

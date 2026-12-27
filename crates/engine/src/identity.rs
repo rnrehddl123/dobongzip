@@ -7,6 +7,7 @@ use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -140,9 +141,13 @@ fn id_of(file: &File) -> io::Result<FileId> {
     Ok(id)
 }
 
-/// Files that must stay what they are while something is written next to them.
+/// Files that must stay what they are while something is written next to them. Every job of many has the same ones, so
+/// copies share them until one gets another file.
 #[derive(Debug, Clone, Default)]
-pub struct Protected {
+pub struct Protected(Arc<ProtectedFiles>);
+
+#[derive(Debug, Clone, Default)]
+struct ProtectedFiles {
     names: HashSet<String>,
     places: HashSet<(PathBuf, String)>,
     ids: HashSet<FileId>,
@@ -150,23 +155,27 @@ pub struct Protected {
 
 impl Protected {
     pub fn add(&mut self, path: &Path) {
-        if let Some((folder, name)) = place_of(path) {
-            self.names.insert(name.clone());
-            self.places.insert((folder, name));
+        // An archive is usually among them already, and then there is nothing to copy.
+        if let Some(place) = place_of(path).filter(|place| !self.0.places.contains(place)) {
+            let files = Arc::make_mut(&mut self.0);
+            files.names.insert(place.1.clone());
+            files.places.insert(place);
         }
-        self.ids.extend(Identity::of(path).map(|i| i.id));
+        if let Some(id) = Identity::of(path).ok().map(|i| i.id).filter(|id| !self.0.ids.contains(id)) {
+            Arc::make_mut(&mut self.0).ids.insert(id);
+        }
     }
 
     /// Whether this is where one of the files was, even if it is not there at the moment.
     pub fn is_place(&self, path: &Path) -> bool {
         // Hardly any name is among them, and only then it is worth asking for the folder.
-        path.file_name().is_some_and(|name| self.names.contains(&name.to_string_lossy().to_lowercase()))
-            && place_of(path).is_some_and(|place| self.places.contains(&place))
+        path.file_name().is_some_and(|name| self.0.names.contains(&name.to_string_lossy().to_lowercase()))
+            && place_of(path).is_some_and(|place| self.0.places.contains(&place))
     }
 
     /// Whether the path leads to one of the files, whatever it is called there.
     pub fn is_file(&self, path: &Path) -> bool {
-        !self.ids.is_empty() && Identity::of(path).is_ok_and(|i| self.ids.contains(&i.id))
+        !self.0.ids.is_empty() && Identity::of(path).is_ok_and(|i| self.0.ids.contains(&i.id))
     }
 
     pub fn holds(&self, path: &Path) -> bool {
@@ -243,6 +252,12 @@ mod tests {
         protected.add(&file);
         assert!(protected.holds(&dir.join("sub").join("..").join("ALBUM.ZIP")) && protected.holds(&other));
         assert!(!protected.is_place(&other) && !protected.holds(&dir.join("x.zip")) && !protected.holds(&dir.join("Sub").join("album.zip")));
+        // Copies stay together as long as nothing new comes, and go their own ways after that.
+        let mut copy = protected.clone();
+        copy.add(&file);
+        assert!(Arc::ptr_eq(&copy.0, &protected.0));
+        copy.add(&dir.join("x.zip"));
+        assert!(copy.holds(&dir.join("x.zip")) && copy.holds(&file) && !protected.holds(&dir.join("x.zip")));
         // Moved away for a moment. Its place is still taken, and the file is still known.
         fs::rename(&file, dir.join("moved.zip")).unwrap();
         assert!(protected.is_place(&file) && !protected.is_file(&file) && protected.is_file(&dir.join("moved.zip")));

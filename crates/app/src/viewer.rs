@@ -22,13 +22,13 @@ use crate::config::{
 use crate::deck::Deck;
 use crate::flip::{self, Flip, Scene};
 use crate::gfx::{Align, Canvas, Color, Image, Pixels, Rect};
-use crate::loader::{Detail, Loader, Preview};
+use crate::loader::{Detail, Loader, Picture, Preview};
 use crate::measure::Measure;
 use crate::pairs::{self, Pairs, Shift};
 use crate::pdf::Pdf;
 use crate::place::{Bundle, Place};
 use crate::session::StayAlive;
-use crate::store::Store;
+use crate::store::{affordable, Store};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, LIGHT, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{kind_of, Kind};
@@ -591,6 +591,8 @@ impl Show {
             Amount::Usual => 640,
             Amount::Large => 1280,
         };
+        // Small computers have no other memory than the usual one for pictures.
+        let (budget, small) = (affordable(3, 96 << 20, budget << 20), affordable(16, 32 << 20, 96 << 20));
         let strip = Strip { from_end: begin == Begin::Last, ..Default::default() };
         // Everybody knows how large the pages of a PDF file are, without drawing any of them.
         let pages = album.store.pdf().map_or(&[][..], Pdf::sizes);
@@ -601,8 +603,8 @@ impl Show {
             print: plan.print,
             at: plan.at,
             preview: None,
-            pictures: Loader::new(album.store.clone(), 4, budget << 20, waker),
-            thumbs: Loader::new(album.store.clone(), 3, 96 << 20, waker),
+            pictures: Loader::new(album.store.clone(), 4, budget, waker),
+            thumbs: Loader::new(album.store.clone(), 3, small, waker),
             album,
             mode: plan.mode,
             mode_chosen: plan.is_certain,
@@ -1317,7 +1319,8 @@ impl Show {
     fn learn(&mut self, ui: &Ui, fit: Detail) {
         for position in self.neighbours() {
             let id = self.id(position);
-            match self.pictures.get((id, fit)) {
+            // Only what is drawn has to stay, so nothing is held on to here.
+            match self.pictures.peek((id, fit)) {
                 Ok(Some(picture)) => {
                     let (size, content) = ((picture.width as f32, picture.height as f32), picture.content);
                     self.learn_size(id, size);
@@ -1326,8 +1329,10 @@ impl Show {
                     }
                 }
                 Ok(None) => {
-                    if let Some(preview) = self.preview(ui, id) {
-                        self.learn_size(id, preview.size);
+                    let first = self.preview.as_ref().filter(|(i, p)| *i == id && ui.c.owns(&p.image)).map(|(_, p)| p.size);
+                    let small = || self.thumbs.peek((id, self.thumb_detail(ui.c))).ok()??.preview().map(|p| p.size);
+                    if let Some(size) = first.or_else(small) {
+                        self.learn_size(id, size);
                     }
                 }
                 // Something has to stand in its place.
@@ -1408,10 +1413,14 @@ impl Show {
             self.draw_sheet(ui, view, &shown, fit, flight);
         }
 
-        let keys = |list: Vec<usize>, detail: Detail| list.into_iter().map(|p| (self.id(p), detail)).collect::<Vec<_>>();
-        let (near, sharp) = (keys(self.neighbours(), fit), keys(current.clone(), Detail::Full));
-        let sharp = if self.needs_full(&current, fit) { sharp } else { Vec::new() };
-        self.pictures.want(sharp.into_iter().chain(near));
+        let mut near = self.neighbours();
+        near.retain(|p| !current.contains(p));
+        let ids: Vec<u32> = current.iter().map(|p| self.id(*p)).collect();
+        let sharp = if self.needs_full(&current, fit) { ids.as_slice() } else { &[] };
+        let urgent = sharp.iter().map(|id| (*id, Detail::Full)).chain(ids.iter().map(|id| (*id, fit))).collect();
+        let near = near.into_iter().map(|p| (self.id(p), fit)).collect();
+        // Of all others the first moment is enough until somebody gets there.
+        self.pictures.want_near(urgent, near, if self.config.animate { ids } else { Vec::new() });
 
         self.page_input(ui, view);
     }
@@ -1457,7 +1466,7 @@ impl Show {
                 if self.sizes.contains_key(&id) {
                     continue;
                 }
-                match self.thumbs.get((id, detail)) {
+                match self.thumbs.peek((id, detail)) {
                     Ok(Some(picture)) => {
                         let size = (picture.width as f32, picture.height as f32);
                         self.learn_size(id, size);
@@ -1471,12 +1480,14 @@ impl Show {
     }
 
     /// The scaled-down version is not sharp enough for the current zoom.
-    fn needs_full(&mut self, shown: &[usize], fit: Detail) -> bool {
+    fn needs_full(&self, shown: &[usize], fit: Detail) -> bool {
         let Detail::Fit(w, h) = fit else { return false };
         let scale = self.camera.target;
         shown.iter().any(|p| {
             let id = self.id(*p);
-            matches!(self.pictures.get((id, fit)), Ok(Some(picture)) if picture.reduced && {
+            // An animation is on its way as large as it is.
+            let is_whole = |picture: &Picture| !picture.reduced || self.config.animate && picture.is_stopped;
+            matches!(self.pictures.peek((id, fit)), Ok(Some(picture)) if !is_whole(picture) && {
                 let reduced_to = (w as f32 / picture.width as f32).min(h as f32 / picture.height as f32);
                 scale > reduced_to * 1.04
             })
@@ -1953,7 +1964,8 @@ impl Show {
         };
         for position in self.at.saturating_sub(2)..=(self.at + 4 + ahead).min(last) {
             let id = self.id(position);
-            if let Ok(Some(p)) = self.pictures.get((id, detail)) {
+            // Without holding on to them. Long strips are so large that those further away have to make room.
+            if let Ok(Some(p)) = self.pictures.peek((id, detail)) {
                 self.sizes.insert(id, (p.width as f32, p.height as f32));
             }
         }
@@ -2087,7 +2099,7 @@ impl Show {
         while position <= last && y < view.bottom() {
             let area = Rect::new(x, y, width, height(self, position));
             let id = self.id(position);
-            let failed = self.pictures.get((id, detail)).is_err();
+            let failed = self.pictures.peek((id, detail)).is_err();
             if self.config.checkerboard && self.pictures.best(id).is_some() {
                 self.draw_board(ui, area);
             }
@@ -2113,8 +2125,10 @@ impl Show {
         if wait.is_finite() {
             ui.wake_in(wait);
         }
-        let wanted = (self.at..=(position + ahead).min(last)).chain((self.at.saturating_sub(2)..self.at).rev());
-        self.pictures.want(wanted.map(|p| (self.album.entries[p].id, detail)));
+        let near = (position..=(position + ahead).min(last)).chain((self.at.saturating_sub(2)..self.at).rev());
+        let seen: Vec<u32> = (self.at..position).map(|p| self.id(p)).collect();
+        let near = near.map(|p| (self.id(p), detail)).collect();
+        self.pictures.want_near(seen.iter().map(|id| (*id, detail)).collect(), near, if animate { seen } else { Vec::new() });
     }
 
     /// To the beginning of the next or the previous picture of the strip.

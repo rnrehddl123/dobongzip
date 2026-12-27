@@ -72,6 +72,7 @@ const PROGRAMS: &[&str] = &[
 ];
 
 /// Not every one of them can be played by Windows, but something can be done about that.
+/// `is_compressed` in the engine's `create.rs` knows the same ones, because there is no point in compressing them again.
 pub const VIDEOS: [&str; 14] = ["mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "ts", "m2ts", "flv", "mpg", "mpeg", "3gp", "ogv"];
 
 /// Files that are read here without being archives.
@@ -96,6 +97,7 @@ pub fn kind_of(name: &str) -> Kind {
 }
 
 /// The same for a file whose size is known. Programmers have small ".ts" files that are no films.
+/// `is_compressed` draws the line at the same size.
 pub fn kind_of_file(name: &str, size: u64) -> Kind {
     match kind_of(name) {
         Kind::Video if size < 1 << 20 && names::extension(name) == "ts" => Kind::Other,
@@ -475,6 +477,8 @@ mod tests {
         assert_eq!((kind_of("a.jpg"), kind_of("b.CBZ"), kind_of("c.Epub")), (Kind::Image, Kind::Archive, Kind::Book));
         assert_eq!((kind_of("a.TXT"), kind_of("b.exe.pdf"), kind_of("c.txt.exe")), (Kind::Paper, Kind::Paper, Kind::Program));
         assert_eq!((kind_of("a.mp4"), kind_of("도봉산.MKV"), kind_of("c.mp4.exe")), (Kind::Video, Kind::Video, Kind::Program));
+        assert!(VIDEOS.iter().all(|e| kind_of(&format!("a.{e}")) == Kind::Video));
+        assert_eq!((kind_of_file("main.TS", (1 << 20) - 1), kind_of_file("film.ts", 1 << 20), kind_of_file("a.m2ts", 1)), (Kind::Other, Kind::Video, Kind::Video));
         // Whatever Windows opens with this program has to be known here.
         assert!(crate::setup::PICTURES.iter().all(|e| kind_of(&format!("a.{e}")) == Kind::Image));
     }

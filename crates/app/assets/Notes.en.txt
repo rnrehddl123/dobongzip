@@ -11,19 +11,26 @@ DobongZip exists thanks to the following works.
   and enter the full path of the file, for example D:\7-Zip\7z.dll
   Network paths that begin like \\computer\folder are not used.
 
+■ zlib-rs (Trifecta Tech Foundation), Zlib License
+  Part of dz-codec.dll, an optional component that handles ZIP faster.
+  It is not part of DobongZip.exe. The full package comes with it.
+  It is placed in %LOCALAPPDATA%\DobongZip\tools. Without it, 7z.dll does that
+  work as well.
+
 ■ FFmpeg (ffmpeg.org)
   A program that helps to play videos Windows does not know, under the GNU GPL 3.
   It is not needed for videos that Windows knows.
-  It is not part of DobongZip. Only if you agree, the Windows build of gyan.dev,
-  which ffmpeg.org points to, is downloaded unchanged.
+  It is not part of DobongZip, not even of the full package. Only if you agree,
+  the Windows build of gyan.dev, which ffmpeg.org points to, is downloaded
+  unchanged.
   It is placed in %LOCALAPPDATA%\DobongZip\tools together with its license.
   Source code and other builds: https://ffmpeg.org/download.html
 
 ■ Pretendard (Kil Hyung-jin), SIL Open Font License 1.1
   The font that DobongZip is shown in. Without it, another font is used.
-  It is not part of DobongZip. Only if you agree, it is downloaded from the
-  place that its author points to.
-  It is placed in %LOCALAPPDATA%\DobongZip\fonts together with its license
+  It is not part of DobongZip.exe. Only if you agree, it is downloaded from the
+  place that its author points to. The full package comes with it.
+  Either way, it is placed in %LOCALAPPDATA%\DobongZip\fonts with its license
   and is not installed in Windows.
 
 ■ The Rust standard library and windows-rs, MIT License

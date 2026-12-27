@@ -5,10 +5,13 @@
 //! else to the people who use this program. `scripts\publish.ps1` makes both files.
 //!
 //! What helps with films that Windows does not know comes from the people who make it, when somebody wants that. This program
-//! knows beforehand what they have, and takes nothing else. The same is true for the font.
+//! knows beforehand what they have, and takes nothing else. The same is true for the font. Whoever has the full package has
+//! the font in a folder next to the program already, and it has to be the very same file there. So does the codec, which is
+//! built together with the program and comes with the full package only.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -421,6 +424,115 @@ fn put_font(packed: Vec<u8>, target: &Path) -> Result<(), String> {
     done.map_err(|e| format!("{}\n{}", folder.display(), os_message(&e)))
 }
 
+// ---- what came along with the program ----
+
+/// In the full package, this folder lies next to the program. The same files are in there that would be loaded otherwise, as
+/// they are: nothing in it is ever run or used where it lies, because anything may lie next to a program that was downloaded.
+/// Whatever is added to it one day needs a [`Release`] of its own and goes through [`read_exactly`] as well.
+const COMPONENTS: &str = "components";
+const FONT_FILE: &str = "PretendardVariable.woff2";
+const CODEC_FILE: &str = "dz-codec.dll";
+
+/// The folder that the program itself is in.
+fn own_folder() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// The contents of a file, if they are exactly what is expected. Whatever happens to the file later does not matter then.
+fn read_exactly(file: &Path, release: &Release) -> Option<Vec<u8>> {
+    let file = fs::File::open(file).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == release.size as u64) {
+        return None;
+    }
+    let mut data = Vec::with_capacity(release.size + 1);
+    file.take(release.size as u64 + 1).read_to_end(&mut data).ok()?;
+    release.is(&data).then_some(data)
+}
+
+/// Whether `target` is there, after `install` has had one chance to take it out of the folder next to the program. Only the
+/// first one who asks has to wait for that. Nothing is written if it is there already, or if there is no such folder.
+fn from_bundle(tried: &Mutex<bool>, target: &Path, install: impl FnOnce(&Path) -> bool) -> bool {
+    if target.is_file() {
+        return true;
+    }
+    let Some(folder) = own_folder().map(|folder| folder.join(COMPONENTS)).filter(|folder| folder.is_dir()) else { return false };
+    let mut tried = lock(tried);
+    // Somebody else may have done it in the meantime, or the program has just been removed with everything that belongs to it.
+    if *tried || registry::FROZEN.load(Ordering::Relaxed) {
+        return target.is_file();
+    }
+    *tried = true;
+    target.is_file() || install(&folder)
+}
+
+fn install_font_from(folder: &Path, release: &Release, target: &Path) -> bool {
+    read_exactly(&folder.join(FONT_FILE), release).is_some_and(|data| put_font(data, target).is_ok())
+}
+
+/// Whether the font is where [`typeface::own_place`] says, perhaps only now.
+pub fn try_install_bundled_font() -> bool {
+    static TRIED: Mutex<bool> = Mutex::new(false);
+    let target = typeface::own_place();
+    from_bundle(&TRIED, &target, |folder| install_font_from(folder, &font_release(), &target))
+}
+
+/// The one codec that this program loads. `scripts\release.ps1` builds it first and says here which one it is. Trial builds
+/// know of none.
+fn codec_release() -> Option<Release> {
+    expected_codec(option_env!("DZ_CODEC_SIZE"), option_env!("DZ_CODEC_SHA256"))
+}
+
+fn expected_codec(size: Option<&str>, sha256: Option<&str>) -> Option<Release> {
+    let size = size?.parse().ok().filter(|size| (1..=LARGEST).contains(size))?;
+    Some(Release { version: VERSION.into(), size, sha256: from_hex(sha256?)?, notes: String::new() })
+}
+
+/// Puts a file in the place of another one without waiting for anybody, because the program is just starting. A library that
+/// another window has loaded cannot be replaced, but it can be renamed.
+fn swap(target: &Path, data: &[u8]) -> io::Result<()> {
+    let halfway = || target.with_file_name(format!("{}{HALFWAY}", unique_id()));
+    let (new, old) = (halfway(), halfway());
+    let make_room = |_| {
+        fs::rename(target, &old)?;
+        fs::rename(&new, target).inspect_err(|_| drop(fs::rename(&old, target)))
+    };
+    let done = fs::write(&new, data).and_then(|()| fs::rename(&new, target).or_else(make_room));
+    // What is still in use now is found by `clean_up` later.
+    let _ = fs::remove_file(&new);
+    let _ = fs::remove_file(&old);
+    done
+}
+
+fn install_codec_from(folder: &Path, release: &Release, target: &Path) -> bool {
+    let install = |data: Vec<u8>| fs::create_dir_all(target.parent()?).and_then(|()| swap(target, &data)).ok();
+    read_exactly(&folder.join(CODEC_FILE), release).and_then(install).is_some()
+}
+
+/// Whether the right codec is in its place, perhaps only now. Unlike the font, one that is there already may be that of
+/// another version.
+fn try_install_bundled_codec(release: &Release, target: &Path) -> bool {
+    read_exactly(target, release).is_some()
+        || !registry::FROZEN.load(Ordering::Relaxed) && own_folder().is_some_and(|folder| install_codec_from(&folder.join(COMPONENTS), release, target))
+}
+
+/// Has the engine use the codec if there is one. Otherwise 7-Zip does everything, and nobody has to know.
+pub fn load_bundled_codec() {
+    let Some(release) = codec_release() else { return };
+    let target = tools().join(CODEC_FILE);
+    let load = || dz_engine::codec::use_verified_codec(&target, release.size, release.sha256).is_ok();
+    if !load() && try_install_bundled_codec(&release, &target) {
+        load();
+    }
+}
+
+/// Everything that came along. Without it the program works as well, so nobody has to know if something is wrong with it.
+pub fn install_bundled_components() {
+    try_install_bundled_font();
+    if let Some(release) = codec_release() {
+        try_install_bundled_codec(&release, &tools().join(CODEC_FILE));
+    }
+}
+
 // ---- once a day ----
 
 fn today() -> u32 {
@@ -598,6 +710,104 @@ mod tests {
             assert!(install(bad, &dir.0.join("nowhere"), &Progress::default()).is_err());
         }
         assert!(there().len() == 3 && !dir.0.join("nowhere").exists());
+    }
+
+    /// What lies next to a program that was downloaded can come from anybody.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_the_expected_font_is_taken_from_the_folder_of_the_program() {
+        let dir = crate::stream::tests::Folder::new("bundle");
+        let packed = crate::gfx::tests::woff(&crate::gfx::tests::consolas());
+        let expected = Release { version: "1.0".into(), size: packed.len(), sha256: sha256(&packed).unwrap(), notes: String::new() };
+        let (folder, target) = (dir.0.join(COMPONENTS), dir.0.join("local").join("fonts").join("x.ttf"));
+        assert!(!install_font_from(&folder, &expected, &target));
+        // One byte is different, one is missing, and one is too much.
+        let mut other = packed.clone();
+        *other.last_mut().unwrap() ^= 1;
+        for wrong in [other, packed[1..].to_vec(), [packed.as_slice(), b"x"].concat()] {
+            dir.write(&format!("{COMPONENTS}/{FONT_FILE}"), wrong);
+            assert!(!install_font_from(&folder, &expected, &target) && !target.parent().unwrap().exists());
+        }
+        dir.write(&format!("{COMPONENTS}/{FONT_FILE}"), &packed);
+        // A real font, but not the one that this program knows.
+        assert!(!install_font_from(&folder, &font_release(), &target) && !target.parent().unwrap().exists());
+        assert!(install_font_from(&folder, &expected, &target));
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn without_a_known_codec_there_is_none() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let release = expected_codec(Some("3"), Some(hash)).unwrap();
+        assert!(release.is(b"abc") && !release.is(b"abd"));
+        let too_large = (LARGEST + 1).to_string();
+        for (size, sha256) in [(None, None), (Some("3"), None), (None, Some(hash)), (Some(""), Some(hash)), (Some("0"), Some(hash)), (Some("3 "), Some(hash)), (Some(&too_large), Some(hash)), (Some("3"), Some("")), (Some("3"), Some(&hash[1..]))] {
+            assert!(expected_codec(size, sha256).is_none(), "{size:?} {sha256:?}");
+        }
+    }
+
+    /// It is going to be run, so nothing else may ever take its place.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_the_expected_codec_is_taken_from_the_folder_of_the_program() {
+        let dir = crate::stream::tests::Folder::new("codec");
+        let codec = b"MZ this is the codec".to_vec();
+        let expected = Release { version: "1.0".into(), size: codec.len(), sha256: sha256(&codec).unwrap(), notes: String::new() };
+        let (folder, target) = (dir.0.join(COMPONENTS), dir.0.join("local").join("tools").join(CODEC_FILE));
+        let put = |data: &[u8]| dir.write(&format!("{COMPONENTS}/{CODEC_FILE}"), data);
+        let mut other = codec.clone();
+        *other.last_mut().unwrap() ^= 1;
+        // One byte is different, one is missing, and one is too much.
+        let wrong = [other.clone(), codec[1..].to_vec(), [codec.as_slice(), b"x"].concat()];
+        assert!(!install_codec_from(&folder, &expected, &target));
+        for data in &wrong {
+            put(data);
+            assert!(!install_codec_from(&folder, &expected, &target) && !target.parent().unwrap().exists());
+        }
+        put(&codec);
+        assert!(install_codec_from(&folder, &expected, &target) && fs::read(&target).unwrap() == codec);
+        assert!(try_install_bundled_codec(&expected, &target));
+
+        // What is there stays if there is nothing better, but it does not count as the right one.
+        fs::write(&target, &other).unwrap();
+        for data in &wrong {
+            put(data);
+            assert!(!install_codec_from(&folder, &expected, &target) && fs::read(&target).unwrap() == other);
+        }
+        assert!(!try_install_bundled_codec(&expected, &target));
+        put(&codec);
+        assert!(install_codec_from(&folder, &expected, &target) && fs::read(&target).unwrap() == codec);
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// After an update, windows of the older version may still be open.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_codec_that_is_in_use_makes_room_for_the_new_one() {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+
+        let dir = crate::stream::tests::Folder::new("codec-used");
+        let target = dir.0.join(CODEC_FILE);
+        fs::copy(Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll"), &target).unwrap();
+        let library = unsafe { LoadLibraryExW(&HSTRING::from(target.as_os_str()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.unwrap();
+        // Otherwise this would prove nothing.
+        assert!(fs::write(&target, "new").is_err() && fs::remove_file(&target).is_err());
+        let begun = std::time::Instant::now();
+        swap(&target, b"new").unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(2) && fs::read(&target).unwrap() == b"new");
+        unsafe { FreeLibrary(library) }.unwrap();
+        sweep(&dir.0, HALFWAY, Duration::ZERO);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn what_is_there_is_not_taken_from_the_package_again() {
+        let there = std::env::current_exe().unwrap();
+        let tried = Mutex::new(false);
+        assert!(from_bundle(&tried, &there, |_| panic!()) && !*lock(&tried));
+        // Tests have nothing next to them.
+        assert!(!from_bundle(&tried, &there.join("missing"), |_| panic!()) && !*lock(&tried));
     }
 
     #[cfg(debug_assertions)]

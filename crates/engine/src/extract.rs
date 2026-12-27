@@ -20,6 +20,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use crate::archive::{Archive, ArchiveInfo, Item, Link};
+use crate::codec::{self, Codec};
 use crate::error::{describe_result, os_message, Error, Result};
 use crate::identity::{self, Identity, Protected, Seen};
 use crate::lang::tr;
@@ -27,6 +28,7 @@ use crate::trf;
 use crate::names::{self, safe_components, unique_path};
 use crate::sevenzip::op_result;
 use crate::originals::remove_empty;
+use crate::spans::{Spot, Unpacker, ZipIndex};
 use crate::streams::{lock, Control, Sink, Target};
 use crate::util;
 
@@ -199,14 +201,21 @@ impl Outcome {
     /// Makes sure that every file is still the one that was written, and that it stays so for as long as the result
     /// lives. Otherwise it tells which ones are not.
     pub fn hold(&self) -> std::result::Result<Held, Vec<Problem>> {
+        self.hold_up_to(MOST_HELD)
+    }
+
+    fn hold_up_to(&self, most: usize) -> std::result::Result<Held, Vec<Problem>> {
+        // Whatever is not held could still change while the archive is being deleted.
+        if self.made.len() > most {
+            let most = util::format_count(most as u64);
+            let reason = trf!("푼 파일이 {most}개보다 많아서, 원본을 지우는 동안 모두 그대로인지 보장할 수 없음", "There are more than {most} extracted files, too many to make sure that all of them stay as they are while the original is deleted");
+            return Err(vec![Problem { path: self.output.to_string_lossy().into_owned(), reason }]);
+        }
         let (files, problems) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
         util::for_each_parallel(&self.made, util::FILE_THREADS, |made| {
             let reason = match made.seen.map(|seen| when_free(|| seen.hold(&made.path))) {
                 Some(Ok(Some(file))) => {
-                    let mut files = lock(&files);
-                    if files.len() < MOST_HELD {
-                        files.push(file);
-                    }
+                    lock(&files).push(file);
                     return;
                 }
                 Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => tr("푼 뒤에 없어졌음", "Disappeared after extracting").into(),
@@ -615,6 +624,8 @@ struct Shared {
     wake_writer: Condvar,
     wake_producer: Condvar,
     queue_limit: usize,
+    /// Windows gave no thread for writing, so whoever decompresses also writes.
+    no_writers: AtomicBool,
     fatal: Mutex<Option<Error>>,
     /// By item, because more than one thing can go wrong with a file.
     failures: Mutex<BTreeMap<u32, Problem>>,
@@ -651,6 +662,7 @@ impl Shared {
             wake_writer: Condvar::new(),
             wake_producer: Condvar::new(),
             queue_limit: (util::memory().1 / 8).clamp(32 << 20, 256 << 20) as usize,
+            no_writers: AtomicBool::new(false),
             fatal: Mutex::new(None),
             failures: Mutex::default(),
             written: AtomicU64::new(0),
@@ -704,6 +716,9 @@ impl Shared {
     }
 
     fn push(&self, task: Task) {
+        if self.no_writers.load(Ordering::Relaxed) {
+            return self.save(task);
+        }
         let size = task.weight();
         let mut queue = lock(&self.queue);
         while queue.bytes > 0 && queue.bytes + size > self.queue_limit && lock(&self.fatal).is_none() {
@@ -732,35 +747,40 @@ impl Shared {
                 queue = self.wake_writer.wait(queue).unwrap_or_else(PoisonError::into_inner);
             };
             drop(queue);
-            // Everything is decompressed long before the last file is written.
-            if !self.progress.control.proceed() {
-                self.stop(Error::Cancelled);
-            }
             let size = task.weight();
-            let entry = &self.entries[&task.index];
-            // Everything goes away again, so nothing may take the place of an existing file any more. After damage, what
-            // was read until then stays.
-            let is_given_up = self.stopped().is_some_and(|e| e != Error::Corrupt);
-            let result = match task.data {
-                Finished::Small(_) if is_given_up => Ok(()),
-                Finished::Small(data) => self.create(entry).and_then(|(mut file, path)| match file.write_all(&data) {
-                    Ok(()) => self.finish(entry, file, &path, task.good),
-                    Err(e) => {
-                        discard(file, &path);
-                        Err(e)
-                    }
-                }),
-                Finished::Large(file, path) if is_given_up => {
-                    discard(file, &path);
-                    Ok(())
-                }
-                Finished::Large(file, path) => self.finish(entry, file, &path, task.good),
-            };
-            if let Err(e) = result {
-                self.write_error(entry, &e);
-            }
+            self.save(task);
             lock(&self.queue).bytes -= size;
             self.wake_producer.notify_all();
+        }
+    }
+
+    /// Puts a finished file where it belongs.
+    fn save(&self, task: Task) {
+        // Everything is decompressed long before the last file is written.
+        if !self.progress.control.proceed() {
+            self.stop(Error::Cancelled);
+        }
+        let entry = &self.entries[&task.index];
+        // Everything goes away again, so nothing may take the place of an existing file any more. After damage, what
+        // was read until then stays.
+        let is_given_up = self.stopped().is_some_and(|e| e != Error::Corrupt);
+        let result = match task.data {
+            Finished::Small(_) if is_given_up => Ok(()),
+            Finished::Small(data) => self.create(entry).and_then(|(mut file, path)| match file.write_all(&data) {
+                Ok(()) => self.finish(entry, file, &path, task.good),
+                Err(e) => {
+                    discard(file, &path);
+                    Err(e)
+                }
+            }),
+            Finished::Large(file, path) if is_given_up => {
+                discard(file, &path);
+                Ok(())
+            }
+            Finished::Large(file, path) => self.finish(entry, file, &path, task.good),
+        };
+        if let Err(e) = result {
+            self.write_error(entry, &e);
         }
     }
 
@@ -1130,9 +1150,9 @@ impl Sink for DiskSink {
 
 // ---- scheduling ----
 
-/// Splits the work into passes that can run at the same time.
-fn split_work(info: &ArchiveInfo, plan: &Plan, workers: usize) -> Vec<Vec<u32>> {
-    let wanted = info.items.iter().filter(|i| plan.entries.contains_key(&i.index) || plan.doubtful.contains(&i.index));
+/// Splits the work into passes that can run at the same time. `total` is how many bytes come out of all of it.
+fn split_work(info: &ArchiveInfo, total: u64, workers: usize, is_wanted: impl Fn(u32) -> bool) -> Vec<Vec<u32>> {
+    let wanted = info.items.iter().filter(|i| is_wanted(i.index));
     if workers <= 1 {
         return vec![wanted.map(|i| i.index).collect()];
     }
@@ -1146,7 +1166,7 @@ fn split_work(info: &ArchiveInfo, plan: &Plan, workers: usize) -> Vec<Vec<u32>> 
         passes.sort_by_key(|p| p[0]);
         return passes;
     }
-    let target = (plan.bytes / (workers as u64 * 6)).clamp(4 << 20, 64 << 20);
+    let target = (total / (workers as u64 * 6)).clamp(4 << 20, 64 << 20);
     let mut passes = Vec::new();
     let mut pass = Vec::new();
     let mut bytes = 0u64;
@@ -1164,41 +1184,49 @@ fn split_work(info: &ArchiveInfo, plan: &Plan, workers: usize) -> Vec<Vec<u32>> 
     passes
 }
 
-fn worker_count(info: &ArchiveInfo, plan: &Plan) -> usize {
+fn worker_count(info: &ArchiveInfo, plan: &Plan, destination: &Path) -> usize {
     let cpus = util::cpu_count();
     let files = plan.entries.len();
-    // Several readers on one spinning disk only make it seek.
-    if files < 2 || (plan.bytes < 8 << 20 && files < 200) || util::disk_info(&info.path).rotational {
+    // Several readers on one spinning disk only make it seek, and so do several large files that are written at once.
+    if files < 2 || (plan.bytes < 8 << 20 && files < 200) || [&info.path, destination].iter().any(|path| util::disk_info(path).rotational) {
         return 1;
     }
+    let free = util::memory().1;
     match info.handler_name() {
         "zip" => (cpus / 2).clamp(1, 12),
-        "Rar" | "Rar5" if !info.solid => (cpus / 2).clamp(1, 8),
+        "Rar" | "Rar5" if !info.solid => (cpus / 2).min(decoders_in(free, info)).clamp(1, 8),
         "7z" => {
             let blocks: HashSet<u32> =
                 info.items.iter().filter(|i| plan.entries.contains_key(&i.index)).filter_map(|i| i.block).collect();
-            // Every decoder allocates the whole dictionary.
-            let dictionary = info.items.iter().filter_map(|i| dictionary_size(&i.method)).max().unwrap_or(64 << 20);
-            let by_memory = (util::memory().1 / 2 / dictionary.saturating_add(16 << 20)) as usize;
-            blocks.len().min(cpus / 4).min(by_memory).clamp(1, 6)
+            blocks.len().min(cpus / 4).min(decoders_in(free, info)).clamp(1, 6)
         }
         _ => 1,
     }
 }
 
-/// "LZMA2:26" means 2^26 bytes, "LZMA:48m:lc3" means 48 MB, and so does "PPMD:o6:mem48m".
-fn dictionary_size(method: &str) -> Option<u64> {
+/// How many decoders fit into half of the free memory. Every one of them allocates the whole dictionary.
+fn decoders_in(free: u64, info: &ArchiveInfo) -> usize {
+    let dictionary = info.items.iter().filter_map(|i| dictionary_size(&i.method)).max().unwrap_or(64 << 20);
+    (free / 2 / dictionary.saturating_add(16 << 20)) as usize
+}
+
+/// "LZMA2:26" means 2^26 bytes, "LZMA:48m:lc3" means 48 MB, and so does "PPMD:o6:mem48m". RAR archives say "m3:22" or
+/// "v6:m3:32M".
+pub(crate) fn dictionary_size(method: &str) -> Option<u64> {
+    let is_rar_level = |part: &str| part.len() == 2 && part.starts_with('m') && part.ends_with(|c: char| c.is_ascii_digit());
     let size_of = |coder: &str| {
         let mut parts = coder.split(':');
         let size = match parts.next()? {
             "LZMA" | "LZMA2" => parts.next()?,
             "PPMD" => parts.find_map(|part| part.strip_prefix("mem"))?,
+            level if is_rar_level(level) => parts.next()?,
+            version if version.starts_with('v') && parts.next().is_some_and(is_rar_level) => parts.next()?,
             _ => return None,
         };
         let digits = size.trim_end_matches(|c: char| !c.is_ascii_digit());
         let number: u64 = digits.parse().ok()?;
         // Nobody has that much memory, so what does not fit is simply as large as possible.
-        Some(match &size[digits.len()..] {
+        Some(match size[digits.len()..].to_ascii_lowercase().as_str() {
             "" => u32::try_from(number).ok().and_then(|n| 1u64.checked_shl(n)).unwrap_or(u64::MAX),
             "b" => number,
             "k" => number.saturating_mul(1 << 10),
@@ -1221,6 +1249,46 @@ fn run_pass(archive: &Archive, pass: &[u32], shared: &Arc<Shared>, encrypted: &A
     archive.run(pass, false, sink)
 }
 
+/// Extracts the ordinary files of a ZIP archive without 7-Zip. Returns what is still to be done.
+fn unpack_quickly(index: &ZipIndex, codec: &'static Codec, passes: &[Vec<u32>], workers: usize, shared: &Arc<Shared>) -> HashSet<u32> {
+    let progress = &shared.progress;
+    let unpack = |unpacker: &mut Unpacker, index: u32, spot: &Spot| {
+        // What may be junk is not written. That is something for the other way.
+        if !shared.entries.contains_key(&index) {
+            return Ok(false);
+        }
+        let sink = DiskSink { shared: shared.clone(), encrypted: Arc::default(), whole: false, completed: AtomicU64::new(0), current: Mutex::new(None) };
+        if !sink.proceed() {
+            return Err(Error::Cancelled);
+        }
+        let Some(target) = sink.begin(index)? else { return Ok(false) };
+        let mut done = 0;
+        let result = unpacker.unpack(spot, |data| {
+            if !sink.proceed() {
+                return Err(Error::Cancelled);
+            }
+            target.write(data)?;
+            done += data.len() as u64;
+            progress.done.fetch_add(data.len() as u64, Ordering::Relaxed);
+            Ok(())
+        })?;
+        // Where it could not be written, trying it again does not help.
+        if result == op_result::OK || lock(&shared.failures).contains_key(&index) {
+            sink.end(index, result)?;
+            return Ok(true);
+        }
+        // 7-Zip begins from the start and finds out what is wrong. Until then, there must be nothing left of this.
+        progress.done.fetch_sub(done, Ordering::Relaxed);
+        Ok(false)
+    };
+    // The others stop as soon as they hear about it.
+    let unpack = |unpacker: &mut Unpacker, index: u32, spot: &Spot| unpack(unpacker, index, spot).inspect_err(|error| shared.stop(error.clone()));
+    index.unpack_each(codec, passes, workers, unpack).unwrap_or_else(|error| {
+        shared.stop(error);
+        HashSet::new()
+    })
+}
+
 /// Extracts to disk. On `Err`, nothing this call created is left behind, apart from [`Progress::left`].
 pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progress>) -> Result<Outcome> {
     let info = &archive.info;
@@ -1234,8 +1302,9 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
 
     let created_folders = create_folders(options, &plan)?;
     let kept = std::mem::take(&mut plan.kept);
-    let workers = worker_count(info, &plan);
-    let passes = split_work(info, &plan, workers);
+    let mut workers = worker_count(info, &plan, &options.destination);
+    let mut passes = split_work(info, plan.bytes, workers, |index| plan.entries.contains_key(&index) || plan.doubtful.contains(&index));
+    let quick = codec::get().and_then(|codec| Some((codec, ZipIndex::of(info)?)));
     let shared = Arc::new(Shared {
         mark,
         password_proven: AtomicBool::new(archive.password_proven),
@@ -1247,8 +1316,8 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
     let encrypted: Arc<HashSet<u32>> = Arc::new(info.items.iter().filter(|i| i.encrypted).map(|i| i.index).collect());
 
     let next = AtomicU64::new(0);
-    let whole = passes.len() == 1;
-    let work = |archive: &Archive| {
+    let work = |archive: &Archive, passes: &[Vec<u32>]| {
+        let whole = passes.len() == 1 && quick.is_none();
         while let Some(pass) = passes.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
             if let Err(e) = run_pass(archive, pass, &shared, &encrypted, whole) {
                 shared.stop(e);
@@ -1261,21 +1330,36 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
     let writers = util::FILE_THREADS;
     let password = archive.password.clone();
     std::thread::scope(|scope| {
-        for _ in 0..writers {
-            scope.spawn(|| shared.writer_loop());
-        }
-        // Lets the writers go home even if a decompression thread panics.
+        // Lets the writers go home whatever happens from here on, even if a decompression thread panics.
         let _close = CloseQueue(&shared);
+        // Short of memory, Windows may give fewer threads than that.
+        let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, || shared.writer_loop()).is_ok();
+        if (0..writers).filter(start).count() == 0 {
+            shared.no_writers.store(true, Ordering::Relaxed);
+        }
+        if let Some((codec, index)) = &quick {
+            let left = unpack_quickly(index, codec, &passes, workers, &shared);
+            if left.is_empty() || shared.stopped().is_some() {
+                return;
+            }
+            let bytes = info.items.iter().filter(|i| left.contains(&i.index)).filter_map(|i| i.size).fold(0, u64::saturating_add);
+            // Everybody would have to read the whole list again, and that is not worth it for a few files.
+            if bytes < 8 << 20 && left.len() < 200 {
+                workers = 1;
+            }
+            passes = split_work(info, bytes, workers, |index| left.contains(&index));
+        }
+        let (passes, work) = (&passes, &work);
         std::thread::scope(|scope| {
             for _ in 1..workers.min(passes.len()) {
-                scope.spawn(|| {
-                    // The other workers carry on if this one cannot start.
+                // The other workers carry on if this one cannot start.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, || {
                     if let Ok(own) = Archive::reopen(info, password.clone(), &progress.control) {
-                        work(&own);
+                        work(&own, passes);
                     }
                 });
             }
-            work(archive);
+            work(archive, passes);
         });
     });
 
@@ -1596,13 +1680,68 @@ mod tests {
         assert_eq!(dictionary_size("PPMD:o6:mem24"), Some(16 << 20));
         assert_eq!(dictionary_size("PPMD:o32:mem192m 7zAES:19"), Some(192 << 20));
         assert_eq!(dictionary_size("LZMA2:20 PPMD:o6:mem100000b"), Some(1 << 20));
+        // RAR
+        for (method, expected) in [("m3:17", 128 << 10), ("m5:22 AES:19", 4 << 20), ("v6:m3:128K", 128 << 10), ("v6:m5:32M", 32 << 20), ("v7:m3:4G", 4 << 30)] {
+            assert_eq!(dictionary_size(method), Some(expected), "{method}");
+        }
         // Absurd numbers do not turn into small ones.
         for absurd in ["LZMA2:64", "LZMA2:4294967296", "LZMA:99999999999g", "PPMD:o6:mem99999999999999m"] {
             assert_eq!(dictionary_size(absurd), Some(u64::MAX), "{absurd}");
         }
-        for unknown in ["LZMA", "LZMA:", "LZMA2:x", "LZMA:5x", "PPMD:o6", "PPMD:mem", "LZMA:\u{D55C}"] {
+        for unknown in ["LZMA", "LZMA:", "LZMA2:x", "LZMA:5x", "PPMD:o6", "PPMD:mem", "LZMA:\u{D55C}", "m0", "v6:m0", "v6", "v6:x3:32M"] {
             assert_eq!(dictionary_size(unknown), None, "{unknown}");
         }
+    }
+
+    #[test]
+    fn large_dictionaries_leave_room_for_fewer_decoders() {
+        let mut info = ArchiveInfo::pretend("Rar5", &[1, 1]);
+        // Nobody knows, so it is taken for 64 MB.
+        assert_eq!((decoders_in(1600 << 20, &info), decoders_in(100 << 20, &info)), (10, 0));
+        info.items[1].method = "v6:m3:1G".into();
+        assert_eq!((decoders_in(8 << 30, &info), decoders_in(1 << 30, &info)), (3, 0));
+    }
+
+    /// What is not held could change, so the archive has to stay.
+    #[test]
+    fn too_many_files_are_not_held_in_part() {
+        let dir = std::env::temp_dir().join(format!("dz-most-held-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let made = (0..3).map(|i| dir.join(format!("{i}.txt"))).map(|path| {
+            fs::write(&path, "x").unwrap();
+            Made { seen: Seen::of(&path).ok(), path, replaced: false }
+        });
+        let outcome = Outcome {
+            output: dir.clone(),
+            files: 3,
+            bytes: 3,
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            unsure: Vec::new(),
+            kept: Vec::new(),
+            left_out: false,
+            placed: HashMap::new(),
+            made: made.collect(),
+        };
+        assert_eq!(outcome.hold_up_to(3).unwrap().files.len(), 3);
+        let problems = outcome.hold_up_to(2).unwrap_err();
+        assert!(problems.len() == 1 && problems[0].path == dir.to_string_lossy() && problems[0].reason.contains("2개보다 많아서"), "{problems:?}");
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Without a single thread for writing, nobody would ever empty the queue.
+    #[test]
+    fn files_are_written_without_writers() {
+        let dir = std::env::temp_dir().join(format!("dz-no-writers-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = (0..3).map(|i| (i, plain_entry(i, dir.join(format!("{i}.txt")), false))).collect();
+        let shared = Shared { queue_limit: 1, ..Shared::new(entries, Arc::default()) };
+        shared.no_writers.store(true, Ordering::Relaxed);
+        for index in 0..3 {
+            shared.push(Task { index, good: true, data: Finished::Small(vec![b'x'; 5000]) });
+        }
+        assert_eq!((fs::read_dir(&dir).unwrap().count(), lock(&shared.succeeded).len(), lock(&shared.queue).bytes), (3, 3, 0));
+        util::remove_tree(&dir).unwrap();
     }
 
     #[test]
@@ -1727,7 +1866,7 @@ mod tests {
         assert_eq!(info.unpacked_size(), u64::MAX);
         let plan = make_plan(&info, &ExtractOptions::smart(Path::new(r"Q:\nowhere")), false, None).unwrap();
         assert_eq!((plan.bytes, plan.entries.len()), (u64::MAX, 4));
-        assert_eq!(split_work(&info, &plan, 4).concat(), [0, 1, 2, 3]);
+        assert_eq!(split_work(&info, plan.bytes, 4, |index| plan.entries.contains_key(&index)).concat(), [0, 1, 2, 3]);
     }
 
     /// One file and a second name for it.

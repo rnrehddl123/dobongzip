@@ -100,6 +100,10 @@ fn main() {
     if let Some(library) = registry::read_string(config::KEY, "Engine").filter(|l| !l.is_empty()) {
         dz_engine::use_library(library.into());
     }
+    // A library that is loaded cannot be deleted, and these two are about to remove the program.
+    if !matches!(order, start::Order::Sweep { .. } | start::Order::Uninstall { .. }) {
+        update::load_bundled_codec();
+    }
     let config = config::Config::load();
     window::set_theme(config.theme);
     config.language.apply();

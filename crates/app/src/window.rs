@@ -91,6 +91,8 @@ struct Core {
     state: State,
     started: Instant,
     last: Instant,
+    /// Consecutive slow animated frames on a weak integrated GPU.
+    slow_frames: u8,
 }
 
 struct Window {
@@ -228,7 +230,7 @@ pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Resu
         let now = Instant::now();
         let window = Rc::new(Window {
             hwnd,
-            core: RefCell::new(Core { view: make(Waker::new(hwnd)), canvas: None, state: State::default(), started: now, last: now }),
+            core: RefCell::new(Core { view: make(Waker::new(hwnd)), canvas: None, state: State::default(), started: now, last: now, slow_frames: 0 }),
             events: RefCell::default(),
             frame: RefCell::default(),
             cursor: Cell::default(),
@@ -571,8 +573,8 @@ impl Window {
             }
         }
         let now = Instant::now();
-        // After a pause, continue animations instead of jumping to their end.
-        core.state.dt = (now - core.last).as_secs_f32().min(1.0 / 30.0);
+        // Until this frame begins, that is still what the last one has wanted.
+        core.state.dt = step((now - core.last).as_secs_f32(), core.state.animating);
         core.last = now;
         core.state.time = (now - core.started).as_secs_f64();
         core.state.maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
@@ -586,11 +588,22 @@ impl Window {
             let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value as *const i32 as _, 4) };
         }
         let canvas = core.canvas.as_ref().unwrap();
+        let draw_start = Instant::now();
         canvas.begin(own.map_or(if has_mica() { Color::CLEAR } else { theme.base }, |(color, _)| color));
         let mut ui = Ui::begin(canvas, theme, &mut core.state);
         core.view.frame(&mut ui);
         ui.end();
         let result = canvas.end(true);
+        if core.state.animating && !canvas.is_software() {
+            if draw_start.elapsed().as_millis() >= 28 {
+                core.slow_frames = core.slow_frames.saturating_add(1);
+                if core.slow_frames >= 4 {
+                    canvas.set_fast_draw(true);
+                }
+            } else {
+                core.slow_frames = 0;
+            }
+        }
 
         *self.frame.borrow_mut() = core.state.frame.clone();
         if self.cursor.replace(core.state.cursor) != core.state.cursor {
@@ -802,6 +815,19 @@ impl Window {
             let _ = ImmReleaseContext(self.hwnd, context);
             String::from_utf16_lossy(&units)
         }
+    }
+}
+
+/// How far animations go on in a frame, in seconds. `was_moving` says whether the frame before has asked for this one.
+fn step(elapsed: f32, was_moving: bool) -> f32 {
+    /// Nobody could follow anything that moves so rarely, so this was a pause.
+    const PAUSE: f32 = 1.0;
+    if was_moving && elapsed < PAUSE {
+        // Slow computers show fewer steps, but do not take longer.
+        elapsed.min(0.2)
+    } else {
+        // After a pause, continue animations instead of jumping to their end.
+        elapsed.min(1.0 / 30.0)
     }
 }
 
@@ -1109,6 +1135,18 @@ mod tests {
         // On a second monitor to the left of the first one, only the taskbar makes a difference.
         let second = on_screen(rect(-1800, 50, -900, 650), rect(-1920, 0, 0, 1080), rect(-1920, 48, 0, 1080));
         assert_eq!(second, rect(-1800, 98, -900, 698));
+    }
+
+    #[test]
+    fn animations_take_as_long_on_slow_computers() {
+        for frame in [1.0 / 144.0, 1.0 / 60.0, 0.1, 0.2] {
+            assert_eq!(step(frame, true), frame);
+        }
+        // Not everything at once, even if a frame takes very long.
+        assert_eq!((step(0.25, true), step(0.6, true)), (0.2, 0.2));
+        // After standing still, the time until now does not count.
+        assert_eq!((step(0.1, false), step(5.0, false), step(5.0, true)), (1.0 / 30.0, 1.0 / 30.0, 1.0 / 30.0));
+        assert_eq!(step(0.01, false), 0.01);
     }
 
     #[test]

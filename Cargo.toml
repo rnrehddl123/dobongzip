@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/engine", "crates/app"]
+# The only part that needs a library from somebody else. It is built on its own and only loaded at run time.
+exclude = ["crates/codec"]
 
 [workspace.package]
 version = "1.7.0"
