@@ -6,13 +6,18 @@
 # The codec (crates\codec) is built first in any case, because the program only loads the one whose size and SHA-256 it was built
 # with. So it is the same program with and without -Full, but only the full package brings the codec along.
 param([switch]$Full)
+# What goes wrong must not leave an older program in dist that somebody takes for the new one.
+$ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot\..
+# In bytes. Speed comes before size, so there is room to grow, but it takes a good reason to do so. If something large like the
+# font got in by mistake, this would notice.
+$most = 10000000
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 # Messages about crashes contain names of source files. Folder names of this computer have no place in there.
 $flags = '-C', 'target-feature=+crt-static', '--remap-path-prefix', "$cargo=cargo", '--remap-path-prefix', "$PWD=dobongzip"
 # Without the time in it, the same source makes the same codec. One that somebody has already stays good after an update then.
 $env:CARGO_ENCODED_RUSTFLAGS = ($flags + '-C', 'link-arg=/Brepro') -join [char]0x1f
-cargo build --release --offline --manifest-path crates\codec\Cargo.toml --target-dir target\codec
+cargo build --release --locked --offline --manifest-path crates\codec\Cargo.toml --target-dir target\codec
 $code = $LASTEXITCODE
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
 if ($code) { exit $code }
@@ -24,19 +29,20 @@ $known = @{ Size = $codec.Length; Hash = (Get-FileHash -LiteralPath $codec -Algo
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 $env:DZ_CODEC_SIZE = $known.Size
 $env:DZ_CODEC_SHA256 = $known.Hash
-cargo build --release -p dobongzip --bin DobongZip
+cargo build --release --locked -p dobongzip --bin DobongZip
 $code = $LASTEXITCODE
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:DZ_CODEC_SIZE, Env:DZ_CODEC_SHA256
 if ($code) { exit $code }
 $leaks = @(& "$PSScriptRoot\leaks.ps1" target\release\DobongZip.exe)
 if ($leaks) { "The program contains '$($leaks -join "', '")'. It is not to be given to others."; exit 1 }
+$size = (Get-Item target\release\DobongZip.exe -ErrorAction Stop).Length
+if ($size -gt $most) { "The program has {0:n0} bytes, {1:n0} more than expected. If there is a good reason for that, raise `$most in release.ps1." -f $size, ($size - $most); exit 1 }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\DobongZip.exe dist\DobongZip.exe
 $exe = Get-Item dist\DobongZip.exe
 "dist\DobongZip.exe: {0:n1} MB, {1}" -f ($exe.Length / 1MB), $exe.VersionInfo.FileVersion
 if (-not $Full) { return }
 
-$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $rust = Get-Content crates\app\src\update.rs -Raw
 function Get-Constant([string]$Name) {

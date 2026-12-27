@@ -5,11 +5,16 @@
 # -Skip leaves out a single test, see CONTRIBUTING.md for the one that virus scanners do not like.
 # -Full also releases the full package (see release.ps1), which is the case as well if dist already has one of this version.
 # Installed programs do not care about it: latest.txt only knows the program itself, which is the same in both.
+# The codec is always released next to the program. Whoever has the program alone and wants the full version gets it from there.
+# It stops if something from others has a newer version, or if that cannot be found out (see updates.ps1). -KeepOld goes on.
+# It also stops if the codec is another one than that of the version before. -NewCodec goes on.
 [CmdletBinding(DefaultParameterSetName = 'Make')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Make')][string[]]$Notes,
     [Parameter(ParameterSetName = 'Make')][string]$Skip = '',
     [Parameter(ParameterSetName = 'Make')][switch]$Full,
+    [Parameter(ParameterSetName = 'Make')][switch]$KeepOld,
+    [Parameter(ParameterSetName = 'Make')][switch]$NewCodec,
     [Parameter(Mandatory, ParameterSetName = 'Check')][switch]$Check
 )
 $ErrorActionPreference = 'Stop'
@@ -23,6 +28,8 @@ if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') 
 $version = $Matches[1]
 $name = "DobongZip-$version.exe"
 $package = "DobongZip-full-$version.zip"
+# Programs look for it under this name (CODEC_FILE in update.rs).
+$library = 'dz-codec.dll'
 
 # The program in the full package has to be the one that is released on its own.
 function Assert-Package([string]$File, [string]$Hash) {
@@ -39,17 +46,35 @@ function Assert-Package([string]$File, [string]$Hash) {
     } finally { $zip.Dispose() }
 }
 
+# Whether the SHA-256 of this codec is built into the program, which loads no other one.
+function Test-Codec([string]$Program, [string]$Codec) {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($Program))
+    $text.Contains((Get-FileHash -LiteralPath $Codec -Algorithm SHA256).Hash.ToLower(), 'Ordinal')
+}
+
+# An update brings nothing but the program. If that wants another codec than the one before, it loads it for everybody with the
+# full version, and until then 7z.dll does the work. Nobody should have to wait for that only because Rust has a new version.
+function Assert-SameCodec([string]$Before, [string]$Codec) {
+    $old = [IO.Path]::GetTempFileName()
+    try {
+        Invoke-WebRequest "$address/download/v$Before/DobongZip-$Before.exe" -OutFile $old -TimeoutSec 120
+        if (-not (Test-Codec $old $Codec)) { throw "Version $Before loads another codec, so everybody with the full version would have to get the new one. Build the same one again, or release it with -NewCodec." }
+    } finally { Remove-Item $old }
+}
+
 # As everyone else gets it.
 function Test-Release {
     $hash = (Get-FileHash "$out\$name" -Algorithm SHA256).Hash.ToLower()
+    $files = @($name, $library)
+    if (Test-Path "$out\$package") {
+        Assert-Package "$out\$package" $hash
+        $files += $package
+    }
     $download = [IO.Path]::GetTempFileName()
     try {
-        Invoke-WebRequest "$address/download/v$version/$name" -OutFile $download -TimeoutSec 120
-        if ((Get-FileHash $download -Algorithm SHA256).Hash -ne $hash) { throw 'The program on GitHub is not the one from here.' }
-        if (Test-Path "$out\$package") {
-            Assert-Package "$out\$package" $hash
-            Invoke-WebRequest "$address/download/v$version/$package" -OutFile $download -TimeoutSec 600
-            if ((Get-FileHash $download -Algorithm SHA256).Hash -ne (Get-FileHash "$out\$package" -Algorithm SHA256).Hash) { throw 'The full package on GitHub is not the one from here.' }
+        foreach ($file in $files) {
+            Invoke-WebRequest "$address/download/v$version/$file" -OutFile $download -TimeoutSec 600
+            if ((Get-FileHash $download -Algorithm SHA256).Hash -ne (Get-FileHash "$out\$file" -Algorithm SHA256).Hash) { throw "$file on GitHub is not the one from here." }
         }
     } finally { Remove-Item $download }
     $there = Invoke-WebRequest "$address/latest/download/latest.txt" -TimeoutSec 20
@@ -64,6 +89,11 @@ if (-not $Notes -or ($Notes -match '[\r\n]')) { throw 'Every note has to be one 
 # Everybody can look at the source that a version was made from.
 if (git status --porcelain) { throw 'There are changes that have not been committed.' }
 Test-Exit 'git status'
+# While something is being built, an old lock file would change, and then it is not that source any more.
+foreach ($manifest in 'Cargo.toml', 'crates\codec\Cargo.toml') {
+    cargo metadata --locked --format-version 1 --manifest-path $manifest | Out-Null
+    Test-Exit "Checking the lock file for $manifest"
+}
 
 # Programs only know this key.
 $key = [Security.Cryptography.ECDsa]::Create()
@@ -77,30 +107,51 @@ if ($now.StatusCode -eq 200) {
     $there = ([regex]::Match([Text.Encoding]::UTF8.GetString($now.RawContentStream.ToArray()), '(?m)^version ([\d.]+)$')).Groups[1].Value
     if ([version]$version -le [version]$there) { throw "Version $there is out already. Raise the version in Cargo.toml." }
     "replacing $there by $version"
-} elseif ($now.StatusCode -eq 404) { "the first version on GitHub: $version" } else { throw "GitHub says $($now.StatusCode)." }
+} elseif ($now.StatusCode -eq 404) {
+    # The address of the newest version leads to the one with its number, or to an empty list if there is none.
+    $newest = (Invoke-WebRequest "$address/latest" -TimeoutSec 20).BaseResponse.RequestMessage.RequestUri.Segments[-1]
+    if ($newest -ne 'releases') { throw "$newest is out already, but without latest.txt. Upload that first." }
+    "the first version on GitHub: $version"
+} else { throw "GitHub says $($now.StatusCode)." }
+
+# Before anything is built, because whatever is updated has to be tested as well.
+& "$PSScriptRoot\updates.ps1"
+if ($LASTEXITCODE -and -not $KeepOld) { throw 'Update what is listed above, or release it as it is with -KeepOld.' }
 
 # One that is there already holds an older program, so it is made again.
 $withPackage = $Full -or (Test-Path "dist\$package")
 # Both at the same time. The build has a process of its own, because it sets variables that the tests must not see.
-$build = Start-Job -WorkingDirectory "$PWD" -ArgumentList $withPackage { param($full) .\scripts\release.ps1 -Full:$full 2>&1 | ForEach-Object { "$_" }; if ($LASTEXITCODE) { throw "Building failed ($LASTEXITCODE)." } }
+# Its last line says how it went, so that whatever it has said before that arrives here in any case.
+$build = Start-Job -WorkingDirectory "$PWD" -ArgumentList $withPackage {
+    param($full)
+    try { .\scripts\release.ps1 -Full:$full 2>&1 | ForEach-Object { "$_" }; "exit $LASTEXITCODE" } catch { "$_"; 'exit 1' }
+}
 try {
     $checks = .\scripts\check.ps1 -Tests all -Skip $Skip -Films
     $failed = $LASTEXITCODE
     $checks
     if ($Skip) { "left out: $Skip" }
     if ($failed -or -not ($checks -cmatch 'test result: ok') -or ($checks -cmatch 'FAILED|exit -?[1-9]|cargo failed|^error')) { throw 'The tests did not pass.' }
-    Receive-Job $build -Wait | Select-Object -Last 3
+    $said = @(Receive-Job $build -Wait)
+    $isBuilt = $said[-1] -eq 'exit 0'
+    $said | Select-Object -SkipLast 1 | Select-Object -Last ($isBuilt ? 3 : 20)
+    if (-not $isBuilt) { throw "Building failed ($($said[-1]))." }
 } finally { Remove-Job $build -Force }
 $exe = Get-Item dist\DobongZip.exe
 if ($exe.VersionInfo.FileVersion -ne $version) { throw "dist has version $($exe.VersionInfo.FileVersion)." }
+if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne (Get-FileHash target\release\DobongZip.exe -Algorithm SHA256).Hash) { throw 'The program in dist is not the one that was just built.' }
 $leaks = @(& "$PSScriptRoot\leaks.ps1" $exe)
 if ($leaks) { throw "The program contains '$($leaks -join "', '")'." }
+$codec = "$PWD\target\codec\release\dz_codec.dll"
+if (-not (Test-Codec $exe.FullName $codec)) { throw 'The program does not load the codec that was built with it.' }
+if ($there -and -not $NewCodec) { Assert-SameCodec $there $codec }
 
 if (Test-Path $out) { Remove-Item -Recurse $out }
 New-Item -ItemType Directory $out | Out-Null
 Copy-Item $exe "$out\$name"
+Copy-Item $codec "$out\$library"
 $hash = (Get-FileHash "$out\$name" -Algorithm SHA256).Hash.ToLower()
-$files = @("$out\$name", "$out\latest.txt")
+$files = @("$out\$name", "$out\$library", "$out\latest.txt")
 if ($withPackage) {
     Copy-Item "dist\$package" $out
     Assert-Package "$out\$package" $hash
@@ -111,7 +162,8 @@ $signed = [Text.Encoding]::UTF8.GetBytes("dobongzip-update 1`nversion $version`n
 $signature = [Convert]::ToHexString($key.SignData($signed, [Security.Cryptography.HashAlgorithmName]::SHA256)).ToLower()
 [byte[]]$latest = [Text.Encoding]::ASCII.GetBytes("$signature`n") + $signed
 [IO.File]::WriteAllBytes("$out\latest.txt", $latest)
-[IO.File]::WriteAllText("$out\notes.md", (($Notes | ForEach-Object { "- $_" }) -join "`n") + "`n`nSHA-256: ``$hash```n" + ($withPackage ? "SHA-256 ($package): ``$((Get-FileHash "$out\$package" -Algorithm SHA256).Hash.ToLower())```n" : ''))
+$sums = $files | Where-Object { $_ -notlike '*.txt' } | ForEach-Object { "SHA-256 ($(Split-Path $_ -Leaf)): ``$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())``" }
+[IO.File]::WriteAllText("$out\notes.md", (@($Notes | ForEach-Object { "- $_" }) + '' + $sums + '') -join "`n")
 
 if (-not (Get-Command gh -ErrorAction Ignore)) {
     "Everything is in $out. Upload $(($files | Split-Path -Leaf) -join ', ') as version v${version}: $address/new?tag=v$version"

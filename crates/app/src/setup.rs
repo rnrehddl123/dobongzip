@@ -663,8 +663,10 @@ mod tests {
                 work(&|| {
                     let mut all = BTreeMap::new();
                     dump(hive, "", &mut all);
-                    // Other tests play films at the same time, and what Windows plays them with writes down settings of its own.
-                    let is_foreign = |path: &str| path.strip_prefix(r"\Software\Microsoft\").is_some_and(|rest| !rest.is_empty() && !rest.starts_with(r"Windows\"));
+                    // Other tests play films or make shortcuts at the same time, and what Windows does that with writes down settings of
+                    // its own.
+                    let is_own = |rest: &str| rest.is_empty() || rest.starts_with(r"Windows\") && !rest.starts_with(r"Windows\CurrentVersion\Internet Settings\");
+                    let is_foreign = |path: &str| path.strip_prefix(r"\Software\Microsoft\").is_some_and(|rest| !is_own(rest));
                     all.retain(|path, _| !is_foreign(path));
                     all
                 });

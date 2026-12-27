@@ -19,10 +19,18 @@ if ($Films) {
 $clock = [Diagnostics.Stopwatch]::StartNew()
 [string[]]$packages = if ($Tests -in 'engine', 'all') { @('--workspace') } else { @('-p', 'dobongzip') }
 [string[]]$targets = if ($Tests -eq 'none') { @('--bins') } else { @('--bins', '--tests') }
-$lines = cargo build @packages @targets --message-format json 2>$null | ForEach-Object { $_ | ConvertFrom-Json }
-$errors = $lines | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' }
-if ($errors) { $errors | Select-Object -First 20 | ForEach-Object { $_.message.rendered }; exit 1 }
-if ($LASTEXITCODE) { 'cargo failed:'; cargo build @packages @targets 2>&1 | Select-Object -Last 20; exit 1 }
+$builds = @(, ($packages + $targets))
+# The codec is not part of the workspace. Its folder is the one where the tests of the engine build it as well.
+if ($Tests -in 'engine', 'all') { $builds += , @('--manifest-path', 'crates\codec\Cargo.toml', '--locked', '--target-dir', 'target\dz-codec', '--tests') }
+$lines = @()
+foreach ($build in $builds) {
+    $said = cargo build @build --message-format json 2>$null | ForEach-Object { $_ | ConvertFrom-Json }
+    $code = $LASTEXITCODE
+    $errors = $said | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error' }
+    if ($errors) { $errors | Select-Object -First 20 | ForEach-Object { $_.message.rendered }; exit 1 }
+    if ($code) { 'cargo failed:'; cargo build @build 2>&1 | Select-Object -Last 20; exit 1 }
+    $lines += $said
+}
 $warnings = @($lines | Where-Object { $_.reason -eq 'compiler-message' -and $_.message.level -eq 'warning' -and $_.message.spans } | ForEach-Object { $_.message.message } | Sort-Object -Unique)
 "built in {0:n1} s, {1} warnings" -f $clock.Elapsed.TotalSeconds, $warnings.Count
 $programs = $lines | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable }
