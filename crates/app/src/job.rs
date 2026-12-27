@@ -177,6 +177,8 @@ pub enum Warning {
     Damaged(String),
     /// Somebody did not want to wait until the new archive was read back.
     Unchecked,
+    /// Reading the new archive back showed errors, or it could not be read. What they are is among the problems.
+    Doubtful,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +192,21 @@ pub struct Finished {
     pub original: Original,
     /// First picture in the output, for the viewer.
     pub picture: Option<PathBuf>,
+}
+
+/// What reading the new archive `name` back means: the problems that somebody has to know of, a warning about the whole, and why
+/// the originals have to stay.
+fn judge(found: std::result::Result<&[Problem], &Error>, name: &str) -> (Vec<Problem>, Option<Warning>, Option<String>) {
+    let tell = |path: &str, reason: &str| Problem { path: path.into(), reason: trf!("압축한 뒤 검사해 보니: {reason}", "Check after compressing: {reason}") };
+    match found {
+        Ok([]) => (Vec::new(), None, None),
+        Ok(bad) => {
+            let why = tr("만든 압축파일을 다시 읽어 보니 오류가 있어서", "reading the new archive again showed errors");
+            (bad.iter().map(|p| tell(&p.path, &p.reason)).collect(), Some(Warning::Doubtful), Some(why.into()))
+        }
+        Err(Error::Cancelled) => (Vec::new(), Some(Warning::Unchecked), Some(tr("검사를 취소해서", "the check was cancelled").into())),
+        Err(e) => (vec![tell(name, &e.to_string())], Some(Warning::Doubtful), Some(tr("만든 압축파일을 검사하지 못해서", "the new archive could not be checked").into())),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -536,26 +553,12 @@ impl Job {
                 s.phase = Phase::Checking;
                 s.share = (middle, share.1);
             });
-            let mut report = |path: String, reason: &str| problems.push(Problem { path, reason: trf!("압축한 뒤 검사해 보니: {reason}", "Check after compressing: {reason}") });
-            let found = match verify_and_hold(&created, request.options.password.clone(), &self.progress) {
-                Ok((bad, hold)) if bad.is_empty() => {
-                    held = Some(hold);
-                    None
-                }
-                Ok((bad, _)) => {
-                    bad.into_iter().for_each(|p| report(p.path, &p.reason));
-                    Some(tr("만든 압축파일을 다시 읽어 보니 오류가 있어서", "reading the new archive again showed errors").to_string())
-                }
-                Err(Error::Cancelled) => {
-                    warning = Some(Warning::Unchecked);
-                    Some(tr("검사를 취소해서", "the check was cancelled").to_string())
-                }
-                Err(e) => {
-                    report(file_name(&created.output), &e.to_string());
-                    Some(tr("만든 압축파일을 검사하지 못해서", "the new archive could not be checked").to_string())
-                }
-            };
-            doubt = doubt.or(found);
+            let found = verify_and_hold(&created, request.options.password.clone(), &self.progress);
+            let (bad, about, why) = judge(found.as_ref().map(|(bad, _)| bad.as_slice()), &file_name(&created.output));
+            problems.extend(bad);
+            warning = about;
+            doubt = doubt.or(why);
+            held = found.ok().filter(|(bad, _)| bad.is_empty()).map(|(_, hold)| hold);
         }
         let original = match doubt {
             _ if !request.delete_sources => Original::Untouched,
@@ -1377,6 +1380,21 @@ pub mod tests {
         let volumes = create(&sources, &options, &Arc::default()).unwrap().volumes;
         let done = extract(volumes[1].clone()).unwrap();
         assert!(volumes.len() > 2 && done.original == Original::Erased && volumes.iter().all(|v| !v.exists()), "{done:?}");
+    }
+
+    #[test]
+    fn what_reading_an_archive_back_means() {
+        let (bad, broken) = (vec![Problem { path: "a/b.txt".into(), reason: "CRC 오류".into() }], Error::Other("못 읽음".into()));
+        assert_eq!(judge(Ok(&[]), "x.zip"), (vec![], None, None));
+        let (problems, warning, why) = judge(Ok(&bad), "x.zip");
+        assert_eq!((problems[0].path.as_str(), problems[0].reason.as_str(), problems.len()), ("a/b.txt", "압축한 뒤 검사해 보니: CRC 오류", 1));
+        assert!(warning == Some(Warning::Doubtful) && why.unwrap().contains("오류가 있어서"));
+        // There is no single file to blame.
+        let (problems, warning, why) = judge(Err(&broken), "x.zip");
+        assert_eq!((problems[0].path.as_str(), problems[0].reason.as_str(), problems.len()), ("x.zip", "압축한 뒤 검사해 보니: 못 읽음", 1));
+        assert!(warning == Some(Warning::Doubtful) && why.unwrap().contains("검사하지 못해서"));
+        let (problems, warning, why) = judge(Err(&Error::Cancelled), "x.zip");
+        assert!(problems.is_empty() && warning == Some(Warning::Unchecked) && why.unwrap().contains("취소해서"));
     }
 
     #[test]
