@@ -5,7 +5,7 @@ members = ["crates/engine", "crates/app"]
 exclude = ["crates/codec"]
 
 [workspace.package]
-version = "1.8.0"
+version = "1.8.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/rnrehddl123/dobongzip"
