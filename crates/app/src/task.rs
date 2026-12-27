@@ -30,4 +30,8 @@ impl<T: Send + 'static> Task<T> {
             Err(TryRecvError::Disconnected) => Some(Err(Crashed)),
         }
     }
+
+    pub fn wait(self) -> Result<T, Crashed> {
+        self.0.recv().ok().flatten().ok_or(Crashed)
+    }
 }

@@ -4,15 +4,19 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::offset_of;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_ID_INFO,
+    ExtendedFileIdType, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OpenFileById, ReOpenFile, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_RENAME_INFO,
+    FILE_SHARE_MODE, FILE_STANDARD_INFO,
 };
 
 use crate::lang::tr;
@@ -21,9 +25,12 @@ use crate::util;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
 const FILE_SHARE_DELETE: u32 = 4;
+/// Nobody else has to care about whoever opens a file like that.
+const FOR_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
 
 /// The same for all names of a file, as long as it exists.
@@ -31,6 +38,8 @@ const DELETE: u32 = 0x1_0000;
 pub struct FileId {
     volume: u64,
     number: u128,
+    /// Some drives only know an older kind of numbers. With a few of them, a file gets another one each time somebody opens it.
+    lasts: bool,
 }
 
 /// Which file it is, and whether someone has written to it since.
@@ -63,6 +72,7 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    #[cfg(test)]
     pub fn of(path: &Path) -> io::Result<Seen> {
         Seen::of_file(&look_at(path)?)
     }
@@ -77,15 +87,25 @@ impl Seen {
         Ok(self.id == now.id && self.looks_like(&now))
     }
 
-    /// Memory cards only keep every other second, and some only every hundredth of one.
-    fn looks_like(&self, now: &Seen) -> bool {
-        let is_rounded = |step: u64| now.modified.is_multiple_of(step) && self.modified.abs_diff(now.modified) < step;
-        self.size == now.size && (self.modified == now.modified || is_rounded(20_000_000) || is_rounded(100_000))
+    /// Whether it is the same file, even if somebody has written to it. Where files have no numbers, it has to look the same as well.
+    fn is_same(&self, now: &Seen) -> bool {
+        self.id == now.id && (self.id.is_some() || self.looks_like(now))
     }
 
-    /// The same file after it has got the name `path`. On memory cards that makes another one of it.
-    pub fn moved_to(self, path: &Path) -> Seen {
-        Seen::of(path).ok().filter(|now| self.looks_like(now)).unwrap_or(self)
+    /// Its number, if that still leads to the file when nobody has it open any more.
+    fn number(&self) -> Option<FileId> {
+        self.id.filter(|id| id.lasts)
+    }
+
+    /// Whether it is another file for certain.
+    fn is_another(&self, now: &Seen) -> bool {
+        self.id.zip(now.id).is_some_and(|(known, id)| known != id && known.lasts && id.lasts)
+    }
+
+    /// Memory cards only keep every other second, some servers every single one, and others every hundredth of one.
+    fn looks_like(&self, now: &Seen) -> bool {
+        let is_rounded = |step: u64| now.modified.is_multiple_of(step) && self.modified.abs_diff(now.modified) < step;
+        self.size == now.size && (self.modified == now.modified || [20_000_000, 10_000_000, 100_000].into_iter().any(is_rounded))
     }
 
     /// Like [`remove_same`].
@@ -105,6 +125,28 @@ pub(crate) fn hold(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
 }
 
+/// Opens a file from here that a link is to be made of, and is in nobody's way. Somebody may have written to it since it was `seen`, but it is
+/// an error if there is another one by now, or a link that leads to one.
+pub(crate) fn find(path: &Path, seen: Option<Seen>) -> io::Result<File> {
+    let file = grip(path, FILE_READ_ATTRIBUTES, FOR_ALL)?;
+    let now = Seen::of_file(&file)?;
+    let is_another = file.metadata()?.file_type().is_symlink() || seen.is_some_and(|seen| seen.is_another(&now));
+    if is_another { Err(replaced()) } else { Ok(file) }
+}
+
+/// Like [`hold`], but only if the path still leads to the file that [`find`] has found.
+pub(crate) fn hold_found(file: &File, path: &Path) -> io::Result<File> {
+    let held = hold(path)?;
+    if are_same(file, &held)?.is_some() { Ok(held) } else { Err(replaced()) }
+}
+
+/// How the other one looks if both are the same file. That can only be told while both are open, because some drives give a file another
+/// number each time.
+fn are_same(file: &File, other: &File) -> io::Result<Option<Seen>> {
+    let now = Seen::of_file(other)?;
+    Ok(Seen::of_file(file)?.is_same(&now).then_some(now))
+}
+
 /// Creates a file that nobody else can write to as long as it is open here, and that [`delete_open`] can remove.
 pub(crate) fn create_own(path: &Path) -> io::Result<File> {
     const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -113,13 +155,216 @@ pub(crate) fn create_own(path: &Path) -> io::Result<File> {
     open(GENERIC_WRITE | DELETE).or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { open(GENERIC_WRITE) } else { Err(e) })
 }
 
-/// Opens a file or folder without reading it, whoever is using it.
+/// A finished file from here that is still to get its real name, or to be deleted again. As soon as it is closed, others can move it,
+/// delete it or put another one in its place. That is why it is found by its number from then on, or never let go where numbers do not
+/// last, and it is always this very file that gets the name or goes away.
+pub(crate) struct Own {
+    pub path: PathBuf,
+    /// How to recognize it. `None` if nobody can tell.
+    pub seen: Option<Seen>,
+    /// Leads to the file, whatever it is called by now, and is in nobody's way. `None` if its number does that, or if there is only the path.
+    link: Option<File>,
+    /// As long as this is there, nobody else can write to the file, move it or delete it.
+    held: Option<File>,
+}
+
+impl Own {
+    /// Closes a file that has just been written. Some servers only get all of it then, and not every one lets anybody rename it before.
+    pub fn close(file: File, path: PathBuf) -> Own {
+        let seen = Seen::of_file(&file).ok();
+        // To open it once more takes longer than anything else here, and there may be many thousands of files.
+        let has_number = can(Ability::Reopen) && seen.is_some_and(|seen| seen.number().is_some());
+        let link = if has_number { None } else { again(&file, &path, FILE_READ_ATTRIBUTES, FOR_ALL).ok() };
+        drop(file);
+        meanwhile(&path);
+        let mut own = Own { path, seen, link, held: None };
+        // Somebody may be looking at it right now. Whoever needs it tries again.
+        let _ = own.hold();
+        own
+    }
+
+    /// For another name that Windows has just given to the `original`. An error if something else has that name by now.
+    pub fn named(path: PathBuf, original: &File) -> io::Result<Own> {
+        meanwhile(&path);
+        let link = grip(&path, FILE_READ_ATTRIBUTES, FOR_ALL)?;
+        let seen = are_same(original, &link)?.ok_or_else(another_one)?;
+        Ok(Own { path, seen: Some(seen), link: Some(link), held: None })
+    }
+
+    /// From here on, nobody else can do anything to it but read. Whatever has happened to it before is an error.
+    pub fn hold(&mut self) -> io::Result<&File> {
+        let held = match self.held.take() {
+            Some(held) => held,
+            None => {
+                let (file, now) = self.open()?;
+                // When it was closed, a server may have set the time by its own clock.
+                self.seen = Some(now);
+                file
+            }
+        };
+        self.link = None;
+        Ok(self.held.insert(held))
+    }
+
+    fn open(&self) -> io::Result<(File, Seen)> {
+        let access = DELETE | FILE_READ_ATTRIBUTES;
+        let file = match &self.link {
+            Some(link) => again(link, &self.path, access, FILE_SHARE_READ),
+            None => self.find(access, FILE_SHARE_READ),
+        };
+        // Some disks let it be opened again even then.
+        if self.link.iter().chain(&file).any(is_gone) {
+            return Err(gone());
+        }
+        let file = file?;
+        let now = Seen::of_file(&file)?;
+        // Nothing may be missing. If only the name leads to the file, it also has to be the right one.
+        if self.seen.is_some_and(|seen| seen.size == now.size && (self.link.is_some() || seen.is_same(&now))) { Ok((file, now)) } else { Err(another_one()) }
+    }
+
+    /// Opens what is at its path, and if that is not the file, what is at the place that its number leads to.
+    fn find(&self, access: u32, share: u32) -> io::Result<File> {
+        let there = grip(&self.path, access, share);
+        let Some(id) = self.seen.and_then(|seen| seen.number()) else { return there };
+        let is_it = |file: &File| id_of(file).is_ok_and(|now| now == id);
+        if there.as_ref().is_ok_and(is_it) {
+            return there;
+        }
+        match place_of_number(id, &self.path).map(|place| place.map(|place| grip(&place, access, share))) {
+            Ok(Some(found)) if found.as_ref().is_ok_and(is_it) || found.is_err() => found,
+            Ok(None) if there.is_ok() => Err(gone()),
+            _ => there,
+        }
+    }
+
+    /// See [`rename_open`].
+    pub fn rename(&mut self, target: &Path, way: Option<Way>) -> io::Result<()> {
+        let file = self.hold()?;
+        rename_open(file, target, way)?;
+        // On memory cards, a new name makes another file of it.
+        let now = Seen::of_file(file).ok();
+        self.seen = now.or(self.seen);
+        self.path = target.to_path_buf();
+        Ok(())
+    }
+
+    /// Deletes it again. If somebody else has done so already, that is no problem.
+    pub fn remove(&mut self) -> io::Result<()> {
+        let path = self.path.clone();
+        match self.hold() {
+            Ok(file) => delete_protected(file, &path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Where to look for it. Somebody may have moved it.
+    pub fn place(&self) -> PathBuf {
+        let is_there = |hand: &&File| {
+            let there = grip(&self.path, FILE_READ_ATTRIBUTES, FOR_ALL).and_then(|file| Seen::of_file(&file));
+            there.is_ok_and(|there| Seen::of_file(hand).is_ok_and(|seen| seen.is_same(&there)))
+        };
+        let found = if self.held.is_none() && self.link.is_none() { self.find(FILE_READ_ATTRIBUTES, FOR_ALL).ok() } else { None };
+        let moved = self.held.as_ref().or(self.link.as_ref()).or(found.as_ref()).filter(|hand| !is_there(hand));
+        moved.and_then(path_of).unwrap_or_else(|| self.path.clone())
+    }
+}
+
+/// In the words of Windows, because somebody may get to read it.
+fn gone() -> io::Error {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND)
+}
+
+fn another_one() -> io::Error {
+    io::Error::other(tr("다 쓴 뒤에 다른 곳에서 바뀌었거나 다 저장되지 않음", "Changed by something else after it was written, or not saved completely"))
+}
+
+fn replaced() -> io::Error {
+    io::Error::other(tr("링크가 가리키는 파일이 푼 뒤에 다른 파일로 바뀌었음", "Something else replaced the file that the link leads to after it was extracted"))
+}
+
+/// Here somebody else could get in the way.
+#[cfg(not(test))]
+pub(crate) fn meanwhile(_: &Path) {}
+
+/// What not every drive can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ability {
+    /// The newer ways to rename and to delete.
+    FreeNames,
+    /// To open a file once more by the hand that holds it, or by its number.
+    Reopen,
+    /// To tell files apart.
+    Numbers,
+}
+
+/// Whether to try it.
+#[cfg(not(test))]
+fn can(_: Ability) -> bool {
+    true
+}
+
+/// Tests do get in the way, and they can pretend to have a drive that is not as good as the one they are on.
+#[cfg(test)]
+pub(crate) use tests::{can, meanwhile};
+
+/// Opens the same file once more, whatever it is called by now. Where that does not work, only its path is left. Servers go by the name in
+/// any case, so both are compared.
+fn again(file: &File, path: &Path, access: u32, share: u32) -> io::Result<File> {
+    let other = match reopen(file, access, share) {
+        Err(e) if !util::is_in_use(&e) && !is_gone(file) => grip(path, access, share),
+        result => result,
+    }?;
+    if are_same(file, &other)?.is_some() { Ok(other) } else { Err(another_one()) }
+}
+
+fn reopen(file: &File, access: u32, share: u32) -> io::Result<File> {
+    if !can(Ability::Reopen) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let again = unsafe { ReOpenFile(HANDLE(file.as_raw_handle()), access, FILE_SHARE_MODE(share), flags) };
+    again.map(|handle| unsafe { File::from_raw_handle(handle.0) }).map_err(|_| io::Error::last_os_error())
+}
+
+/// Where the file with this number is by now, if it is on the same disk as the folder of the path. `None` if there is no such file any
+/// more, but some servers may also say that if they cannot look for it. Nobody can rename or delete a file by a hand that has opened it
+/// like that, so all it can tell is the place.
+fn place_of_number(id: FileId, path: &Path) -> io::Result<Option<PathBuf>> {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    if !can(Ability::Reopen) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let folder = look_at(path.parent().ok_or(io::ErrorKind::NotFound)?)?;
+    let number = FILE_ID_DESCRIPTOR_0 { ExtendedFileId: FILE_ID_128 { Identifier: id.number.to_le_bytes() } };
+    let wanted = FILE_ID_DESCRIPTOR { dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32, Type: ExtendedFileIdType, Anonymous: number };
+    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let found = unsafe { OpenFileById(HANDLE(folder.as_raw_handle()), &wanted, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE(FOR_ALL), None, flags) };
+    match found.map(|handle| unsafe { File::from_raw_handle(handle.0) }).map_err(|_| io::Error::last_os_error()) {
+        Ok(file) if is_gone(&file) => Ok(None),
+        Ok(file) => path_of(&file).map(Some).ok_or_else(io::Error::last_os_error),
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens what is at the path itself, even if that is a link. It stays the same file whatever `share` lets others do with its name.
+fn grip(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    OpenOptions::new().access_mode(access).share_mode(share).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+}
+
+/// Opens the file or folder that the path leads to without reading it, whoever is using it.
 fn look_at(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
+    OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FOR_ALL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+/// Where an open file is at the moment.
+fn path_of(file: &File) -> Option<PathBuf> {
+    // No path is longer than that.
+    let mut room = vec![0u16; 1 << 15];
+    let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut room, FILE_NAME_NORMALIZED) } as usize;
+    room.get(..length).filter(|path| !path.is_empty()).map(util::plain_path)
 }
 
 fn id_of(file: &File) -> io::Result<FileId> {
@@ -127,15 +372,15 @@ fn id_of(file: &File) -> io::Result<FileId> {
     let mut info = FILE_ID_INFO::default();
     let found = unsafe { GetFileInformationByHandleEx(handle, FileIdInfo, &mut info as *mut _ as *mut _, size_of_val(&info) as u32) };
     let id = if found.is_ok() {
-        FileId { volume: info.VolumeSerialNumber, number: u128::from_le_bytes(info.FileId.Identifier) }
+        FileId { volume: info.VolumeSerialNumber, number: u128::from_le_bytes(info.FileId.Identifier), lasts: true }
     } else {
         // Older file systems and some servers only know this one.
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| io::Error::last_os_error())?;
-        FileId { volume: info.dwVolumeSerialNumber as u64, number: (info.nFileIndexHigh as u128) << 32 | info.nFileIndexLow as u128 }
+        FileId { volume: info.dwVolumeSerialNumber as u64, number: (info.nFileIndexHigh as u128) << 32 | info.nFileIndexLow as u128, lasts: false }
     };
     // That is what servers say that do not tell files apart.
-    if id.number == 0 {
+    if id.number == 0 || !can(Ability::Numbers) {
         return Err(io::Error::other(tr("파일을 구별할 수 없는 저장 위치", "This storage location cannot tell files apart")));
     }
     Ok(id)
@@ -198,46 +443,187 @@ pub fn remove_same(path: &Path, expected: &Identity) -> io::Result<bool> {
 }
 
 fn remove_if(path: &Path, is_it: impl Fn(&File) -> io::Result<bool>) -> io::Result<bool> {
-    let is_link = match path.symlink_metadata() {
-        Ok(meta) => meta.file_type().is_symlink(),
+    let file = match grip(path, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
+        result => result?,
     };
-    if is_link {
-        // Only the link goes, not what is behind it.
-        return if is_it(&look_at(path)?)? { util::remove_file(path).map(|_| true) } else { Ok(false) };
+    // If it is a link, it is about the file behind it, but only the link goes.
+    let is_right = if file.metadata()?.file_type().is_symlink() { is_it(&look_at(path)?)? } else { is_it(&file)? };
+    if is_right {
+        delete_protected(&file, path)?;
     }
-    let file = OpenOptions::new()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if !is_it(&file)? {
-        return Ok(false);
-    }
-    delete_open(&file).or_else(|e| if util::clear_read_only(path) { delete_open(&file) } else { Err(e) })?;
-    Ok(true)
+    Ok(is_right)
 }
 
-/// Deletes a file by the hand that holds it, wherever it is by now.
+/// Older disks do not let anybody delete a file that is read-only.
+fn delete_protected(file: &File, path: &Path) -> io::Result<()> {
+    delete_open(file).or_else(|e| if clear_read_only(file, path) { delete_open(file) } else { Err(e) })
+}
+
+/// Like [`util::clear_read_only`], but it is this very file, whatever is at the path by now.
+fn clear_read_only(file: &File, path: &Path) -> bool {
+    const READ_ONLY: u32 = 0x1;
+    const NORMAL: u32 = 0x80;
+    let Some(attributes) = file.metadata().map(|meta| meta.file_attributes()).ok().filter(|attributes| attributes & READ_ONLY != 0) else { return false };
+    let Ok(hand) = again(file, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FOR_ALL) else { return false };
+    // Zero means that nothing changes, and that is right for the times.
+    let others = attributes & !READ_ONLY;
+    let info = FILE_BASIC_INFO { FileAttributes: if others == 0 { NORMAL } else { others }, ..Default::default() };
+    unsafe { SetFileInformationByHandle(HANDLE(hand.as_raw_handle()), FileBasicInfo, &info as *const _ as *const _, size_of_val(&info) as u32) }.is_ok()
+}
+
+/// How a file takes the place of another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// Others may still be reading the one that has to make room. Not every drive knows that.
+    Newer,
+    Older,
+}
+
+/// Gives a file another name on the same disk by the hand that holds it, wherever it is by now. Whatever has that name already only makes
+/// room if there is a `way` for that, and otherwise it is an error. If one way does not work, it is up to the caller to try the other one:
+/// by then, something else may have that name.
+pub(crate) fn rename_open(file: &File, target: &Path, way: Option<Way>) -> io::Result<()> {
+    let name = util::long_path(target)?;
+    // The name goes on behind the end of the structure, and that one has to begin at a multiple of 8.
+    let size = offset_of!(FILE_RENAME_INFO, FileName) + size_of_val(name.as_slice());
+    let mut room = vec![0u64; size.div_ceil(8)];
+    let info = room.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    unsafe {
+        // Without the zero at its end.
+        (*info).FileNameLength = size_of_val(&name[1..]) as u32;
+        (&raw mut (*info).FileName as *mut u16).copy_from_nonoverlapping(name.as_ptr(), name.len());
+    }
+    let (how, flags) = match way {
+        None => (FileRenameInfo, 0),
+        Some(Way::Older) => (FileRenameInfo, 1),
+        Some(Way::Newer) if !can(Ability::FreeNames) => return Err(io::ErrorKind::Unsupported.into()),
+        // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        Some(Way::Newer) => (FileRenameInfoEx, 0x1 | 0x2),
+    };
+    unsafe {
+        (*info).Anonymous.Flags = flags;
+        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), how, info as *const _, size as u32).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+/// Deletes a file by the hand that holds it, wherever it is by now. If somebody else has done so already, that is no problem.
 pub(crate) fn delete_open(file: &File) -> io::Result<()> {
     // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE: the name is free at once, also while others still read.
     let modern = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_INFO_EX_FLAGS(0x1 | 0x2 | 0x10) };
     let plain = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let handle = HANDLE(file.as_raw_handle());
     unsafe {
-        if SetFileInformationByHandle(handle, FileDispositionInfoEx, &modern as *const _ as *const _, size_of_val(&modern) as u32).is_ok() {
+        if can(Ability::FreeNames) && SetFileInformationByHandle(handle, FileDispositionInfoEx, &modern as *const _ as *const _, size_of_val(&modern) as u32).is_ok() {
             return Ok(());
         }
         SetFileInformationByHandle(handle, FileDispositionInfo, &plain as *const _ as *const _, size_of_val(&plain) as u32)
             .map_err(|_| io::Error::last_os_error())
+            .or_else(|e| if is_gone(file) { Ok(()) } else { Err(e) })
     }
 }
 
+/// Whether nothing is left of a file but what is open here.
+fn is_gone(file: &File) -> bool {
+    let mut info = FILE_STANDARD_INFO::default();
+    let found = unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileStandardInfo, &mut info as *mut _ as *mut _, size_of_val(&info) as u32) };
+    found.is_ok() && info.DeletePending != 0
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::fs;
+    use std::io::Write;
+    use std::rc::Rc;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+    type Intruder = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static INTRUDER: RefCell<Option<Intruder>> = const { RefCell::new(None) };
+        static MISSING: Cell<&'static [Ability]> = const { Cell::new(&[]) };
+    }
+
+    pub fn meanwhile(path: &Path) {
+        INTRUDER.with_borrow_mut(|intruder| intruder.iter_mut().for_each(|intruder| intruder(path)));
+    }
+
+    pub fn can(what: Ability) -> bool {
+        !MISSING.get().contains(&what)
+    }
+
+    /// Even if a test fails, the next one on this thread begins without what it has set.
+    struct Reset(fn());
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// Wherever somebody else could get in the way of this thread, `intruder` does. It gets the path that matters: that of a
+    /// temporary file before it is there and when it has just been closed, and after that the one with the real name.
+    pub fn with_intruder<T>(intruder: impl FnMut(&Path) + 'static, work: impl FnOnce() -> T) -> T {
+        INTRUDER.set(Some(Box::new(intruder)));
+        let _reset = Reset(|| INTRUDER.set(None));
+        work()
+    }
+
+    /// As if everything that this thread does was on a drive that cannot do that.
+    pub fn without<T>(missing: &'static [Ability], work: impl FnOnce() -> T) -> T {
+        MISSING.set(missing);
+        let _reset = Reset(|| MISSING.set(&[]));
+        work()
+    }
+
+    pub const PERMISSIONS: u32 = 0x8;
+    /// Names are free as soon as a file is deleted or replaced, also while others still read it.
+    pub const FREE_NAMES: u32 = 0x400;
+    pub const HARD_LINKS: u32 = 0x40_0000;
+    const LINKS: u32 = 0x80;
+
+    /// The tests are for every disk, but not every disk can do everything.
+    pub fn disk_has(dir: &Path, what: u32) -> bool {
+        let (folder, mut flags) = (look_at(dir).unwrap(), 0);
+        unsafe { GetVolumeInformationByHandleW(HANDLE(folder.as_raw_handle()), None, None, None, Some(&mut flags), None) }.unwrap();
+        flags & what != 0
+    }
+
+    /// Makes room for another file that has the same length and the same time, if the disk has a free name for it by then.
+    pub fn put_another(path: &Path, make_room: impl Fn(&Path)) {
+        let meta = path.metadata().unwrap();
+        make_room(path);
+        if fs::write(path, vec![b'x'; meta.len() as usize]).is_ok() {
+            File::options().write(true).open(path).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+        }
+    }
+
+    /// Whether another file can always be told from the one that was there before.
+    pub fn has_lasting_numbers(path: &Path) -> bool {
+        Seen::of(path).unwrap().id.is_some_and(|id| id.lasts)
+    }
+
+    pub fn move_away(path: &Path) {
+        fs::rename(path, path.with_file_name("moved.bin")).unwrap();
+    }
+
+    pub fn delete(path: &Path) {
+        fs::remove_file(path).unwrap();
+    }
+
+    /// Unlike a link to a file, anybody may make one to a folder.
+    fn link_folder(link: &Path, folder: &Path) {
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/j"]).arg(link).arg(folder).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    pub fn protect(path: &Path) {
+        let mut permissions = path.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+    }
 
     #[test]
     fn files_are_known_by_every_name() {
@@ -245,12 +631,13 @@ mod tests {
         fs::create_dir_all(dir.join("Sub")).unwrap();
         let (file, other) = (dir.join("Album.zip"), dir.join("Sub").join("second name.zip"));
         fs::write(&file, "one").unwrap();
-        fs::hard_link(&file, &other).unwrap();
+        let has_other = disk_has(&dir, HARD_LINKS);
+        assert_eq!(fs::hard_link(&file, &other).is_ok(), has_other);
         fs::write(dir.join("x.zip"), "one").unwrap();
         let mut protected = Protected::default();
         assert!(!protected.holds(&file));
         protected.add(&file);
-        assert!(protected.holds(&dir.join("sub").join("..").join("ALBUM.ZIP")) && protected.holds(&other));
+        assert!(protected.holds(&dir.join("sub").join("..").join("ALBUM.ZIP")) && protected.holds(&other) == has_other);
         assert!(!protected.is_place(&other) && !protected.holds(&dir.join("x.zip")) && !protected.holds(&dir.join("Sub").join("album.zip")));
         // Copies stay together as long as nothing new comes, and go their own ways after that.
         let mut copy = protected.clone();
@@ -282,10 +669,346 @@ mod tests {
         let writer = File::options().append(true).open(dir.join("b.zip")).unwrap();
         assert!(remove_same(&dir.join("b.zip"), &known).is_err());
         drop(writer);
-        let mut permissions = dir.join("b.zip").metadata().unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(dir.join("b.zip"), permissions).unwrap();
+        protect(&dir.join("b.zip"));
         assert!(remove_same(&dir.join("b.zip"), &known).unwrap() && !dir.join("b.zip").exists());
+
+        // Of a link, only the link itself goes. Not everybody may make one that leads to a file.
+        let known = Identity::of(&file).unwrap();
+        if std::os::windows::fs::symlink_file(&file, dir.join("link.zip")).is_ok() {
+            assert!(remove_same(&dir.join("link.zip"), &known).unwrap() && dir.join("link.zip").symlink_metadata().is_err() && file.exists());
+        }
+        if disk_has(&dir, LINKS) {
+            let (folder, link) = (dir.join("folder"), dir.join("link"));
+            fs::create_dir(&folder).unwrap();
+            link_folder(&link, &folder);
+            let is_link = |file: io::Result<File>| file.unwrap().metadata().unwrap().file_type().is_symlink();
+            assert!(is_link(grip(&link, FILE_READ_ATTRIBUTES, FOR_ALL)) && !is_link(look_at(&link)));
+            assert!(remove_same(&link, &Identity::of(&folder).unwrap()).unwrap() && link.symlink_metadata().is_err() && folder.exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whatever others do with its name, it is this file that gets another name or goes away.
+    #[test]
+    fn a_file_is_renamed_and_deleted_by_the_hand_that_holds_it() {
+        rename_and_delete();
+        without(&[Ability::FreeNames], rename_and_delete);
+    }
+
+    fn rename_and_delete() {
+        let dir = std::env::temp_dir().join(format!("dz-grip-{}", util::unique_id()));
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&deep).unwrap();
+        let has_free_names = can(Ability::FreeNames) && disk_has(&dir, FREE_NAMES);
+        let grip = |path: &Path| grip(path, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE);
+        for folder in [&dir, &deep] {
+            let write = |name: &str, text: &str| {
+                fs::write(folder.join(name), text).unwrap();
+                folder.join(name)
+            };
+            let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
+            let (path, theirs) = (write("1.tmp", "mine"), write("theirs", "theirs"));
+            let file = grip(&path).unwrap();
+            assert!(fs::write(&path, "x").is_err() && hold(&path).is_err());
+            assert_eq!(rename_open(&file, &theirs, None).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            rename_open(&file, &folder.join("a longer name.txt"), None).unwrap();
+            // Somebody moves it away and puts another one there.
+            fs::rename(folder.join("a longer name.txt"), folder.join("moved")).unwrap();
+            write("a longer name.txt", "new");
+            rename_open(&file, &folder.join("2.txt"), None).unwrap();
+            assert_eq!((read("2.txt"), read("a longer name.txt"), folder.join("moved").exists()), ("mine".into(), "new".into(), false));
+            // Others may still read what has to make room, but not on every disk.
+            let reader = look_at(&theirs).unwrap();
+            assert!(rename_open(&file, &theirs, Some(Way::Older)).is_err());
+            assert_eq!(rename_open(&file, &theirs, Some(Way::Newer)).is_ok(), has_free_names);
+            drop(reader);
+            // Where that does not work, it is not turned into the older way, although nobody is reading any more.
+            assert_eq!(rename_open(&file, &theirs, Some(Way::Newer)).is_ok(), has_free_names);
+            assert_eq!((read("theirs"), folder.join("2.txt").exists()), (if has_free_names { "mine" } else { "theirs" }.into(), !has_free_names));
+            rename_open(&file, &theirs, Some(Way::Older)).unwrap();
+            assert_eq!((read("theirs"), folder.join("2.txt").exists()), ("mine".into(), false));
+            delete_open(&file).unwrap();
+            drop(file);
+            assert!(!theirs.exists() && read("a longer name.txt") == "new");
+
+            // Somebody was faster, and maybe even puts another one there.
+            let path = write("3.tmp", "mine");
+            let file = grip(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            let is_taken = fs::write(&path, "theirs").is_ok();
+            delete_open(&file).unwrap();
+            drop(file);
+            assert_eq!(path.exists(), is_taken);
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Closes a new file, and somebody else does something right after that.
+    fn finished(path: &Path, intruder: impl Fn(&Path) + 'static) -> Own {
+        let mut file = create_own(path).unwrap();
+        file.write_all(b"mine").unwrap();
+        with_intruder(move |path| intruder(path), || Own::close(file, path.to_path_buf()))
+    }
+
+    fn set_other_time(path: &Path) {
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        File::options().write(true).open(path).unwrap().set_modified(before).unwrap();
+    }
+
+    /// As soon as a file is closed, others can do anything to it. Still, no other one is taken for it.
+    #[test]
+    fn a_finished_file_is_not_mistaken_for_another() {
+        close_and_rename();
+        without(&[Ability::FreeNames], close_and_rename);
+        without(&[Ability::Numbers], close_and_rename);
+        // Here, only its path leads to a file.
+        without(&[Ability::Reopen], close_and_rename);
+        without(&[Ability::Reopen, Ability::Numbers], close_and_rename);
+    }
+
+    fn close_and_rename() {
+        let dir = std::env::temp_dir().join(format!("dz-own-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let [path, moved, target] = ["1.tmp", "moved.bin", "a.txt"].map(|name| dir.join(name));
+        let read = |path: &Path| fs::read_to_string(path).ok();
+        let clear = || fs::read_dir(&dir).unwrap().for_each(|entry| fs::remove_file(entry.unwrap().path()).unwrap());
+
+        // From outside, the other one looks the same. Where files have no numbers either, at least the time has to be another one.
+        let swap = |path: &Path| {
+            put_another(path, move_away);
+            if !can(Ability::Numbers) {
+                set_other_time(path);
+            }
+        };
+        let mut own = finished(&path, swap);
+        assert_eq!((read(&path), read(&moved)), (Some("xxxx".into()), Some("mine".into())));
+        if can(Ability::Reopen) {
+            own.rename(&target, None).unwrap();
+            assert!(own.path == target && own.place() == target && own.seen.unwrap().is(&look_at(&target).unwrap()).unwrap());
+            assert_eq!((read(&path), read(&moved), read(&target)), (Some("xxxx".into()), None, Some("mine".into())));
+            own.remove().unwrap();
+            drop(own);
+            assert_eq!((read(&path), read(&target)), (Some("xxxx".into()), None));
+        } else {
+            // It cannot be reached there, but at least it is known where it is.
+            assert!([None, Some(Way::Newer), Some(Way::Older)].into_iter().all(|way| own.rename(&target, way).is_err()) && own.remove().is_err());
+            assert_eq!(fs::read(own.place()).unwrap(), b"mine");
+            drop(own);
+            assert_eq!((read(&path), read(&moved), read(&target)), (Some("xxxx".into()), Some("mine".into()), None));
+        }
+        clear();
+
+        // Without it, there is nothing to rename and nothing to delete.
+        let mut own = finished(&path, |path| put_another(path, delete));
+        assert_eq!(own.rename(&target, None).unwrap_err().kind(), io::ErrorKind::NotFound);
+        own.remove().unwrap();
+        let theirs = read(&path);
+        drop(own);
+        assert_eq!((theirs.is_some(), read(&path), read(&target)), (disk_has(&dir, FREE_NAMES), theirs, None));
+        clear();
+
+        // What is not all of it, or more, gets no name and stays.
+        for text in ["min", "mine and more"] {
+            let mut own = finished(&path, move |path| fs::write(path, text).unwrap());
+            assert!(own.rename(&target, None).is_err() && own.remove().is_err() && own.place() == path);
+            drop(own);
+            assert_eq!((read(&path).as_deref(), read(&target)), (Some(text), None));
+            clear();
+        }
+
+        // A server may set the time by its own clock when a file is closed. From then on, that is the right one.
+        let mut own = finished(&path, set_other_time);
+        assert!(own.seen.unwrap().is(&look_at(&path).unwrap()).unwrap());
+        own.rename(&target, None).unwrap();
+        assert!(own.seen.unwrap().is(&look_at(&target).unwrap()).unwrap());
+        drop(own);
+        clear();
+
+        // From then on, there is nothing left to do for others but to read it.
+        let mut own = finished(&path, |_| ());
+        for target in [&target, &dir.join("b.txt")] {
+            assert!(fs::write(&own.path, "x").is_err() && fs::rename(&own.path, &moved).is_err() && fs::remove_file(&own.path).is_err());
+            assert_eq!(fs::read(&own.path).unwrap(), b"mine");
+            own.rename(target, None).unwrap();
+        }
+        drop(own);
+        clear();
+
+        // Somebody is still reading, and does not want it to go away meanwhile.
+        let reader = Rc::<RefCell<Option<File>>>::default();
+        let theirs = reader.clone();
+        let mut own = finished(&path, move |path| *theirs.borrow_mut() = Some(hold(path).unwrap()));
+        let error = own.rename(&target, None).unwrap_err();
+        assert!(util::is_in_use(&error) && own.remove().is_err() && path.exists());
+        *reader.borrow_mut() = None;
+        own.rename(&target, None).unwrap();
+        own.remove().unwrap();
+        drop(own);
+        assert!(!path.exists() && !target.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An old disk keeps what is read-only. Whoever has put another file there keeps that as it is.
+    #[test]
+    fn only_the_same_file_loses_its_protection() {
+        let dir = std::env::temp_dir().join(format!("dz-protected-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, moved) = (dir.join("1.tmp"), dir.join("moved.bin"));
+        let swap = |path: &Path| {
+            protect(path);
+            put_another(path, move_away);
+            protect(path);
+        };
+        for (missing, is_found) in [(&[Ability::FreeNames][..], true), (&[Ability::FreeNames, Ability::Reopen], false)] {
+            without(missing, || {
+                finished(&path, protect).remove().unwrap();
+                assert!(!path.exists());
+                let mut own = finished(&path, swap);
+                assert_eq!(own.remove().is_ok(), is_found);
+                // Whether it goes or stays, this is where it is.
+                assert_eq!(own.place().file_name(), moved.file_name());
+                drop(own);
+                assert_eq!(moved.exists(), !is_found);
+                assert!(fs::read(&path).unwrap() == b"xxxx" && path.metadata().unwrap().permissions().readonly());
+
+                // The same for what is only known by its path.
+                let known = Identity::of(&path).unwrap();
+                assert!(remove_same(&path, &known).unwrap() && !path.exists());
+            });
+            if !is_found {
+                util::remove_file(&moved).unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// It is only about the new name, and nothing else that has it by now is taken for the file.
+    #[test]
+    fn another_name_is_not_mistaken_for_another_file() {
+        let dir = std::env::temp_dir().join(format!("dz-named-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        if disk_has(&dir, HARD_LINKS) {
+            let [source, path, target] = ["moved.bin", "1.tmp", "a.txt"].map(|name| dir.join(name));
+            let read = |path: &Path| fs::read_to_string(path).ok();
+            fs::write(&source, "mine").unwrap();
+            let named = |intruder: fn(&Path)| {
+                fs::hard_link(&source, &path).unwrap();
+                with_intruder(intruder, || Own::named(path.clone(), &find(&source, None).unwrap()))
+            };
+            let mut own = named(|_| ()).unwrap();
+            assert!(own.seen.unwrap().is(&look_at(&source).unwrap()).unwrap());
+            own.rename(&target, None).unwrap();
+            assert_eq!((read(&path), read(&source), read(&target)), (None, Some("mine".into()), Some("mine".into())));
+            own.remove().unwrap();
+            drop(own);
+            assert_eq!((read(&source), read(&target)), (Some("mine".into()), None));
+
+            assert!(named(|path| put_another(path, delete)).is_err());
+            assert_eq!((read(&path), read(&source)), (Some("xxxx".into()), Some("mine".into())));
+            fs::remove_file(&path).unwrap();
+            assert_eq!(named(delete).err().unwrap().kind(), io::ErrorKind::NotFound);
+            // This one even leads back to it, but not everybody may make such links.
+            let link = |path: &Path| {
+                delete(path);
+                let _ = std::os::windows::fs::symlink_file("moved.bin", path);
+            };
+            assert!(named(link).is_err() && read(&source).is_some());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a link leads to has been closed for a while, so somebody may have done anything to it.
+    #[test]
+    fn the_original_of_a_link_is_still_the_one_from_here() {
+        let dir = std::env::temp_dir().join(format!("dz-original-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let [path, moved] = ["a.txt", "moved.bin"].map(|name| dir.join(name));
+        fs::write(&path, "mine").unwrap();
+        let seen = Seen::of(&path).ok();
+        let found = find(&path, seen).unwrap();
+        // It is in nobody's way, and it is still the same with something else in it.
+        fs::write(&path, "mine and more").unwrap();
+        assert!(find(&path, seen).is_ok() && fs::write(&path, "again").is_ok());
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut hold_found(&found, &path).unwrap(), &mut text).unwrap();
+        assert_eq!(text, "again");
+        // From outside, the other one looks the same.
+        let (seen, is_told) = (Seen::of(&path).ok(), has_lasting_numbers(&path));
+        put_another(&path, move_away);
+        assert!(hold_found(&found, &path).is_err() && find(&path, seen).is_err() == is_told && find(&path, None).is_ok());
+        assert!(hold_found(&found, &moved).is_ok());
+        // Not every disk deletes a file completely while it is still open somewhere.
+        drop(found);
+        // Not even a link that leads to the right one is taken for it, but not everybody may make such links.
+        fs::remove_file(&path).unwrap();
+        if std::os::windows::fs::symlink_file("moved.bin", &path).is_ok() {
+            assert!(find(&path, seen).is_err() && find(&path, None).is_err());
+        }
+        if disk_has(&dir, LINKS) {
+            link_folder(&dir.join("link"), &dir);
+            assert!(find(&dir.join("link"), None).is_err() && find(&dir, None).is_ok());
+            fs::remove_dir(dir.join("link")).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Nobody has it in their hands, so only its path and its number lead to it.
+    #[test]
+    fn a_finished_file_can_be_found_by_its_name_or_its_number() {
+        let dir = std::env::temp_dir().join(format!("dz-by-name-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let [path, target, moved] = ["1.tmp", "a.txt", "moved.bin"].map(|name| dir.join(name));
+        let caught = |seen: Option<Seen>| Own { path: path.clone(), seen, link: None, held: None };
+        fs::write(&path, "mine").unwrap();
+        let seen = Seen::of(&path).unwrap();
+        // Nobody could tell whether it is the one.
+        assert!(caught(None).remove().is_err() && path.exists());
+        put_another(&path, move_away);
+        without(&[Ability::Reopen], || {
+            assert!(caught(Some(seen)).rename(&target, Some(Way::Newer)).is_err() && caught(Some(seen)).remove().is_err());
+            assert_eq!((fs::read(&path).unwrap(), caught(Some(seen)).place()), (b"xxxx".to_vec(), path.clone()));
+        });
+        if has_lasting_numbers(&path) {
+            // Somebody is still reading it there.
+            let reader = hold(&moved).unwrap();
+            assert!(util::is_in_use(&caught(Some(seen)).remove().unwrap_err()) && caught(Some(seen)).place().ends_with("moved.bin"));
+            drop(reader);
+            caught(Some(seen)).rename(&target, None).unwrap();
+            assert_eq!([&path, &target].map(|path| fs::read(path).unwrap()), [b"xxxx", b"mine"]);
+            // It is gone, although nobody has let go of it yet. That does not depend on what is at its path.
+            let reader = look_at(&target).unwrap();
+            fs::remove_file(&target).unwrap();
+            for is_taken in [true, false] {
+                assert_eq!(path.exists(), is_taken);
+                assert_eq!(caught(Some(seen)).rename(&target, None).unwrap_err().raw_os_error(), gone().raw_os_error());
+                assert!(caught(Some(seen)).remove().is_ok() && caught(Some(seen)).place() == path && !target.exists());
+                let _ = fs::rename(&path, &moved);
+            }
+            drop(reader);
+            fs::rename(&moved, &path).unwrap();
+        } else {
+            fs::remove_file(&moved).unwrap();
+        }
+        let mut own = caught(Seen::of(&path).ok());
+        own.rename(&target, None).unwrap();
+        own.remove().unwrap();
+        drop(own);
+        assert!(!path.exists() && !target.exists() && caught(Some(seen)).remove().is_ok());
+
+        // Where files have numbers, nothing else counts. Elsewhere, both have to look the same.
+        let known = |number: Option<u128>, size, modified, lasts| Seen { id: number.map(|number| FileId { volume: 1, number, lasts }), size, modified };
+        let at = |number, size, modified| known(number, size, modified, true);
+        let day = 864_000_000_000;
+        assert!(at(Some(5), 3, day).is_same(&at(Some(5), 4, 2 * day)) && at(None, 3, day).is_same(&at(None, 3, day)));
+        for other in [at(Some(6), 3, day), at(None, 3, day)] {
+            assert!(!at(Some(5), 3, day).is_same(&other) && !other.is_same(&at(Some(5), 3, day)));
+        }
+        assert!(!at(None, 3, day).is_same(&at(None, 3, 2 * day)) && !at(None, 3, day).is_same(&at(None, 4, day)));
+        // Only a number that lasts says for certain that it is another one.
+        assert!(at(Some(5), 3, day).is_another(&at(Some(6), 3, day)) && !at(Some(5), 3, day).is_another(&at(Some(5), 4, 2 * day)));
+        for other in [known(Some(6), 4, 2 * day, false), at(None, 4, 2 * day)] {
+            assert!(!known(Some(5), 3, day, false).is_another(&other) && !at(Some(5), 3, day).is_another(&other));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -310,6 +1033,9 @@ mod tests {
         let second = 10_000_000;
         assert!(at(5 * second).looks_like(&at(4 * second)) && at(5 * second).looks_like(&at(6 * second)));
         assert!(!at(5 * second).looks_like(&at(5 * second + 1)) && !at(5 * second).looks_like(&at(8 * second)));
+        // Or a server that only keeps whole ones, or hundredths.
+        assert!(at(5 * second + second / 2).looks_like(&at(5 * second)) && !at(5 * second + second / 2).looks_like(&at(3 * second)));
+        assert!(at(5 * second + 1_100_007).looks_like(&at(5 * second + 1_100_000)) && !at(5 * second + 1_300_007).looks_like(&at(5 * second + 1_100_000)));
         fs::remove_dir_all(dir).unwrap();
     }
 }

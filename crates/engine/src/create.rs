@@ -18,15 +18,15 @@ use crate::archive::{Archive, ArchiveInfo, Item, OpenOptions as ArchiveOptions};
 use crate::codec::{self, Codec};
 use crate::crc::Crc;
 use crate::error::{os_message, Error, Result};
-use crate::extract::{when_free, Held, Problem, Progress};
-use crate::identity::{self, Identity, Protected, Seen};
+use crate::extract::{take_back, when_free, Held, Problem, Progress};
+use crate::identity::{self, Identity, Own, Protected, Seen, Way};
 use crate::lang::tr;
 use crate::trf;
 use crate::names;
 use crate::originals::Originals;
 use crate::sevenzip::*;
 use crate::spans::{Spot, Unpacker, ZipIndex};
-use crate::streams::{hresult_from_io, lock, Failure, Files, InStream, ReadAt, Sink, Target};
+use crate::streams::{hresult_from_io, lock, open_shared, Failure, Files, InStream, ReadAt, Sink, Target};
 use crate::util;
 use crate::zipwrite;
 
@@ -347,10 +347,6 @@ fn listed(entry: &fs::DirEntry) -> Option<fs::Metadata> {
 /// documents all the same, and so may a file.
 fn junk_in(path: &Path) -> Option<Junk> {
     let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let is_junk = |path: &Path, in_mac_folder: bool| {
-        let name = name(path);
-        names::is_junk(&name) && (in_mac_folder || !names::has_mac_prefix(&name) || is_from_mac(path))
-    };
     if !names::is_junk(&name(path)) {
         return None;
     }
@@ -365,8 +361,15 @@ fn junk_in(path: &Path) -> Option<Junk> {
                 }
                 junk.folders.push(path);
             }
-            Ok(meta) if meta.is_file() && is_junk(&path, in_mac_folder) => {
-                let identity = Identity::of(&path).ok();
+            Ok(meta) if meta.is_file() && names::is_junk(&name(&path)) => {
+                let identity = if in_mac_folder || !names::has_mac_prefix(&name(&path)) {
+                    Identity::of(&path).ok()
+                } else {
+                    // Nobody can write to it between looking into it and finding out which one it is.
+                    let file = open_shared(&path).ok().filter(is_from_mac)?;
+                    identity::meanwhile(&path);
+                    Identity::of_file(&file).ok()
+                };
                 junk.files.push((path, identity));
             }
             _ => return None,
@@ -376,9 +379,9 @@ fn junk_in(path: &Path) -> Option<Junk> {
 }
 
 /// Whether this really is what a Mac writes next to another file.
-fn is_from_mac(path: &Path) -> bool {
+fn is_from_mac(file: &File) -> bool {
     let mut start = Vec::new();
-    let read = File::open(path).and_then(|file| file.take(names::APPLE_DOUBLE.len() as u64).read_to_end(&mut start));
+    let read = file.take(names::APPLE_DOUBLE.len() as u64).read_to_end(&mut start);
     read.is_ok() && (start.is_empty() || start == names::APPLE_DOUBLE)
 }
 
@@ -540,7 +543,7 @@ enum Writer {
 fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite::Settings> {
     // If nothing is compressed, it does not matter which method somebody has chosen for that.
     let is_deflate = options.level == Level::Store || matches!(options.method, None | Some(Method::Deflate));
-    let is_usual = options.kind == Kind::Zip && options.password.is_none() && options.volume_size.is_none() && is_deflate;
+    let is_usual = options.kind == Kind::Zip && options.password.is_none() && is_deflate;
     // The codec does not let anybody choose how long the repetitions are that it looks for. With its highest level, archives
     // are a few percent larger than with that of 7-Zip, and often even larger than with its own seventh one.
     let codec = codec::get().filter(|_| options.word_size.is_none() && options.level != Level::Best);
@@ -594,15 +597,13 @@ fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrit
     let changes = Arc::new(found.into_iter().map(Change::Add).collect::<Vec<_>>());
     // Links and unreadable folders. They are not among the files.
     let left_out = failures.len();
-    let Written { mut volumes, mut seen, taken } = write_archive(&writer, changes.clone(), options, progress, &mut failures)?;
-    // The first volume can turn out to be the only one.
-    if options.volume_size.is_some() && volumes.len() == 1 {
-        let plain = volumes[0].with_extension("");
-        if util::rename_new(&volumes[0], &plain).is_ok() {
-            seen[0] = seen[0].map(|seen| seen.moved_to(&plain));
-            volumes[0] = plain;
-        }
+    let Written { parts, taken } = write_archive(&writer, changes.clone(), options, progress, &mut failures)?;
+    let mut pieces: Vec<Own> = parts.into_iter().map(finish).collect();
+    if let Err(error) = name_all(&mut pieces, options, progress) {
+        progress.leave(take_back(pieces));
+        return Err(error);
     }
+    let (volumes, seen): (Vec<_>, Vec<_>) = pieces.into_iter().map(|piece| (piece.path, piece.seen)).unzip();
     let files = files.saturating_sub(failures.len() - left_out) as u64;
     let (contents, mut originals) = account_for(sources, &changes, &taken, &failures);
     originals.files.extend(junk.files);
@@ -627,7 +628,9 @@ fn account_for(sources: &[PathBuf], changes: &[Change], taken: &HashMap<u32, Tak
             continue;
         }
         let (size, crc, identity) = match taken.get(&index) {
-            Some(taken) => (taken.size, lock(&taken.sum).of(taken.size), taken.identity),
+            // Its length and what it is have been asked for one after the other. If it has grown in between, the archive ends
+            // before what was added.
+            Some(taken) => (taken.size, lock(&taken.sum).of(taken.size), taken.identity.filter(|file| file.size == taken.size)),
             // Nobody asks for the contents of an empty file.
             None => {
                 let identity = Identity::of(&source.path).ok().filter(|i| (i.size, i.modified) == (0, source.modified));
@@ -988,38 +991,48 @@ pub fn modify(
     configure(&handler, &options, compression_level(Level::Auto, kind, &found))?;
     changes.extend(found.into_iter().map(Change::Add));
 
-    let temporary = info.path.with_file_name(format!("~dz-{}.tmp", util::unique_id()));
-    let options = CreateOptions { output: temporary.clone(), ..options };
     let writer = Writer::SevenZip(handler);
-    let temporary = write_archive(&writer, Arc::new(changes), &options, progress, &mut failures)?.volumes.remove(0);
+    let Written { mut parts, .. } = write_archive(&writer, Arc::new(changes), &options, progress, &mut failures)?;
     drop(writer);
-    let give_up = |error: Error| {
-        let _ = fs::remove_file(&temporary);
-        Err(error)
-    };
-    // Neither the old file nor the new one would be in there.
     if let Some(lost) = failures.iter().find(|f| replacements.contains(&f.path)) {
-        return give_up(Error::Other(trf!("새 파일을 읽지 못해서 압축파일을 바꾸지 않았습니다.\n{}\n{}", "A new file could not be read, so the archive was not changed.\n{}\n{}", lost.path, lost.reason)));
+        // Neither the old file nor the new one would be in there.
+        let error = Error::Other(trf!("새 파일을 읽지 못해서 압축파일을 바꾸지 않았습니다.\n{}\n{}", "A new file could not be read, so the archive was not changed.\n{}\n{}", lost.path, lost.reason));
+        discard(parts, progress);
+        return Err(error);
     }
+    // Nobody waits until all of it is on the disk. For a large archive, that takes several times as long as everything else, and it would
+    // only help if the power fails in the next few seconds.
+    let mut new = finish(parts.remove(0));
+    if let Err(error) = replace_archive(archive, &mut new, progress) {
+        progress.leave(take_back(vec![new]));
+        return Err(error);
+    }
+    Ok(failures)
+}
+
+/// Puts the new version in the place of the old one.
+fn replace_archive(old: Archive, new: &mut Own, progress: &Progress) -> Result<()> {
+    let path = old.info.path.clone();
+    let failed = |e: io::Error| Error::io(tr("압축파일을 바꾸지", "change the archive"), &path, &e);
+    when_free(|| new.hold().map(drop)).map_err(failed)?;
+    identity::meanwhile(&path);
+    // From here on, it is too late for cancelling.
+    let _sealed = progress.control.seal().ok_or(Error::Cancelled)?;
     // As long as it is open here, nobody can write to the old file. All that can have happened is that another file is
-    // there now.
-    if let Err(error) = archive.check_file() {
-        return give_up(error);
+    // there now, so this comes last. Windows cannot replace a file only if it is the right one. To move the old one out of the
+    // way before that would leave no room for doubt, but also no archive at all if the power fails right then.
+    old.check_file()?;
+    if new.rename(&path, Some(Way::Newer)).is_ok() {
+        return Ok(());
     }
-    let mut result = fs::rename(&temporary, &info.path);
-    if result.is_err() {
-        // Not every file system lets go of the name of a file that is still open.
-        let known = archive.identity;
-        drop(archive);
-        if Identity::of(&info.path).ok() != known {
-            return give_up(Error::Changed);
-        }
-        result = fs::rename(&temporary, &info.path);
+    // Not every file system lets go of the name of a file that is still open. After that, it has to be the right one once more.
+    let known = old.identity;
+    drop(old);
+    identity::meanwhile(&path);
+    if Identity::of(&path).ok() != known {
+        return Err(Error::Changed);
     }
-    match result {
-        Ok(()) => Ok(failures),
-        Err(e) => give_up(Error::io(tr("압축파일을 바꾸지", "change the archive"), &info.path, &e)),
-    }
+    new.rename(&path, Some(Way::Older)).map_err(failed)
 }
 
 /// Which items the new files take the place of, and the paths of the files that do so. Nothing may get lost that nobody has
@@ -1068,9 +1081,8 @@ enum Change {
 }
 
 struct Written {
-    volumes: Vec<PathBuf>,
-    /// See [`Created::seen`].
-    seen: Vec<Option<Seen>>,
+    /// The archive or its volumes, still without their real names. As long as they are open, nobody else can get in the way.
+    parts: Vec<(File, PathBuf)>,
     /// By the position of the change.
     taken: HashMap<u32, Taken>,
 }
@@ -1155,7 +1167,49 @@ fn update(handler: &IOutArchive, changes: Arc<Vec<Change>>, options: &CreateOpti
     Ok(zipwrite::Finished { taken, unreadable })
 }
 
-/// Writes the archive and moves it to its final name. Leaves nothing behind on failure.
+/// Closes a complete file of an archive.
+fn finish((file, path): (File, PathBuf)) -> Own {
+    // Left to itself, Windows would still change the time when the file is closed.
+    let _ = file.set_modified(SystemTime::now());
+    Own::close(file, path)
+}
+
+/// Removes files of an archive that will not be complete. As long as they are open, nobody else can get in the way.
+fn discard(parts: Vec<(File, PathBuf)>, progress: &Progress) {
+    let stubborn = parts.into_iter().filter(|(file, _)| identity::delete_open(file).is_err()).map(finish).collect();
+    progress.leave(take_back(stubborn));
+}
+
+/// Gives the files of a new archive their names. If that does not work with one of them, those before it have theirs already.
+fn name_all(pieces: &mut [Own], options: &CreateOptions, progress: &Progress) -> Result<()> {
+    let folder = options.output.parent().unwrap_or(Path::new(""));
+    // The first volume can turn out to be the only one. Then this is an archive like any other.
+    let is_split = pieces.len() > 1;
+    let mut attempts = 0;
+    'names: loop {
+        let name = find_name(options, pieces.len(), progress)?;
+        attempts += 1;
+        for (index, piece) in pieces.iter_mut().enumerate() {
+            let target = folder.join(if is_split { volume_name(&name, index) } else { name.clone() });
+            let named = when_free(|| {
+                identity::meanwhile(&target);
+                // Also while somebody else is still looking at one of them.
+                if progress.control.is_cancelled() { Err(io::ErrorKind::Interrupted.into()) } else { piece.rename(&target, None) }
+            });
+            match named {
+                Ok(()) => {}
+                Err(_) if progress.control.is_cancelled() => return Err(Error::Cancelled),
+                // Someone has taken the name just now. The next one may still be free, and it is for all of them again.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 10 => continue 'names,
+                Err(e) => return Err(Error::io(tr("압축파일을 저장하지", "save the archive"), &target, &e)),
+            }
+        }
+        return Ok(());
+    }
+}
+
+/// Writes the archive into files that do not have their real names yet. If that fails, nothing of them is left behind but what
+/// is in [`Progress::left`] then.
 fn write_archive(
     writer: &Writer,
     changes: Arc<Vec<Change>>,
@@ -1184,56 +1238,20 @@ fn write_archive(
             zipwrite::write(&sources, settings, &mut &*output, progress)
         }
     };
-    let zipwrite::Finished { mut taken, mut unreadable } = match result {
-        Ok(finished) => finished,
+    let parts = std::mem::take(&mut lock(&output).parts);
+    match result {
+        Ok(zipwrite::Finished { taken, mut unreadable }) => {
+            failures.append(&mut unreadable);
+            Ok(Written { parts, taken })
+        }
         Err(error) => {
-            let mut volumes = lock(&output);
-            let paths: Vec<_> = volumes.parts.drain(..).map(|(_, path)| path).collect();
-            paths.iter().for_each(|p| drop(fs::remove_file(p)));
-            return Err(match error {
+            discard(parts, progress);
+            Err(match error {
                 Error::OutOfMemory => Error::Other(tr("메모리가 부족해서 압축하지 못했습니다. 사전 크기를 줄이거나 압축률을 낮춰 보세요.", "There was not enough memory to compress. Try a smaller dictionary or a lower compression level.").into()),
                 error => error,
-            });
-        }
-    };
-    failures.append(&mut unreadable);
-    let written = std::mem::take(&mut lock(&output).parts);
-    let mut seen = Vec::with_capacity(written.len());
-    let mut paths = Vec::with_capacity(written.len());
-    for (file, path) in written {
-        // Left to itself, Windows would still change the time when the file is closed.
-        let _ = file.set_modified(SystemTime::now());
-        seen.push(Seen::of_file(&file).ok());
-        paths.push(path);
-    }
-    let volumes = if options.volume_size.is_some() { paths.len() } else { 0 };
-    let clean_up = |error: Error| {
-        paths.iter().for_each(|p| drop(fs::remove_file(p)));
-        Err(error)
-    };
-    for attempt in 0.. {
-        let name = match find_name(options, volumes, progress) {
-            Ok(name) => name,
-            Err(error) => return clean_up(error),
-        };
-        let targets: Vec<PathBuf> = match volumes {
-            0 => vec![folder.join(name)],
-            _ => (0..volumes).map(|i| folder.join(volume_name(&name, i))).collect(),
-        };
-        let Some((done, e)) = paths.iter().zip(&targets).enumerate().find_map(|(i, (path, target))| Some((i, util::rename_new(path, target).err()?))) else {
-            let taken = std::mem::take(&mut taken);
-            let seen = seen.iter().zip(&targets).map(|(seen, target)| seen.map(|seen| seen.moved_to(target))).collect();
-            return Ok(Written { volumes: targets, seen, taken });
-        };
-        for (path, target) in paths.iter().zip(&targets).take(done) {
-            let _ = util::rename_new(target, path);
-        }
-        // Someone has taken the name just now. The next one may still be free.
-        if e.kind() != io::ErrorKind::AlreadyExists || attempt == 9 {
-            return clean_up(Error::io(tr("압축파일을 저장하지", "save the archive"), &targets[done], &e));
+            })
         }
     }
-    unreachable!()
 }
 
 fn volume_name(name: &str, index: usize) -> String {
@@ -1276,6 +1294,7 @@ impl Volumes {
             let mut path = self.base.clone().into_os_string();
             path.push(format!(".{}.tmp", self.parts.len() + 1));
             let path = PathBuf::from(path);
+            identity::meanwhile(&path);
             let file = identity::create_own(&path)?;
             self.parts.push((file, path));
         }
@@ -1310,11 +1329,10 @@ impl Volumes {
             self.part(before)?.set_len(limit)?;
         }
         self.part(last)?.set_len(size - last as u64 * limit)?;
-        while self.parts.len() > last + 1 {
-            if let Some((file, path)) = self.parts.pop() {
-                drop(file);
-                fs::remove_file(path)?;
-            }
+        while let Some((file, _)) = self.parts.last().filter(|_| self.parts.len() > last + 1) {
+            // What cannot be deleted stays in the list, so that nobody forgets about it.
+            identity::delete_open(file)?;
+            self.parts.pop();
         }
         self.size = size;
         Ok(())
@@ -1537,7 +1555,15 @@ impl ICryptoGetTextPassword2_Impl for UpdateCallback_Impl {
 mod tests {
     use super::*;
     use crate::codec::tests::{both_ways, with_codec};
+    use crate::identity::tests::{delete, disk_has, move_away, put_another, with_intruder, without, PERMISSIONS};
+    use crate::identity::Ability;
     use crate::spans::tests::only_7_zip;
+    use std::cell::{Cell, RefCell};
+    use std::os::windows::io::AsRawHandle;
+    use std::rc::Rc;
+    use std::time::Instant;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::LockFile;
 
     fn volumes(limit: u64) -> (PathBuf, Volumes) {
         let dir = std::env::temp_dir().join(format!("dz-parts-{}", util::unique_id()));
@@ -1560,6 +1586,13 @@ mod tests {
         assert_eq!((lengths(&parts), parts.size), (vec![100, 100, 100, 100, 33], 433));
         parts.set_size(0).unwrap();
         assert_eq!(lengths(&parts), [0]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // One that cannot be deleted is still there, and somebody has to know about it.
+        parts.set_size(150).unwrap();
+        let (file, path) = parts.parts.pop().unwrap();
+        drop(file);
+        parts.parts.push((File::options().write(true).open(&path).unwrap(), path));
+        assert!(parts.set_size(50).is_err() && parts.parts.len() == 2);
         drop(parts);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1643,21 +1676,414 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(dir.0.join("in/plain.txt"), permissions).unwrap();
         let sources = [dir.0.join("in")];
-        for (level, all_times) in [(Level::Store, false), (Level::Store, true), (Level::Auto, true), (Level::Best, false)] {
+        let volumes = Some(3_000_000);
+        for (level, all_times, volume_size) in [(Level::Store, false, None), (Level::Store, true, volumes), (Level::Auto, true, None), (Level::Auto, false, volumes), (Level::Best, false, None)] {
             let make = |name: &str, own: bool| {
-                let options = CreateOptions { level, all_times, ..CreateOptions::new(dir.0.join(format!("{name}-{level:?}-{all_times}.zip")), Kind::Zip) };
+                let options = CreateOptions { level, all_times, volume_size, ..CreateOptions::new(dir.0.join(format!("{name}-{level:?}-{all_times}.zip")), Kind::Zip) };
                 let settings = own_settings(&sources, &options).filter(|_| own);
                 assert_eq!(settings.is_some(), own);
                 let created = create_with(&sources, &options, settings, &Arc::default()).unwrap();
                 assert_eq!((created.files, created.failures.len()), (5, 0));
                 assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]), "{level:?} {own}");
-                created.output
+                created.volumes
             };
             let (ours, theirs) = (make("own", true), make("7zip", false));
-            assert_eq!(listing(&ours), listing(&theirs), "{level:?} {all_times}");
+            assert_eq!(listing(&ours[0]), listing(&theirs[0]), "{level:?} {all_times}");
             if level == Level::Store {
-                assert!(fs::read(&ours).unwrap() == fs::read(&theirs).unwrap(), "{all_times}");
+                let read = |volumes: &[PathBuf]| volumes.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+                assert!(read(&ours) == read(&theirs) && ours.len() == if volume_size.is_some() { 4 } else { 1 }, "{all_times}");
             }
+        }
+    }
+
+    /// What is in the volumes, one after the other. All of them but the last one have to be full.
+    fn join(volumes: &[PathBuf], limit: u64) -> Vec<u8> {
+        let parts: Vec<Vec<u8>> = volumes.iter().map(|path| fs::read(path).unwrap()).collect();
+        let (last, others) = parts.split_last().unwrap();
+        assert!(others.iter().all(|part| part.len() as u64 == limit) && (1..=limit).contains(&(last.len() as u64)), "{limit}");
+        parts.concat()
+    }
+
+    /// Wherever the borders are, it is the same archive.
+    #[test]
+    fn volumes_are_an_archive_in_pieces() {
+        both_ways(|_| cut_into_volumes());
+    }
+
+    fn cut_into_volumes() {
+        let dir = Folder::new("volumes");
+        dir.write("small/문서.txt", "안녕하세요 ".repeat(30));
+        dir.write("small/empty.txt", "");
+        // These are written piece by piece, before all of their headers is known.
+        dir.write("large/a.txt", "some words that repeat themselves ".repeat(200_000));
+        dir.write("large/b.jpg", noise(9_000_000, 3));
+        dir.write("large/c.txt", "abc");
+        let make = |name: &str, level: Level, volume_size: Option<u64>| {
+            let options = CreateOptions { level, volume_size, ..CreateOptions::new(dir.0.join(format!("{}.zip", util::unique_id())), Kind::Zip) };
+            assert!(own_settings(&[dir.0.join(name)], &options).is_some());
+            let created = create(&[dir.0.join(name)], &options, &Arc::default()).unwrap();
+            assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]), "{name} {level:?} {volume_size:?}");
+            created
+        };
+        const PIECE: u64 = 4 << 20;
+        for (name, level, limits) in [
+            // With a single byte in every volume, there is a border everywhere.
+            ("small", Level::Auto, vec![1, 2, 31, 200]),
+            ("large", Level::Store, vec![1_000_000, PIECE]),
+            ("large", Level::Auto, vec![1_000_000, PIECE - 1, PIECE, PIECE + 1]),
+        ] {
+            let whole = fs::read(make(name, level, None).output).unwrap();
+            let len = whole.len() as u64;
+            for limit in limits.into_iter().chain([len - 23, len - 22, len - 1]) {
+                let created = make(name, level, Some(limit));
+                assert!(created.volumes.len() as u64 == len.div_ceil(limit) && created.output == created.volumes[0]);
+                assert!(created.volumes.iter().enumerate().all(|(i, path)| path.to_string_lossy().ends_with(&volume_name(".zip", i))));
+                assert!(join(&created.volumes, limit) == whole, "{name} {level:?} {limit}");
+            }
+            // One is enough, so it is an archive like any other.
+            for limit in [len, len + 1, u64::MAX] {
+                let created = make(name, level, Some(limit));
+                assert!(created.volumes == [created.output.clone()] && created.output.extension().unwrap() == "zip");
+                assert!(join(&created.volumes, limit) == whole, "{name} {level:?} {limit}");
+            }
+        }
+    }
+
+    /// The header of a large file is on the disk already when the rest of it becomes known, and it can be in two volumes.
+    #[test]
+    fn a_border_can_go_through_a_header() {
+        let dir = Folder::new("borders");
+        dir.write("in/1.bin", noise(400_000, 1));
+        dir.write("in/2.bin", noise((1 << 20) + 5, 2));
+        let make = |volume_size: Option<u64>| {
+            let options = CreateOptions { level: Level::Store, volume_size, ..CreateOptions::new(dir.0.join(format!("{}.zip", util::unique_id())), Kind::Zip) };
+            create(&[dir.0.join("in")], &options, &Arc::default()).unwrap()
+        };
+        let created = make(None);
+        assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]));
+        let (whole, name) = (fs::read(created.output).unwrap(), b"in/2.bin");
+        let start = whole.windows(name.len()).position(|w| w == name).unwrap() - 30;
+        assert!(whole[start..].starts_with(b"PK\x03\x04"));
+        for limit in start..=start + 30 + name.len() {
+            let created = make(Some(limit as u64));
+            assert!(created.volumes.len() == 4 && join(&created.volumes, limit as u64) == whole, "{}", limit - start);
+        }
+    }
+
+    /// An archive with so many items ends with numbers that do not fit into the old list, and they can be in two volumes.
+    #[test]
+    fn a_border_can_go_through_the_end_of_a_large_archive() {
+        let dir = Folder::new("many-volumes");
+        let folder = |i: u32| Source { path: PathBuf::new(), name: i.to_string(), is_dir: true, size: 0, attributes: 0x10, created: 0, accessed: 0, modified: 0 };
+        let sources: Vec<Source> = (0..0xFFFF).map(folder).collect();
+        let (sources, settings) = (sources.iter().collect::<Vec<_>>(), own_settings(&[], &CreateOptions { level: Level::Store, ..CreateOptions::new(PathBuf::from("x.zip"), Kind::Zip) }).unwrap());
+        let write = |name: &str, limit: Option<u64>| {
+            let volumes = Mutex::new(Volumes { base: dir.0.join(name), limit, parts: Vec::new(), position: 0, size: 0 });
+            zipwrite::write(&sources, &settings, &mut &volumes, &Progress::default()).unwrap();
+            let parts = std::mem::take(&mut lock(&volumes).parts);
+            let rename = |(i, (file, path)): (usize, (File, PathBuf))| {
+                drop(file);
+                let target = dir.0.join(volume_name(&format!("{name}.zip"), i));
+                fs::rename(path, &target).unwrap();
+                target
+            };
+            parts.into_iter().enumerate().map(rename).collect::<Vec<_>>()
+        };
+        let whole = fs::read(&write("whole", None)[0]).unwrap();
+        // The old end takes 22 bytes, where to find the new one 20 more, and the new one itself another 56.
+        assert!(whole[whole.len() - 98..].starts_with(b"PK\x06\x06") && whole[whole.len() - 42..].starts_with(b"PK\x06\x07"));
+        for behind in [99, 98, 97, 50, 42, 41, 30, 22, 21, 1] {
+            let limit = whole.len() as u64 - behind;
+            let volumes = write(&behind.to_string(), Some(limit));
+            assert!(volumes.len() == 2 && join(&volumes, limit) == whole, "{behind}");
+            let archive = Archive::open(&volumes[0], &ArchiveOptions::default()).unwrap();
+            assert!(archive.info.items.len() == 0xFFFF && !archive.info.damaged, "{behind}");
+        }
+    }
+
+    /// Whether this is the temporary file of the volume with this number, and it has just been closed.
+    fn is_finished(path: &Path, number: usize) -> bool {
+        path.to_string_lossy().ends_with(&format!(".{number}.tmp")) && path.exists()
+    }
+
+    impl Folder {
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// Whatever puts an end to it, the folder is as it was, however many volumes there are already.
+    #[test]
+    fn nothing_is_left_of_volumes_that_were_given_up() {
+        let dir = Folder::new("given-up");
+        let [good, bad] = ["good.bin", "bad.bin"].map(|name| dir.0.join(name));
+        for path in [&good, &bad] {
+            File::create(path).unwrap().set_len(40 << 20).unwrap();
+        }
+        // Nobody can read the end of this one.
+        let holder = File::open(&bad).unwrap();
+        unsafe { LockFile(HANDLE(holder.as_raw_handle()), 39 << 20, 0, 1 << 20, 0) }.unwrap();
+        // The last one is left to 7-Zip.
+        for (threads, password) in [(1, None), (4, None), (1, Some("secret"))] {
+            let options = CreateOptions { level: Level::Store, volume_size: Some(1 << 20), threads: Some(threads), password: password.map(Into::into), ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+            assert_eq!(own_settings(&[], &options).is_some(), password.is_none());
+            for source in [&good, &bad] {
+                let (progress, count) = (Arc::<Progress>::default(), Rc::<Cell<u32>>::default());
+                let (control, made, is_good) = (progress.control.clone(), count.clone(), source == &good);
+                let intruder = move |_: &Path| {
+                    made.set(made.get() + 1);
+                    if is_good && made.get() == 4 {
+                        control.cancel();
+                    }
+                };
+                let error = with_intruder(intruder, || create(std::slice::from_ref(source), &options, &progress)).err().unwrap();
+                // Whoever has cancelled does not wait until everything is written.
+                let is_early = (4..if is_good { 10 } else { 41 }).contains(&count.get());
+                assert!((error == Error::Cancelled) == is_good && is_early, "{threads} {password:?} {error} {}", count.get());
+                assert_eq!((dir.names(), lock(&progress.left).as_slice()), (vec!["bad.bin".to_string(), "good.bin".into()], &[][..]), "{threads} {password:?}");
+            }
+        }
+    }
+
+    /// Somebody else has the same idea for a name at the same time, or does something to the volumes.
+    #[test]
+    fn nobody_takes_what_others_have_put_there() {
+        let dir = Folder::new("intruder");
+        let source = dir.write("in.bin", noise(350_000, 3));
+        let options = CreateOptions { level: Level::Store, volume_size: Some(100_000), ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+        // The result, what there is of theirs, and what else. After that, only the source is left.
+        let run = |intruder: fn(&Path)| {
+            let progress = Arc::<Progress>::default();
+            let created = with_intruder(intruder, || create(std::slice::from_ref(&source), &options, &progress));
+            assert_eq!(*lock(&progress.left), []);
+            if let Ok(created) = &created {
+                assert_eq!(verify_created(created, None, &Arc::default()), Ok(vec![]));
+            }
+            let is_theirs = |name: &String| fs::read(dir.0.join(name)).unwrap().iter().all(|byte| *byte == b'x');
+            let (theirs, others): (Vec<String>, Vec<String>) = dir.names().into_iter().filter(|name| name != "in.bin").partition(is_theirs);
+            theirs.iter().chain(&others).for_each(|name| fs::remove_file(dir.0.join(name)).unwrap());
+            (created.map(drop), theirs, others)
+        };
+        let volumes = |name: &str| (0..4).map(|i| volume_name(name, i)).collect::<Vec<_>>();
+
+        // As soon as a volume has its name, it has to stay there until all of them have theirs.
+        let calm = run(|path| {
+            let first = path.with_file_name("x.zip.001");
+            if path != first && path.extension().is_some_and(|extension| extension != "tmp") {
+                assert!(fs::rename(&first, first.with_extension("away")).is_err() && fs::remove_file(&first).is_err() && fs::write(&first, "xxx").is_err());
+            }
+        });
+        assert_eq!(calm, (Ok(()), vec![], volumes("x.zip")));
+        // Right before the second one gets its name, somebody takes that. All of them get the next one, also the first.
+        let taken = run(|path| if path.ends_with("x.zip.002") { fs::write(path, "xxx").unwrap() });
+        assert_eq!(taken, (Ok(()), vec!["x.zip.002".to_string()], volumes("x (2).zip")));
+
+        // Before it has its name, others can do more to it. It is found wherever it is.
+        let (result, theirs, others) = run(|path| if is_finished(path, 2) { put_another(path, move_away) });
+        assert_eq!((result, theirs.len(), others), (Ok(()), 1, volumes("x.zip")));
+        assert!(theirs[0].ends_with(".2.tmp"), "{theirs:?}");
+        // This time, it is gone for good. The first one has its name already.
+        let (result, theirs, others) = run(|path| if is_finished(path, 2) { put_another(path, delete) });
+        assert!(result.is_err_and(|error| error.to_string().contains("x.zip.002")));
+        assert!(theirs.iter().all(|name| name.ends_with(".2.tmp")) && others.is_empty(), "{theirs:?} {others:?}");
+    }
+
+    /// Between one volume and the next, there is a chance to say no.
+    #[test]
+    fn names_are_given_until_somebody_cancels() {
+        let dir = Folder::new("cancelled-names");
+        let source = dir.write("in.bin", noise(350_000, 3));
+        for volume_size in [None, Some(100_000)] {
+            let options = CreateOptions { level: Level::Store, volume_size, ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+            let progress = Arc::<Progress>::default();
+            let (control, last) = (progress.control.clone(), dir.0.join(if volume_size.is_some() { "x.zip.004" } else { "x.zip" }));
+            let result = with_intruder(move |path| if path == last { control.cancel() }, || create(std::slice::from_ref(&source), &options, &progress));
+            assert_eq!((result.err(), dir.names(), lock(&progress.left).len()), (Some(Error::Cancelled), vec!["in.bin".to_string()], 0));
+
+            // Also while somebody else is still looking at the last one.
+            let progress = Arc::<Progress>::default();
+            let (count, name) = if volume_size.is_some() { (4, "x.zip.004") } else { (1, "x.zip") };
+            let (control, last) = (progress.control.clone(), dir.0.join(name));
+            let (mut readers, mut attempts) = (Vec::new(), 0);
+            let intruder = move |path: &Path| {
+                if is_finished(path, count) {
+                    readers.push(identity::hold(path).unwrap());
+                }
+                attempts += (path == last) as u32;
+                if attempts == 2 {
+                    control.cancel();
+                    readers.clear();
+                }
+            };
+            let result = with_intruder(intruder, || create(std::slice::from_ref(&source), &options, &progress));
+            assert_eq!((result.err(), dir.names(), lock(&progress.left).len()), (Some(Error::Cancelled), vec!["in.bin".to_string()], 0));
+        }
+    }
+
+    /// Everybody may put something into this folder, but nobody may take anything out or rename it.
+    struct OneWay<'a>(&'a Path);
+
+    impl OneWay<'_> {
+        fn new(folder: &Path) -> OneWay<'_> {
+            let one_way = OneWay(folder);
+            one_way.set(&["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]).unwrap();
+            one_way
+        }
+
+        fn set(&self, how: &[&str]) -> io::Result<()> {
+            let set = std::process::Command::new("icacls").arg(self.0).args(how).output()?;
+            if set.status.success() { Ok(()) } else { Err(io::Error::other(format!("{set:?}"))) }
+        }
+    }
+
+    impl Drop for OneWay<'_> {
+        fn drop(&mut self) {
+            let set = self.set(&["/reset", "/t"]);
+            // Nobody would hear about the first failure if there was a second one.
+            assert!(set.is_ok() || std::thread::panicking(), "{set:?}");
+        }
+    }
+
+    #[test]
+    fn what_stays_of_an_archive_is_no_secret() {
+        let dir = Folder::new("one-way");
+        if !disk_has(&dir.0, PERMISSIONS) {
+            return;
+        }
+        let source = dir.write("in.bin", noise(350_000, 3));
+        let sources = std::slice::from_ref(&source);
+        let archive = create(sources, &CreateOptions::new(dir.0.join("old.zip"), Kind::Zip), &Arc::default()).unwrap().output;
+        let old = fs::read(&archive).unwrap();
+        let _one_way = OneWay::new(&dir.0);
+        let check = |count: usize, job: &dyn Fn(&Arc<Progress>) -> Result<()>| {
+            let (known, progress, begin) = (dir.names(), Arc::<Progress>::default(), Instant::now());
+            let error = job(&progress).unwrap_err();
+            let mut left: Vec<String> = lock(&progress.left).iter().map(|problem| problem.path.rsplit_once('\\').unwrap().1.to_string()).collect();
+            left.sort();
+            let new: Vec<String> = dir.names().into_iter().filter(|name| !known.contains(name)).collect();
+            assert!(error != Error::Cancelled && left.len() == count && left == new, "{error} {left:?} {new:?}");
+            // Nobody waits for every single one. For all of the volumes, that would be 22 seconds.
+            assert!(begin.elapsed().as_secs() < 20, "{:?}", begin.elapsed());
+        };
+        let options = CreateOptions { level: Level::Store, volume_size: Some(20_000), ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+        check(18, &|progress| create(sources, &options, progress).map(drop));
+        check(1, &|progress| modify(Archive::open(&archive, &ArchiveOptions::default())?, &HashSet::new(), sources, "again", &[], progress).map(drop));
+        assert!(fs::read(&archive).unwrap() == old);
+    }
+
+    /// Right before the new version takes the place of the old one, somebody changes their mind, or something else is there.
+    #[test]
+    fn a_change_that_comes_too_late_changes_nothing() {
+        let dir = Folder::new("late-change");
+        let source = dir.write("in.bin", noise(350_000, 3));
+        let path = create(std::slice::from_ref(&source), &CreateOptions::new(dir.0.join("x.zip"), Kind::Zip), &Arc::default()).unwrap().output;
+        let old = fs::read(&path).unwrap();
+        // Not every drive replaces an archive that is still open, so there is a second time.
+        const OLD_DRIVE: &[Ability] = &[Ability::FreeNames];
+        let change = |missing: &'static [Ability], time: u32, intruder: fn(&Path, &Progress)| {
+            let progress = Arc::<Progress>::default();
+            let (watched, at, mut times) = (progress.clone(), path.clone(), 0);
+            let intruder = move |name: &Path| {
+                times += (name == at) as u32;
+                if name == at && times == time {
+                    intruder(name, &watched);
+                }
+            };
+            let archive = Archive::open(&path, &ArchiveOptions::default()).unwrap();
+            let change = || modify(archive, &HashSet::new(), std::slice::from_ref(&source), "again", &[], &progress);
+            let result = with_intruder(intruder, || without(missing, change));
+            assert_eq!(*lock(&progress.left), []);
+            (result, dir.names())
+        };
+        let both = ["in.bin", "x.zip"].map(str::to_string).to_vec();
+        assert_eq!(change(&[], 1, |_, progress| progress.control.cancel()), (Err(Error::Cancelled), both.clone()));
+        assert!(fs::read(&path).unwrap() == old);
+        for (missing, time) in [(&[][..], 1), (OLD_DRIVE, 1), (OLD_DRIVE, 2)] {
+            // From outside, the other one looks the same.
+            let others = ["in.bin", "moved.bin", "x.zip"].map(str::to_string).to_vec();
+            assert_eq!(change(missing, time, |path, _| put_another(path, move_away)), (Err(Error::Changed), others), "{missing:?} {time}");
+            assert!(fs::read(&path).unwrap().iter().all(|byte| *byte == b'x') && fs::read(dir.0.join("moved.bin")).unwrap() == old);
+            fs::rename(dir.0.join("moved.bin"), &path).unwrap();
+        }
+        assert_eq!(change(&[], 1, |_, _| ()), (Ok(vec![]), both.clone()));
+        // The second time, it is too late to cancel.
+        assert_eq!(change(OLD_DRIVE, 2, |_, progress| progress.control.cancel()), (Ok(vec![]), both));
+        assert_eq!(listing(&path).len(), 2);
+    }
+
+    /// What was empty when somebody looked into it can be a document a moment later.
+    #[test]
+    fn nothing_is_junk_because_of_what_it_was_before() {
+        let dir = Folder::new("new-junk");
+        let path = dir.write("._draft.txt", "");
+        let look = |intruder: fn(&Path) -> io::Result<()>| {
+            let tried = Rc::<RefCell<Vec<io::Result<()>>>>::default();
+            let result = tried.clone();
+            let junk = with_intruder(move |path| result.borrow_mut().push(intruder(path)), || junk_in(&path)).unwrap();
+            let tried: Vec<bool> = tried.borrow().iter().map(|result| result.is_ok()).collect();
+            (junk.files[0].1.unwrap(), tried)
+        };
+        // Right after that, nobody can write to it. Whoever puts another one there keeps that.
+        let (empty, tried) = look(|path| fs::write(path, "my text"));
+        assert_eq!((empty.size, tried, path.metadata().unwrap().len()), (0, vec![false], 0));
+        let (moved, tried) = look(|path| fs::rename(path, path.with_file_name("moved.txt")).and_then(|()| fs::write(path, "my text")));
+        assert_eq!((moved, tried), (empty, vec![true]));
+        assert!(!identity::remove_same(&path, &moved).unwrap() && fs::read(&path).unwrap() == b"my text");
+        fs::write(&path, [&names::APPLE_DOUBLE[..], b"and more"].concat()).unwrap();
+        assert!(junk_in(&path).is_some());
+        // Somebody is still writing to it.
+        let writer = File::options().append(true).open(&path).unwrap();
+        assert!(junk_in(&path).is_none());
+        drop(writer);
+        fs::write(&path, "my text").unwrap();
+        assert!(junk_in(&path).is_none());
+    }
+
+    /// Somebody adds to a file just when it is about to be read, so the archive ends before that.
+    #[test]
+    fn what_was_added_to_a_file_is_not_deleted() {
+        let dir = Folder::new("grown");
+        let data = b"the first line, and the second line";
+        let path = dir.write("log.txt", data);
+        let sources = [path.clone()];
+        let changes: Vec<Change> = scan(&sources, "", None, &[], false).found.into_iter().map(Change::Add).collect();
+        for read in [data.len() - 1, data.len()] {
+            let mut crc = Crc::default();
+            crc.update(&data[..read]);
+            let taken = Taken { size: read as u64, identity: Identity::of(&path).ok(), sum: Arc::new(Mutex::new(Sum::known(crc.value(), read as u64))) };
+            let (contents, originals) = account_for(&sources, &changes, &HashMap::from([(0, taken)]), &[]);
+            // Whatever has been read is in there, and nothing is wrong with that.
+            assert_eq!((contents[0].size, contents[0].crc), (read as u64, Some(crc.value())));
+            let is_all = read == data.len();
+            assert_eq!((originals.delete(true, None), path.exists()), (if is_all { Ok(()) } else { Err(Error::Changed) }, !is_all));
+        }
+    }
+
+    /// Takes a while and more than 8 GB of disk space: cargo test --release -- --ignored beyond_four
+    #[test]
+    #[ignore]
+    fn volumes_beyond_four_gigabytes() {
+        let dir = Folder::new("huge-volumes");
+        let size = (4u64 << 30) + 12_345;
+        dir.write("in/z.txt", "last");
+        File::create(dir.0.join("in/film.mp4")).unwrap().set_len(size).unwrap();
+        // The borders go through the header of the last file, which is behind the first four gigabytes, and through the end.
+        let film = 30 + "in/".len() as u64 + 30 + "in/film.mp4".len() as u64 + 20 + size;
+        for limit in [1 << 30, film + 10, film + 100] {
+            let options = CreateOptions { volume_size: Some(limit), ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+            assert!(own_settings(&[dir.0.join("in")], &options).is_some());
+            let created = create(&[dir.0.join("in")], &options, &Arc::default()).unwrap();
+            assert_eq!(created.volumes.len(), if limit == 1 << 30 { 5 } else { 2 });
+            assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]));
+            let archive = Archive::open(&created.output, &ArchiveOptions::default()).unwrap();
+            assert_eq!(only_7_zip(|| run_test(&archive, &Arc::default(), None)), Ok(vec![]));
+            let files: Vec<&Item> = archive.info.items.iter().filter(|i| !i.is_dir).collect();
+            assert_eq!(files.iter().map(|i| (i.size, i.packed)).collect::<Vec<_>>(), [(Some(size), Some(size)), (Some(4), Some(4))]);
+            assert_eq!(archive.read(files[1].index, 100).unwrap(), b"last");
+            drop(archive);
+            created.volumes.iter().for_each(|path| fs::remove_file(path).unwrap());
         }
     }
 
@@ -1671,7 +2097,8 @@ mod tests {
         assert!(own(&|_| ()).is_some_and(|s| s.auto && s.level == 3) && own(&|o| o.method = Some(Method::Deflate)).is_some());
         assert!(own(&|o| o.level = Level::Best).is_some_and(|s| !s.auto && s.level == 9) && own(&|o| o.threads = Some(1)).is_some_and(|s| s.threads == 1));
         assert!(own(&|o| o.kind = Kind::SevenZip).is_none() && own(&|o| o.password = Some("a".into())).is_none());
-        assert!(own(&|o| o.volume_size = Some(1 << 20)).is_none() && own(&|o| o.method = Some(Method::Lzma)).is_none());
+        assert!(own(&|o| o.volume_size = Some(1 << 20)).is_some() && own(&|o| o.method = Some(Method::Lzma)).is_none());
+        assert!(own(&|o| (o.volume_size, o.password) = (Some(1 << 20), Some("a".into()))).is_none());
         // Without compressing anything, the method does not matter.
         assert!(own(&|o| (o.level, o.method) = (Level::Store, Some(Method::Lzma))).is_some_and(|s| s.level == 0));
 

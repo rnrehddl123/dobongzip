@@ -3,9 +3,9 @@
 use dz_engine::extract::Conflict;
 use dz_engine::lang::tr;
 use dz_engine::trf;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_ESCAPE, VK_RETURN};
 
-use crate::edit::Edit;
+use crate::edit::{set_clipboard, Edit};
 use crate::gfx::{Align, Font, Rect};
 use crate::paper;
 use crate::theme::{icon, BODY, SMALL, STRONG};
@@ -171,6 +171,11 @@ pub fn notice(ui: &mut Ui, key: &str, title: &str, text: &str) -> bool {
         c.paragraph(Rect { h: height, ..body }, text, BODY, Align::Left, t.dim, 21.0, LINES);
         let ok = Rect::new(body.right() - 92.0, card.bottom() - 54.0, 92.0, 36.0);
         done = ui.button((key, "ok"), ok, None, tr("확인", "OK"), Look::Primary) || ui.key(VK_ESCAPE) || ui.key(VK_RETURN);
+        // As with the messages of Windows. Not every path fits into this one.
+        if ui.key_with(VK_C, true, false) {
+            let lines = [title, ""].into_iter().chain(text.lines()).collect::<Vec<_>>();
+            set_clipboard(&lines.join("\r\n").encode_utf16().collect::<Vec<_>>());
+        }
     });
     done
 }

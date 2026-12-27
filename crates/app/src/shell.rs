@@ -204,6 +204,17 @@ impl Drop for Running {
     }
 }
 
+/// For whoever has no window to say it in any more. Waits until somebody has read it.
+#[cfg(not(test))]
+pub fn say_alone(text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(tr("도봉집", "DobongZip")), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
+}
+
+/// Nobody sits in front of a test.
+#[cfg(test)]
+pub use tests::say_alone;
+
 /// Opens a folder, or the folder of a file with the file selected.
 pub fn show_in_explorer(path: &Path) {
     // The window that asks for this may close right away.
@@ -464,8 +475,16 @@ impl Drop for ScreenOn {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use dz_engine::streams::lock;
+    use std::sync::Mutex;
+
+    pub static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub fn say_alone(text: &str) {
+        lock(&SAID).push(text.into());
+    }
 
     /// What the thread asks for comes back from the next question.
     #[test]

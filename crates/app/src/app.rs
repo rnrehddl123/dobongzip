@@ -1,6 +1,6 @@
 //! The main window: ways between folders, archives and pictures, and everything that happens on top of them.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +45,7 @@ use crate::setupform::SetupForm;
 use crate::shelf::{is_ours, Memory, Shelf};
 use crate::shell;
 use crate::start;
-use crate::task::Task;
+use crate::task::{Crashed, Task};
 use crate::theme::{icon, Theme, BODY, DARK, SMALL, STRONG, TITLE};
 use crate::tree::{kind_of, kind_of_file, Kind, Tree};
 use crate::typeface;
@@ -464,6 +464,8 @@ pub struct App {
     /// The installed program is starting in place of this one, or this says why not.
     replacement: Option<Task<Option<String>>>,
     dialog: Option<Dialog>,
+    /// What has gone wrong while somebody was still busy with another dialog.
+    unread: VecDeque<Dialog>,
     toast: Option<Toast>,
     /// This window has looked for a new version, or it was not the time to do so.
     has_looked: bool,
@@ -526,6 +528,7 @@ impl App {
             launching: Vec::new(),
             replacement: None,
             dialog: None,
+            unread: VecDeque::new(),
             toast: None,
             has_looked: false,
             left_over: None,
@@ -586,11 +589,19 @@ impl App {
     }
 
     fn fail(&mut self, title: &str, text: &str) {
-        self.dialog = Some(Dialog::notice(title, text));
+        // Whatever is there already stays. A message may not come again, and a form may have something written in it.
+        self.unread.push_back(Dialog::notice(title, text));
+        self.show_unread();
         self.ground = None;
         // Something has to be there below the message.
         if !self.has_page() && self.front.is_none() {
             self.home = Some(Home::new());
+        }
+    }
+
+    fn show_unread(&mut self) {
+        if self.dialog.is_none() {
+            self.dialog = self.unread.pop_front();
         }
     }
 
@@ -754,7 +765,7 @@ impl App {
                 self.say(ui, trf!("{} 버전으로 바꿨습니다", "Updated to version {}", setup::VERSION), None);
                 if let Some(next) = Next::after_update() {
                     self.dialog = Some(Dialog::Parts(PartsForm::new(next)));
-                    // The font is a part of that, and one question is enough.
+                    // The font is a part of that, so nobody has to be asked whether to get it.
                     self.ask_no_more();
                 }
             }
@@ -1450,14 +1461,13 @@ impl App {
 
     /// Looks after the work of this window.
     fn supervise(&mut self, ui: &mut Ui) {
-        const CRASHED: Text = Text("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.");
         let Some(work) = &self.work else { return };
         match &work.doing {
             Doing::Fetch(task, then) => {
                 let Some(result) = task.poll() else { return };
                 let then = *then;
                 self.work = None;
-                match result.unwrap_or_else(|_| Err(Error::Other(CRASHED.get().into()))) {
+                match outcome(result) {
                     Ok(Fetched { inner: Some((session, path)), .. }) if then == Then::Paper => {
                         let paper = Paper::start(&path, Some(session), self.common.waker);
                         self.load(ui, Coming::Paper(Box::new(paper)), Arrival::default());
@@ -1479,15 +1489,12 @@ impl App {
             }
             Doing::Change(task, done) => {
                 let Some(result) = task.poll() else { return };
-                let done = done.clone();
+                let (result, done, progress) = (outcome(result), done.clone(), work.progress.clone());
                 self.work = None;
-                match result.unwrap_or_else(|_| Err(Error::Other(CRASHED.get().into()))) {
-                    Ok(problems) => match problems.first() {
-                        Some(p) => self.fail(tr("일부 파일을 넣지 못했습니다", "Some files could not be added"), &format!("{}\n{}", p.path, p.reason)),
-                        None => self.say(ui, done, None),
-                    },
-                    Err(Error::Cancelled) => {}
-                    Err(e) => self.fail(tr("압축파일을 바꾸지 못했습니다", "Could not change the archive"), &e.to_string()),
+                match trouble_with(&result, &progress) {
+                    Some((title, text)) => self.fail(title, &text),
+                    None if result.is_ok() => self.say(ui, done, None),
+                    None => {}
                 }
                 self.reload(ui, How::Update);
             }
@@ -1495,7 +1502,7 @@ impl App {
                 let Some(result) = task.poll() else { return };
                 let count = *count;
                 self.work = None;
-                match result.unwrap_or_else(|_| Err(Error::Other(CRASHED.get().into()))) {
+                match outcome(result) {
                     Ok(()) => self.say(ui, trf!("{count}개를 휴지통으로 보냈습니다"; "Moved {} to the Recycle Bin", many(count as u64, "item")), None),
                     Err(Error::Cancelled) => {}
                     Err(e) => self.fail(tr("삭제하지 못했습니다", "Could not delete"), &e.to_string()),
@@ -1850,6 +1857,39 @@ fn tell_missing(missing: &[Problem]) -> Option<String> {
     Some(format!("{}\n{}{more}", first.path, first.reason))
 }
 
+fn outcome<T>(result: std::result::Result<Result<T>, Crashed>) -> Result<T> {
+    result.unwrap_or_else(|_| Err(Error::Other(tr("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.").into())))
+}
+
+/// Title and text of what has to be said about a change to an archive. Whoever has cancelled it only has to hear what could not be
+/// deleted again.
+fn trouble_with(result: &Result<Vec<Problem>>, progress: &Progress) -> Option<(&'static str, String)> {
+    const LEFT: Text = Text("지우지 못한 임시 파일이 있습니다", "A temporary file could not be deleted");
+    let left = tell_missing(&lock(&progress.left));
+    match result {
+        Ok(problems) => problems.first().map(|p| (tr("일부 파일을 넣지 못했습니다", "Some files could not be added"), format!("{}\n{}", p.path, p.reason))),
+        Err(Error::Cancelled) => left.map(|left| (LEFT.get(), left)),
+        Err(e) => {
+            let (title, reason) = (tr("압축파일을 바꾸지 못했습니다", "Could not change the archive"), e.to_string());
+            // The reason may begin with the same words.
+            let reason = reason.strip_prefix(&format!("{title}.\n")).unwrap_or(&reason);
+            let left = left.map_or(String::new(), |left| format!("\n\n{}.\n{left}", LEFT.get()));
+            Some((title, format!("{reason}{left}")))
+        }
+    }
+}
+
+/// The window goes before a change is over, and with it the place where it would say what went wrong.
+fn tell_later(task: Task<Result<Vec<Problem>>>, progress: Arc<Progress>) {
+    let alive = StayAlive::new();
+    std::thread::spawn(move || {
+        let _alive = alive;
+        if let Some((title, text)) = trouble_with(&outcome(task.wait()), &progress) {
+            shell::say_alone(&format!("{title}\n\n{text}"));
+        }
+    });
+}
+
 /// Opens a file from a temporary folder, which goes away with the program that shows the file.
 fn launch(session: Session, file: &Path, protect: bool) -> Result<()> {
     if protect {
@@ -2043,6 +2083,7 @@ impl View for App {
             self.perform(ui, go);
             ui.s.animating = true;
         }
+        self.show_unread();
         if self.front.is_none() && self.loading.is_none() && self.start.is_none() {
             // Only pictures and books fill the screen.
             if ui.s.fullscreen {
@@ -2055,8 +2096,12 @@ impl View for App {
 
     fn closing(&mut self) -> bool {
         // An archive is only replaced once its new version is complete, so stopping halfway is safe.
-        if let Some(work) = &self.work {
+        if let Some(work) = self.work.take() {
             work.progress.control.cancel();
+            if let Doing::Change(task, _) = work.doing {
+                // Large blocks of a 7z take seconds to stop, and nobody should have to watch that.
+                tell_later(task, work.progress);
+            }
         }
         if let Some(front) = &mut self.front {
             front.remember();
@@ -2088,8 +2133,11 @@ impl View for App {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    use crate::gfx::Canvas;
+    use crate::shell::tests::SAID;
     use crate::store::Store;
     use crate::stream::tests::Folder as Temp;
+    use crate::ui::State;
     use dz_engine::create::Kind as Format;
     use dz_engine::OpenOptions;
 
@@ -2160,5 +2208,97 @@ mod tests {
             assert_eq!(films_among(tree, nodes, 0), None);
         }
         assert!(is_called(tree, a, "a.mp4") && !is_called(tree, b, "a.mp4") && !is_called(tree, 999, "a.mp4"));
+    }
+
+    /// Waits for something that is on its way, but not forever.
+    fn until(mut is_there: impl FnMut() -> bool) {
+        let since = Instant::now();
+        while !is_there() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+    }
+
+    /// The archive cannot be changed, and after that it cannot even be opened again.
+    #[test]
+    fn one_failure_does_not_hide_another() {
+        let _com = shell::ShellThread::new();
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        let text = |app: &App| if let Some(Dialog::Notice { text, .. }) = &app.dialog { text.clone() } else { String::new() };
+        app.fail("title", "first");
+        app.fail("title", "second");
+        app.show_unread();
+        assert_eq!(text(&app), "first");
+        for expected in ["second", ""] {
+            app.dialog = None;
+            app.show_unread();
+            assert_eq!(text(&app), expected);
+        }
+        // Somebody is just doing something else. That does not go away because of it.
+        app.dialog = Some(Dialog::settings(Tab::General));
+        app.fail("title", "third");
+        app.show_unread();
+        assert!(matches!(app.dialog, Some(Dialog::Settings(_))));
+        app.dialog = None;
+        app.show_unread();
+        assert_eq!(text(&app), "third");
+    }
+
+    /// Nobody would look for it, least of all somebody who has just cancelled.
+    #[test]
+    fn what_stays_of_a_change_is_told() {
+        let _com = shell::ShellThread::new();
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let told = |result: Result<Vec<Problem>>, left: usize| {
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            let progress = Arc::<Progress>::default();
+            lock(&progress.left).extend(vec![Problem { path: r"C:\~dz-1.tmp".into(), reason: "held".into() }; left]);
+            app.work = Some(Work { label: "", progress, doing: Doing::Change(Task::start(Waker::none(), || result), "done".into()), since: 0.0 });
+            let mut state = State::default();
+            until(|| {
+                app.supervise(&mut Ui::begin(&c, DARK, &mut state));
+                app.work.is_none()
+            });
+            let Some(Dialog::Notice { title, text }) = app.dialog else { return (String::new(), app.toast.map_or(String::new(), |toast| toast.text)) };
+            (title, text)
+        };
+        assert_eq!(told(Ok(Vec::new()), 0), (String::new(), "done".into()));
+        assert_eq!(told(Err(Error::Cancelled), 0), Default::default());
+        let (failed, reason) = told(Err(Error::Changed), 0);
+        assert_eq!(reason, Error::Changed.to_string());
+        let (stays, what) = told(Err(Error::Cancelled), 1);
+        assert_eq!(what, "C:\\~dz-1.tmp\nheld");
+        let several = told(Err(Error::Cancelled), 3).1;
+        assert!(several.starts_with(&format!("{what}\n")) && several.contains('2'), "{several}");
+        assert_eq!(told(Err(Error::Changed), 1), (failed.clone(), format!("{reason}\n\n{stays}.\n{what}")));
+        // Nobody has to read the same thing twice.
+        let denied = Error::io("압축파일을 바꾸지", Path::new(r"C:\a.zip"), &std::io::Error::from_raw_os_error(5));
+        let (title, reason) = told(Err(denied), 0);
+        assert!(title == failed && reason.starts_with("C:\\a.zip\n"), "{title} {reason}");
+        assert_eq!(told(Ok(vec![Problem { path: "a.txt".into(), reason: "locked".into() }]), 0).1, "a.txt\nlocked");
+    }
+
+    /// Nobody has to wait for a change to stop before the window goes, but what is left of it is still told.
+    #[test]
+    fn a_change_can_speak_without_its_window() {
+        let _com = shell::ShellThread::new();
+        for left in [vec![], vec![Problem { path: r"C:\~dz-1.tmp".into(), reason: "held".into() }]] {
+            let (progress, (end, wait)) = (Arc::<Progress>::default(), channel::<Vec<Problem>>());
+            let own = progress.clone();
+            let task = Task::start(Waker::none(), move || {
+                lock(&own.left).extend(wait.recv().unwrap());
+                Err(Error::Cancelled)
+            });
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            app.work = Some(Work { label: "", progress: progress.clone(), doing: Doing::Change(task, "done".into()), since: 0.0 });
+            assert!(app.closing() && progress.control.is_cancelled());
+            drop(app);
+            // It is not over yet, so nobody can know.
+            assert!(lock(&SAID).is_empty());
+            end.send(left.clone()).unwrap();
+            until(|| Arc::strong_count(&progress) == 1);
+            let said = std::mem::take(&mut *lock(&SAID));
+            assert!(said.len() == left.len() && said.iter().all(|text| text.ends_with("\n\nC:\\~dz-1.tmp\nheld")), "{said:?}");
+        }
     }
 }

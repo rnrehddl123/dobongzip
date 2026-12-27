@@ -221,7 +221,7 @@ pub struct Report {
     pub purpose: Purpose,
     pub archive: PathBuf,
     pub result: Result<Finished>,
-    /// What stays of an extraction that was given up.
+    /// What stays of it although it was given up.
     pub left: Vec<Problem>,
 }
 

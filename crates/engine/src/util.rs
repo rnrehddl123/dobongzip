@@ -1,5 +1,5 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -234,7 +234,8 @@ pub fn for_each_parallel<T: Sync>(items: &[T], threads: usize, work: impl Fn(&T)
     };
     std::thread::scope(|scope| {
         let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, run).is_ok();
-        if (0..threads.min(items.len())).filter(start).count() == 0 {
+        // One item alone is not worth a thread.
+        if items.len() < 2 || (0..threads.min(items.len())).filter(start).count() == 0 {
             run();
         }
     });
@@ -272,7 +273,7 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Null-terminated, and in a form that Windows also takes when it has more than 260 characters.
-fn long_path(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn long_path(path: &Path) -> io::Result<Vec<u16>> {
     let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
     let prefix = |text: &str| text.encode_utf16().collect::<Vec<_>>();
     let mut out = if full.len() < 240 || full.starts_with(&prefix(r"\\?\")) {
@@ -284,6 +285,23 @@ fn long_path(path: &Path) -> io::Result<Vec<u16>> {
     };
     out.push(0);
     Ok(out)
+}
+
+/// A path as Windows calls it, in the form that everybody knows.
+pub(crate) fn plain_path(path: &[u16]) -> PathBuf {
+    let prefix = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+    let plain = match path.strip_prefix(prefix(r"\\?\UNC\").as_slice()) {
+        Some(server) => [&prefix(r"\\"), server].concat(),
+        None => path.strip_prefix(prefix(r"\\?\").as_slice()).unwrap_or(path).to_vec(),
+    };
+    OsString::from_wide(&plain).into()
+}
+
+/// Whether somebody else is in the way of something. That may be over in a moment.
+pub(crate) fn is_in_use(error: &io::Error) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    const ACCESS_DENIED: i32 = 5;
+    matches!(error.raw_os_error(), Some(SHARING_VIOLATION | ACCESS_DENIED))
 }
 
 /// Something that only one thread of all programs of this user may do at a time, until this is dropped.
@@ -403,6 +421,12 @@ mod tests {
             assert_eq!((fs::read(&two).unwrap(), fs::read(folder.join("three.txt")).unwrap()), (b"2".to_vec(), b"1".to_vec()));
         }
         remove_tree(&dir).unwrap();
+
+        for path in [r"C:\a.txt".to_string(), format!(r"C:\{}\a.txt", "b".repeat(300)), format!(r"\\server\share\{}\a.txt", "b".repeat(300))] {
+            let long = long_path(Path::new(&path)).unwrap();
+            assert!(long.len() < 260 || long.starts_with(&wide_str(r"\\?\")[..4]));
+            assert_eq!(plain_path(&long[..long.len() - 1]), Path::new(&path));
+        }
     }
 
     #[test]

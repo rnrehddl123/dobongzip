@@ -641,13 +641,19 @@ fn a_file_with_the_name_of_the_folder_stays_in_it() {
 fn files_that_cannot_be_written_do_not_make_an_archive_bad() {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = TempDir::new("not-written");
-    let archive = open(&dir.write("x.zip", RawZip::default().file("a.txt", "new").build())).unwrap();
-    let locked = dir.write("out/a.txt", "old");
-    let hold = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
-    let error = run(&archive, &overwrite(&dir.path("out"), Protected::default())).unwrap_err();
-    assert!(matches!(&error, Error::Other(why) if why.contains("a.txt")), "{error:?}");
-    drop(hold);
-    assert_eq!((read(locked), dir.path("out").read_dir().unwrap().count()), ("old".into(), 1));
+    // One that is read-only does not leave anything behind either.
+    for external in [0, 1] {
+        let zip = RawZip::default().add(RawEntry { external, ..RawEntry::new(b"a.txt", b"new") });
+        let archive = open(&dir.write(&format!("{external}.zip"), zip.build())).unwrap();
+        let locked = dir.write("out/a.txt", "old");
+        let hold = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        let progress = Arc::<Progress>::default();
+        let error = dz_engine::extract::extract(&archive, &overwrite(&dir.path("out"), Protected::default()), &progress).unwrap_err();
+        assert!(matches!(&error, Error::Other(why) if why.contains("a.txt")), "{error:?}");
+        drop(hold);
+        assert_eq!((read(locked), dir.path("out").read_dir().unwrap().count()), ("old".into(), 1));
+        assert_eq!(*progress.left.lock().unwrap(), []);
+    }
 }
 
 /// Overwriting cannot be taken back, but nobody has to wonder where a file comes from.
