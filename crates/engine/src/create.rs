@@ -171,11 +171,24 @@ struct Content {
     crc: Option<u32>,
 }
 
-/// The ZIP format defines no encoding for passwords, so 7-Zip accepts plain ASCII only.
-pub fn password_is_valid(kind: Kind, password: &str) -> bool {
+/// Why a password cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordProblem {
+    /// There is more in it than English letters, digits and symbols.
+    Characters,
+    /// More than 99 characters.
+    TooLong,
+}
+
+/// What is wrong with a password for such an archive, if anything. The ZIP format defines no encoding for passwords, so 7-Zip
+/// accepts plain ASCII only, and not too much of it.
+pub fn password_problem(kind: Kind, password: &str) -> Option<PasswordProblem> {
+    let is_plain = password.bytes().all(|b| (0x20..0x7F).contains(&b));
     match kind {
-        Kind::Zip => password.len() <= 99 && password.bytes().all(|b| (0x20..0x7F).contains(&b)),
-        Kind::SevenZip => true,
+        Kind::SevenZip => None,
+        // Only then every byte is a character.
+        Kind::Zip if is_plain => (password.len() > 99).then_some(PasswordProblem::TooLong),
+        Kind::Zip => Some(PasswordProblem::Characters),
     }
 }
 
@@ -406,8 +419,12 @@ fn compression_level(level: Level, kind: Kind, sources: &[Source]) -> u32 {
 }
 
 fn configure(handler: &impl Interface, options: &CreateOptions, level: u32) -> Result<()> {
-    if options.password.as_ref().is_some_and(|p| !password_is_valid(options.kind, p)) {
-        return Err(Error::Other(tr("ZIP 암호에는 영문·숫자·기호만 쓸 수 있습니다.", "ZIP passwords can only have English letters, digits and symbols.").into()));
+    if let Some(problem) = options.password.as_ref().and_then(|p| password_problem(options.kind, p)) {
+        let reason = match problem {
+            PasswordProblem::Characters => tr("ZIP 암호에는 영문·숫자·기호만 쓸 수 있습니다.", "ZIP passwords can only have English letters, digits and symbols."),
+            PasswordProblem::TooLong => tr("ZIP 암호는 99자까지만 쓸 수 있습니다.", "ZIP passwords can have no more than 99 characters."),
+        };
+        return Err(Error::Other(reason.into()));
     }
     let settings: ISetProperties = handler.cast().map_err(|e| Error::from_hresult(e.code()))?;
     let mut list = vec![("x", PropVar::from_u32(level))];
@@ -521,10 +538,15 @@ enum Writer {
 
 /// What the writer for ordinary ZIP files needs. `None` leaves the archive to 7-Zip.
 fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite::Settings> {
-    let is_usual = options.kind == Kind::Zip && options.password.is_none() && options.volume_size.is_none() && matches!(options.method, None | Some(Method::Deflate));
-    // The codec does not let anybody choose how long the repetitions are that it looks for.
-    let codec = codec::get().filter(|_| options.word_size.is_none());
-    if !is_usual || codec.is_none() && !zipwrite::is_possible() {
+    // If nothing is compressed, it does not matter which method somebody has chosen for that.
+    let is_deflate = options.level == Level::Store || matches!(options.method, None | Some(Method::Deflate));
+    let is_usual = options.kind == Kind::Zip && options.password.is_none() && options.volume_size.is_none() && is_deflate;
+    // The codec does not let anybody choose how long the repetitions are that it looks for. With its highest level, archives
+    // are a few percent larger than with that of 7-Zip, and often even larger than with its own seventh one.
+    let codec = codec::get().filter(|_| options.word_size.is_none() && options.level != Level::Best);
+    // Without the codec, 7-Zip has to compress. For storing, nobody is needed.
+    let needs_library = codec.is_none() && options.level != Level::Store;
+    if !is_usual || needs_library && !zipwrite::is_possible() {
         return None;
     }
     let folders: HashSet<&Path> = sources.iter().map(|source| source.parent().unwrap_or(source)).collect();
@@ -546,7 +568,10 @@ pub fn create(sources: &[PathBuf], options: &CreateOptions, progress: &Arc<Progr
 }
 
 fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrite::Settings>, progress: &Arc<Progress>) -> Result<Created> {
-    let library = Library::get().map_err(Error::Other)?;
+    if own.is_none() {
+        // Whoever cannot do without it hears that before all folders have been looked through.
+        Library::get().map_err(Error::Other)?;
+    }
     // A file that already has the name of the new archive is one like any other: the archive gets another name.
     let Scan { found, mut failures, left_out: by_name, junk } = scan(sources, "", None, &options.leave_out, own.is_some());
     if found.is_empty() {
@@ -555,6 +580,7 @@ fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrit
     let writer = match own {
         Some(settings) => Writer::Own(settings),
         None => {
+            let library = Library::get().map_err(Error::Other)?;
             let format = library.format(options.kind.extension()).ok_or(Error::NotArchive)?;
             let handler = library.create_out(format).map_err(Error::from_hresult)?;
             configure(&handler, options, compression_level(options.level, options.kind, &found))?;
@@ -1646,6 +1672,34 @@ mod tests {
         assert!(own(&|o| o.level = Level::Best).is_some_and(|s| !s.auto && s.level == 9) && own(&|o| o.threads = Some(1)).is_some_and(|s| s.threads == 1));
         assert!(own(&|o| o.kind = Kind::SevenZip).is_none() && own(&|o| o.password = Some("a".into())).is_none());
         assert!(own(&|o| o.volume_size = Some(1 << 20)).is_none() && own(&|o| o.method = Some(Method::Lzma)).is_none());
+        // Without compressing anything, the method does not matter.
+        assert!(own(&|o| (o.level, o.method) = (Level::Store, Some(Method::Lzma))).is_some_and(|s| s.level == 0));
+
+        // The codec does everything but what 7-Zip does better.
+        let with = |change: &dyn Fn(&mut CreateOptions)| with_codec(|| own(change).unwrap().codec.is_some());
+        for level in [Level::Auto, Level::Store, Level::Fast, Level::Normal, Level::High] {
+            assert!(with(&|o| o.level = level), "{level:?}");
+        }
+        assert!(!with(&|o| o.level = Level::Best) && !with(&|o| o.word_size = Some(64)));
+    }
+
+    #[test]
+    fn the_smallest_archive_does_not_depend_on_the_codec() {
+        let dir = Folder::new("smallest");
+        // One that is cut into pieces, one that is not, and one that cannot get any smaller.
+        let lines = |count: u32| (0..count).map(|i| format!("{} {:x} some line\r\n", i % 977, i.wrapping_mul(2_654_435_761) >> 12)).collect::<String>();
+        dir.write("in/large.txt", lines(250_000));
+        dir.write("in/small.txt", lines(20_000));
+        dir.write("in/noise.jpg", noise(300_000, 7));
+        let make = |name: &str, level: Level| {
+            let options = CreateOptions { level, ..CreateOptions::new(dir.0.join(name), Kind::Zip) };
+            let created = create(&[dir.0.join("in")], &options, &Arc::default()).unwrap();
+            assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]), "{name}");
+            fs::read(created.output).unwrap()
+        };
+        let (smallest, small) = with_codec(|| (make("with.zip", Level::Best), make("small.zip", Level::High)));
+        assert!(smallest == make("without.zip", Level::Best));
+        assert!(smallest.len() < small.len(), "{} {}", smallest.len(), small.len());
     }
 
     #[test]

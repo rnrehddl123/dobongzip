@@ -1,5 +1,5 @@
 //! Writes new ZIP files on several processors at once. The compression itself is that of the [`crate::codec`], or of 7z.dll
-//! if there is none.
+//! if there is none or if the archive is to be as small as possible.
 //!
 //! 7-Zip compresses every file on a single processor. Here, large files are cut into pieces that become one Deflate stream
 //! again, so that every program can read them. What nothing is gained from is stored as it is.
@@ -40,6 +40,9 @@ const SAMPLE: usize = 1 << 20;
 const PART: usize = SAMPLE / 3;
 /// Smaller files are not worth asking.
 const SAMPLED: usize = 256 << 10;
+/// The first and the last level of 7-Zip. The last one takes ten times as long or more, for whatever it gets.
+const FASTEST: u32 = 1;
+const SLOWEST: u32 = 9;
 /// Small files are handed out together, because most of them are done in no time.
 const BATCH: usize = 32;
 /// Every compressor needs a few megabytes for itself, besides the pieces that it works on.
@@ -532,6 +535,8 @@ struct Packer<'a> {
     control: &'a Arc<Control>,
     /// Only when there is something to compress. It is used again and again.
     encoder: Option<ICompressCoder>,
+    /// One at its fastest, which looks whether that one is worth its time.
+    scout: Option<ICompressCoder>,
     /// The same for the codec, with room for what comes out of it.
     deflater: Option<(Deflater, Vec<u8>)>,
 }
@@ -549,7 +554,7 @@ fn codec_level(level: u32) -> i32 {
 
 impl<'a> Packer<'a> {
     fn new(settings: &'a Settings, control: &'a Arc<Control>) -> Self {
-        Packer { settings, control, encoder: None, deflater: None }
+        Packer { settings, control, encoder: None, scout: None, deflater: None }
     }
 
     /// Whether it makes sense to try at all.
@@ -623,7 +628,7 @@ impl<'a> Packer<'a> {
     }
 
     /// This range of the data as a Deflate stream, or as a part of one that others can follow. `None` if it gets longer than
-    /// `most`.
+    /// `most`, or if there is nothing to gain.
     fn pack(&mut self, before: &[u8], data: &Arc<Vec<u8>>, range: Range<usize>, is_last: bool, most: usize) -> Result<Option<Vec<u8>>> {
         if let Some(codec) = self.settings.codec {
             if self.control.is_cancelled() {
@@ -635,7 +640,12 @@ impl<'a> Packer<'a> {
             }
             self.deflater = None;
         }
-        let packed = self.encode(data, range)?;
+        // What the fastest level cannot make any smaller, the slowest one hardly ever can: a film of 228 MB gets 88 bytes larger
+        // this way. It only takes its time to find out.
+        if self.settings.level >= SLOWEST && range.len() >= SAMPLED && self.encode(data, range.clone(), FASTEST)?.len() >= range.len() {
+            return Ok(None);
+        }
+        let packed = self.encode(data, range, self.settings.level)?;
         let packed = if is_last { Some(packed) } else { open_end(packed) };
         Ok(packed.filter(|packed| packed.len() <= most))
     }
@@ -658,14 +668,15 @@ impl<'a> Packer<'a> {
         Ok(Some(packed))
     }
 
-    /// This range of the data as a complete Deflate stream by 7-Zip.
-    fn encode(&mut self, data: &Arc<Vec<u8>>, range: Range<usize>) -> Result<Vec<u8>> {
+    /// This range of the data as a complete Deflate stream by 7-Zip. The level is the one that was asked for, or the fastest.
+    fn encode(&mut self, data: &Arc<Vec<u8>>, range: Range<usize>, level: u32) -> Result<Vec<u8>> {
         let fail = |code: HRESULT| Error::from_hresult(code);
-        if self.encoder.is_none() {
+        let place = if level == self.settings.level { &mut self.encoder } else { &mut self.scout };
+        if place.is_none() {
             let encoder = Library::get().map_err(Error::Other)?.create_encoder(method_id::DEFLATE).map_err(fail)?;
             let properties: ICompressSetCoderProperties = encoder.cast().map_err(|e| fail(e.code()))?;
             let mut ids = vec![coder_prop::LEVEL];
-            let mut values = vec![PropVar::from_u32(self.settings.level)];
+            let mut values = vec![PropVar::from_u32(level)];
             if let Some(word) = self.settings.word_size {
                 ids.push(coder_prop::NUM_FAST_BYTES);
                 values.push(PropVar::from_u32(word.clamp(3, 258)));
@@ -674,9 +685,9 @@ impl<'a> Packer<'a> {
             if code != S_OK {
                 return Err(fail(code));
             }
-            self.encoder = Some(encoder);
+            *place = Some(encoder);
         }
-        let encoder = self.encoder.as_ref().unwrap();
+        let encoder = place.as_ref().unwrap();
         let packed = Arc::new(Mutex::new(Vec::new()));
         // 7-Zip does not care how much it is told to read. It stops where the stream ends.
         let input = ISequentialInStream::from(ChunkReader { data: data.clone(), end: range.end, at: AtomicUsize::new(range.start), control: self.control.clone() });
@@ -684,7 +695,7 @@ impl<'a> Packer<'a> {
         let code = unsafe { encoder.Code(input.as_raw(), output.as_raw(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) };
         if code != S_OK {
             // What it was used for last is still in there somewhere.
-            self.encoder = None;
+            *place = None;
             return Err(if self.control.is_cancelled() { Error::Cancelled } else { fail(code) });
         }
         let packed = std::mem::take(&mut *lock(&packed));
@@ -1298,7 +1309,7 @@ mod tests {
 
     fn encode(data: &[u8], level: u32) -> Vec<u8> {
         let (settings, control) = (settings(level, false, 1), Arc::default());
-        Packer::new(&settings, &control).encode(&Arc::new(data.to_vec()), 0..data.len()).unwrap()
+        Packer::new(&settings, &control).encode(&Arc::new(data.to_vec()), 0..data.len(), level).unwrap()
     }
 
     /// Has 7-Zip unpack a Deflate stream, by way of a gzip file.
@@ -1530,6 +1541,60 @@ mod tests {
                 assert!(finished.taken.values().all(|taken| lock(&taken.sum).of(taken.size).is_some()));
             }
         }
+    }
+
+    /// It takes its time, so that is not spent on films and the like.
+    #[test]
+    fn the_slowest_level_leaves_alone_what_cannot_get_any_smaller() {
+        let (settings, control) = (settings(SLOWEST, false, 1), Arc::default());
+        let mut packer = Packer::new(&settings, &control);
+        // Whether the slowest level has been asked, and how much smaller the piece has become. Without the codec, that is.
+        let mut pack = |data: &[u8]| {
+            packer.encoder = None;
+            let Part::Data { data: packed, .. } = packer.pack_chunk(&[], &Arc::new(data.to_vec()), true, true).unwrap() else { panic!() };
+            (packer.encoder.is_some(), data.len() as i64 - packed.len() as i64)
+        };
+        assert_eq!(pack(&noise(CHUNK, 20)), (false, CHUNK as i64 - stored_size(CHUNK) as i64));
+        // A little is enough, wherever it is, and so is something that is only there twice.
+        let random = noise(SAMPLED, 21);
+        for at in [0, SAMPLED / 2, SAMPLED - 2000] {
+            let mut data = random.clone();
+            data[at..at + 2000].fill(0);
+            assert!(matches!(pack(&data), (true, 1000..)), "{at}");
+        }
+        let mut twice = random.clone();
+        twice.copy_within(100_000..110_000, 120_000);
+        assert!(matches!(pack(&twice), (true, 9000..)), "{:?}", pack(&twice));
+        // It costs next to nothing to try with a small one.
+        assert!(pack(&random[..SAMPLED - 1]).0 && !pack(&random[..SAMPLED]).0);
+    }
+
+    /// This level is always up to 7-Zip, and what is stored and what is not lies next to each other in the same stream.
+    #[test]
+    fn the_slowest_level_puts_all_kinds_of_pieces_together() {
+        let dir = Folder::new("slowest");
+        // This level takes its time with real text, but not with what is the same again and again.
+        let same: Vec<u8> = noise(1000, 31).into_iter().cycle().take(CHUNK + 1).collect();
+        let mixed = [noise(CHUNK, 32), same[..CHUNK].to_vec(), noise(CHUNK, 33), noise(CHUNK / 2, 34)].concat();
+        let files: [(&str, &[u8]); 8] = [
+            ("under.txt", &same[..CHUNK - 1]),
+            ("exactly.txt", &same[..CHUNK]),
+            ("over.txt", &same),
+            ("under.bin", &mixed[..CHUNK - 1]),
+            ("exactly.bin", &mixed[..CHUNK]),
+            ("over.bin", &mixed[..CHUNK + 1]),
+            ("mixed.bin", &mixed),
+            ("noise.bin", &mixed[2 * CHUNK..]),
+        ];
+        let sources: Vec<Source> = files.iter().map(|(name, data)| dir.source(name, data, data.len() as u64)).collect();
+        let many = util::cpu_count().max(2);
+        let [alone, others @ ..] = [(1, false), (1, true), (many, false), (many, true)]
+            .map(|(threads, one_reader)| pack(&sources, &Settings { one_reader, ..settings(SLOWEST, false, threads) }).0);
+        assert!(others.iter().all(|other| *other == alone));
+        check(&dir, &alone, &files);
+        // Next to nothing is left of what is the same, and all of the noise.
+        let random = 3 * CHUNK + (mixed.len() - 2 * CHUNK) + (mixed.len() - CHUNK);
+        assert!(alone.len() > random && alone.len() < random + CHUNK / 10, "{} {random}", alone.len());
     }
 
     /// What the codec makes of a piece also depends on the one before it, and whoever unpacks it needs both.

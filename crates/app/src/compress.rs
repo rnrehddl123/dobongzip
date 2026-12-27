@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use dz_engine::create::{password_is_valid, CreateOptions, Kind, Level, Method};
+use dz_engine::create::{password_problem, CreateOptions, Kind, Level, Method, PasswordProblem};
 use dz_engine::lang::{many, named, tr, Text};
 use dz_engine::trf;
 use dz_engine::{names, util};
@@ -285,8 +285,10 @@ impl CompressForm {
 
     /// What is wrong with the password, if anything.
     fn complaint(&self) -> Option<&'static str> {
-        let valid = password_is_valid(self.config.format, &self.password.text());
-        (!valid).then_some(tr("ZIP 암호에는 영문·숫자·기호만 쓸 수 있습니다. 한글 암호는 7z로 만들어 주세요.", "ZIP passwords can only have English letters, digits and symbols. Use 7z for other passwords."))
+        Some(match password_problem(self.config.format, &self.password.text())? {
+            PasswordProblem::Characters => tr("ZIP 암호에는 영문·숫자·기호만 쓸 수 있습니다. 한글 암호는 7z로 만들어 주세요.", "ZIP passwords can only have English letters, digits and symbols. Use 7z for other passwords."),
+            PasswordProblem::TooLong => tr("ZIP 암호는 99자까지만 쓸 수 있습니다. 더 긴 암호는 7z로 만들어 주세요.", "ZIP passwords can have no more than 99 characters. Use 7z for longer ones."),
+        })
     }
 
     /// `None` if the number makes no sense.
@@ -589,9 +591,11 @@ mod tests {
         form.name.set("사진: 2026/여름.ZIP");
         assert_eq!(output(&form).unwrap().0.file_name().unwrap().to_string_lossy().matches(['/', ':']).count(), 0);
         assert!(output(&form).unwrap().0.to_string_lossy().ends_with(".ZIP"));
-        // ZIP cannot handle Korean passwords, 7z can.
-        form.password.set("비밀");
-        assert!(output(&form).is_none() && form.complaint().is_some());
+        // ZIP cannot handle Korean passwords and very long ones, 7z can.
+        for (password, reason) in [("x".repeat(100), "99자"), ("비밀".into(), "한글")] {
+            form.password.set(&password);
+            assert!(output(&form).is_none() && form.complaint().unwrap().contains(reason), "{password}");
+        }
         form.config.format = Kind::SevenZip;
         form.split = 2;
         form.name.set("여름");

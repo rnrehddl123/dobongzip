@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::*;
-use dz_engine::create::{create, modify, password_is_valid, test, verify, CreateOptions, Kind, Level, Method};
+use dz_engine::create::{create, modify, password_problem, test, verify, CreateOptions, Kind, Level, Method, PasswordProblem};
 use dz_engine::util::for_each_parallel;
 use dz_engine::extract::{check_conflicts, extract, find_conflicts, preview_output, Conflict, ExtractOptions, Layout, Marks, Progress, Selection};
 use dz_engine::identity::Protected;
@@ -691,8 +691,37 @@ fn some_files_stay_out() {
 
 #[test]
 fn zip_passwords_must_be_ascii() {
-    assert!(password_is_valid(Kind::Zip, "p@ss word 1") && !password_is_valid(Kind::Zip, "한글"));
-    assert!(password_is_valid(Kind::SevenZip, "한글"));
+    let longest = "x".repeat(99);
+    assert_eq!([password_problem(Kind::Zip, "p@ss word 1"), password_problem(Kind::Zip, &longest)], [None; 2]);
+    assert_eq!(password_problem(Kind::Zip, &format!("{longest}x")), Some(PasswordProblem::TooLong));
+    // Together these letters have more than 99 bytes, but that is not what is wrong with them.
+    for password in ["한글", &"한글".repeat(20), "tab\t"] {
+        assert_eq!(password_problem(Kind::Zip, password), Some(PasswordProblem::Characters), "{password}");
+        assert_eq!(password_problem(Kind::SevenZip, password), None, "{password}");
+    }
+}
+
+/// Up to its end and beyond, 7-Zip sees it the same way.
+#[test]
+fn long_passwords_are_used_as_they_are() {
+    let dir = TempDir::new("long-password");
+    dir.write("in/a.txt", "secret");
+    let pack = |name: &str, kind: Kind, weak_encryption: bool, password: &str| {
+        create(&[dir.path("in/a.txt")], &CreateOptions { password: Some(password.into()), weak_encryption, ..CreateOptions::new(dir.path(name), kind) }, &Arc::default())
+    };
+    let (longest, longer) = ("x".repeat(99), "x".repeat(150));
+    for (name, kind, weak, password) in [("aes.zip", Kind::Zip, false, &longest), ("weak.zip", Kind::Zip, true, &longest), ("long.7z", Kind::SevenZip, false, &longer)] {
+        let created = pack(name, kind, weak, password).unwrap();
+        assert_eq!(verify(&created.output, Some(password.clone()), &Arc::default()), Ok(vec![]), "{name}");
+        // Not only the beginning of it counts.
+        assert!(!open(&created.output).unwrap().check_password(&password[1..], &Arc::default()).unwrap(), "{name}");
+    }
+    let before = dir.files();
+    for (weak, len) in [(false, 100), (true, 100), (false, 150), (true, 150)] {
+        let refused = pack("no.zip", Kind::Zip, weak, &longer[..len]);
+        assert!(matches!(&refused, Err(Error::Other(why)) if why.contains("99")), "{len}: {refused:?}");
+    }
+    assert_eq!(dir.files(), before);
 }
 
 #[test]
