@@ -22,7 +22,6 @@ mod epub;
 mod explorer;
 mod ffmpeg;
 mod flip;
-mod fontform;
 mod forms;
 mod gfx;
 mod home;
@@ -43,6 +42,7 @@ mod options;
 mod pages;
 mod pairs;
 mod paper;
+mod partsform;
 mod pdf;
 mod place;
 mod playback;
@@ -131,7 +131,7 @@ fn draw_samples(arguments: &[std::ffi::OsString]) -> bool {
             }
         }
         // Brings the font to another place than its own.
-        ["--try-font", file] => update::bring_font_to(file.as_ref(), &Default::default()).unwrap(),
+        ["--try-font", file] => update::bring_font(file.as_ref(), &Default::default()).unwrap(),
         // For trying the context menu without installing anything.
         ["--menu-lines"] => {
             let exe = std::env::current_exe().unwrap();

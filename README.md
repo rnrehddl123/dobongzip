@@ -20,7 +20,12 @@
 
 ## 설치
 
-[Releases](https://github.com/rnrehddl123/dobongzip/releases/latest)에서 `DobongZip-버전.exe`를 받아 실행합니다. Windows 11(64비트)용이고, 관리자 권한은 필요 없습니다.
+[Releases](https://github.com/rnrehddl123/dobongzip/releases/latest)에서 하나를 받습니다. Windows 11(64비트)용이고, 관리자 권한은 필요 없습니다.
+
+- **Lite** (`DobongZip-버전.exe`): 이 파일 하나로 모든 기능을 씁니다. 받아서 실행합니다.
+- **Full** (`DobongZip-full-버전.zip`): ZIP을 더 빠르게 다루는 부품과 Pretendard 글꼴이 함께 들어 있습니다. 압축을 모두 풀고 안의 `DobongZip.exe`를 실행합니다.
+
+Lite를 쓰다가도 업데이트할 때나 설정의 **일반 > 정보**에서 Full로 바꿀 수 있습니다. 부품은 이 저장소의 Releases에서, 글꼴은 만든 사람이 안내하는 곳에서 받고, 원래 파일과 똑같을 때만 씁니다.
 
 코드 서명이 없어서 "Windows의 PC 보호" 화면이 뜰 수 있습니다. 그때는 **추가 정보**를 누르고 **실행**을 누르면 됩니다.
 
@@ -49,7 +54,8 @@ cargo build --release      # target\release\DobongZip.exe
 | --- | --- | --- |
 | [7-Zip](https://www.7-zip.org) 26.06의 `7z.dll` | [GNU LGPL, 일부 BSD, unRAR 제한](crates/engine/assets/7-Zip-License.txt) | 고치지 않고 exe에 넣음 |
 | [windows-rs](https://github.com/microsoft/windows-rs), Rust 표준 라이브러리 | [MIT](crates/app/assets/Rust-License.txt) | exe에 들어감 |
-| [Pretendard](https://github.com/orioncactus/pretendard) | [SIL OFL 1.1](crates/app/assets/Pretendard-License.txt) | 사용자가 고르면 받음 |
+| [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) | [Zlib](crates/app/assets/Zlib-rs-License.txt) | Full에 있는 `dz-codec.dll`에 들어감 |
+| [Pretendard](https://github.com/orioncactus/pretendard) | [SIL OFL 1.1](crates/app/assets/Pretendard-License.txt) | Full에 들어 있거나, 사용자가 고르면 받음 |
 | [FFmpeg](https://ffmpeg.org) | GNU GPL 3 | 사용자가 고르면 gyan.dev의 빌드를 받음 |
 | [libarchive](https://github.com/libarchive/libarchive)의 시험용 RAR 파일 | [BSD 2-Clause](crates/engine/tests/data/README.txt) | 테스트에만 씀 |
 

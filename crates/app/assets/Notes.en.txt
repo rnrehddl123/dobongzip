@@ -13,7 +13,8 @@ DobongZip exists thanks to the following works.
 
 ■ zlib-rs (Trifecta Tech Foundation), Zlib License
   Part of dz-codec.dll, an optional component that handles ZIP faster.
-  It is not part of DobongZip.exe. The full package comes with it.
+  It is not part of DobongZip.exe. The full package comes with it, and if you
+  switch to the full version, it is downloaded from where DobongZip is released.
   It is placed in %LOCALAPPDATA%\DobongZip\tools. Without it, 7z.dll does that
   work as well.
 

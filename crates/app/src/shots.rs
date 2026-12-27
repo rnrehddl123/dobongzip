@@ -724,17 +724,18 @@ fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBu
 fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     use crate::app::Go;
     use crate::compress::CompressForm;
-    use crate::fontform::FontForm;
     use crate::forms::{Dialog, ExtractForm};
     use crate::licenses::Licenses;
+    use crate::partsform::PartsForm;
     use crate::settings::Tab;
     use crate::setup::Offer;
     use crate::setupform::SetupForm;
-    use crate::update::Release;
+    use crate::update::{Next, Parts, Release};
     use crate::updateform::UpdateForm;
     let sources = vec![archive.with_file_name("source").join("준비물.txt"), archive.to_path_buf()];
     let request = || vec![ExtractRequest::new(archive.to_path_buf(), false)];
     let home = archive.parent().unwrap().to_path_buf();
+    let whole = Parts { codec: true, font: true };
     let all = [
         ("dialog-extract", Dialog::Extract(Box::new(ExtractForm::new(request(), home, "도봉산 가을 산행.zip".into(), true)))),
         ("dialog-compress", Dialog::Compress(Box::new(CompressForm::new(sources)))),
@@ -747,8 +748,12 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
         ("dialog-welcome", Dialog::Setup(SetupForm::welcome())),
         ("dialog-remove", Dialog::Setup(SetupForm::remove())),
         ("dialog-update-found", Dialog::Update(UpdateForm::found(Release::sample()))),
+        ("dialog-update-full", Dialog::Update(UpdateForm::sample(Release::sample()))),
         ("dialog-update-failed", Dialog::Update(UpdateForm::failed("업데이트 서버에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
-        ("dialog-font-failed", Dialog::Font(FontForm::failed("글꼴을 받는 곳에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
+        ("dialog-font-failed", Dialog::Parts(PartsForm::font().failed("글꼴을 받는 곳에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
+        ("dialog-full-ask", Dialog::Parts(PartsForm::new(Next::Ask(whole)))),
+        ("dialog-full-failed", Dialog::Parts(PartsForm::new(Next::Full(whole)).failed("업데이트 서버에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
+        ("dialog-codec-failed", Dialog::Parts(PartsForm::new(Next::Codec).failed("업데이트 서버에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요."))),
         ("dialog-licenses", Dialog::Licenses(Licenses::new())),
     ];
     let mut stage = Stage::new(Start::Path(archive.to_path_buf()), SIZE, dark);

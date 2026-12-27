@@ -13,7 +13,6 @@ use crate::compress;
 use crate::config::{self, *};
 use crate::edit::Edit;
 use crate::explorer;
-use crate::fontform::FontForm;
 use crate::forms::Dialog;
 use crate::gfx::{Align, Rect};
 use crate::licenses::Licenses;
@@ -22,6 +21,7 @@ use crate::options::{
     For::{All, Experts},
     Page, Picked,
 };
+use crate::partsform::PartsForm;
 use crate::prompts::HEADING;
 use crate::setup::{self, Installed, Offer, VERSION};
 use crate::setupform::SetupForm;
@@ -31,7 +31,7 @@ use crate::theme::{icon, BODY, STRONG};
 use crate::typeface;
 use crate::typeset;
 use crate::ui::{id, Cursor, Ui};
-use crate::update;
+use crate::update::{self, Next, Parts};
 use crate::updateform::UpdateForm;
 use crate::window::{self, ThemeChoice, Waker};
 
@@ -288,7 +288,7 @@ impl Settings {
         let (name, is_best) = typeface::about();
         let detail = if is_best { tr("Pretendard를 쓰고 있습니다", "Pretendard is in use").to_string() } else { trf!("지금은 {name} · Pretendard를 받으면 더 보기 좋습니다", "Now {name} · Pretendard looks better") };
         if page.action(tr("화면 글꼴", "Display font"), &detail, tr("받기", "Get it"), !is_best) {
-            next = Some(Dialog::Font(FontForm::new()));
+            next = Some(Dialog::Parts(PartsForm::font()));
         }
 
         page.heading(tr("압축하거나 풀 때", "When compressing or extracting"));
@@ -352,8 +352,14 @@ impl Settings {
 
         page.heading(tr("정보", "About"));
         let detail = trf!("압축 엔진 7-Zip {DLL_VERSION} (Igor Pavlov)", "Compression engine 7-Zip {DLL_VERSION} (Igor Pavlov)");
-        if page.action(&trf!("도봉집 {VERSION}", "DobongZip {VERSION}"), &detail, tr("라이선스", "Licenses"), true) {
+        if page.action(&trf!("도봉집 {VERSION}{}", "DobongZip {VERSION}{}", update::edition()), &detail, tr("라이선스", "Licenses"), true) {
             next = Some(Dialog::Licenses(Licenses::new()));
+        }
+        if let Some(parts) = Parts::missing() {
+            let detail = trf!("{}을 받습니다 ({})", "Adds {} ({})", parts.names(), parts.size());
+            if page.action(tr("Full 버전", "Full version"), &detail, tr("바꾸기", "Switch"), true) {
+                next = Some(Dialog::Parts(PartsForm::new(Next::Full(parts))));
+            }
         }
         page.switch(All, tr("새 버전 알려 주기", "Tell me about new versions"), tr("하루에 한 번, 새 버전이 나왔는지만 확인합니다", "Only checks once a day whether there is a new version"), |c| &mut c.updates);
         if page.action(tr("업데이트", "Update"), tr("새 버전이 있으면 받아서 바꿉니다", "Downloads and installs a new version if there is one"), tr("확인", "Check"), true) {

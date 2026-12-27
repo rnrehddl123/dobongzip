@@ -1,7 +1,7 @@
 //! The font that everything is written in. It is no part of the program, which would be almost twice as large with it.
 //!
 //! Many people have Pretendard already. The others are asked once whether it is to be brought here, see
-//! [`crate::update::bring_font`], and until then everything is written in what Windows has. In the full package it lies next to
+//! [`crate::update::Parts`], and until then everything is written in what Windows has. In the full package it lies next to
 //! the program and only has to be unpacked once.
 
 use std::path::PathBuf;

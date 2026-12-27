@@ -24,7 +24,6 @@ use crate::compress::{left_out, CompressForm};
 use crate::config::{self, Config, WindowSize};
 use crate::dragdrop::{Outgoing, Prepare};
 use crate::epub::{is_book_file, Fault};
-use crate::fontform::FontForm;
 use crate::forms::Dialog;
 use crate::gfx::{Align, Color, Rect};
 use crate::home::Home;
@@ -35,6 +34,7 @@ use crate::media;
 use crate::mountain::emblem;
 use crate::opening::Opening;
 use crate::paper::{self, Paper, Reading};
+use crate::partsform::PartsForm;
 use crate::place::{is_same_archive, outputs, Bundle, Folder, Inside, Place};
 use crate::player::{Films, Player};
 use crate::reader::{self, Reader, Volume};
@@ -50,7 +50,7 @@ use crate::theme::{icon, Theme, BODY, DARK, SMALL, STRONG, TITLE};
 use crate::tree::{kind_of, kind_of_file, Kind, Tree};
 use crate::typeface;
 use crate::ui::{id, Look, Ui};
-use crate::update::{self, Release};
+use crate::update::{self, Next, Release};
 use crate::updateform::UpdateForm;
 use crate::viewer::{self, Album, Begin, Flight, Leave, Origin, Show};
 use crate::window::{self, View, Waker};
@@ -467,8 +467,10 @@ pub struct App {
     toast: Option<Toast>,
     /// This window has looked for a new version, or it was not the time to do so.
     has_looked: bool,
-    /// The better font is to be offered, as soon as somebody knows that. Something else may come in between, and then the
-    /// question comes back.
+    /// What is still missing of the full version that somebody wanted, as soon as this window has looked. Something else may come
+    /// in between, and then the question comes back.
+    left_over: Option<Option<Next>>,
+    /// The better font is to be offered. The same is true for that.
     offers_font: Option<bool>,
     news: Option<Task<std::result::Result<Option<Release>, String>>>,
     /// Waits until the viewer is closed.
@@ -526,6 +528,7 @@ impl App {
             dialog: None,
             toast: None,
             has_looked: false,
+            left_over: None,
             offers_font: None,
             news: None,
             next: None,
@@ -747,7 +750,14 @@ impl App {
                 // It was removed in the meantime.
                 (None, None) => self.dialog = Some(Dialog::Setup(SetupForm::offer(Offer::Install))),
             },
-            Start::Updated => self.say(ui, trf!("{} 버전으로 바꿨습니다", "Updated to version {}", setup::VERSION), None),
+            Start::Updated => {
+                self.say(ui, trf!("{} 버전으로 바꿨습니다", "Updated to version {}", setup::VERSION), None);
+                if let Some(next) = Next::after_update() {
+                    self.dialog = Some(Dialog::Parts(PartsForm::new(next)));
+                    // The font is a part of that, and one question is enough.
+                    self.ask_no_more();
+                }
+            }
             Start::Welcome => self.dialog = Some(Dialog::Setup(SetupForm::welcome())),
             Start::Uninstall => self.dialog = Some(Dialog::Setup(SetupForm::remove())),
             Start::Path(path) => self.open_path(ui, path, Arrival::default()),
@@ -825,13 +835,18 @@ impl App {
         }
     }
 
-    /// Asks whether the font that everything was designed with is to be brought here.
-    fn offer_font(&mut self, ui: &mut Ui) {
-        let text = trf!("Pretendard 글꼴을 받으면 더 보기 좋습니다 ({})", "Get the Pretendard font for a better look ({})", update::font_size());
-        self.say(ui, text, Some((tr("받기", "Get it").into(), Go::Ask(Dialog::Font(FontForm::new())))));
+    /// Asks whether something is to be brought here.
+    fn offer(&mut self, ui: &mut Ui, text: String, form: PartsForm) {
+        self.say(ui, text, Some((tr("받기", "Get it").into(), Go::Ask(Dialog::Parts(form)))));
         if let Some(toast) = &mut self.toast {
             (toast.no, toast.until) = (Some(tr("괜찮아요", "No thanks")), f64::INFINITY);
         }
+    }
+
+    /// Somebody knows by now what could be brought here, and has said yes or no to it. If the question is still there, it goes.
+    fn ask_no_more(&mut self) {
+        (self.left_over, self.offers_font) = (Some(None), Some(false));
+        self.toast.take_if(|toast| toast.no.is_some());
     }
 
     /// Tells about a new version while nothing else is going on. Whoever looks at pictures is left alone.
@@ -839,8 +854,13 @@ impl App {
         if self.front.is_some() || !self.has_page() || self.loading.is_some() || self.work.is_some() || self.dialog.is_some() || self.toast.is_some() {
             return;
         }
+        if let Some(next) = *self.left_over.get_or_insert_with(Next::left_over) {
+            return self.offer(ui, next.reminder(), PartsForm::new(next));
+        }
+        // This is what everything was designed with.
         if *self.offers_font.get_or_insert_with(typeface::is_to_be_offered) {
-            return self.offer_font(ui);
+            let text = trf!("Pretendard 글꼴을 받으면 더 보기 좋습니다 ({})", "Get the Pretendard font for a better look ({})", update::font_size());
+            return self.offer(ui, text, PartsForm::font());
         }
         if !std::mem::replace(&mut self.has_looked, true) && update::is_due(&self.common.config) {
             self.news = Some(Task::start(self.common.waker, update::look));
@@ -1199,7 +1219,13 @@ impl App {
                     self.reopen(ui, bundle.code_page, true, then.map(|t| *t));
                 }
             }
-            Go::Ask(dialog) => self.dialog = Some(dialog),
+            Go::Ask(dialog) => {
+                // Also when it comes from the settings, while the question at the lower edge is still waiting for an answer.
+                if matches!(dialog, Dialog::Parts(_)) {
+                    self.ask_no_more();
+                }
+                self.dialog = Some(dialog);
+            }
             Go::Say(text) => self.say(ui, text, None),
 
             Go::Look { nodes, begin } => {
@@ -1667,9 +1693,6 @@ impl App {
                     go = toast.action.take().map(|(_, go)| go);
                 }
             }
-            if toast.no.is_some() && (answered || go.is_some()) {
-                self.offers_font = Some(false);
-            }
             c.text(row, &toast.text, BODY, Align::Left, t.text.fade(shown));
             if left > 0.0 && left.is_finite() {
                 ui.wake_in(left);
@@ -1677,6 +1700,9 @@ impl App {
             if left <= 0.0 && shown < 0.02 || go.is_some() || answered {
                 self.toast = None;
                 ui.reset_motion(id("message"));
+            }
+            if answered {
+                self.ask_no_more();
             }
         }
         go

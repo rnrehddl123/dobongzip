@@ -7,7 +7,7 @@
 //! What helps with films that Windows does not know comes from the people who make it, when somebody wants that. This program
 //! knows beforehand what they have, and takes nothing else. The same is true for the font. Whoever has the full package has
 //! the font in a folder next to the program already, and it has to be the very same file there. So does the codec, which is
-//! built together with the program and comes with the full package only.
+//! built together with the program. Whoever took the program alone can have both brought here later, see [`Parts`].
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -203,6 +203,20 @@ fn fetch(host: &str, path: &str, limit: usize, progress: &Progress) -> windows::
     }
 }
 
+/// A file that is known beforehand, and nothing else. Whoever has given up in the meantime does not get it any more, so that nothing
+/// happens with it.
+fn fetch_exactly(host: &str, path: &str, release: &Release, progress: &Progress, no_answer: Text) -> Result<Vec<u8>, String> {
+    let go_on = || if progress.stop.is_cancelled() { Err(GIVEN_UP.get().to_string()) } else { Ok(()) };
+    // Something else may have come before.
+    go_on()?;
+    // One byte more, so that a file that is too long is not mistaken for a server that does not answer.
+    let data = fetch(host, path, release.size + 1, progress).ok().flatten().ok_or(no_answer.get())?;
+    if !release.is(&data) {
+        return Err(DIFFERENT.get().into());
+    }
+    go_on().map(|()| data)
+}
+
 /// Puts the parts together until nothing more comes. What is longer than `limit` is cut off there, so that whoever asks
 /// for one byte more than there should be learns that it is too much. `None` if nobody waits for it any more.
 fn gather(limit: usize, progress: &Progress, mut next: impl FnMut(&mut [u8]) -> windows::core::Result<usize>) -> windows::core::Result<Option<Vec<u8>>> {
@@ -215,8 +229,10 @@ fn gather(limit: usize, progress: &Progress, mut next: impl FnMut(&mut [u8]) -> 
         if progress.stop.is_cancelled() {
             return Ok(None);
         }
-        data.extend(&part[..count.min(limit - data.len())]);
-        progress.done.store(data.len() as u64, Ordering::Relaxed);
+        let count = count.min(limit - data.len());
+        data.extend(&part[..count]);
+        // Something else may have come before.
+        progress.done.fetch_add(count as u64, Ordering::Relaxed);
         if count == 0 || data.len() == limit {
             return Ok(Some(data));
         }
@@ -245,12 +261,8 @@ fn folder() -> PathBuf {
 
 /// Brings the program here and returns where it is.
 pub fn download(release: &Release, progress: &Progress) -> Result<PathBuf, String> {
-    // One byte more, so that a program that is too long is not mistaken for a server that does not answer.
     let path = format!("{RELEASES}download/v{0}/DobongZip-{0}.exe", release.version);
-    let data = fetch(GITHUB, &path, release.size + 1, progress).ok().flatten().ok_or(NO_SERVER.get())?;
-    if !release.is(&data) {
-        return Err(DIFFERENT.get().into());
-    }
+    let data = fetch_exactly(GITHUB, &path, release, progress, NO_SERVER)?;
     let folder = folder();
     let file = folder.join(format!("DobongZip-{}-{}.exe", release.version, unique_id()));
     fs::create_dir_all(&folder).and_then(|()| fs::write(&file, data)).map_err(|e| format!("{}\n{}", folder.display(), os_message(&e)))?;
@@ -401,19 +413,9 @@ pub fn about_font() -> String {
 }
 
 /// Brings the font here. It is used from the next time on that somebody looks for it.
-pub fn bring_font(progress: &Progress) -> Result<(), String> {
-    bring_font_to(&typeface::own_place(), progress)
-}
-
-pub fn bring_font_to(target: &Path, progress: &Progress) -> Result<(), String> {
+pub fn bring_font(target: &Path, progress: &Progress) -> Result<(), String> {
     const NO_ANSWER: Text = Text("글꼴을 받는 곳에 연결하지 못했습니다.\n인터넷 연결을 확인하거나 나중에 다시 해 보세요.", "Could not connect to the site that offers the font.\nCheck your internet connection or try again later.");
-    let release = font_release();
-    progress.whole.store(release.size as u64, Ordering::Relaxed);
-    let data = fetch(FONT_HOST, FONT_PATH, release.size + 1, progress).ok().flatten().ok_or(NO_ANSWER.get())?;
-    if !release.is(&data) {
-        return Err(DIFFERENT.get().into());
-    }
-    put_font(data, target)
+    put_font(fetch_exactly(FONT_HOST, FONT_PATH, &font_release(), progress, NO_ANSWER)?, target)
 }
 
 /// Unpacks it once, so that nobody has to wait for that whenever the program starts. The license goes wherever the font goes.
@@ -487,24 +489,33 @@ fn expected_codec(size: Option<&str>, sha256: Option<&str>) -> Option<Release> {
     Some(Release { version: VERSION.into(), size, sha256: from_hex(sha256?)?, notes: String::new() })
 }
 
-/// Puts a file in the place of another one without waiting for anybody, because the program is just starting. A library that
-/// another window has loaded cannot be replaced, but it can be renamed.
-fn swap(target: &Path, data: &[u8]) -> io::Result<()> {
-    let halfway = || target.with_file_name(format!("{}{HALFWAY}", unique_id()));
-    let (new, old) = (halfway(), halfway());
-    let make_room = |_| {
-        fs::rename(target, &old)?;
-        fs::rename(&new, target).inspect_err(|_| drop(fs::rename(&old, target)))
-    };
-    let done = fs::write(&new, data).and_then(|()| fs::rename(&new, target).or_else(make_room));
+/// Puts a file in the place of another one, see [`take_place`].
+fn swap(target: &Path, data: &[u8], stop: Option<&Control>) -> io::Result<()> {
+    let new = target.with_file_name(format!("{}{HALFWAY}", unique_id()));
+    let done = fs::write(&new, data).and_then(|()| take_place(&new, target, stop));
     // What is still in use now is found by `clean_up` later.
     let _ = fs::remove_file(&new);
+    done
+}
+
+/// Gives one file the name of another one. A library that another window has loaded cannot be replaced, but it can be renamed. If
+/// a virus scanner or another window is looking at one of the two just now, this tries again for as long as nobody cancels
+/// `stop`. While the program is starting, there is none, because nobody should have to wait then.
+fn take_place(new: &Path, target: &Path, stop: Option<&Control>) -> io::Result<()> {
+    let old = target.with_file_name(format!("{}{HALFWAY}", unique_id()));
+    let make_room = |error| {
+        // If nothing is in the way there, what went wrong before is what somebody has to know.
+        fs::rename(target, &old).map_err(|_| error)?;
+        fs::rename(new, target).inspect_err(|_| drop(fs::rename(&old, target)))
+    };
+    let place = || if stop.is_some_and(Control::is_cancelled) { Err(io::ErrorKind::Interrupted.into()) } else { fs::rename(new, target).or_else(make_room) };
+    let done = patiently_if(|error| stop.is_some() && is_blocked(error), place);
     let _ = fs::remove_file(&old);
     done
 }
 
 fn install_codec_from(folder: &Path, release: &Release, target: &Path) -> bool {
-    let install = |data: Vec<u8>| fs::create_dir_all(target.parent()?).and_then(|()| swap(target, &data)).ok();
+    let install = |data: Vec<u8>| fs::create_dir_all(target.parent()?).and_then(|()| swap(target, &data, None)).ok();
     read_exactly(&folder.join(CODEC_FILE), release).and_then(install).is_some()
 }
 
@@ -528,8 +539,169 @@ pub fn load_bundled_codec() {
 /// Everything that came along. Without it the program works as well, so nobody has to know if something is wrong with it.
 pub fn install_bundled_components() {
     try_install_bundled_font();
-    if let Some(release) = codec_release() {
-        try_install_bundled_codec(&release, &tools().join(CODEC_FILE));
+    let Some(release) = codec_release() else { return };
+    try_install_bundled_codec(&release, &tools().join(CODEC_FILE));
+    // Whoever installs the full package wants the full version, whatever was said before.
+    if own_folder().is_some_and(|folder| read_exactly(&folder.join(COMPONENTS).join(CODEC_FILE), &release).is_some()) {
+        set_wish(true);
+    }
+}
+
+// ---- the full version ----
+
+/// What the full package has besides the program. Whoever took the program alone may want it later.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parts {
+    pub codec: bool,
+    pub font: bool,
+}
+
+impl Parts {
+    pub const FONT: Parts = Parts { codec: false, font: true };
+    pub const CODEC: Parts = Parts { codec: true, font: false };
+
+    /// What this copy lacks to be the full version. Trial builds lack nothing, because they know of no codec.
+    pub fn missing() -> Option<Parts> {
+        codec_release()?;
+        Parts { codec: true, font: true }.left()
+    }
+
+    /// Without what is there by now, if that is not all of it. The font counts as well if Windows has it.
+    pub fn left(self) -> Option<Parts> {
+        let left = Parts { codec: self.codec && !dz_engine::codec::is_loaded(), font: self.font && !typeface::about().1 };
+        (left.codec || left.font).then_some(left)
+    }
+
+    /// How much has to be loaded.
+    fn bytes(self) -> u64 {
+        let codec = codec_release().filter(|_| self.codec).map_or(0, |release| release.size);
+        (codec + if self.font { FONT.1 } else { 0 }) as u64
+    }
+
+    pub fn size(self) -> String {
+        format_size(self.bytes())
+    }
+
+    /// The Korean ones all end in such a way that "을" and "도" fit behind them.
+    pub fn names(self) -> &'static str {
+        match (self.codec, self.font) {
+            (true, true) => tr("ZIP 가속 부품과 Pretendard 글꼴", "the ZIP accelerator and Pretendard font"),
+            (true, false) => tr("ZIP 가속 부품", "the ZIP accelerator"),
+            _ => tr("Pretendard 글꼴", "the Pretendard font"),
+        }
+    }
+
+    /// For whoever is about to have them, or is waiting for them.
+    pub fn about(self) -> String {
+        let what = trf!("{}을 받습니다 ({}).", "Adds {} ({}).", self.names(), self.size());
+        if self.codec { format!("{}\n{what}", tr("ZIP을 더 빠르게 압축하고 풉니다. 설정은 그대로 둡니다.", "Handles ZIP files faster and keeps your settings.")) } else { what }
+    }
+
+    /// Brings them here. The codec is used from then on, and the font as soon as somebody looks for it again.
+    pub fn bring(self, progress: &Progress) -> Result<(), String> {
+        progress.whole.store(self.bytes(), Ordering::Relaxed);
+        if self.codec {
+            bring_codec(progress)?;
+        }
+        if self.font {
+            bring_font(&typeface::own_place(), progress)?;
+        }
+        Ok(())
+    }
+}
+
+/// The codec is released next to the program that it was built with. This program takes no other one.
+fn bring_codec(progress: &Progress) -> Result<(), String> {
+    const UNUSABLE: Text = Text("받은 ZIP 가속 부품을 쓸 수 없습니다.\n보안 프로그램이 막고 있을 수 있습니다.", "The ZIP accelerator could not be used.\nSecurity software may be blocking it.");
+    let load = || {
+        load_bundled_codec();
+        if dz_engine::codec::is_loaded() { Ok(()) } else { Err(io::Error::from(io::ErrorKind::NotFound)) }
+    };
+    let release = codec_release().ok_or(UNUSABLE.get())?;
+    // Another window may have brought it in the meantime.
+    if load().is_ok() {
+        return Ok(());
+    }
+    let data = fetch_exactly(GITHUB, &format!("{RELEASES}download/v{VERSION}/{CODEC_FILE}"), &release, progress, NO_SERVER)?;
+    let folder = tools();
+    let placed = fs::create_dir_all(&folder).and_then(|()| swap(&folder.join(CODEC_FILE), &data, Some(&progress.stop)));
+    // Virus scanners look at a new library first. If it could not be put there, another window may have been faster.
+    let loaded = patiently_if(|_| placed.is_ok() && !progress.stop.is_cancelled(), load);
+    match placed {
+        _ if loaded.is_ok() => Ok(()),
+        Ok(()) => Err(UNUSABLE.get().into()),
+        Err(e) => Err(format!("{}\n{}", folder.display(), os_message(&e))),
+    }
+}
+
+/// Which one this is, for people. Nothing for trial builds.
+pub fn edition() -> &'static str {
+    match (codec_release(), Parts::missing()) {
+        (None, _) => "",
+        (_, None) => " Full",
+        _ => " Lite",
+    }
+}
+
+/// Whether there is a codec that this program cannot use. Usually it is that of another version. It is only there because somebody
+/// has had the full version.
+fn has_other_codec() -> bool {
+    codec_release().is_some() && !dz_engine::codec::is_loaded() && tools().join(CODEC_FILE).is_file()
+}
+
+const WISH: &str = "FullVersion";
+
+/// What somebody has said last: that this is to be the full version, or that it is not. Nothing if that has not come up so far.
+/// Every version since 1.8.1 looks there, so this is also how one version tells the next one. There is never anything but 0 or 1.
+pub fn wish() -> Option<bool> {
+    registry::read_u32(KEY, WISH).map(|value| value != 0)
+}
+
+/// Trial builds know of no codec and have no say in this. False if it could not be written down.
+pub fn set_wish(full: bool) -> bool {
+    codec_release().is_some() && registry::write_u32(KEY, WISH, full as u32)
+}
+
+/// What is to happen so that this is what somebody wants it to be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Next {
+    /// Nobody has said anything yet.
+    Ask(Parts),
+    /// To become the full version.
+    Full(Parts),
+    /// To stay the full version, although this one needs another codec than the one before.
+    Codec,
+}
+
+impl Next {
+    fn of(missing: Option<Parts>, wish: Option<bool>, has_other_codec: bool) -> Option<Next> {
+        let parts = missing?;
+        match wish {
+            Some(false) => None,
+            _ if has_other_codec && parts == Parts::CODEC => Some(Next::Codec),
+            None if !has_other_codec => Some(Next::Ask(parts)),
+            _ => Some(Next::Full(parts)),
+        }
+    }
+
+    /// After an update.
+    pub fn after_update() -> Option<Next> {
+        Next::of(Parts::missing(), wish(), has_other_codec())
+    }
+
+    /// What somebody wanted and does not have, for example because the server did not answer or the window was closed too early.
+    /// It is worth one more try, but nobody hears of it a third time. A new version that has only come to replace the installed
+    /// one leaves that to it.
+    pub fn left_over() -> Option<Next> {
+        Next::after_update().filter(|next| !matches!(next, Next::Ask(_)) && runs_installed() && set_wish(false))
+    }
+
+    /// For whoever is offered that once more.
+    pub fn reminder(self) -> String {
+        match self {
+            Next::Ask(parts) | Next::Full(parts) => trf!("Full 버전으로 바꾸기를 마치지 못했습니다 ({})", "Switching to the full version is not finished ({})", parts.size()),
+            Next::Codec => trf!("이 버전에 맞는 ZIP 가속 부품을 받지 못했습니다 ({})", "This version still needs its ZIP accelerator ({})", Parts::CODEC.size()),
+        }
     }
 }
 
@@ -614,12 +786,17 @@ mod tests {
             })
         };
         let progress = Progress::default();
-        assert!(release.is(&load("abc", &progress).unwrap().unwrap()));
-        assert_eq!(progress.done.load(Ordering::Relaxed), 3);
+        // One thing after the other counts together.
+        for sum in [3, 6] {
+            assert!(release.is(&load("abc", &progress).unwrap().unwrap()));
+            assert_eq!(progress.done.load(Ordering::Relaxed), sum);
+        }
         for wrong in ["", "ab", "abd", "abcd", "abcabcabcabc"] {
             let data = load(wrong, &progress).unwrap().unwrap();
             assert!(data.len() <= 4 && !release.is(&data), "{wrong}");
         }
+        // What is not taken does not count either.
+        assert_eq!(progress.done.load(Ordering::Relaxed), 6 + 2 + 3 + 4 + 4);
         progress.stop.cancel();
         assert_eq!(load("abc", &progress).unwrap(), None);
         assert!(gather(4, &Progress::default(), |_| Err(windows::core::Error::empty())).is_err());
@@ -736,6 +913,56 @@ mod tests {
     }
 
     #[test]
+    fn everybody_hears_what_the_full_version_brings() {
+        let (all, codec) = (Parts { codec: true, font: true }, Parts::CODEC);
+        assert_eq!([all, codec, Parts::FONT].map(Parts::names), ["ZIP 가속 부품과 Pretendard 글꼴", "ZIP 가속 부품", "Pretendard 글꼴"]);
+        assert!(all.about().ends_with(&format!("\nZIP 가속 부품과 Pretendard 글꼴을 받습니다 ({}).", all.size())));
+        // The font makes nothing faster.
+        assert_eq!(Parts::FONT.about(), format!("Pretendard 글꼴을 받습니다 ({}).", font_size()));
+        // Tests know of no codec, so there is nothing that could be missing, and they have no say in what somebody wants.
+        assert_eq!((codec_release().is_some(), Parts::missing(), edition(), has_other_codec(), Next::after_update()), (false, None, "", false, None));
+        assert!(codec.bytes() == 0 && all.bytes() == FONT.1 as u64 && codec.bring(&Progress::default()).is_err() && !set_wish(true));
+    }
+
+    #[test]
+    fn it_becomes_what_somebody_wants_it_to_be() {
+        let (all, codec, font) = (Parts { codec: true, font: true }, Parts::CODEC, Parts::FONT);
+        // What is missing, what somebody has said, whether there is a codec of another version, and what comes of that.
+        for (missing, wish, has_other_codec, next) in [
+            // Up to 1.8.0 nobody was asked.
+            (Some(all), None, false, Some(Next::Ask(all))),
+            (Some(codec), None, false, Some(Next::Ask(codec))),
+            (Some(font), None, false, Some(Next::Ask(font))),
+            // Whoever has one of these had the full version.
+            (Some(codec), None, true, Some(Next::Codec)),
+            (Some(all), None, true, Some(Next::Full(all))),
+            (Some(codec), Some(true), true, Some(Next::Codec)),
+            (Some(all), Some(true), true, Some(Next::Full(all))),
+            (Some(all), Some(true), false, Some(Next::Full(all))),
+            (Some(font), Some(true), false, Some(Next::Full(font))),
+            // But whoever says no gets nothing, whatever there is.
+            (Some(all), Some(false), false, None),
+            (Some(codec), Some(false), true, None),
+            (Some(all), Some(false), true, None),
+            (None, None, false, None),
+            (None, Some(true), false, None),
+        ] {
+            assert_eq!(Next::of(missing, wish, has_other_codec), next, "{missing:?} {wish:?} {has_other_codec}");
+        }
+    }
+
+    #[test]
+    fn nobody_is_asked_for_anything_after_somebody_has_given_up() {
+        // There is no such server, and whoever asked for it would hear that.
+        let release = Release { version: "1.0".into(), size: 3, sha256: sha256(b"abc").unwrap(), notes: String::new() };
+        let progress = Progress::default();
+        let get = || fetch_exactly("dobongzip.invalid", "/x", &release, &progress, NO_SERVER);
+        assert_eq!(get(), Err(NO_SERVER.get().to_string()));
+        progress.stop.cancel();
+        assert_eq!(get(), Err(GIVEN_UP.get().to_string()));
+    }
+
+    #[test]
     fn without_a_known_codec_there_is_none() {
         let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let release = expected_codec(Some("3"), Some(hash)).unwrap();
@@ -794,11 +1021,54 @@ mod tests {
         // Otherwise this would prove nothing.
         assert!(fs::write(&target, "new").is_err() && fs::remove_file(&target).is_err());
         let begun = std::time::Instant::now();
-        swap(&target, b"new").unwrap();
+        swap(&target, b"new", None).unwrap();
         assert!(begun.elapsed() < Duration::from_secs(2) && fs::read(&target).unwrap() == b"new");
         unsafe { FreeLibrary(library) }.unwrap();
         sweep(&dir.0, HALFWAY, Duration::ZERO);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    /// Virus scanners look at a library that has just been written, and other windows whether it is the right one. Meanwhile nobody
+    /// can give it another name.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn whoever_waits_gets_past_somebody_who_only_looks() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = crate::stream::tests::Folder::new("codec-blocked");
+        let (new, target) = (dir.0.join("1.new"), dir.0.join(CODEC_FILE));
+        // What was there before, and what somebody looks at.
+        for (old, looked_at) in [(None, &new), (Some("old"), &new), (Some("old"), &target)] {
+            let _ = fs::remove_file(&target);
+            if let Some(text) = old {
+                fs::write(&target, text).unwrap();
+            }
+            fs::write(&new, "new").unwrap();
+            let held = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(looked_at).unwrap();
+            let begun = std::time::Instant::now();
+            // It has to be the true reason, also if there is nothing to be renamed.
+            let error = take_place(&new, &target, None).unwrap_err();
+            assert!(is_blocked(&error) && begun.elapsed() < Duration::from_secs(1), "{old:?}: {error}");
+            // Whoever gives up while waiting leaves everything as it was.
+            let stop = Control::default();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    stop.cancel();
+                });
+                assert_eq!(take_place(&new, &target, Some(&stop)).unwrap_err().kind(), io::ErrorKind::Interrupted);
+            });
+            assert_eq!(fs::read(&target).ok(), old.map(Vec::from));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(held);
+                });
+                take_place(&new, &target, Some(&Control::default())).unwrap();
+            });
+            assert_eq!((fs::read(&target).unwrap(), fs::read_dir(&dir.0).unwrap().count()), (b"new".to_vec(), 1), "{old:?}");
+        }
     }
 
     #[test]

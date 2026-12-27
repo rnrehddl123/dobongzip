@@ -13,11 +13,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::app::{Common, Go};
 use crate::compress::CompressForm;
 use crate::config::{self, Config, NewFolder};
-use crate::fontform::FontForm;
 use crate::gfx::{Align, Rect};
 use crate::job::{extract_options, ExtractRequest, Request};
 use crate::licenses::Licenses;
 use crate::options::{For::Experts, Page};
+use crate::partsform::PartsForm;
 use crate::prompts::{choice_row, confirm, notice, HEADING};
 use crate::settings::{Settings, Tab, SAME_NAMES};
 use crate::setupform::SetupForm;
@@ -36,7 +36,7 @@ pub enum Dialog {
     Settings(Box<Settings>),
     Setup(SetupForm),
     Update(UpdateForm),
-    Font(FontForm),
+    Parts(PartsForm),
     Licenses(Licenses),
 }
 
@@ -72,7 +72,7 @@ impl Dialog {
             Dialog::Settings(settings) => settings.frame(ui, common),
             Dialog::Setup(form) => form.frame(ui, common.waker),
             Dialog::Update(form) => form.frame(ui, common.waker),
-            Dialog::Font(form) => form.frame(ui, common.waker),
+            Dialog::Parts(form) => form.frame(ui, common.waker),
             Dialog::Licenses(licenses) => licenses.frame(ui).then_some(None),
         }
     }

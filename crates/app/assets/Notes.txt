@@ -13,7 +13,8 @@
 
 ■ zlib-rs (Trifecta Tech Foundation), Zlib License
   ZIP을 더 빠르게 다루는 선택 부품 dz-codec.dll에 들어 있습니다.
-  DobongZip.exe에는 들어 있지 않고, Full 패키지에 함께 들어 있습니다.
+  DobongZip.exe에는 들어 있지 않습니다. Full 패키지에 함께 들어 있고,
+  Full 버전으로 바꾸겠다고 하면 도봉집을 배포하는 곳에서 받습니다.
   %LOCALAPPDATA%\DobongZip\tools 에 놓이며, 없으면 그 일도 7z.dll이 합니다.
 
 ■ FFmpeg (ffmpeg.org)
