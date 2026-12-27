@@ -1499,7 +1499,7 @@ fn run_pass(archive: &Archive, pass: &[u32], shared: &Arc<Shared>, encrypted: &A
 }
 
 /// Extracts the ordinary files of a ZIP archive without 7-Zip. Returns what is still to be done.
-fn unpack_quickly(index: &ZipIndex, codec: &'static Codec, passes: &[Vec<u32>], workers: usize, shared: &Arc<Shared>) -> HashSet<u32> {
+fn unpack_quickly(index: &ZipIndex, codec: Option<&'static Codec>, passes: &[Vec<u32>], workers: usize, shared: &Arc<Shared>) -> HashSet<u32> {
     let progress = &shared.progress;
     let unpack = |unpacker: &mut Unpacker, index: u32, spot: &Spot| {
         // What may be junk is not written. That is something for the other way.
@@ -1553,7 +1553,8 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
     let kept = std::mem::take(&mut plan.kept);
     let mut workers = worker_count(info, &plan, &options.destination);
     let mut passes = split_work(info, plan.bytes, workers, |index| plan.entries.contains_key(&index) || plan.doubtful.contains(&index));
-    let quick = codec::get().and_then(|codec| Some((codec, ZipIndex::of(info)?)));
+    let codec = codec::get();
+    let quick = ZipIndex::for_job(info, codec, |index| plan.entries.contains_key(&index));
     let shared = Arc::new(Shared {
         mark,
         password_proven: AtomicBool::new(archive.password_proven),
@@ -1586,7 +1587,7 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
         if (0..writers).filter(start).count() == 0 {
             shared.no_writers.store(true, Ordering::Relaxed);
         }
-        if let Some((codec, index)) = &quick {
+        if let Some(index) = &quick {
             let left = unpack_quickly(index, codec, &passes, workers, &shared);
             if left.is_empty() || shared.stopped().is_some() {
                 return;
@@ -2199,6 +2200,33 @@ mod tests {
         assert_eq!(make_links(&archive, &plan, &shared), Err(Error::Cancelled));
         assert!(!dir.join("out").join("b.txt").exists());
         drop(archive);
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Not a single file is left to 7-Zip if none of them has to be decompressed.
+    #[test]
+    fn stored_files_are_extracted_without_the_codec() {
+        use crate::create::{create, CreateOptions, Kind, Level};
+        let dir = std::env::temp_dir().join(format!("dz-stored-{}", util::unique_id()));
+        fs::create_dir_all(dir.join("in")).unwrap();
+        let files = [("empty.txt", Vec::new()), ("large.bin", vec![7; 3 * SMALL_FILE + 5]), ("small.txt", b"abc".to_vec())];
+        files.iter().for_each(|(name, data)| fs::write(dir.join("in").join(name), data).unwrap());
+        let options = CreateOptions { level: Level::Store, ..CreateOptions::new(dir.join("x.zip"), Kind::Zip) };
+        let created = create(&[dir.join("in")], &options, &Arc::default()).unwrap();
+        let archive = Archive::open(&created.output, &Default::default()).unwrap();
+        let mut plan = make_plan(&archive.info, &ExtractOptions { layout: Layout::Flat, ..ExtractOptions::smart(&dir.join("out")) }, false, None).unwrap();
+        let passes: Vec<Vec<u32>> = archive.info.items.iter().filter(|i| !i.is_dir).map(|i| vec![i.index]).collect();
+        let shared = Arc::new(Shared::new(std::mem::take(&mut plan.entries), Arc::default()));
+        let index = ZipIndex::for_job(&archive.info, None, |index| shared.entries.contains_key(&index)).unwrap();
+        assert_eq!(unpack_quickly(&index, None, &passes, 2, &shared), HashSet::new());
+        drop(CloseQueue(&shared));
+        shared.writer_loop();
+        for (name, data) in &files {
+            assert!(fs::read(dir.join("out").join("in").join(name)).unwrap() == *data, "{name}");
+        }
+        let progress = &shared.progress;
+        assert_eq!((progress.done.load(Ordering::Relaxed), progress.files_done.load(Ordering::Relaxed)), (plan.bytes, 3));
+        assert_eq!((shared.stopped(), lock(&shared.succeeded).len(), lock(&shared.failures).len()), (None, 3, 0));
         util::remove_tree(&dir).unwrap();
     }
 

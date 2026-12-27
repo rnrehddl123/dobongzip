@@ -1,6 +1,6 @@
 //! Where the items of an archive lie. Those that are neither compressed nor encrypted can be read right from its file, at any
-//! position and without writing anything somewhere else. Ordinary files in a ZIP archive can also be unpacked without 7-Zip
-//! if there is a [`crate::codec`].
+//! position and without writing anything somewhere else. Ordinary files in a ZIP archive can also be unpacked without 7-Zip:
+//! the stored ones always, and the deflated ones if there is a [`crate::codec`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -109,7 +109,8 @@ fn in_zip(source: &Arc<dyn ReadAt>, item: &Item) -> Option<u64> {
 
 /// The ordinary files of a ZIP archive: stored or deflated, not encrypted, and with nothing unusual about them. Whatever is
 /// not in here is left to 7-Zip.
-pub(crate) struct ZipIndex {
+pub(crate) struct ZipIndex<'a> {
+    info: &'a ArchiveInfo,
     source: Arc<dyn ReadAt>,
     /// By the number of the item.
     places: HashMap<u32, Place>,
@@ -141,9 +142,9 @@ impl Spot<'_> {
     }
 }
 
-impl ZipIndex {
+impl<'a> ZipIndex<'a> {
     /// Reads the list once for all files. `None` if there is anything unusual about the archive as a whole.
-    pub fn of(info: &ArchiveInfo) -> Option<ZipIndex> {
+    pub fn of(info: &'a ArchiveInfo) -> Option<ZipIndex<'a>> {
         let is_ordinary = info.handler_name() == "zip" && info.is_one_stream() && info.missing_volume.is_none() && !info.encrypted && !info.damaged;
         if !is_ordinary {
             return None;
@@ -171,15 +172,39 @@ impl ZipIndex {
             Some((index, place))
         };
         let places: HashMap<u32, Place> = (0..).zip(directory.entries()).filter_map(place).collect();
-        (!places.is_empty()).then_some(ZipIndex { source, places })
+        (!places.is_empty()).then_some(ZipIndex { info, source, places })
+    }
+
+    /// The same for a job that is about these items, or `None` if 7-Zip alone is as fast. Without a codec, whatever is not
+    /// stored is left to it in any case.
+    pub fn for_job(info: &'a ArchiveInfo, codec: Option<&Codec>, is_wanted: impl Fn(u32) -> bool) -> Option<ZipIndex<'a>> {
+        #[cfg(test)]
+        if tests::ONLY_7_ZIP.get() {
+            return None;
+        }
+        if codec.is_some() {
+            return ZipIndex::of(info);
+        }
+        let wanted = || info.items.iter().filter(|item| !item.is_dir && item.link.is_none() && is_wanted(item.index));
+        // What is known already is enough to say no, and then nobody has to read the list of the archive again.
+        if info.handler_name() != "zip" || !is_worth_it(wanted().map(|item| (item.method.starts_with("Store"), item.size.unwrap_or(u64::MAX)))) {
+            return None;
+        }
+        let index = ZipIndex::of(info)?;
+        is_worth_it(wanted().map(|item| (index.is_stored(item.index), item.size.unwrap_or(u64::MAX)))).then_some(index)
+    }
+
+    /// Whether this is an ordinary file that nobody has to decompress.
+    fn is_stored(&self, index: u32) -> bool {
+        self.places.get(&index).is_some_and(|place| place.method == STORED)
     }
 
     /// Goes through the passes with up to `workers` threads. `unpack` gets every file that lies where it should, and says
-    /// whether it is done with it. Returns the items that 7-Zip still has to look at: whatever is not an ordinary file, and
-    /// whatever did not come out right, because 7-Zip has the last word about damage.
+    /// whether it is done with it. Returns the items that 7-Zip still has to look at: whatever is not an ordinary file, what
+    /// is deflated if there is no codec, and whatever did not come out right, because 7-Zip has the last word about damage.
     pub fn unpack_each(
         &self,
-        codec: &'static Codec,
+        codec: Option<&'static Codec>,
         passes: &[Vec<u32>],
         workers: usize,
         unpack: impl Fn(&mut Unpacker, u32, &Spot) -> Result<bool> + Sync,
@@ -201,9 +226,9 @@ impl ZipIndex {
             }
             Ok(())
         };
-        let work = || {
+        let work = |source: &Arc<dyn ReadAt>| {
             // Without enough memory for this one, the others do it, or 7-Zip.
-            let Ok(mut unpacker) = Unpacker::new(self, codec) else { return };
+            let Ok(mut unpacker) = Unpacker::new(self, source, codec) else { return };
             while let Some(pass) = passes.get(next.fetch_add(1, Ordering::Relaxed)) {
                 if failure.guard(|| run_pass(&mut unpacker, pass)) != S_OK {
                     has_failed.store(true, Ordering::Relaxed);
@@ -216,9 +241,13 @@ impl ZipIndex {
         std::thread::scope(|scope| {
             for _ in 1..workers.min(passes.len()) {
                 // This one gets through everything alone if none of the others can start.
-                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+                let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                    // Windows only lets one of them read at a time from a file that was opened once for all.
+                    let own = self.info.open_source();
+                    work(own.as_ref().map_or(&self.source, |(source, _)| source));
+                });
             }
-            work();
+            work(&self.source);
         });
         if let Some(error) = failure.take() {
             return Err(error);
@@ -229,6 +258,25 @@ impl ZipIndex {
     }
 }
 
+/// Whether it helps to read the stored files directly if everything else is left to 7-Zip. Gets every file with its length,
+/// and whether it is stored.
+fn is_worth_it(files: impl Iterator<Item = (bool, u64)>) -> bool {
+    /// With less than this, there is nothing to be saved.
+    const ENOUGH: u64 = 8 << 20;
+    /// 7-Zip reads stored files while others are being decompressed. Doing one after the other takes longer than that, unless
+    /// there is next to nothing left for it.
+    const SHARE: u64 = 128;
+    let (mut has_others, mut stored, mut others) = (false, None, 0u64);
+    for (is_stored, size) in files {
+        if is_stored {
+            stored = Some(stored.unwrap_or(0u64).saturating_add(size));
+        } else {
+            (has_others, others) = (true, others.saturating_add(size));
+        }
+    }
+    stored.is_some_and(|stored| !has_others || stored >= ENOUGH && others <= stored / SHARE)
+}
+
 /// So much of a compressed file is read at once, and of a stored one, which takes no time to unpack.
 const INPUT: usize = 256 << 10;
 const STORED_INPUT: usize = 1 << 20;
@@ -237,23 +285,24 @@ const OUTPUT: usize = 256 << 10;
 
 /// Unpacks one file after the other, for a single thread.
 pub(crate) struct Unpacker<'a> {
-    index: &'a ZipIndex,
-    inflater: Inflater,
+    index: &'a ZipIndex<'a>,
     input: Window<'a>,
-    output: Vec<u8>,
+    /// With room for what comes out. Without a codec, there is none, and only stored files can be unpacked.
+    inflater: Option<(Inflater, Vec<u8>)>,
 }
 
 impl<'a> Unpacker<'a> {
-    fn new(index: &'a ZipIndex, codec: &'static Codec) -> Result<Unpacker<'a>> {
+    fn new(index: &'a ZipIndex<'a>, source: &'a Arc<dyn ReadAt>, codec: Option<&'static Codec>) -> Result<Unpacker<'a>> {
         let memory = |size| util::try_vec(size).ok_or(Error::OutOfMemory);
-        let input = Window { source: &index.source, data: memory(STORED_INPUT)?, start: 0, filled: 0 };
-        Ok(Unpacker { index, inflater: codec.inflater()?, input, output: memory(OUTPUT)? })
+        let input = Window { source, data: memory(STORED_INPUT)?, start: 0, filled: 0 };
+        let inflater = codec.map(|codec| Ok((codec.inflater()?, memory(OUTPUT)?))).transpose()?;
+        Ok(Unpacker { index, input, inflater })
     }
 
     /// Compares the list of the archive with what stands right before the data. 7-Zip has its own opinion about archives
     /// where the two differ.
     fn find(&mut self, index: u32) -> Option<Spot<'a>> {
-        let place = self.index.places.get(&index)?;
+        let place = self.index.places.get(&index).filter(|place| place.method == STORED || self.inflater.is_some())?;
         let start = 30 + place.name_len;
         // Usually the data follows soon, and a small file is all there already.
         let likely = (start as u64 + 64).saturating_add(place.packed).min(INPUT as u64) as usize;
@@ -289,14 +338,15 @@ impl<'a> Unpacker<'a> {
             }
             size = place.packed;
         } else {
-            if self.inflater.reset().is_err() {
+            let Some((inflater, output)) = &mut self.inflater else { return Ok(op_result::UNAVAILABLE) };
+            if inflater.reset().is_err() {
                 return Ok(op_result::UNAVAILABLE);
             }
             let mut is_end = false;
             while !is_end {
                 let mut filled = 0;
-                while !is_end && filled < self.output.len() {
-                    let Some(step) = self.inflater.step(self.input.until(at, end, INPUT), &mut self.output[filled..]) else {
+                while !is_end && filled < output.len() {
+                    let Some(step) = inflater.step(self.input.until(at, end, INPUT), &mut output[filled..]) else {
                         return Ok(op_result::DATA_ERROR);
                     };
                     if !step.is_end && (step.used, step.made) == (0, 0) {
@@ -311,7 +361,7 @@ impl<'a> Unpacker<'a> {
                 if size > place.size {
                     return Ok(op_result::DATA_ERROR);
                 }
-                let piece = &self.output[..filled];
+                let piece = &output[..filled];
                 crc.update(piece);
                 write(piece)?;
             }
@@ -517,13 +567,34 @@ fn is_name_of(name: &[u8], item: &Item) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::codec::tests::{both_ways, codec, with_codec};
     use crate::extract::{extract, ExtractOptions, Layout, Outcome, Problem};
     use crate::{Archive, OpenOptions};
+    use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    thread_local! {
+        /// See [`only_7_zip`].
+        pub(super) static ONLY_7_ZIP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Leaves everything to 7-Zip, also what is stored. That is what all others have to agree with. The jobs have to be
+    /// started on this very thread.
+    pub(crate) fn only_7_zip<T>(work: impl FnOnce() -> T) -> T {
+        /// Also after a panic, because the thread may go on with another test.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ONLY_7_ZIP.set(false);
+            }
+        }
+        let _reset = Reset;
+        ONLY_7_ZIP.set(true);
+        work()
+    }
 
     struct Folder(PathBuf);
 
@@ -610,7 +681,7 @@ mod tests {
     /// What the codec alone says about every item, or `None` for what it does not take on.
     fn verdicts(archive: &Archive) -> Vec<Option<i32>> {
         let index = ZipIndex::of(&archive.info).unwrap();
-        let mut unpacker = Unpacker::new(&index, codec()).unwrap();
+        let mut unpacker = Unpacker::new(&index, &index.source, Some(codec())).unwrap();
         archive.info.items.iter().map(|item| unpacker.find(item.index).map(|spot| unpacker.unpack(&spot, |_| Ok(())).unwrap())).collect()
     }
 
@@ -636,7 +707,26 @@ mod tests {
         (outcome, files)
     }
 
-    /// Both ways have to tell the same about an archive, and leave the same behind. Returns what is wrong with it.
+    /// What is left to 7-Zip if there is no codec, or `None` if it gets everything from the start.
+    fn left_without_codec(archive: &Archive) -> Option<HashSet<u32>> {
+        let index = ZipIndex::for_job(&archive.info, None, |_| true)?;
+        let passes: Vec<Vec<u32>> = archive.info.items.iter().map(|item| vec![item.index]).collect();
+        let left = [1, 4].map(|workers| {
+            let unpack = |unpacker: &mut Unpacker, _: u32, spot: &Spot| {
+                assert!(unpacker.inflater.is_none() && spot.place.method == STORED);
+                let (mut len, mut crc) = (0, Crc::default());
+                let result = unpacker.unpack(spot, |data| { len += data.len() as u64; crc.update(data); Ok(()) })?;
+                assert!(result != op_result::OK || (len, crc.value()) == spot.measure());
+                Ok(result == op_result::OK)
+            };
+            index.unpack_each(None, &passes, workers, unpack).unwrap()
+        });
+        assert_eq!(left[0], left[1]);
+        left.into_iter().next()
+    }
+
+    /// Every way has to tell the same about an archive as 7-Zip alone, and leave the same behind. Returns what is wrong with
+    /// it.
     fn compare(dir: &Folder, bytes: &[u8]) -> Vec<Problem> {
         let path = dir.0.join(format!("{}.zip", util::unique_id()));
         fs::write(&path, bytes).unwrap();
@@ -644,12 +734,16 @@ mod tests {
         let look = || {
             let (outcome, files) = unpacked(&archive, &dir.0.join("out"));
             let said = outcome.map(|o| (o.files, o.bytes, o.failures, o.skipped, o.placed));
-            (crate::create::test(&archive, &Arc::default()).unwrap(), said, files)
+            let progress = Arc::<crate::extract::Progress>::default();
+            let problems = crate::create::test(&archive, &progress).unwrap();
+            ((problems, progress.files_done.load(Ordering::Relaxed)), said, files)
         };
-        let (without, with) = (look(), with_codec(look));
-        assert_eq!((&without.0, &without.1), (&with.0, &with.1));
-        assert!(without.2 == with.2);
-        with.0
+        let expected = only_7_zip(look);
+        for found in [look(), with_codec(look)] {
+            assert_eq!((&found.0, &found.1), (&expected.0, &expected.1));
+            assert!(found.2 == expected.2);
+        }
+        expected.0.0
     }
 
     #[test]
@@ -681,7 +775,7 @@ mod tests {
         let passes: Vec<Vec<u32>> = (0..files.len() as u32).map(|i| vec![i]).collect();
         for workers in [1, 4] {
             let (index, count) = (ZipIndex::of(&archive.info).unwrap(), AtomicUsize::new(0));
-            let left = index.unpack_each(codec(), &passes, workers, |unpacker, number, spot| {
+            let left = index.unpack_each(Some(codec()), &passes, workers, |unpacker, number, spot| {
                 let mut out = Vec::new();
                 assert_eq!(unpacker.unpack(spot, |data| { out.extend_from_slice(data); Ok(()) }), Ok(op_result::OK));
                 assert_eq!(((out.len() as u64, sum_of(&out)), files[number as usize].crc), (spot.measure(), sum_of(&out)));
@@ -740,6 +834,114 @@ mod tests {
         assert_eq!(compare(&dir, &filling), []);
     }
 
+    #[test]
+    fn stored_files_need_no_codec() {
+        let dir = Folder::new("quick-stored");
+        let long = text(3 * STORED_INPUT + 12_345);
+        let files = [
+            stored("nothing.txt", b""),
+            stored("a/small.txt", b"stored"),
+            stored("long.txt", &long),
+            stored("exactly.txt", &long[..STORED_INPUT]),
+            stored("a/one more.txt", &long[..STORED_INPUT + 1]),
+            File { flags: 8, local: |header| header[14..26].fill(0), ..stored("streamed.txt", &long[..50_000]) },
+        ];
+        let path = dir.0.join("x.zip");
+        for before in [[].as_slice(), &[b"MZ".as_slice(), &[0; 70_000]].concat()] {
+            let bytes = [before, &zip(&files)].concat();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(left_without_codec(&open(&path)), Some(HashSet::new()));
+            assert_eq!(compare(&dir, &bytes), []);
+        }
+        // A link is nothing to unpack, so it does not make this another kind of archive.
+        let link = File { external: 0o120777 << 16, ..stored("link", b"long.txt") };
+        let bytes = zip(&[files.as_slice(), &[link]].concat());
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(left_without_codec(&open(&path)), Some(HashSet::from([files.len() as u32])));
+        compare(&dir, &bytes);
+    }
+
+    /// Without a codec, two ways are only taken if there is something to be gained from that.
+    #[test]
+    fn few_stored_files_are_left_to_7_zip() {
+        const ENOUGH: u64 = 8 << 20;
+        let is = |files: &[(bool, u64)]| is_worth_it(files.iter().copied());
+        assert!(is(&[(true, 0)]) && is(&[(true, 5), (true, 7)]) && !is(&[]) && !is(&[(false, 5)]) && !is(&[(false, 0)]));
+        assert!(is(&[(true, ENOUGH), (false, ENOUGH / 128)]) && !is(&[(true, ENOUGH), (false, ENOUGH / 128 + 1)]));
+        assert!(!is(&[(true, ENOUGH - 1), (false, 0)]) && is(&[(false, 0), (true, ENOUGH - 1), (true, 1)]));
+        assert!(!is(&[(true, u64::MAX), (false, u64::MAX), (false, u64::MAX)]));
+
+        let dir = Folder::new("quick-mixed");
+        let long = text(ENOUGH as usize / 2);
+        let (first, second) = (stored("a.jpg", &long), stored("c/c.jpg", &long));
+        let broken = |file: &File| File { crc: file.crc ^ 1, ..file.clone() };
+        let (few, many) = (deflated("b.txt", &long[..50_000]), deflated("b.txt", &long[..70_000]));
+        for (files, left, wrong) in [
+            ([first.clone(), few.clone(), second.clone()], Some([1].as_slice()), [].as_slice()),
+            ([first.clone(), broken(&few), second.clone()], Some(&[1]), &["b.txt"]),
+            ([first.clone(), few.clone(), broken(&second)], Some(&[1, 2]), &["c/c.jpg"]),
+            ([broken(&first), broken(&few), second.clone()], Some(&[0, 1]), &["a.jpg", "b.txt"]),
+            ([first.clone(), many.clone(), second.clone()], None, &[]),
+            ([first.clone(), broken(&many), second.clone()], None, &["b.txt"]),
+            ([broken(&first), many, second.clone()], None, &["a.jpg"]),
+        ] {
+            let bytes = zip(&files);
+            let path = dir.0.join("mixed.zip");
+            fs::write(&path, &bytes).unwrap();
+            let archive = open(&path);
+            assert_eq!(left_without_codec(&archive), left.map(|left| left.iter().copied().collect()));
+            // It only matters what somebody wants to have.
+            assert!(ZipIndex::for_job(&archive.info, None, |index| index != 1).is_some() && ZipIndex::for_job(&archive.info, None, |index| index == 1).is_none());
+            assert!(ZipIndex::for_job(&archive.info, Some(codec()), |index| index == 1).is_some());
+            assert_eq!(compare(&dir, &bytes).iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), wrong);
+        }
+    }
+
+    #[test]
+    fn damage_to_stored_files_is_noticed_without_a_codec() {
+        let dir = Folder::new("quick-stored-damage");
+        let data = text(1_200_000);
+        let good = stored("b.txt", &data);
+        let (before, after) = (stored("a.txt", &data[..5000]), stored("c.txt", &data[..5000]));
+        let changed = |at: usize| {
+            let mut file = good.clone();
+            file.data[at] ^= 0x10;
+            file
+        };
+        // Whether 7-Zip finds something wrong as well. It does not look at everything that stands before the data.
+        let bad: [(File, bool); 12] = [
+            (File { crc: good.crc ^ 1, ..good.clone() }, true),
+            (changed(0), true),
+            (changed(data.len() / 2), true),
+            (changed(data.len() - 1), true),
+            (File { size: good.size - 1, ..good.clone() }, true),
+            (File { size: good.size + 1, ..good.clone() }, true),
+            (File { data: data[..data.len() - 1].to_vec(), ..good.clone() }, true),
+            (File { data: Vec::new(), ..good.clone() }, true),
+            (File { local: |header| header[0] = b'x', ..good.clone() }, true),
+            (File { local: |header| header[8] = 8, ..good.clone() }, false),
+            (File { local: |header| header[14] ^= 1, ..good.clone() }, false),
+            (File { local: |header| header[30] = b'x', ..good.clone() }, false),
+        ];
+        let path = dir.0.join("bad.zip");
+        for (number, (file, is_wrong)) in bad.into_iter().enumerate() {
+            let bytes = zip(&[before.clone(), file, after.clone()]);
+            fs::write(&path, &bytes).unwrap();
+            if let Some(left) = left_without_codec(&open(&path)) {
+                assert_eq!(left, HashSet::from([1]), "{number}");
+            }
+            let problems = compare(&dir, &bytes);
+            assert!(!is_wrong || problems.iter().any(|p| p.path == "b.txt"), "{number}: {problems:?}");
+        }
+        // Cut off at the end, and with a piece missing in the middle.
+        let whole = zip(&[before, good, after]);
+        for bytes in [&whole[..whole.len() - 30], &whole[..whole.len() / 2], &[&whole[..100_000], &whole[101_000..]].concat()] {
+            assert!(!compare(&dir, bytes).is_empty());
+        }
+        // Without the first part, 7-Zip has nothing to say about the file that is gone, and then nobody else has either.
+        compare(&dir, &whole[1000..]);
+    }
+
     /// A single bit is enough, wherever in the archive it is.
     #[test]
     fn every_changed_bit_is_noticed_as_before() {
@@ -753,7 +955,8 @@ mod tests {
             // The list itself can be so wrong that it is no archive any more.
             let Ok(archive) = Archive::open(&path, &OpenOptions::default()) else { continue };
             let test = || crate::create::test(&archive, &Arc::default());
-            assert_eq!(test(), with_codec(test), "{at}");
+            let expected = only_7_zip(test);
+            assert_eq!((&test(), &with_codec(test)), (&expected, &expected), "{at}");
         }
     }
 
@@ -814,12 +1017,13 @@ mod tests {
         let dir = Folder::new("quick-stop");
         let path = dir.0.join("x.zip");
         fs::write(&path, zip(&vec![deflated("a.txt", b"a"); 100])).unwrap();
-        let index = ZipIndex::of(&open(&path).info).unwrap();
+        let archive = open(&path);
+        let index = ZipIndex::of(&archive.info).unwrap();
         let passes: Vec<Vec<u32>> = (0..100).map(|i| vec![i]).collect();
         for workers in [1, 5] {
-            assert_eq!(index.unpack_each(codec(), &passes, workers, |_, _, _| Err(Error::Cancelled)), Err(Error::Cancelled));
-            assert!(matches!(index.unpack_each(codec(), &passes, workers, |_, _, _| panic!("on purpose")), Err(Error::Other(_))));
-            assert_eq!(index.unpack_each(codec(), &passes, workers, |_, index, _| Ok(index != 7)), Ok(HashSet::from([7])));
+            assert_eq!(index.unpack_each(Some(codec()), &passes, workers, |_, _, _| Err(Error::Cancelled)), Err(Error::Cancelled));
+            assert!(matches!(index.unpack_each(Some(codec()), &passes, workers, |_, _, _| panic!("on purpose")), Err(Error::Other(_))));
+            assert_eq!(index.unpack_each(Some(codec()), &passes, workers, |_, index, _| Ok(index != 7)), Ok(HashSet::from([7])));
         }
         both_ways(|_| {
             let progress = Arc::<crate::extract::Progress>::default();

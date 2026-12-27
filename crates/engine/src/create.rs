@@ -699,7 +699,8 @@ fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> 
 
     let mut workers = test_workers(info, &files);
     let mut passes = test_passes(info, &files, workers);
-    let quick = codec::get().and_then(|codec| Some((codec, ZipIndex::of(info)?)));
+    let codec = codec::get();
+    let quick = ZipIndex::for_job(info, codec, |_| true);
     let shared = Arc::new(TestShared {
         progress: progress.clone(),
         names: info.items.iter().map(|i| (i.index, i.path.clone())).collect(),
@@ -708,7 +709,7 @@ fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> 
         fatal: Mutex::default(),
         whole: passes.len() == 1 && quick.is_none(),
     });
-    if let Some((codec, index)) = &quick {
+    if let Some(index) = &quick {
         let left = test_quickly(index, codec, &passes, workers, &shared)?;
         files.retain(|item| left.contains(&item.index));
         workers = test_workers(info, &files);
@@ -752,7 +753,7 @@ fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> 
 }
 
 /// Tests the ordinary files of a ZIP archive without 7-Zip. Returns those that somebody still has to look at.
-fn test_quickly(index: &ZipIndex, codec: &'static Codec, passes: &[Vec<u32>], workers: usize, shared: &TestShared) -> Result<HashSet<u32>> {
+fn test_quickly(index: &ZipIndex, codec: Option<&'static Codec>, passes: &[Vec<u32>], workers: usize, shared: &TestShared) -> Result<HashSet<u32>> {
     let progress = &shared.progress;
     index.unpack_each(codec, passes, workers, |unpacker: &mut Unpacker, index: u32, spot: &Spot| {
         let proceed = || if progress.control.proceed() { Ok(()) } else { Err(Error::Cancelled) };
@@ -1510,6 +1511,7 @@ impl ICryptoGetTextPassword2_Impl for UpdateCallback_Impl {
 mod tests {
     use super::*;
     use crate::codec::tests::{both_ways, with_codec};
+    use crate::spans::tests::only_7_zip;
 
     fn volumes(limit: u64) -> (PathBuf, Volumes) {
         let dir = std::env::temp_dir().join(format!("dz-parts-{}", util::unique_id()));
@@ -1748,8 +1750,8 @@ mod tests {
                 let sums = std::mem::take(&mut *lock(&sums));
                 sums
             };
-            let (theirs, ours) = (sums(), with_codec(sums));
-            assert!(theirs.len() == 253 && theirs == ours);
+            let theirs = only_7_zip(sums);
+            assert!(theirs.len() == 253 && theirs == sums() && theirs == with_codec(sums));
             drop(archive);
             both_ways(|_| {
                 let progress = Arc::<Progress>::default();
@@ -1764,6 +1766,29 @@ mod tests {
             content.crc = content.crc.map(|crc| crc ^ 1);
             both_ways(|_| assert_eq!(verify_created(&other, None, &Arc::default()).unwrap().len(), 1));
         }
+    }
+
+    /// Not a single file is left to 7-Zip if none of them has to be decompressed.
+    #[test]
+    fn stored_files_are_tested_without_the_codec() {
+        let dir = Folder::new("test-stored");
+        dir.write("in/large.bin", noise(3_000_000, 5));
+        dir.write("in/empty.txt", "");
+        dir.write("in/sub/small.txt", "abc");
+        let options = CreateOptions { level: Level::Store, ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+        let created = create(&[dir.0.join("in")], &options, &Arc::default()).unwrap();
+        let archive = Archive::open(&created.output, &ArchiveOptions::default()).unwrap();
+        let info = &archive.info;
+        let passes: Vec<Vec<u32>> = info.items.iter().filter(|i| !i.is_dir).map(|i| vec![i.index]).collect();
+        let sums = Sums::default();
+        let shared = TestShared { progress: Arc::default(), names: HashMap::new(), problems: Mutex::default(), sums: Some(sums.clone()), fatal: Mutex::default(), whole: false };
+        let index = ZipIndex::for_job(info, None, |_| true).unwrap();
+        assert_eq!(test_quickly(&index, None, &passes, 2, &shared), Ok(HashSet::new()));
+        let progress = &shared.progress;
+        assert_eq!((progress.done.load(Ordering::Relaxed), progress.files_done.load(Ordering::Relaxed)), (3_000_003, 3));
+        let theirs = Sums::default();
+        assert_eq!(only_7_zip(|| run_test(&archive, &Arc::default(), Some(theirs.clone()))), Ok(vec![]));
+        assert_eq!(*lock(&sums), *lock(&theirs));
     }
 
     fn test_together() {
