@@ -397,6 +397,20 @@ struct Enlargement {
     window: (f32, f32),
 }
 
+/// Someone goes on turning the wheel at the edge of an enlarged picture.
+struct Push {
+    down: bool,
+    since: f64,
+    notches: f32,
+}
+
+impl Push {
+    /// More of a push than what is left of the turn that has led to the edge.
+    fn is_meant(&self, now: f64) -> bool {
+        self.notches >= 3.0 && now - self.since >= 0.3
+    }
+}
+
 /// Zoom steps from the toolbar, applied where the picture's place is known.
 #[derive(Clone, Copy)]
 enum Zoom {
@@ -522,6 +536,7 @@ pub struct Show {
     pressed_at: (f32, f32),
     wheel: f32,
     wheeled_at: f64,
+    push: Option<Push>,
     strip: Strip,
     /// What was on the screen last, shown until the next picture is ready.
     held: Vec<usize>,
@@ -649,6 +664,7 @@ impl Show {
             pressed_at: (0.0, 0.0),
             wheel: 0.0,
             wheeled_at: 0.0,
+            push: None,
             strip,
             held: Vec::new(),
             held_since: 0.0,
@@ -1667,7 +1683,7 @@ impl Show {
             self.entry = Some(Enlargement { level, page: part, window: (0.5, 0.5) });
         }
         self.camera = Camera::new();
-        self.rest = 0.0;
+        (self.rest, self.push) = (0.0, None);
     }
 
     fn draw_sheet(&mut self, ui: &mut Ui, view: Rect, shown: &[usize], fit: Detail, flight: Flight) {
@@ -1847,8 +1863,28 @@ impl Show {
 
     /// To the next page as if all of them were lying below each other.
     fn scroll_on(&mut self, ui: &mut Ui, forward: bool) {
+        self.push = None;
         self.step(ui, forward);
         self.from_below = !forward;
+    }
+
+    /// The wheel is turned at the edge of an enlarged picture. Goes on after a pause or a good push, so that pages are not
+    /// turned by accident.
+    fn push_on(&mut self, ui: &mut Ui, wheel: f32, paused: bool) {
+        // The next one is not there yet. It would be left out.
+        if !self.held.contains(&self.at) {
+            return;
+        }
+        let (down, now) = (wheel > 0.0, ui.s.time);
+        // Touchpads send fractions of a notch, and go on doing so for a while after the fingers have left them.
+        let notches = if wheel.fract() == 0.0 { wheel.abs() } else { 0.0 };
+        let push = self.push.take().filter(|push| push.down == down && notches > 0.0).unwrap_or(Push { down, since: now, notches: 0.0 });
+        let push = Push { notches: push.notches + notches, ..push };
+        if paused || push.is_meant(now) {
+            self.scroll_on(ui, down);
+        } else {
+            self.push = Some(push);
+        }
     }
 
     fn page_input(&mut self, ui: &mut Ui, view: Rect) {
@@ -1859,8 +1895,8 @@ impl Show {
         if wheel != 0.0 && !self.wheel_zooms(ui) {
             let paused = ui.s.time - std::mem::replace(&mut self.wheeled_at, ui.s.time) > 0.2;
             let down = wheel > 0.0;
-            // Whoever has enlarged a photo by hand wants to look around in it.
-            let turns = self.mode == PageMode::Comic || self.camera.fresh || self.config.keep_zoom;
+            // Whoever has enlarged a photo by hand wants to look around in it, unless it is only read from top to bottom.
+            let turns = self.mode == PageMode::Comic || self.camera.fresh || self.config.keep_zoom || self.placed.w <= view.w + 1.0;
             if self.camera.fit || turns && self.placed.h <= view.h + 1.0 {
                 // Touchpads send fractions of a notch.
                 if self.wheel * wheel < 0.0 {
@@ -1878,10 +1914,10 @@ impl Show {
                     self.rest = 0.0;
                 }
                 self.rest += wheel * 120.0;
+                self.push = None;
                 ui.s.animating = true;
-            } else if paused {
-                // Only after a pause at the edge, so that pages are not turned by accident.
-                self.scroll_on(ui, down);
+            } else {
+                self.push_on(ui, wheel, paused);
             }
         }
         let back = ui.key_shift(VK_SPACE);
@@ -3587,6 +3623,97 @@ mod tests {
         assert_eq!(press(MiddleClick::Close), (None, true, false));
         drop(c);
         crate::gfx::shutdown();
+    }
+
+    /// Turns the wheel by so many notches, some time after the last time. Returns the picture that comes then.
+    fn turn_wheel(show: &mut Show, state: &mut crate::ui::State, notches: f32, seconds: f64) -> usize {
+        let c = Canvas::offscreen(800.0, 600.0, 1.0).unwrap();
+        let (view, flight) = (Rect::new(0.0, 0.0, 800.0, 600.0), Flight { shown: 1.0, cell: None });
+        (state.time, state.dt, state.input.wheel) = (state.time + seconds, seconds as f32, notches);
+        let mut ui = Ui::begin(&c, DARK, state);
+        let shown = [show.at];
+        if show.held != shown {
+            show.turn_over(&mut ui, view, flight, &shown);
+        }
+        show.draw_sheet(&mut ui, view, &shown, Detail::Fit(800, 600), flight);
+        show.page_input(&mut ui, view);
+        ui.end();
+        show.at
+    }
+
+    #[test]
+    fn the_wheel_goes_on_from_long_pictures() {
+        const TICK: f64 = 0.05;
+        let begin = |size: (f32, f32)| {
+            let (mut show, mut state) = (photos(&Config::default()), crate::ui::State::default());
+            (show.at, show.sizes) = (4, (0..9).map(|i| (i, size)).collect());
+            turn_wheel(&mut show, &mut state, 0.0, 1.0);
+            (show, state)
+        };
+        // How often the wheel has to be turned until another picture comes.
+        let until = |show: &mut Show, state: &mut crate::ui::State, notches: f32, seconds: f64| {
+            let from = show.at;
+            (1..=200).find(|_| turn_wheel(show, state, notches, seconds) != from)
+        };
+        let to_edge = |show: &mut Show, state: &mut crate::ui::State| {
+            while show.has_room(Rect::new(0.0, 0.0, 800.0, 600.0), true) {
+                assert_eq!(turn_wheel(show, state, 1.0, TICK), 4);
+            }
+        };
+
+        // 2400 pixels are 20 notches. Whoever just goes on turning gets to the next one, and to the one after it.
+        let (mut show, mut state) = begin((500.0, 3000.0));
+        for next in [5, 6] {
+            let turns = until(&mut show, &mut state, 1.0, TICK);
+            assert!(turns.is_some_and(|n| (24..34).contains(&n)), "{turns:?}");
+            turn_wheel(&mut show, &mut state, 0.0, TICK);
+            assert_eq!((show.at, show.placed.y), (next, 0.0));
+        }
+        // The same way back, where they begin at their ends.
+        turn_wheel(&mut show, &mut state, 1.0, 1.0);
+        let turns = until(&mut show, &mut state, -1.0, TICK);
+        assert!(turns.is_some_and(|n| n < 14), "{turns:?}");
+        turn_wheel(&mut show, &mut state, 0.0, TICK);
+        assert_eq!((show.at, show.placed.bottom()), (5, 600.0));
+        assert!(until(&mut show, &mut state, -1.0, TICK).is_some_and(|n| (24..34).contains(&n)) && show.at == 4);
+
+        // What is left of a turn does not lead on, and neither does turning to and fro.
+        let (mut show, mut state) = begin((500.0, 3000.0));
+        to_edge(&mut show, &mut state);
+        for _ in 0..5 {
+            assert_eq!(turn_wheel(&mut show, &mut state, 2.0, TICK), 4);
+        }
+        turn_wheel(&mut show, &mut state, -1.0, TICK);
+        to_edge(&mut show, &mut state);
+        assert_eq!([2.0, 2.0, 2.0].map(|n| turn_wheel(&mut show, &mut state, n, TICK)), [4; 3]);
+        // After a pause, one notch is enough.
+        turn_wheel(&mut show, &mut state, 0.0, 0.3);
+        assert_eq!(turn_wheel(&mut show, &mut state, 1.0, 0.0), 5);
+        // Touchpads go on by themselves for a while.
+        let (mut show, mut state) = begin((500.0, 3000.0));
+        to_edge(&mut show, &mut state);
+        assert_eq!(until(&mut show, &mut state, 0.25, 0.02), None);
+        assert_eq!(turn_wheel(&mut show, &mut state, 0.25, 0.3), 5);
+
+        // A long picture that was enlarged by hand is read like that as well, but not one that is wider than the window.
+        let enlarged = |zoom| {
+            let (mut show, mut state) = begin((1080.0, 2340.0));
+            show.zoom = Some(zoom);
+            turn_wheel(&mut show, &mut state, 0.0, TICK);
+            show.zoom = Some(zoom);
+            for _ in 0..40 {
+                turn_wheel(&mut show, &mut state, 0.0, TICK);
+            }
+            assert!(!show.camera.fit && show.placed.h > 700.0);
+            (until(&mut show, &mut state, 1.0, TICK).is_some(), show.at)
+        };
+        assert_eq!((enlarged(Zoom::In), enlarged(Zoom::Actual)), ((true, 5), (false, 4)));
+
+        // One that is still on its way is not left out.
+        let (mut show, _) = begin((500.0, 3000.0));
+        show.at = 5;
+        with_ui(|ui| show.push_on(ui, 3.0, true));
+        assert_eq!((show.at, show.held.as_slice()), (5, &[4][..]));
     }
 
     /// Hands over a frame, in which nothing is drawn.
