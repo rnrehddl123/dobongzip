@@ -451,6 +451,8 @@ pub struct Film {
     /// When the last picture comes, as soon as it was there. Without sound, Windows sometimes says that a film is over while
     /// its clock is still a few pictures behind.
     last: Cell<Option<f64>>,
+    /// Somebody has sent it to another place since it was over for the last time.
+    is_sent: Cell<bool>,
 }
 
 const BLACK: MFARGB = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
@@ -492,6 +494,7 @@ impl Film {
                 speck: RefCell::default(),
                 next: Cell::new(None),
                 last: Cell::new(None),
+                is_sent: Cell::new(false),
             };
             film.engine.SetSourceFromByteStream(&Bytes::start(source, film.rounds.clone()), &BSTR::from(name))?;
             if from > 0.0 {
@@ -503,13 +506,18 @@ impl Film {
 
     /// What has happened since the last time.
     pub fn events(&self) -> Vec<Event> {
-        let events = std::mem::take(&mut *lock(&self.inbox.events));
+        let mut events = std::mem::take(&mut *lock(&self.inbox.events));
         if events.contains(&Event::Loaded) {
             self.is_loaded.set(true);
         }
+        // The news of the end may come when somebody has just sent it elsewhere. It is not at the end any more then.
+        if self.is_sent.get() && (self.next.get().is_some() || self.is_seeking() || !self.is_at_end()) {
+            events.retain(|event| *event != Event::Ended);
+        }
         if events.contains(&Event::Ended) {
+            self.is_sent.set(false);
             // In units of 100 nanoseconds, and before zero if there has not been any.
-            self.last.set(unsafe { self.engine.OnVideoStreamTick() }.ok().map(|time| time as f64 / 1e7));
+            self.last.set(self.tick().map(|time| time as f64 / 1e7));
         }
         if !events.is_empty() && !self.is_seeking() {
             if let Some(next) = self.next.take() {
@@ -538,6 +546,10 @@ impl Film {
         unsafe { self.engine.IsSeeking() }.as_bool()
     }
 
+    fn is_at_end(&self) -> bool {
+        unsafe { self.engine.IsEnded() }.as_bool()
+    }
+
     /// There is not enough of the film to go on.
     pub fn is_waiting(&self) -> bool {
         self.is_seeking() || unsafe { self.engine.GetReadyState() } < MF_MEDIA_ENGINE_READY_HAVE_FUTURE_DATA.0 as u16
@@ -551,6 +563,7 @@ impl Film {
     /// Whoever pulls the mouse along the film wants to go to many places in a moment. It goes to the last one of them.
     pub fn seek(&self, time: f64) {
         self.last.set(None);
+        self.is_sent.set(true);
         if self.is_seeking() {
             self.next.set(Some(time));
         } else {
@@ -709,6 +722,17 @@ impl Film {
         true
     }
 
+    /// Asks for the time of the picture that is there now, for others than [`Film::draw`]. The answer only comes once for each picture,
+    /// so it has to hear from here that there is another one.
+    fn tick(&self) -> Option<i64> {
+        let time = unsafe { self.engine.OnVideoStreamTick() }.ok();
+        // Before zero, there is nothing new.
+        if time.is_some_and(|time| time >= 0) {
+            self.fetched.borrow_mut().time = None;
+        }
+        time
+    }
+
     /// Films of some kinds never arrive in another place while they stand still, and do not even begin after that, unless
     /// somebody asks for the picture there.
     fn nudge(&self) {
@@ -721,7 +745,7 @@ impl Film {
         if let Some(speck) = &*speck {
             let area = RECT { left: 0, top: 0, right: SIDE as i32, bottom: SIDE as i32 };
             unsafe {
-                let _ = self.engine.OnVideoStreamTick();
+                self.tick();
                 let _ = self.engine.TransferVideoFrame(speck, None, &area, Some(&BLACK));
             }
         }
@@ -735,7 +759,7 @@ impl Film {
 
     /// The picture that can be seen at the moment.
     pub fn picture(&self) -> Result<Pixels> {
-        let _ = unsafe { self.engine.OnVideoStreamTick() };
+        self.tick();
         self.picture_within(u32::MAX, u32::MAX, Vec::new(), &mut None)
     }
 
@@ -858,6 +882,16 @@ pub mod tests {
             heard.extend(film.events());
         }
         heard
+    }
+
+    /// Whether it has told that it is over, and nobody has listened yet.
+    pub fn has_told_the_end(film: &Film) -> bool {
+        lock(&film.inbox.events).contains(&Event::Ended)
+    }
+
+    /// As if the player had only got around to telling this now.
+    pub fn tell_the_end(film: &Film) {
+        lock(&film.inbox.events).push(Event::Ended);
     }
 
     fn colors(pixels: &Pixels) -> usize {
@@ -1116,6 +1150,57 @@ pub mod tests {
         show(&c);
         assert_eq!(film.refused_by.get(), Some(c.generation()));
         drop((film, c));
+        shutdown();
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn a_film_that_stands_still_shows_the_place_it_was_sent_to() {
+        if !ready() {
+            return;
+        }
+        // Such a canvas has no place for a film that comes by itself.
+        let c = Canvas::offscreen(96.0, 64.0, 1.0).unwrap();
+        // Says where the old picture has stayed.
+        let stays_at = || {
+            let film = Film::with(Graphics::shared(), Arc::new(TINY.to_vec()), "tiny.mp4", 0.0, Waker::none()).unwrap();
+            film.set_volume(0.0, true);
+            film.play();
+            wait_for(&film, |e| e.contains(&Event::Loaded));
+            film.pause();
+            let shown = || film.fetched.borrow().pixels.as_ref().map(|p| p.data.clone());
+            let show = || {
+                c.begin(Color::CLEAR);
+                film.show(&c, c.whole());
+                c.end(false).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let began = Instant::now();
+            while shown().is_none() {
+                show();
+                assert!(began.elapsed() < Duration::from_secs(10), "no picture at all");
+            }
+            [2.0, 0.8, 2.6].into_iter().find(|place| {
+                // Until there is nothing new.
+                (0..10).for_each(|_| show());
+                let before = shown();
+                film.seek(*place);
+                // Whoever helps the film on its way is the first to hear that the picture has come.
+                let mut calm = 0;
+                while calm < 20 {
+                    film.nudge();
+                    calm = if film.is_seeking() { 0 } else { calm + 1 };
+                    assert!(began.elapsed() < Duration::from_secs(20), "never arrives at {place}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                show();
+                shown() == before
+            })
+        };
+        // On a computer that has a lot to do, the player of Windows itself forgets a picture now and then, but not each time.
+        let places: Vec<f64> = std::iter::repeat_with(stays_at).take(4).map_while(|place| place).collect();
+        assert!(places.len() < 4, "still the old picture at {places:?}");
+        drop(c);
         shutdown();
         gfx::shutdown();
     }

@@ -497,10 +497,13 @@ impl Playback {
         }
     }
 
+    /// The last place to go to. At the very end, there is nothing to be seen.
+    fn last_place(&self) -> f64 {
+        self.duration().map_or(f64::MAX, |d| (d - if self.is_helped() { 1.0 } else { 0.2 }).max(0.0))
+    }
+
     pub fn seek(&mut self, time: f64) {
-        // At the very end, there is nothing to be seen.
-        let last = self.duration().map_or(f64::MAX, |d| (d - if self.is_helped() { 1.0 } else { 0.2 }).max(0.0));
-        let time = time.max(0.0).min(last);
+        let time = time.max(0.0).min(self.last_place());
         self.is_over = false;
         self.wanted = Some((time, Instant::now()));
         self.go_where_wanted();
@@ -529,6 +532,10 @@ impl Playback {
                 self.answer = None;
             }
             self.hire(Need::Wish);
+            // From the very end, ffmpeg would have nothing to show, as if it could not play the film.
+            if self.time() > self.last_place() {
+                self.seek(self.time());
+            }
         } else if !with_ffmpeg && self.is_helped() {
             self.go_back_to_windows(self.time());
         }
@@ -774,7 +781,8 @@ impl Playback {
             }
             Some(Answer::Yes(helper)) if self.need != Need::Sound || helper.about.audio.is_some() => {
                 self.way = self.first_way();
-                let from = self.time();
+                // It may have come to its end while the answer was on its way.
+                let from = self.time().min(self.last_place());
                 self.stage = Stage::Bridged;
                 self.wanted = None;
                 self.next = Some(self.bridged(from));
@@ -1028,7 +1036,7 @@ mod tests {
 
     use crate::ffmpeg::tests::made_with;
     use crate::gfx::{self, Color};
-    use crate::media::tests::{ready, TINY};
+    use crate::media::tests::{has_told_the_end, ready, tell_the_end, TINY};
     use crate::stream::tests::Folder;
 
     /// A film in front of somebody who hears everything.
@@ -1433,6 +1441,115 @@ mod tests {
         show.playback.do_without();
         show.until(|p| is_playing(p) && p.time() > 1.1);
         assert!(show.playback.time() < 2.0);
+        end();
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn ffmpeg_can_be_wished_for_at_the_end() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("wished-late");
+        let origin = Origin::File(dir.write("tiny.mp4", TINY));
+        let is_there = |p: &Playback| p.now.as_ref().is_some_and(|now| now.bridge.is_some());
+        // It has been over for a while, or stands still right before that.
+        for place in [None, Some(2.7)] {
+            let mut show = Show::new(origin.clone(), Some(tool.clone()), false);
+            show.until(is_playing);
+            if let Some(place) = place {
+                show.playback.pause();
+                show.playback.seek(place);
+                assert!(show.rests_at() > 2.5);
+            } else {
+                show.playback.seek(99.0);
+                show.until(Playback::is_over);
+            }
+            show.news.clear();
+            show.playback.let_help(true);
+            let from = show.playback.time();
+            assert!((1.8..2.2).contains(&from) && !show.playback.is_over(), "{place:?}: {from}");
+            show.until(is_there);
+            assert!(show.playback.is_helped() && show.news[0] == News::Helped, "{place:?}: {:?}", show.news);
+            assert_eq!(show.playback.is_paused() && !show.playback.is_over(), place.is_some(), "{place:?}");
+            show.playback.play();
+            show.until(Playback::is_over);
+            assert_eq!(show.news, [News::Helped, News::Ended], "{place:?}");
+        }
+
+        // It comes to its end while ffmpeg is still being looked for. That stays so, and it can be watched again.
+        let mut show = Show::new(origin.clone(), None, false);
+        let is_allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (own, found) = (is_allowed.clone(), tool.clone());
+        show.playback.find = Arc::new(move || {
+            while !own.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Some(found.clone())
+        });
+        show.until(|p| is_playing(p) && p.time() > 0.2);
+        show.playback.let_help(true);
+        show.until(Playback::is_over);
+        is_allowed.store(true, std::sync::atomic::Ordering::Release);
+        show.until(is_there);
+        assert_eq!((show.news.as_slice(), show.playback.is_over()), (&[News::Ended, News::Helped][..], true));
+        show.playback.play();
+        show.until(|p| is_playing(p) && (0.2..1.5).contains(&p.time()));
+
+        // If there is no ffmpeg, it goes on from there without it.
+        let mut show = Show::new(origin, None, false);
+        show.until(is_playing);
+        show.playback.seek(99.0);
+        show.until(Playback::is_over);
+        show.playback.let_help(true);
+        show.until(|p| matches!(p.status(), Status::NeedsTool(Need::Wish)));
+        show.news.clear();
+        show.playback.do_without();
+        show.until(Playback::is_over);
+        assert_eq!(show.news, [News::Ended]);
+        end();
+    }
+
+    /// Whoever goes to another place in the very moment in which the film ends gets there.
+    #[test]
+    fn an_end_that_is_told_too_late_does_not_count() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("late-end");
+        let origin = Origin::File(dir.write("tiny.mp4", TINY));
+        let film = |show: &Show, what: fn(&Film) -> bool| show.playback.now.as_ref().and_then(|now| now.film.as_ref()).is_some_and(what);
+        let goes_on = |show: &mut Show, from: f64, how: &str| {
+            show.until(|p| p.is_over() || is_playing(p) && p.time() > from + 0.2);
+            assert!(!show.playback.is_over() && show.playback.time() < from + 1.5 && show.news.is_empty(), "{how}: {} {:?}", show.playback.time(), show.news);
+        };
+        // It has told so, but nobody has heard it yet.
+        let mut show = Show::new(origin.clone(), None, false);
+        show.until(is_playing);
+        show.playback.seek(2.5);
+        show.until(is_playing);
+        let began = Instant::now();
+        while !film(&show, has_told_the_end) {
+            assert!(began.elapsed() < Duration::from_secs(30), "it does not end");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        show.playback.seek(0.5);
+        goes_on(&mut show, 0.5, "before");
+
+        // It only tells so when it is on its way already, or when it has just arrived.
+        for is_there in [false, true] {
+            let mut show = Show::new(origin.clone(), None, false);
+            show.until(is_playing);
+            show.playback.seek(0.5);
+            if is_there {
+                show.until(is_playing);
+            }
+            tell_the_end(show.playback.films().next().unwrap());
+            goes_on(&mut show, 0.5, if is_there { "after" } else { "meanwhile" });
+            // The real one still counts, once.
+            show.playback.seek(99.0);
+            show.until(Playback::is_over);
+            show.wait(50);
+            assert!(show.news == [News::Ended] && Some(show.playback.time()) == show.playback.duration(), "{:?}", show.news);
+        }
         end();
     }
 
