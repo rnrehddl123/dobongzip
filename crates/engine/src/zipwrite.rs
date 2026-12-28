@@ -5,7 +5,8 @@
 //! again, so that every program can read them. What nothing is gained from is stored as it is.
 //!
 //! Whoever is free takes the next piece of work, and everything gets into the archive in the order it was taken in. Nobody
-//! runs far ahead of that, so there is never more than a few pieces per processor in memory.
+//! runs far ahead of that, so there is never more than a few pieces per processor in memory. Only there, one after the other, they
+//! are also encrypted: where a piece begins in its file is not known before.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -29,9 +30,10 @@ use crate::identity::Identity;
 use crate::sevenzip::*;
 use crate::streams::{hresult_from_io, lock, Control, Failure};
 use crate::util;
+use crate::zipcrypt::Cipher;
 
 /// Larger files are cut into pieces of this size. Looking back only 32 KB, Deflate loses next to nothing at the borders.
-const CHUNK: usize = 4 << 20;
+pub(crate) const CHUNK: usize = 4 << 20;
 /// So far does Deflate look back. The codec can do that beyond the beginning of a piece.
 const WINDOW: usize = 32 << 10;
 /// So much of a file tells whether compressing it is worth it.
@@ -58,6 +60,8 @@ pub(crate) struct Settings {
     pub auto: bool,
     /// Tells when files were created and opened as well.
     pub all_times: bool,
+    /// Encrypts all files. It has to be one without a [`crate::create::PasswordProblem`].
+    pub password: Option<String>,
     pub threads: usize,
     /// The files are on a disk that has to move its head for each of them.
     pub one_reader: bool,
@@ -69,6 +73,11 @@ impl Settings {
         let cpus = util::cpu_count();
         let wanted = wanted.map_or(cpus, |threads| (threads as usize).min(cpus));
         wanted.min((util::memory().1 / 2 / WORKER_MEMORY) as usize).max(1)
+    }
+
+    /// Whether it makes sense to try to compress a file at all.
+    pub fn is_tried(&self, name: &str, size: u64) -> bool {
+        self.level > 0 && size > 0 && !(self.auto && is_compressed(name, size))
     }
 }
 
@@ -107,6 +116,7 @@ pub(crate) fn write(sources: &[&Source], settings: &Settings, output: &mut dyn O
         all_times: settings.all_times,
         all: Vec::new(),
         current: None,
+        room: Vec::new(),
         finished: Finished::default(),
         progress,
     };
@@ -214,6 +224,7 @@ struct Entry {
     identity: Option<Identity>,
     times: Times,
     compressed: bool,
+    cipher: Option<Cipher>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -224,10 +235,6 @@ struct Times {
 }
 
 impl Opened<'_> {
-    fn entry(&self, compressed: bool) -> Entry {
-        Entry { index: self.index, size: self.size, identity: self.identity, times: self.times, compressed }
-    }
-
     /// Less than asked for if the file has become shorter.
     fn read(&self, offset: u64, most: usize) -> Result<Arc<Vec<u8>>> {
         let wanted = self.size.saturating_sub(offset).min(most as u64) as usize;
@@ -401,6 +408,13 @@ impl<'a> Job<'a> {
         })
     }
 
+    /// How a file begins in the archive. Making the keys for it takes longer than compressing a small file, so that is not left to
+    /// the only one who writes.
+    fn begin(&self, opened: &Opened, compressed: bool) -> Result<Part> {
+        let cipher = self.settings.password.as_deref().map(Cipher::new).transpose()?;
+        Ok(Part::Begin(Entry { index: opened.index, size: opened.size, identity: opened.identity, times: opened.times, compressed, cipher }))
+    }
+
     fn load(&self, range: Range<usize>) -> Result<Vec<Loaded<'a>>> {
         let load = |index: usize| {
             if self.sources[index].is_dir {
@@ -450,7 +464,7 @@ impl<'a> Job<'a> {
                 }
                 let mut parts = Vec::new();
                 if number == 0 {
-                    parts.push(Part::Begin(large.opened.entry(compressed)));
+                    parts.push(self.begin(&large.opened, compressed)?);
                 }
                 parts.push(packer.pack_chunk(&before, &data, compressed, is_last)?);
                 if is_last {
@@ -467,7 +481,7 @@ impl<'a> Job<'a> {
                 Loaded::Unreadable(problem) => parts.push(Part::Unreadable(problem)),
                 Loaded::Whole(opened, data) => {
                     let packed = packer.pack_whole(&opened, &data)?;
-                    parts.push(Part::Begin(opened.entry(packed.is_some())));
+                    parts.push(self.begin(&opened, packed.is_some())?);
                     parts.push(Part::Data { crc: sum_of(&data), length: data.len() as u64, data: packed.unwrap_or_else(|| data.clone()) });
                     parts.push(Part::End);
                     done(data.len());
@@ -481,7 +495,7 @@ impl<'a> Job<'a> {
                         let data = opened.read(number * CHUNK as u64, CHUNK)?;
                         if number == 0 {
                             compressed = packer.is_worth_it(&opened, &data)?;
-                            parts.push(Part::Begin(opened.entry(compressed)));
+                            parts.push(self.begin(&opened, compressed)?);
                         }
                         parts.push(packer.pack_chunk(&before, &data, compressed, number + 1 == count)?);
                         before = end_of(&data).to_vec();
@@ -557,11 +571,6 @@ impl<'a> Packer<'a> {
         Packer { settings, control, encoder: None, scout: None, deflater: None }
     }
 
-    /// Whether it makes sense to try at all.
-    fn is_tried(&self, source: &Source, size: u64) -> bool {
-        self.settings.level > 0 && size > 0 && !(self.settings.auto && is_compressed(&source.name, size))
-    }
-
     /// How large the result may be for a file of this size.
     fn limit(&self, size: usize) -> usize {
         // Saving less than two percent is not worth the time that it takes to extract that.
@@ -570,7 +579,7 @@ impl<'a> Packer<'a> {
 
     /// For a file that is cut into pieces, of which this is the first one.
     fn is_worth_it(&mut self, opened: &Opened, first: &Arc<Vec<u8>>) -> Result<bool> {
-        let is_tried = self.is_tried(opened.source, opened.size);
+        let is_tried = self.settings.is_tried(&opened.source.name, opened.size);
         if !is_tried || !self.settings.auto {
             return Ok(is_tried);
         }
@@ -585,7 +594,7 @@ impl<'a> Packer<'a> {
     /// `None` if the file is better stored as it is.
     fn pack_whole(&mut self, opened: &Opened, data: &Arc<Vec<u8>>) -> Result<Option<Arc<Vec<u8>>>> {
         let size = data.len();
-        if !self.is_tried(opened.source, size as u64) || self.settings.auto && size > SAMPLE && !self.do_parts_shrink(opened, size as u64, data)? {
+        if !self.settings.is_tried(&opened.source.name, size as u64) || self.settings.auto && size > SAMPLE && !self.do_parts_shrink(opened, size as u64, data)? {
             return Ok(None);
         }
         Ok(self.pack(&[], data, 0..size, true, self.limit(size))?.map(Arc::new))
@@ -1007,6 +1016,8 @@ impl Buffered<'_> {
 
 /// From here on, a number does not fit into 32 bits, or means that it is somewhere else.
 const TOO_LARGE: u64 = 0xFFFF_FFFF;
+/// So much is encrypted at once. It still fits into the memory of the processor.
+const ENCRYPTED: usize = 64 << 10;
 
 /// What both lists of a ZIP file tell about an item.
 #[derive(Default)]
@@ -1014,6 +1025,7 @@ struct Record {
     index: usize,
     is_dir: bool,
     compressed: bool,
+    encrypted: bool,
     crc: u32,
     packed: u64,
     size: u64,
@@ -1029,8 +1041,10 @@ struct Archive<'a> {
     sources: &'a [&'a Source],
     all_times: bool,
     all: Vec<Record>,
-    /// The file that is being written, and what is known about it.
-    current: Option<(Record, Taken)>,
+    /// The file that is being written, what is known about it, and what encrypts it.
+    current: Option<(Record, Taken, Option<Cipher>)>,
+    /// For what has just been encrypted.
+    room: Vec<u8>,
     finished: Finished,
     progress: &'a Progress,
 }
@@ -1049,17 +1063,32 @@ fn short(number: u64) -> [u8; 4] {
 impl Record {
     /// What both lists have in common, from the version to the checksum.
     fn start(&self, name: &str, is_large: bool) -> Vec<u8> {
-        let version: u16 = if is_large { 45 } else if self.is_dir || self.compressed { 20 } else { 10 };
+        let version: u16 = if self.encrypted { 51 } else if is_large { 45 } else if self.is_dir || self.compressed { 20 } else { 10 };
         // Names are always written as UTF-8. Only this says so.
-        let flags: u16 = if name.is_ascii() { 0 } else { 0x0800 };
-        let method: u16 = if self.compressed { 8 } else { 0 };
+        let flags: u16 = if name.is_ascii() { 0 } else { 0x0800 } | self.encrypted as u16;
+        let method = if self.encrypted { 99 } else { self.method() };
+        // Of an encrypted file, this would tell something about what is in there.
+        let crc = if self.encrypted { 0 } else { self.crc };
         let mut out = Vec::with_capacity(100 + name.len());
         for number in [version, flags, method] {
             out.extend(number.to_le_bytes());
         }
         out.extend(dos_time(self.times.modified).to_le_bytes());
-        out.extend(self.crc.to_le_bytes());
+        out.extend(crc.to_le_bytes());
         out
+    }
+
+    fn method(&self) -> u16 {
+        if self.compressed { 8 } else { 0 }
+    }
+
+    /// Both lists also tell how a file is encrypted: with AES-256 (3) as in AE-2. The real method has its place here as well.
+    fn encryption(&self) -> Vec<u8> {
+        if !self.encrypted {
+            return Vec::new();
+        }
+        let [low, high] = self.method().to_le_bytes();
+        vec![0x01, 0x99, 7, 0, 2, 0, b'A', b'E', 3, low, high]
     }
 
     fn local(&self, name: &str) -> Vec<u8> {
@@ -1068,14 +1097,17 @@ impl Record {
         let (packed, size) = if self.has_room { (TOO_LARGE, TOO_LARGE) } else { (self.packed, self.size) };
         out.extend(short(packed));
         out.extend(short(size));
-        out.extend((name.len() as u16).to_le_bytes());
-        out.extend((if self.has_room { 20u16 } else { 0 }).to_le_bytes());
-        out.extend(name.as_bytes());
+        let mut extra = Vec::new();
         if self.has_room {
-            out.extend([1, 0, 16, 0]);
-            out.extend(self.size.to_le_bytes());
-            out.extend(self.packed.to_le_bytes());
+            extra.extend([1, 0, 16, 0]);
+            extra.extend(self.size.to_le_bytes());
+            extra.extend(self.packed.to_le_bytes());
         }
+        extra.extend(self.encryption());
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend((extra.len() as u16).to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(extra);
         out
     }
 
@@ -1092,6 +1124,7 @@ impl Record {
             extra.extend([0x0A, 0, 32, 0, 0, 0, 0, 0, 1, 0, 24, 0]);
             times.iter().for_each(|time| extra.extend(time.to_le_bytes()));
         }
+        extra.extend(self.encryption());
         let mut out = b"PK\x01\x02".to_vec();
         out.extend([63, 0]); // the version of the format that was used for writing this, on Windows
         out.extend(self.start(name, !large.is_empty()));
@@ -1129,6 +1162,7 @@ fn dos_time(modified: u64) -> u32 {
         FIRST
     }
 }
+
 impl Archive<'_> {
     fn add(&mut self, parts: Vec<Part>) -> Result<()> {
         parts.into_iter().try_for_each(|part| self.add_part(part))
@@ -1158,22 +1192,35 @@ impl Archive<'_> {
                 self.all.push(record);
             }
             Part::Unreadable(problem) => self.finished.unreadable.push(problem),
-            Part::Begin(Entry { index, size, identity, times, compressed }) => {
+            Part::Begin(Entry { index, size, identity, times, compressed, cipher }) => {
                 // Even if nothing at all is gained, it does not get much larger.
                 let has_room = size.saturating_add(size / 1000 + 1024) >= TOO_LARGE;
-                let record = self.begin(Record { index, compressed, times, has_room, ..Default::default() })?;
-                self.current = Some((record, Taken { size, identity, sum: Arc::default() }));
+                let mut record = self.begin(Record { index, compressed, encrypted: cipher.is_some(), times, has_room, ..Default::default() })?;
+                if let Some(cipher) = &cipher {
+                    record.packed = Cipher::OVERHEAD;
+                    self.output.write(&cipher.head)?;
+                }
+                self.current = Some((record, Taken { size, identity, sum: Arc::default() }, cipher));
             }
             Part::Data { data, crc, length } => {
-                if let Some((record, _)) = &mut self.current {
+                if let Some((record, _, cipher)) = &mut self.current {
                     record.crc = Crc::combine(record.crc, crc, length);
                     record.packed += data.len() as u64;
                     record.size += length;
-                    self.output.write(&data)?;
+                    let Some(cipher) = cipher else { return self.output.write(&data) };
+                    self.room.resize(ENCRYPTED, 0);
+                    for piece in data.chunks(ENCRYPTED) {
+                        let room = &mut self.room[..piece.len()];
+                        cipher.encrypt(piece, room)?;
+                        self.output.write(room)?;
+                    }
                 }
             }
             Part::End => {
-                if let Some((record, mut taken)) = self.current.take() {
+                if let Some((record, mut taken, cipher)) = self.current.take() {
+                    if let Some(cipher) = cipher {
+                        self.output.write(&cipher.finish()?)?;
+                    }
                     // Only now all of it is known.
                     let name = stored_name(self.sources[record.index]);
                     self.output.replace(record.offset, &record.local(&name))?;
@@ -1264,7 +1311,7 @@ mod tests {
     }
 
     fn settings(level: u32, auto: bool, threads: usize) -> Settings {
-        Settings { level, codec: crate::codec::tests::get(), word_size: None, auto, all_times: false, threads, one_reader: false }
+        Settings { level, codec: crate::codec::tests::get(), word_size: None, auto, all_times: false, password: None, threads, one_reader: false }
     }
 
     fn noise(len: usize, seed: u64) -> Vec<u8> {
@@ -1292,17 +1339,30 @@ mod tests {
         (out, finished)
     }
 
-    /// Lets 7-Zip and the codec read the archive and compares everything. Returns the methods.
-    fn check(dir: &Folder, archive: &[u8], expected: &[(&str, &[u8])]) -> Vec<String> {
+    const PASSWORD: &str = "p@ss word 1";
+
+    fn open(dir: &Folder, archive: &[u8], password: Option<&str>) -> Opener {
         let path = dir.0.join(format!("{}.zip", util::unique_id()));
         fs::write(&path, archive).unwrap();
-        let opened = Opener::open(&path, &OpenOptions::default()).unwrap();
+        Opener::open(&path, &OpenOptions { password: password.map(Into::into), ..Default::default() }).unwrap()
+    }
+
+    /// Lets 7-Zip and the codec read the archive and compares everything. Returns the methods.
+    fn check(dir: &Folder, archive: &[u8], expected: &[(&str, &[u8])]) -> Vec<String> {
+        check_with(dir, archive, None, expected)
+    }
+
+    fn check_with(dir: &Folder, archive: &[u8], password: Option<&str>, expected: &[(&str, &[u8])]) -> Vec<String> {
+        let opened = open(dir, archive, password);
         assert_eq!(opened.info.items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), expected.iter().map(|(name, _)| *name).collect::<Vec<_>>());
         assert!(!opened.info.damaged);
         both_ways(|_| assert_eq!(crate::create::test(&opened, &Arc::default()), Ok(vec![])));
         for (item, (name, data)) in opened.info.items.iter().zip(expected) {
             assert!(opened.read(item.index, 1 << 30).unwrap() == *data, "{name}");
-            assert_eq!((item.size, item.crc), (Some(data.len() as u64), Some(sum_of(data))), "{name}");
+            // The checksum of an encrypted file is nobody's business.
+            let crc = password.is_none().then(|| sum_of(data));
+            assert_eq!((item.size, item.crc, item.encrypted), (Some(data.len() as u64), crc, password.is_some()), "{name}");
+            assert_eq!(item.method.contains("AES-256"), password.is_some(), "{name}: {}", item.method);
         }
         opened.info.items.iter().map(|i| i.method.to_string()).collect()
     }
@@ -1398,11 +1458,52 @@ mod tests {
         }
         // It makes no difference who did what.
         assert!(results[0] == results[1] && results[0] == results[2]);
-        for ((name, data), method) in expected.iter().zip(check(&dir, &results[0], &expected)) {
-            let is_compressed = !name.contains("noise") && data.len() > 1;
-            assert_eq!(method.contains("Deflate"), is_compressed, "{name}: {method}");
-        }
+        let is_compressed = |methods: Vec<String>| {
+            for ((name, data), method) in expected.iter().zip(methods) {
+                assert_eq!(method.contains("Deflate"), !name.contains("noise") && data.len() > 1, "{name}: {method}");
+            }
+        };
+        is_compressed(check(&dir, &results[0], &expected));
         assert!(results[0].len() < files.iter().map(|(_, data)| data.len()).sum::<usize>() * 6 / 10);
+
+        // With a password, no two archives are the same, but what is in there is.
+        for (threads, one_reader) in [(1, true), (util::cpu_count().max(2), false)] {
+            let (archive, finished) = pack(&sources, &Settings { one_reader, password: Some(PASSWORD.into()), ..settings(3, true, threads) });
+            is_compressed(check_with(&dir, &archive, Some(PASSWORD), &expected));
+            assert!((0..).zip(&files).all(|(i, (_, data))| lock(&finished.taken[&i].sum).of(data.len() as u64) == Some(sum_of(data))));
+            // Both lists tell how a file is encrypted, each of them in 11 bytes.
+            assert_eq!(archive.len(), results[0].len() + files.len() * (Cipher::OVERHEAD as usize + 2 * 11));
+        }
+    }
+
+    /// Whoever has the password finds out if anything has been changed, wherever that is.
+    #[test]
+    fn nobody_changes_an_encrypted_file_unnoticed() {
+        let dir = Folder::new("tampered");
+        let files: [(&str, Vec<u8>); 2] = [("text.txt", text(CHUNK + 100_000, 5)), ("empty.txt", Vec::new())];
+        let sources: Vec<Source> = files.iter().map(|(name, data)| dir.source(name, data, data.len() as u64)).collect();
+        let (good, _) = pack(&sources, &Settings { password: Some(PASSWORD.into()), ..settings(3, true, 4) });
+        let problems = |archive: &[u8], password: &str| {
+            let problems = crate::create::test(&open(&dir, archive, Some(password)), &Arc::default());
+            problems.map(|problems| problems.into_iter().map(|problem| problem.path).collect::<Vec<_>>())
+        };
+        assert_eq!(problems(&good, PASSWORD), Ok(vec![]));
+        for password in ["p@ss word 2", "p@ss word", "P@ss word 1", " "] {
+            // One in 65,536 gets past the first look. Then it is the code at the end that is wrong.
+            assert_eq!(problems(&good, password), Ok(files.iter().map(|(name, _)| name.to_string()).collect()), "{password}");
+        }
+        let mut end = 0;
+        for ((name, data), item) in files.iter().zip(&open(&dir, &good, None).info.items) {
+            let start = end + 30 + name.len() + 11;
+            end = start + item.packed.unwrap() as usize;
+            assert!(data.is_empty() == (end - start == Cipher::OVERHEAD as usize));
+            // The salt, what tells a wrong password, the data if there is any, and the code.
+            for at in [start, start + 15, start + 16, start + 17, start + 18, (start + end) / 2, end - 11, end - 10, end - 1] {
+                let mut bad = good.clone();
+                bad[at] ^= 1;
+                assert_eq!(problems(&bad, PASSWORD), Ok(vec![name.to_string()]), "{name} {}", at - start);
+            }
+        }
     }
 
     #[test]
@@ -1534,12 +1635,10 @@ mod tests {
         ];
         let sources: Vec<Source> = files.iter().map(|(name, data, size)| dir.source(name, data, *size)).collect();
         let expected: Vec<(&str, &[u8])> = files.iter().map(|(name, data, _)| (*name, *data)).collect();
-        for threads in [1, 8] {
-            for one_reader in [false, true] {
-                let (archive, finished) = pack(&sources, &Settings { one_reader, ..settings(5, true, threads) });
-                check(&dir, &archive, &expected);
-                assert!(finished.taken.values().all(|taken| lock(&taken.sum).of(taken.size).is_some()));
-            }
+        for (threads, one_reader, password) in [(1, false, None), (1, true, Some(PASSWORD)), (8, false, Some(PASSWORD)), (8, true, None)] {
+            let (archive, finished) = pack(&sources, &Settings { one_reader, password: password.map(Into::into), ..settings(5, true, threads) });
+            check_with(&dir, &archive, password, &expected);
+            assert!(finished.taken.values().all(|taken| lock(&taken.sum).of(taken.size).is_some()));
         }
     }
 
@@ -1672,8 +1771,8 @@ mod tests {
         let mut sources: Vec<Source> = (0..40).map(|i| dir.source(&format!("{i}.bin"), &noise(200_000, i), 200_000)).collect();
         sources.push(dir.source("large.bin", &noise(5 * CHUNK, 5), 5 * CHUNK as u64));
         let list: Vec<&Source> = sources.iter().collect();
-        for threads in [1, 2, 16] {
-            let settings = settings(3, false, threads);
+        for (threads, password) in [(1, None), (2, None), (16, None), (1, Some(PASSWORD)), (16, Some(PASSWORD))] {
+            let settings = Settings { password: password.map(Into::into), ..settings(3, false, threads) };
             assert_eq!(write(&list, &settings, &mut Full(3 << 20), &Progress::default()).err(), Some(Error::NoSpace { needed: 0, free: 0 }));
             assert!(matches!(write(&list, &settings, &mut Broken, &Progress::default()).err(), Some(Error::Other(_))));
             // Cancelled before it begins, in the middle, and while it is paused.
@@ -1720,13 +1819,16 @@ mod tests {
         // Large once by its size, once by both sizes, and the last one by where it is.
         let sources = [huge("packed.bin"), huge("stored.mp4"), dir.source("last.txt", b"last", 4)];
         let path = dir.0.join("huge.zip");
-        let mut output = Disk(File::create(&path).unwrap());
-        write(&sources.iter().collect::<Vec<_>>(), &settings(1, true, util::cpu_count()), &mut output, &Progress::default()).unwrap();
-        drop(output);
-        let archive = Opener::open(&path, &OpenOptions::default()).unwrap();
-        let sizes: Vec<_> = archive.info.items.iter().map(|i| (i.size.unwrap(), i.packed.unwrap() >= 4 << 30)).collect();
-        assert_eq!(sizes, [(size, false), (size, true), (4, false)]);
-        assert_eq!(crate::create::test(&archive, &Arc::default()), Ok(vec![]));
-        assert_eq!(archive.read(2, 100).unwrap(), b"last");
+        for password in [None, Some(PASSWORD.to_string())] {
+            let mut output = Disk(File::create(&path).unwrap());
+            let settings = Settings { password: password.clone(), ..settings(1, true, util::cpu_count()) };
+            write(&sources.iter().collect::<Vec<_>>(), &settings, &mut output, &Progress::default()).unwrap();
+            drop(output);
+            let archive = Opener::open(&path, &OpenOptions { password, ..Default::default() }).unwrap();
+            let sizes: Vec<_> = archive.info.items.iter().map(|i| (i.size.unwrap(), i.packed.unwrap() >= 4 << 30)).collect();
+            assert_eq!(sizes, [(size, false), (size, true), (4, false)]);
+            assert_eq!(crate::create::test(&archive, &Arc::default()), Ok(vec![]));
+            assert_eq!(archive.read(2, 100).unwrap(), b"last");
+        }
     }
 }

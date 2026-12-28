@@ -1,7 +1,8 @@
 # Measures how fast the engine compresses, extracts and tests seven kinds of data, and how much it writes to the disk for that.
-# scripts\bench.ps1 [-Rounds 3] [-Kinds zip,7z] [-Cases logs,small] [-Csv before.csv]
-# Once through everything takes about a minute or two. For deciding whether a change has made something faster, take -Rounds 3 or
-# more, before and after it, while the computer has nothing else to do.
+# scripts\bench.ps1 [-Rounds 3] [-Kinds zip,7z] [-Cases logs,small] [-Level best] [-Password secret] [-Csv before.csv]
+# Once through everything takes about a minute or two, and much longer with a password or a high level. For deciding whether a change
+# has made something faster, take -Rounds 3 or more, before and after it, while the computer has nothing else to do.
+# 7z.dll does all of the compressing. For the full version, $env:DZ_CODEC_PATH has to be the path of target\codec\release\dz_codec.dll.
 # The data is made anew each time in %TEMP%\dz-bench, always the same, and deleted afterwards. Only the programs come from this
 # Windows, so numbers of "programs" can only be compared on the same computer. The small program that does the measuring uses the
 # engine as it is now, stays in %TEMP%\dz-bench-tool for the next time, and does not touch the target folder.
@@ -15,6 +16,10 @@ param(
     [ValidateRange(1, 99)][int]$Rounds = 1,
     [ValidateSet('zip', '7z')][string[]]$Kinds = @('zip', '7z'),
     [ValidateSet('backup', 'logs', 'programs', 'packed', 'small', 'large', 'video')][string[]]$Cases = @('backup', 'logs', 'programs', 'packed', 'small', 'large', 'video'),
+    # The names of the program. The first one is what it takes unless somebody chooses another.
+    [ValidateSet('auto', 'store', 'fast', 'normal', 'high', 'best')][string]$Level = 'auto',
+    # Encrypts the archives with AES-256.
+    [string]$Password = '',
     # Also writes the numbers into a file, for comparing them with others.
     [string]$Csv = ''
 )
@@ -51,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use dz_engine::create::{create, test, CreateOptions, Kind};
+use dz_engine::create::{create, test, CreateOptions, Kind, Level};
 use dz_engine::extract::{extract, ExtractOptions, Layout};
 use dz_engine::{Archive, OpenOptions};
 
@@ -241,6 +246,29 @@ fn size_of(files: &[PathBuf]) -> u64 {
     files.iter().map(|file| file.metadata().unwrap().len()).sum()
 }
 
+fn level_of(name: &str) -> Level {
+    match name {
+        "auto" => Level::Auto,
+        "store" => Level::Store,
+        "fast" => Level::Fast,
+        "normal" => Level::Normal,
+        "high" => Level::High,
+        "best" => Level::Best,
+        other => panic!("there is no level called {other}"),
+    }
+}
+
+/// It comes last if there is one.
+fn password(rest: &[&str]) -> Option<String> {
+    rest.first().map(|password| password.to_string())
+}
+
+fn open(path: &str, rest: &[&str]) -> Archive {
+    let archive = Archive::open(path.as_ref(), &OpenOptions { password: password(rest), ..Default::default() }).unwrap();
+    assert_eq!(archive.info.encrypted, !rest.is_empty());
+    archive
+}
+
 fn main() {
     if let Some(path) = std::env::var("DZ_CODEC_PATH").ok().filter(|p| !p.is_empty()) {
         dz_engine::codec::use_codec(Path::new(&path)).unwrap();
@@ -255,21 +283,21 @@ fn main() {
             make(case, folder.as_ref());
             (PathBuf::from(folder), true)
         }
-        ["compress", kind, from, to] => {
+        ["compress", kind, level, from, to, rest @ ..] => {
             let kind = if *kind == "zip" { Kind::Zip } else { Kind::SevenZip };
-            let created = create(&[from.into()], &CreateOptions::new(to.into(), kind), &Arc::default()).unwrap();
+            let options = CreateOptions { level: level_of(level), password: password(rest), ..CreateOptions::new(to.into(), kind) };
+            let created = create(&[from.into()], &options, &Arc::default()).unwrap();
             assert!(created.failures.is_empty() && !created.left_out);
             (created.output, false)
         }
-        ["extract", from, to] => {
-            let archive = Archive::open(from.as_ref(), &OpenOptions::default()).unwrap();
+        ["extract", from, to, rest @ ..] => {
+            let archive = open(from, rest);
             let options = ExtractOptions { layout: Layout::Flat, ..ExtractOptions::smart(to.as_ref()) };
             assert!(extract(&archive, &options, &Arc::default()).unwrap().is_complete());
             (PathBuf::from(to), false)
         }
-        ["test", from] => {
-            let archive = Archive::open(from.as_ref(), &OpenOptions::default()).unwrap();
-            assert!(test(&archive, &Arc::default()).unwrap().is_empty());
+        ["test", from, rest @ ..] => {
+            assert!(test(&open(from, rest), &Arc::default()).unwrap().is_empty());
             (PathBuf::from(from), false)
         }
         ["settle", path] => (PathBuf::from(path), true),
@@ -337,6 +365,7 @@ function Measure-Step([string[]]$Arguments, [string]$Output) {
 }
 
 $rows = @()
+$secret = @($Password | Where-Object { $_ })
 if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }
 New-Item -ItemType Directory $data | Out-Null
 try {
@@ -346,12 +375,12 @@ try {
             Write-Progress 'dz-bench' "$case, $kind" -PercentComplete (100 * $number++ / ($Cases.Count * $Kinds.Count))
             $from, $archive, $to = "$data\$case", "$data\$case.$kind", "$data\out"
             if (-not (Test-Path -LiteralPath $from)) { $made = Invoke-Tool 'make', $case, $from }
-            $compress = Measure-Step ('compress', $kind, $from, $archive) $archive
-            $extract = Measure-Step ('extract', $archive, $to) $to
-            $test = Measure-Step ('test', $archive) ''
+            $compress = Measure-Step (@('compress', $kind, $Level, $from, $archive) + $secret) $archive
+            $extract = Measure-Step (@('extract', $archive, $to) + $secret) $to
+            $test = Measure-Step (@('test', $archive) + $secret) ''
             if ($extract.Files -ne $made.files -or $extract.Bytes -ne $made.bytes) { throw "${case}.${kind}: $($extract.Files) files came out of it, and $($made.files) went in." }
             $rows += [pscustomobject]@{
-                Case = $case; Kind = $kind; Files = $made.files; SourceBytes = $made.bytes; ArchiveBytes = $compress.Bytes
+                Case = $case; Kind = $kind; Level = $Level; Encrypted = [bool]$secret; Files = $made.files; SourceBytes = $made.bytes; ArchiveBytes = $compress.Bytes
                 CompressSeconds = $compress.Seconds; ExtractSeconds = $extract.Seconds; TestSeconds = $test.Seconds
                 CompressLogical = $compress.Logical; CompressPhysical = $compress.Physical; ExtractLogical = $extract.Logical; ExtractPhysical = $extract.Physical
             }
@@ -385,5 +414,5 @@ $rows | Format-Table -AutoSize @(
     @{ n = 'X logical'; e = { & $mb $_.ExtractLogical }; a = 'right' }
     @{ n = 'X physical'; e = { & $mb $_.ExtractPhysical }; a = 'right' }
 ) | Out-String -Width 200
-"median of $Rounds, MB written while compressing (C) and extracting (X)"
+"level $Level$($secret ? ', encrypted' : ''), median of $Rounds, MB written while compressing (C) and extracting (X)"
 if ($Csv) { $rows | Export-Csv $Csv; "written to $Csv" }

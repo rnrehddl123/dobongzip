@@ -421,14 +421,16 @@ fn compression_level(level: Level, kind: Kind, sources: &[Source]) -> u32 {
     }
 }
 
+fn check_password(options: &CreateOptions) -> Result<()> {
+    let Some(problem) = options.password.as_ref().and_then(|p| password_problem(options.kind, p)) else { return Ok(()) };
+    let reason = match problem {
+        PasswordProblem::Characters => tr("ZIP 암호에는 영문·숫자·기호만 쓸 수 있습니다.", "ZIP passwords can only have English letters, digits and symbols."),
+        PasswordProblem::TooLong => tr("ZIP 암호는 99자까지만 쓸 수 있습니다.", "ZIP passwords can have no more than 99 characters."),
+    };
+    Err(Error::Other(reason.into()))
+}
+
 fn configure(handler: &impl Interface, options: &CreateOptions, level: u32) -> Result<()> {
-    if let Some(problem) = options.password.as_ref().and_then(|p| password_problem(options.kind, p)) {
-        let reason = match problem {
-            PasswordProblem::Characters => tr("ZIP 암호에는 영문·숫자·기호만 쓸 수 있습니다.", "ZIP passwords can only have English letters, digits and symbols."),
-            PasswordProblem::TooLong => tr("ZIP 암호는 99자까지만 쓸 수 있습니다.", "ZIP passwords can have no more than 99 characters."),
-        };
-        return Err(Error::Other(reason.into()));
-    }
     let settings: ISetProperties = handler.cast().map_err(|e| Error::from_hresult(e.code()))?;
     let mut list = vec![("x", PropVar::from_u32(level))];
     match options.kind {
@@ -539,11 +541,14 @@ enum Writer {
     Own(zipwrite::Settings),
 }
 
-/// What the writer for ordinary ZIP files needs. `None` leaves the archive to 7-Zip.
+/// What the writer for ordinary ZIP files needs. `None` leaves the archive to 7-Zip. With a password, that is still to be decided when it
+/// is clear what gets into the archive, see [`is_encrypted_here`].
 fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite::Settings> {
     // If nothing is compressed, it does not matter which method somebody has chosen for that.
     let is_deflate = options.level == Level::Store || matches!(options.method, None | Some(Method::Deflate));
-    let is_usual = options.kind == Kind::Zip && options.password.is_none() && is_deflate;
+    // 7-Zip is as fast at encrypting what is only stored, and nobody needs the old encryption to be any faster.
+    let is_open = options.password.is_none() || options.level != Level::Store && !options.weak_encryption;
+    let is_usual = options.kind == Kind::Zip && is_open && is_deflate;
     // The codec does not let anybody choose how long the repetitions are that it looks for. With its highest level, archives
     // are a few percent larger than with that of 7-Zip, and often even larger than with its own seventh one.
     let codec = codec::get().filter(|_| options.word_size.is_none() && options.level != Level::Best);
@@ -560,9 +565,24 @@ fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite
         word_size: options.word_size,
         auto: options.level == Level::Auto,
         all_times: options.all_times,
+        password: options.password.clone(),
         threads: zipwrite::Settings::threads_for(options.threads),
         one_reader: folders.iter().any(|folder| util::disk_info(folder).rotational),
     })
+}
+
+/// Whether files that have to be compressed are also encrypted here, and not by 7-Zip. There, a single processor compresses the largest one,
+/// and everybody waits for that. Here, all of them share it. But then everything is encrypted one after the other, and Windows takes longer
+/// than 7-Zip for the keys of every file. So this is only for whoever gains more than that from a large file.
+fn is_encrypted_here(found: &[Source], settings: &zipwrite::Settings) -> bool {
+    /// Making the keys of another file takes about as long as compressing so much. With two processors, that is about even.
+    const KEYS: u64 = 128 << 10;
+    /// More of them than this hardly gain anything, because of what is done one after the other.
+    const MOST: usize = 8;
+    let sum = |sizes: &mut dyn Iterator<Item = u64>| sizes.fold(0, u64::saturating_add);
+    let all = sum(&mut found.iter().filter(|s| !s.is_dir).map(|s| s.size.saturating_add(KEYS)));
+    let largest = found.iter().filter(|s| settings.is_tried(&s.name, s.size)).map(|s| s.size).max().unwrap_or(0);
+    settings.threads > 1 && largest > zipwrite::CHUNK as u64 && largest.saturating_mul(settings.threads.min(MOST) as u64) > all
 }
 
 pub fn create(sources: &[PathBuf], options: &CreateOptions, progress: &Arc<Progress>) -> Result<Created> {
@@ -571,22 +591,28 @@ pub fn create(sources: &[PathBuf], options: &CreateOptions, progress: &Arc<Progr
 }
 
 fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrite::Settings>, progress: &Arc<Progress>) -> Result<Created> {
-    if own.is_none() {
+    check_password(options)?;
+    // Everything that is not encrypted, and that nobody has left to 7-Zip.
+    let is_own = own.as_ref().is_some_and(|settings| settings.password.is_none());
+    if !is_own {
         // Whoever cannot do without it hears that before all folders have been looked through.
         Library::get().map_err(Error::Other)?;
     }
-    // A file that already has the name of the new archive is one like any other: the archive gets another name.
-    let Scan { found, mut failures, left_out: by_name, junk } = scan(sources, "", None, &options.leave_out, own.is_some());
+    // A file that already has the name of the new archive is one like any other: the archive gets another name. Only the writer from
+    // here asks again after opening a file, so nothing that could be out of date may get to 7-Zip.
+    let Scan { found, mut failures, left_out: by_name, junk } = scan(sources, "", None, &options.leave_out, is_own);
     if found.is_empty() {
         return Err(Error::Other(failures.first().map_or(tr("압축할 파일이 없습니다.", "There are no files to compress.").into(), |f| f.reason.clone())));
     }
-    let writer = match own {
+    let level = compression_level(options.level, options.kind, &found);
+    // If nearly everything is compressed already, 7-Zip only stores it, and nobody is faster at encrypting that.
+    let writer = match own.filter(|settings| is_own || level > 0 && is_encrypted_here(&found, settings)) {
         Some(settings) => Writer::Own(settings),
         None => {
             let library = Library::get().map_err(Error::Other)?;
             let format = library.format(options.kind.extension()).ok_or(Error::NotArchive)?;
             let handler = library.create_out(format).map_err(Error::from_hresult)?;
-            configure(&handler, options, compression_level(options.level, options.kind, &found))?;
+            configure(&handler, options, level)?;
             Writer::SevenZip(handler)
         }
     };
@@ -987,6 +1013,7 @@ pub fn modify(
         encrypt_names: info.headers_encrypted,
         ..CreateOptions::new(info.path.clone(), kind)
     };
+    check_password(&options)?;
     let handler: IOutArchive = archive.handler().cast().map_err(|e| Error::from_hresult(e.code()))?;
     configure(&handler, &options, compression_level(Level::Auto, kind, &found))?;
     changes.extend(found.into_iter().map(Change::Add));
@@ -1555,7 +1582,7 @@ impl ICryptoGetTextPassword2_Impl for UpdateCallback_Impl {
 mod tests {
     use super::*;
     use crate::codec::tests::{both_ways, with_codec};
-    use crate::identity::tests::{delete, disk_has, move_away, put_another, with_intruder, without, PERMISSIONS};
+    use crate::identity::tests::{delete, disk_has, move_away, put_another, with_intruder, without, OneWay, PERMISSIONS};
     use crate::identity::Ability;
     use crate::spans::tests::only_7_zip;
     use std::cell::{Cell, RefCell};
@@ -1653,7 +1680,7 @@ mod tests {
     /// Everything that somebody can see of an archive.
     fn listing(path: &Path) -> Vec<String> {
         let archive = Archive::open(path, &ArchiveOptions::default()).unwrap();
-        let show = |i: &Item| format!("{} {} {:?} {:?} {:?} {:?} {:?} {:x} {}", i.path, i.is_dir, i.size, i.crc, i.modified, i.created, i.accessed, i.attributes, i.encrypted);
+        let show = |i: &Item| format!("{} {} {:?} {:?} {:?} {:?} {:?} {:x} {} {}", i.path, i.is_dir, i.size, i.crc, i.modified, i.created, i.accessed, i.attributes, i.encrypted, i.method);
         archive.info.items.iter().map(show).collect()
     }
 
@@ -1677,14 +1704,27 @@ mod tests {
         fs::set_permissions(dir.0.join("in/plain.txt"), permissions).unwrap();
         let sources = [dir.0.join("in")];
         let volumes = Some(3_000_000);
-        for (level, all_times, volume_size) in [(Level::Store, false, None), (Level::Store, true, volumes), (Level::Auto, true, None), (Level::Auto, false, volumes), (Level::Best, false, None)] {
+        for (level, all_times, volume_size, password) in [
+            (Level::Store, false, None, None),
+            (Level::Store, true, volumes, None),
+            (Level::Auto, true, None, None),
+            (Level::Auto, false, volumes, None),
+            (Level::Best, false, None, None),
+            (Level::Auto, false, None, Some("p@ss word 1")),
+            (Level::Fast, true, volumes, Some("p@ss word 1")),
+            (Level::Best, false, volumes, Some("p@ss word 1")),
+        ] {
+            let password = password.map(str::to_string);
             let make = |name: &str, own: bool| {
-                let options = CreateOptions { level, all_times, volume_size, ..CreateOptions::new(dir.0.join(format!("{name}-{level:?}-{all_times}.zip")), Kind::Zip) };
-                let settings = own_settings(&sources, &options).filter(|_| own);
+                let output = dir.0.join(format!("{name}-{level:?}-{all_times}-{}.zip", password.is_some()));
+                let options = CreateOptions { level, all_times, volume_size, password: password.clone(), ..CreateOptions::new(output, Kind::Zip) };
+                // Also if this computer has a single processor.
+                let settings = own_settings(&sources, &options).filter(|_| own).map(|settings| zipwrite::Settings { threads: 4, ..settings });
                 assert_eq!(settings.is_some(), own);
+                assert!(settings.as_ref().is_none_or(|settings| password.is_none() || is_encrypted_here(&scan(&sources, "", None, &[], false).found, settings)));
                 let created = create_with(&sources, &options, settings, &Arc::default()).unwrap();
                 assert_eq!((created.files, created.failures.len()), (5, 0));
-                assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]), "{level:?} {own}");
+                assert_eq!(verify_created(&created, password.clone(), &Arc::default()), Ok(vec![]), "{level:?} {own}");
                 created.volumes
             };
             let (ours, theirs) = (make("own", true), make("7zip", false));
@@ -1693,6 +1733,74 @@ mod tests {
                 let read = |volumes: &[PathBuf]| volumes.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
                 assert!(read(&ours) == read(&theirs) && ours.len() == if volume_size.is_some() { 4 } else { 1 }, "{all_times}");
             }
+        }
+    }
+
+    /// The archive without what is encrypted, because that is different every time.
+    fn without_secrets(archive: &[u8]) -> Vec<u8> {
+        let number = |at: usize, len: usize| archive[at..at + len].iter().rev().fold(0, |sum, byte| sum << 8 | *byte as usize);
+        let mut rest = archive.to_vec();
+        let mut at = number(archive.len() - 6, 4);
+        while archive[at..].starts_with(b"PK\x01\x02") {
+            let start = number(at + 42, 4);
+            let start = start + 30 + number(start + 26, 2) + number(start + 28, 2);
+            rest[start..start + number(at + 20, 4)].fill(0);
+            at += 46 + number(at + 28, 2) + number(at + 30, 2) + number(at + 32, 2);
+        }
+        rest
+    }
+
+    /// Down to the last byte of every header, it is what 7-Zip makes of the same files.
+    #[test]
+    fn encrypted_files_are_described_as_7_zip_does_it() {
+        let dir = Folder::new("described");
+        dir.write("in/한글 폴더/문서.txt", "안녕하세요 ".repeat(9000));
+        dir.write("in/empty.txt", "");
+        dir.write("in/large.bin", noise(5_000_000, 3));
+        let sources = [dir.0.join("in")];
+        for all_times in [false, true] {
+            let password = Some("p@ss word 1".to_string());
+            let open = CreateOptions { level: Level::Store, all_times, ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+            let settings = zipwrite::Settings { password: password.clone(), ..own_settings(&sources, &open).unwrap() };
+            let created = create(&sources, &CreateOptions { password, ..open }, &Arc::default()).unwrap();
+            let found = scan(&sources, "", None, &[], false).found;
+            let mut ours = Vec::new();
+            zipwrite::write(&found.iter().collect::<Vec<_>>(), &settings, &mut ours, &Progress::default()).unwrap();
+            let theirs = fs::read(created.output).unwrap();
+            assert!(ours != theirs && without_secrets(&ours) == without_secrets(&theirs), "{all_times}");
+        }
+    }
+
+    #[test]
+    fn large_files_are_encrypted_here() {
+        const KB: u64 = 1 << 10;
+        const MB: u64 = 1 << 20;
+        let is_here = |threads: usize, files: &[(&str, u64, usize)]| {
+            let file = |name: &str, size: u64| Source { path: PathBuf::new(), name: name.into(), is_dir: false, size, attributes: 0x20, created: 0, accessed: 0, modified: 0 };
+            let mut found: Vec<Source> = files.iter().flat_map(|(name, size, count)| (0..*count).map(|_| file(name, *size))).collect();
+            // It does not matter how many of these there are.
+            found.extend((0..1000).map(|i| Source { is_dir: true, ..file(&i.to_string(), 0) }));
+            let options = CreateOptions { password: Some("a".into()), ..CreateOptions::new(PathBuf::from("x.zip"), Kind::Zip) };
+            is_encrypted_here(&found, &zipwrite::Settings { threads, ..own_settings(&[], &options).unwrap() })
+        };
+        // Each of them has been measured with both writers, on two processors and on 24.
+        for (files, with_two, with_many) in [
+            (&[("a.txt", 64 * MB, 1)][..], true, true),
+            (&[("a.txt", 16 * MB, 1)], true, true),
+            (&[("a.txt", 12 * MB, 3)], false, true),
+            (&[("a.txt", 16 * MB, 1), ("b.txt", 4 * KB, 512)], false, true),
+            (&[("a.txt", 16 * MB, 1), ("b.txt", 4 * MB, 16)], false, true),
+            (&[("a.txt", 64 * MB, 1), ("b.txt", 4 * MB, 48)], false, true),
+            (&[("a.txt", 64 * MB, 1), ("b.txt", 4 * KB, 2048)], false, true),
+            // Nothing but small ones.
+            (&[("a.txt", 3 * KB, 4000)], false, false),
+            (&[("a.txt", 4 * MB, 1)], false, false),
+            // Nobody compresses these, so nobody has to wait for that.
+            (&[("a.mp4", 2048 * MB, 1)], false, false),
+            (&[("a.txt", 16 * MB, 1), ("b.jpg", 4 * MB, 128)], false, false),
+            (&[], false, false),
+        ] {
+            assert_eq!([1, 2, 24].map(|threads| is_here(threads, files)), [false, with_two, with_many], "{files:?}");
         }
     }
 
@@ -1922,30 +2030,6 @@ mod tests {
         }
     }
 
-    /// Everybody may put something into this folder, but nobody may take anything out or rename it.
-    struct OneWay<'a>(&'a Path);
-
-    impl OneWay<'_> {
-        fn new(folder: &Path) -> OneWay<'_> {
-            let one_way = OneWay(folder);
-            one_way.set(&["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]).unwrap();
-            one_way
-        }
-
-        fn set(&self, how: &[&str]) -> io::Result<()> {
-            let set = std::process::Command::new("icacls").arg(self.0).args(how).output()?;
-            if set.status.success() { Ok(()) } else { Err(io::Error::other(format!("{set:?}"))) }
-        }
-    }
-
-    impl Drop for OneWay<'_> {
-        fn drop(&mut self) {
-            let set = self.set(&["/reset", "/t"]);
-            // Nobody would hear about the first failure if there was a second one.
-            assert!(set.is_ok() || std::thread::panicking(), "{set:?}");
-        }
-    }
-
     #[test]
     fn what_stays_of_an_archive_is_no_secret() {
         let dir = Folder::new("one-way");
@@ -2096,11 +2180,21 @@ mod tests {
         };
         assert!(own(&|_| ()).is_some_and(|s| s.auto && s.level == 3) && own(&|o| o.method = Some(Method::Deflate)).is_some());
         assert!(own(&|o| o.level = Level::Best).is_some_and(|s| !s.auto && s.level == 9) && own(&|o| o.threads = Some(1)).is_some_and(|s| s.threads == 1));
-        assert!(own(&|o| o.kind = Kind::SevenZip).is_none() && own(&|o| o.password = Some("a".into())).is_none());
-        assert!(own(&|o| o.volume_size = Some(1 << 20)).is_some() && own(&|o| o.method = Some(Method::Lzma)).is_none());
-        assert!(own(&|o| (o.volume_size, o.password) = (Some(1 << 20), Some("a".into()))).is_none());
+        assert!(own(&|o| o.kind = Kind::SevenZip).is_none() && own(&|o| o.volume_size = Some(1 << 20)).is_some());
+        assert!(own(&|o| o.method = Some(Method::Lzma)).is_none());
         // Without compressing anything, the method does not matter.
         assert!(own(&|o| (o.level, o.method) = (Level::Store, Some(Method::Lzma))).is_some_and(|s| s.level == 0));
+
+        // With a password, that is only so if there is something to compress. The old encryption is always left to 7-Zip.
+        let locked = |change: &dyn Fn(&mut CreateOptions)| {
+            own(&|o| {
+                o.password = Some("a".into());
+                change(o);
+            })
+        };
+        assert!(locked(&|_| ()).is_some_and(|s| s.password.as_deref() == Some("a")) && locked(&|o| o.volume_size = Some(1 << 20)).is_some());
+        assert!(locked(&|o| o.level = Level::Best).is_some() && locked(&|o| o.level = Level::Store).is_none());
+        assert!(locked(&|o| o.weak_encryption = true).is_none() && locked(&|o| o.method = Some(Method::Bzip2)).is_none());
 
         // The codec does everything but what 7-Zip does better.
         let with = |change: &dyn Fn(&mut CreateOptions)| with_codec(|| own(change).unwrap().codec.is_some());

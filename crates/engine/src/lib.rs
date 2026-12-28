@@ -15,6 +15,7 @@ pub mod sevenzip;
 pub mod spans;
 pub mod streams;
 pub mod util;
+mod zipcrypt;
 pub mod zipnames;
 mod zipwrite;
 
