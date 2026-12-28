@@ -8,7 +8,7 @@ use std::{fs, io};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW, FILE_FLAGS_AND_ATTRIBUTES,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_SHARE_READ, FILE_SHARE_WRITE, MOVE_FILE_FLAGS, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -110,6 +110,20 @@ pub fn free_space(path: &Path) -> Option<u64> {
     Some(free)
 }
 
+/// Root folder of the volume that holds `path` (or its nearest existing parent), null-terminated.
+fn volume_root(path: &Path) -> Option<Vec<u16>> {
+    let name = long_path(path.ancestors().find(|p| p.exists())?).ok()?;
+    let mut root = vec![0u16; name.len().max(512)];
+    unsafe { GetVolumePathNameW(PCWSTR(name.as_ptr()), &mut root) }.ok()?;
+    Some(root)
+}
+
+/// Whether `path` is on another computer. Where nobody can tell, it could be.
+pub fn is_remote(path: &Path) -> bool {
+    // UNKNOWN, NO_ROOT_DIR and REMOTE
+    volume_root(path).is_none_or(|root| matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 0 | 1 | 4))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskInfo {
     /// Physical disk number, when the volume lives on a single disk.
@@ -121,13 +135,8 @@ pub struct DiskInfo {
 /// What kind of disk holds `path`. Network shares and unknown devices count as non-rotational.
 pub fn disk_info(path: &Path) -> DiskInfo {
     let unknown = DiskInfo { number: None, rotational: false };
-    let Some(existing) = path.ancestors().find(|p| p.exists()) else { return unknown };
+    let Some(root) = volume_root(path) else { return unknown };
     unsafe {
-        let name = wide(existing.as_os_str());
-        let mut root = [0u16; 512];
-        if GetVolumePathNameW(PCWSTR(name.as_ptr()), &mut root).is_err() {
-            return unknown;
-        }
         let mut volume = [0u16; 64];
         if GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut volume).is_err() {
             return unknown;
@@ -405,6 +414,19 @@ mod tests {
         let folder = local_app_data().unwrap();
         assert!(folder.is_absolute() && folder.is_dir(), "{folder:?}");
         assert_eq!(app_data_dir(), folder.join("DobongZip"));
+    }
+
+    #[test]
+    fn this_computer_is_not_another_one() {
+        let dir = std::env::temp_dir().join(format!("dz-drive-{}", unique_id()));
+        // Longer than what Windows takes without further ado.
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&deep).unwrap();
+        for path in [&dir, &deep, &deep.join("c").join("not there.txt")] {
+            assert!(!is_remote(path) && disk_info(path) == disk_info(&dir), "{path:?}");
+        }
+        assert!(is_remote(Path::new("")) && disk_info(Path::new("")) == DiskInfo { number: None, rotational: false });
+        remove_tree(&dir).unwrap();
     }
 
     #[test]

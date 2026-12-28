@@ -149,10 +149,18 @@ fn are_same(file: &File, other: &File) -> io::Result<Option<Seen>> {
 
 /// Creates a file that nobody else can write to as long as it is open here, and that [`delete_open`] can remove.
 pub(crate) fn create_own(path: &Path) -> io::Result<File> {
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    let open = |access| OpenOptions::new().write(true).create_new(true).access_mode(access).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path);
     // Some folders let everybody put something in and take nothing out.
-    open(GENERIC_WRITE | DELETE).or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { open(GENERIC_WRITE) } else { Err(e) })
+    create_movable(path).or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { create_with(path, 0) } else { Err(e) })
+}
+
+/// The same, but it is an error in a folder where nobody could give it another name later.
+pub(crate) fn create_movable(path: &Path) -> io::Result<File> {
+    create_with(path, DELETE)
+}
+
+fn create_with(path: &Path, access: u32) -> io::Result<File> {
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE | access).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)
 }
 
 /// A finished file from here that is still to get its real name, or to be deleted again. As soon as it is closed, others can move it,
@@ -293,10 +301,14 @@ pub(crate) fn meanwhile(_: &Path) {}
 pub(crate) enum Ability {
     /// The newer ways to rename and to delete.
     FreeNames,
+    /// To rename a file that is still open from writing it.
+    NameOpen,
     /// To open a file once more by the hand that holds it, or by its number.
     Reopen,
     /// To tell files apart.
     Numbers,
+    /// To say what an open file is called by now.
+    Places,
 }
 
 /// Whether to try it.
@@ -309,11 +321,25 @@ fn can(_: Ability) -> bool {
 #[cfg(test)]
 pub(crate) use tests::{can, meanwhile};
 
-/// Opens the same file once more, whatever it is called by now. Where that does not work, only its path is left. Servers go by the name in
-/// any case, so both are compared.
+/// Opens the same file once more, whatever it is called by now. Where that does not work, only names are left: the one it had, and if that
+/// does not lead to it any more, the one that Windows says it has now. Servers go by the name in any case, so both are compared.
 fn again(file: &File, path: &Path, access: u32, share: u32) -> io::Result<File> {
+    let is_it = |there: &File| are_same(file, there).is_ok_and(|same| same.is_some());
+    let moved = || path_of(file).filter(|place| place != path).map(|place| grip(&place, access, share));
+    let by_name = || {
+        // Without numbers, one that looks the same could have taken its place. Otherwise it would only take longer to ask for that first.
+        if id_of(file).is_err() {
+            match moved() {
+                Some(Ok(there)) if is_it(&there) => return Ok(there),
+                Some(Err(e)) if util::is_in_use(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        let there = grip(path, access, share);
+        if there.as_ref().is_ok_and(is_it) { there } else { moved().unwrap_or(there) }
+    };
     let other = match reopen(file, access, share) {
-        Err(e) if !util::is_in_use(&e) && !is_gone(file) => grip(path, access, share),
+        Err(e) if !util::is_in_use(&e) && !is_gone(file) => by_name(),
         result => result,
     }?;
     if are_same(file, &other)?.is_some() { Ok(other) } else { Err(another_one()) }
@@ -359,8 +385,11 @@ fn look_at(path: &Path) -> io::Result<File> {
     OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FOR_ALL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
 }
 
-/// Where an open file is at the moment.
-fn path_of(file: &File) -> Option<PathBuf> {
+/// Where an open file is at the moment. `None` on drives that only some programs know about.
+pub(crate) fn path_of(file: &File) -> Option<PathBuf> {
+    if !can(Ability::Places) {
+        return None;
+    }
     // No path is longer than that.
     let mut room = vec![0u16; 1 << 15];
     let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut room, FILE_NAME_NORMALIZED) } as usize;
@@ -507,6 +536,17 @@ pub(crate) fn rename_open(file: &File, target: &Path, way: Option<Way>) -> io::R
     }
 }
 
+/// Gives a new file its name by the hand that has written it. Up to then, nobody else has had a chance to get in the way. Whatever has that
+/// name already keeps it, and that is an error.
+pub(crate) fn name_open(file: &File, name: &Path) -> io::Result<()> {
+    if !can(Ability::NameOpen) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    rename_open(file, name, None)?;
+    // Some disks even do that for a file that somebody has deleted. It goes away as soon as it is closed.
+    if is_gone(file) { Err(gone()) } else { Ok(()) }
+}
+
 /// Deletes a file by the hand that holds it, wherever it is by now. If somebody else has done so already, that is no problem.
 pub(crate) fn delete_open(file: &File) -> io::Result<()> {
     // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE: the name is free at once, also while others still read.
@@ -579,6 +619,8 @@ pub(crate) mod tests {
     }
 
     pub const PERMISSIONS: u32 = 0x8;
+    /// Files can have more than their contents, such as the mark of a download.
+    pub const STREAMS: u32 = 0x4_0000;
     /// Names are free as soon as a file is deleted or replaced, also while others still read it.
     pub const FREE_NAMES: u32 = 0x400;
     pub const HARD_LINKS: u32 = 0x40_0000;
@@ -623,6 +665,30 @@ pub(crate) mod tests {
         let mut permissions = path.metadata().unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Everybody may put something into this folder, but nobody may take anything out or rename it.
+    pub struct OneWay<'a>(&'a Path);
+
+    impl OneWay<'_> {
+        pub fn new(folder: &Path) -> OneWay<'_> {
+            let one_way = OneWay(folder);
+            one_way.set(&["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]).unwrap();
+            one_way
+        }
+
+        fn set(&self, how: &[&str]) -> io::Result<()> {
+            let set = std::process::Command::new("icacls").arg(self.0).args(how).output()?;
+            if set.status.success() { Ok(()) } else { Err(io::Error::other(format!("{set:?}"))) }
+        }
+    }
+
+    impl Drop for OneWay<'_> {
+        fn drop(&mut self) {
+            let set = self.set(&["/reset", "/t"]);
+            // Nobody would hear about the first failure if there was a second one.
+            assert!(set.is_ok() || std::thread::panicking(), "{set:?}");
+        }
     }
 
     #[test]
@@ -761,7 +827,7 @@ pub(crate) mod tests {
         close_and_rename();
         without(&[Ability::FreeNames], close_and_rename);
         without(&[Ability::Numbers], close_and_rename);
-        // Here, only its path leads to a file.
+        // Here, only its names lead to a file.
         without(&[Ability::Reopen], close_and_rename);
         without(&[Ability::Reopen, Ability::Numbers], close_and_rename);
     }
@@ -773,30 +839,34 @@ pub(crate) mod tests {
         let read = |path: &Path| fs::read_to_string(path).ok();
         let clear = || fs::read_dir(&dir).unwrap().for_each(|entry| fs::remove_file(entry.unwrap().path()).unwrap());
 
-        // From outside, the other one looks the same. Where files have no numbers either, at least the time has to be another one.
-        let swap = |path: &Path| {
-            put_another(path, move_away);
-            if !can(Ability::Numbers) {
-                set_other_time(path);
-            }
-        };
-        let mut own = finished(&path, swap);
+        // From outside, the other one looks the same.
+        let mut own = finished(&path, |path| put_another(path, move_away));
         assert_eq!((read(&path), read(&moved)), (Some("xxxx".into()), Some("mine".into())));
-        if can(Ability::Reopen) {
-            own.rename(&target, None).unwrap();
-            assert!(own.path == target && own.place() == target && own.seen.unwrap().is(&look_at(&target).unwrap()).unwrap());
-            assert_eq!((read(&path), read(&moved), read(&target)), (Some("xxxx".into()), None, Some("mine".into())));
-            own.remove().unwrap();
-            drop(own);
-            assert_eq!((read(&path), read(&target)), (Some("xxxx".into()), None));
-        } else {
-            // It cannot be reached there, but at least it is known where it is.
-            assert!([None, Some(Way::Newer), Some(Way::Older)].into_iter().all(|way| own.rename(&target, way).is_err()) && own.remove().is_err());
-            assert_eq!(fs::read(own.place()).unwrap(), b"mine");
-            drop(own);
-            assert_eq!((read(&path), read(&moved), read(&target)), (Some("xxxx".into()), Some("mine".into()), None));
-        }
+        own.rename(&target, None).unwrap();
+        assert!(own.path == target && own.place() == target && own.seen.unwrap().is(&look_at(&target).unwrap()).unwrap());
+        assert_eq!((read(&path), read(&moved), read(&target)), (Some("xxxx".into()), None, Some("mine".into())));
+        own.remove().unwrap();
+        drop(own);
+        assert_eq!((read(&path), read(&target)), (Some("xxxx".into()), None));
         clear();
+
+        // Nothing has taken its place, and still nobody thinks that it is gone.
+        let mut own = finished(&path, move_away);
+        own.remove().unwrap();
+        drop(own);
+        assert_eq!((read(&path), read(&moved)), (None, None));
+        let reader = Rc::<RefCell<Option<File>>>::default();
+        let (theirs, place) = (reader.clone(), moved.clone());
+        let mut own = finished(&path, move |path| {
+            move_away(path);
+            *theirs.borrow_mut() = Some(hold(&place).unwrap());
+        });
+        // Somebody is still reading it there.
+        assert!(util::is_in_use(&own.remove().unwrap_err()) && own.place().file_name() == moved.file_name());
+        *reader.borrow_mut() = None;
+        own.remove().unwrap();
+        drop(own);
+        assert_eq!((read(&path), read(&moved)), (None, None));
 
         // Without it, there is nothing to rename and nothing to delete.
         let mut own = finished(&path, |path| put_another(path, delete));
@@ -859,25 +929,21 @@ pub(crate) mod tests {
             put_another(path, move_away);
             protect(path);
         };
-        for (missing, is_found) in [(&[Ability::FreeNames][..], true), (&[Ability::FreeNames, Ability::Reopen], false)] {
+        for missing in [&[Ability::FreeNames][..], &[Ability::FreeNames, Ability::Reopen]] {
             without(missing, || {
                 finished(&path, protect).remove().unwrap();
                 assert!(!path.exists());
                 let mut own = finished(&path, swap);
-                assert_eq!(own.remove().is_ok(), is_found);
-                // Whether it goes or stays, this is where it is.
+                own.remove().unwrap();
                 assert_eq!(own.place().file_name(), moved.file_name());
                 drop(own);
-                assert_eq!(moved.exists(), !is_found);
+                assert!(!moved.exists());
                 assert!(fs::read(&path).unwrap() == b"xxxx" && path.metadata().unwrap().permissions().readonly());
 
                 // The same for what is only known by its path.
                 let known = Identity::of(&path).unwrap();
                 assert!(remove_same(&path, &known).unwrap() && !path.exists());
             });
-            if !is_found {
-                util::remove_file(&moved).unwrap();
-            }
         }
         fs::remove_dir_all(dir).unwrap();
     }

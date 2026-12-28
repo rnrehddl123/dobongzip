@@ -3,6 +3,9 @@
 //! Nothing that already exists is touched unless the caller asked to overwrite. When extraction
 //! stops with an error, everything it created is removed again, except for what somebody has changed
 //! since, or what has taken the place of another file. [`Progress::left`] tells about that.
+//!
+//! If the computer goes down meanwhile, nobody is left to remove anything. A large file only gets its
+//! name when all of it is there, so that nobody takes a part of it for the whole.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -366,8 +369,8 @@ struct Plan {
 }
 
 /// Whether something had the path of a file when somebody looked, so that [`extract`] does not have to ask for it again.
-/// Whoever waits for an answer in between should throw it away: what has come since then is not replaced, but reported as
-/// a failure, and what has gone since then still counts as taken.
+/// Whoever waits for an answer in between should throw it away: what has come since then is not replaced, but a small file
+/// of that name is reported as a failure, and what has gone since then still counts as taken.
 #[derive(Debug, Clone, Default)]
 pub struct Known(Arc<HashMap<PathBuf, bool>>);
 
@@ -780,6 +783,9 @@ struct Shared {
     /// Of the files that are only left out if they are junk: how they begin.
     starts: HashMap<u32, Arc<FileStart>>,
     protected: Protected,
+    /// Large files have their real name from the beginning. Not every server lets anybody rename them, and nobody would want to lose all of
+    /// them because of that.
+    names_first: bool,
     /// The first file that could not be written, and why.
     write_failure: Mutex<Option<Error>>,
     /// Something could not be read.
@@ -814,6 +820,7 @@ impl Shared {
             in_vain: AtomicU32::new(0),
             starts: HashMap::new(),
             protected: Protected::default(),
+            names_first: false,
             write_failure: Mutex::default(),
             misread: AtomicBool::new(false),
             salvaged: AtomicU64::new(0),
@@ -926,7 +933,7 @@ impl Shared {
         let is_given_up = self.is_given_up();
         let result = match task.data {
             Finished::Small(_) if is_given_up => Ok(()),
-            Finished::Small(data) => self.create(entry).and_then(|(mut file, path)| match file.write_all(&data) {
+            Finished::Small(data) => self.create(entry, false).and_then(|(mut file, path)| match file.write_all(&data) {
                 Ok(()) => self.finish(entry, file, path, task.good),
                 Err(e) => {
                     self.discard(file, path);
@@ -944,20 +951,28 @@ impl Shared {
         }
     }
 
-    /// Creates the output file and returns the path it is written to for now.
-    fn create(&self, entry: &Entry) -> io::Result<(File, PathBuf)> {
-        let path = entry.first_path();
-        identity::meanwhile(&path);
-        let open = || identity::create_own(&path);
-        let file = open().or_else(|e| {
-            // Someone may have removed an empty folder in the meantime.
-            if e.kind() != io::ErrorKind::NotFound {
-                return Err(e);
+    /// Creates the output file and returns the path it is written to for now. Small files are there in a moment, and there can be very many
+    /// of them, so only large ones have to wait for their name.
+    fn create(&self, entry: &Entry, is_large: bool) -> io::Result<(File, PathBuf)> {
+        let begin = |path: PathBuf, open: fn(&Path) -> io::Result<File>| {
+            identity::meanwhile(&path);
+            let file = open(&path).or_else(|e| {
+                // Someone may have removed an empty folder in the meantime.
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+                fs::create_dir_all(path.parent().unwrap_or(Path::new("")))?;
+                open(&path)
+            })?;
+            Ok((file, path))
+        };
+        if is_large && !entry.replace && !self.names_first {
+            // Where that does not work, it is better to have it with its name from the beginning than not at all.
+            if let Ok(begun) = begin(temporary_name(&entry.path), identity::create_movable) {
+                return Ok(begun);
             }
-            fs::create_dir_all(path.parent().unwrap_or(Path::new("")))?;
-            open()
-        })?;
-        Ok((file, path))
+        }
+        begin(entry.first_path(), identity::create_own)
     }
 
     /// Removes a file that will not be finished.
@@ -996,23 +1011,30 @@ impl Shared {
 
     /// Everything that is still to be done once the contents are there.
     fn complete(&self, entry: &Entry, file: File, path: PathBuf) -> io::Result<Made> {
+        let has_name = path == entry.path;
         // Writing the mark touches the modification time, so it comes first.
         if let (true, Some(mark)) = (entry.mark, &self.mark) {
-            let _ = fs::write(mark_of(&path), mark);
+            // If somebody has moved the file or deleted it meanwhile, there would be a second one with nothing but the mark.
+            let place = if has_name { Some(path.clone()) } else { identity::path_of(&file).or_else(|| path.exists().then(|| path.clone())) };
+            let _ = place.map(|place| fs::write(mark_of(&place), mark));
         }
-        // Left to itself, Windows would still change the time when the file is closed.
+        let name = match has_name {
+            true => Some(path.clone()),
+            false if entry.replace => None,
+            false => self.name(&entry.path, |name| identity::name_open(&file, name)).ok(),
+        };
+        // If another file had this name a moment ago, Windows has given its time of creation to this one, so all of that comes after the name.
+        // Left to itself, Windows would still change the other time when the file is closed.
         let modified = Some(entry.times.modified.filter(|t| (1..i64::MAX as u64).contains(t)).unwrap_or_else(now));
         apply_metadata(&file, Times { modified, ..entry.times }, entry.attributes);
-        if entry.replace {
-            return self.settle(entry, Own::close(file, path));
-        }
+        let Some(path) = name else { return self.settle(entry, Own::close(file, path)) };
         let seen = Seen::of_file(&file).ok();
         drop(file);
         Ok(Made { path, seen, replaced: false })
     }
 
     /// Puts a finished file in the place of an existing one, unless that has turned out to be another archive of this job
-    /// in the meantime. Then it gets a name of its own. If neither works, it goes away again.
+    /// in the meantime. Then it gets a name of its own, and so does one that is new. If neither works, it goes away again.
     fn settle(&self, entry: &Entry, mut finished: Own) -> io::Result<Made> {
         match self.place(entry, &mut finished) {
             Ok(replaced) => Ok(Made { path: finished.path, seen: finished.seen, replaced }),
@@ -1046,7 +1068,7 @@ impl Shared {
             identity::meanwhile(path);
             finished.hold().map(drop)
         })?;
-        for way in [Way::Newer, Way::Older] {
+        for way in [Way::Newer, Way::Older].into_iter().filter(|_| entry.replace) {
             identity::meanwhile(path);
             let is_input = self.protected.holds(path);
             // Whatever has happened since the plan was made, or since the newer way did not work, this is the last chance to find out.
@@ -1066,14 +1088,31 @@ impl Shared {
                 return result.map(|_| true);
             }
         }
+        self.name(path, |name| finished.rename(name, None)).map(|_| false)
+    }
+
+    /// Lets `rename` give a finished file the name of `path`, or the next one that is free. Returns which one it is.
+    fn name(&self, path: &Path, mut rename: impl FnMut(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let control = &self.progress.control;
         let is_taken = |name: &str| {
             let other = path.with_file_name(name);
             Ok(self.protected.is_place(&other) || names::is_occupied(&other)?)
         };
-        let free = names::free_name(&name, true, 0, Some(control), is_taken).map_err(|e| io::Error::other(e.to_string()))?;
-        finished.rename(&path.with_file_name(free), None).map(|_| false)
+        let mut attempts = 0;
+        loop {
+            let free = names::free_name(&name, true, 0, Some(&self.progress.control), is_taken).map_err(|e| io::Error::other(e.to_string()))?;
+            let other = path.with_file_name(free);
+            let result = self.when_free(|| {
+                identity::meanwhile(&other);
+                rename(&other)
+            });
+            attempts += 1;
+            match result {
+                // Somebody was faster.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 10 => {}
+                result => return result.map(|_| other),
+            }
+        }
     }
 
     /// Writes a file that is like the `original` at `source`, apart from its name.
@@ -1090,8 +1129,9 @@ impl Shared {
         }
         let times = Times { created: Some(meta.creation_time()), accessed: Some(meta.last_access_time()), modified: Some(meta.last_write_time()) };
         let entry = Entry { times, attributes: meta.file_attributes(), mark, ..entry };
-        let (mut file, path) = self.create(&entry)?;
-        if meta.len() > SMALL_FILE as u64 {
+        let is_large = meta.len() > SMALL_FILE as u64;
+        let (mut file, path) = self.create(&entry, is_large)?;
+        if is_large {
             preallocate(&file, meta.len());
         }
         match self.copy_all(&mut source, &mut file) {
@@ -1157,7 +1197,7 @@ impl Drop for CloseQueue<'_> {
     }
 }
 
-/// For a file that will take the place of `path` once it is finished.
+/// For a file that will be at `path` once it is finished.
 fn temporary_name(path: &Path) -> PathBuf {
     path.with_file_name(format!("~dz-{}.tmp", util::unique_id()))
 }
@@ -1383,7 +1423,7 @@ impl FileTarget {
 
     fn open_large(&self, start: Vec<u8>) -> Output {
         let entry = self.entry();
-        match self.shared.create(entry) {
+        match self.shared.create(entry, true) {
             Ok((file, path)) => {
                 if let Some(size) = entry.size.filter(|s| *s > start.len() as u64) {
                     preallocate(&file, size);
@@ -1724,6 +1764,7 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
         checks_password: info.handler_name() == "zip",
         starts: plan.doubtful.iter().map(|index| (*index, Arc::default())).collect(),
         protected: std::mem::take(&mut plan.protected),
+        names_first: util::is_remote(&options.destination),
         ..Shared::new(std::mem::take(&mut plan.entries), progress.clone())
     });
     let encrypted: Arc<HashSet<u32>> = Arc::new(info.items.iter().filter(|i| i.encrypted).map(|i| i.index).collect());
@@ -1887,13 +1928,11 @@ fn remove_output(created_folders: &[PathBuf], made: Vec<Made>, known: Vec<Proble
     let mut left = std::mem::take(&mut *lock(&kept));
     left.extend(failed.into_iter().map(|(made, e)| (made.path.clone(), os_message(&e))));
     left.extend(known.into_iter().map(|problem| (problem.path.into(), problem.reason)));
-    for folder in created_folders.iter().rev() {
-        if let Err((_, e)) = remove_empty(folder) {
-            // What is in it says it already, unless it is not from here.
-            if !left.iter().any(|(path, _)| path.starts_with(folder)) {
-                let is_filled = e.kind() == io::ErrorKind::DirectoryNotEmpty;
-                left.push((folder.clone(), if is_filled { tr("다른 파일이 들어와 있어서 남겼음", "Kept because other files have been put there").into() } else { os_message(&e) }));
-            }
+    for (folder, e) in remove_empty(created_folders.iter().cloned()) {
+        // What is in it says it already, unless it is not from here.
+        if !left.iter().any(|(path, _)| path.starts_with(&folder)) {
+            let is_filled = e.kind() == io::ErrorKind::DirectoryNotEmpty;
+            left.push((folder, if is_filled { tr("다른 파일이 들어와 있어서 남겼음", "Kept because other files have been put there").into() } else { os_message(&e) }));
         }
     }
     left.sort();
@@ -2088,7 +2127,9 @@ mod tests {
     use super::*;
     use crate::codec::tests::both_ways;
     use crate::create::{create, CreateOptions, Kind, Level};
-    use crate::identity::tests::{delete, disk_has, has_lasting_numbers, move_away, put_another, with_intruder, without, FREE_NAMES, HARD_LINKS};
+    use crate::identity::tests::{
+        delete, disk_has, has_lasting_numbers, move_away, put_another, with_intruder, without, OneWay, FREE_NAMES, HARD_LINKS, PERMISSIONS, STREAMS,
+    };
     use crate::identity::Ability;
     use std::cell::{Cell, RefCell};
     use std::io::{Seek, SeekFrom};
@@ -2197,7 +2238,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("a.mp4"), "old").unwrap();
             let shared = Shared::new(HashMap::from([(0, plain_entry(0, dir.join("a.mp4"), true))]), Arc::default());
-            let (mut file, path) = shared.create(&shared.entries[&0]).unwrap();
+            let (mut file, path) = shared.create(&shared.entries[&0], true).unwrap();
             file.write_all(b"new").unwrap();
             shared.push(Task { index: 0, good: true, data: Finished::Large(file, path) });
             shared.stop(error);
@@ -2423,7 +2464,7 @@ mod tests {
             fs::write(dir.join("next.zip"), "precious").unwrap();
             let mut shared = Shared::new(HashMap::from([(7, plain_entry(7, dir.join("a.zip"), true))]), Arc::default());
             shared.protected.add(&dir.join("next.zip"));
-            let (mut file, path) = shared.create(&shared.entries[&7]).unwrap();
+            let (mut file, path) = shared.create(&shared.entries[&7], true).unwrap();
             file.write_all(b"new").unwrap();
             let mut times = 0;
             let intruder = move |path: &Path| {
@@ -2443,7 +2484,7 @@ mod tests {
     /// is there, and how much of that is told.
     fn replace_one(dir: &Path, entry: Entry, intruder: impl FnMut(&Path, &Shared) + 'static) -> (Option<io::Error>, String, Vec<String>, usize) {
         let shared = Arc::new(Shared::new(HashMap::from([(0, entry)]), Arc::default()));
-        let (mut file, path) = shared.create(&shared.entries[&0]).unwrap();
+        let (mut file, path) = shared.create(&shared.entries[&0], true).unwrap();
         file.write_all(b"new").unwrap();
         let (watched, mut intruder) = (shared.clone(), intruder);
         let result = with_intruder(move |path| intruder(path, &watched), || shared.finish(&shared.entries[&0], file, path, true));
@@ -2482,9 +2523,8 @@ mod tests {
             without(missing, || {
                 for attributes in [0, 1] {
                     assert_eq!(finish(attributes, |_| ()), (true, "new".into(), 0));
-                    // It is found wherever it is, unless only its path leads to it. Then the old one stays.
-                    let moved = if missing.contains(&Ability::Reopen) { (false, "oldnewxxx".into(), 1) } else { (true, "newxxx".into(), 0) };
-                    assert_eq!(finish(attributes, |path| put_another(path, move_away)), moved);
+                    // It is found wherever it is.
+                    assert_eq!(finish(attributes, |path| put_another(path, move_away)), (true, "newxxx".into(), 0));
                 }
                 // It is gone for good.
                 assert_eq!(finish(0, |path| put_another(path, delete)), (false, if has_free_names { "oldxxx" } else { "old" }.into(), 0));
@@ -2798,8 +2838,12 @@ mod tests {
             begin(false);
             fs::write(&path, "theirs").unwrap();
             let result = PendingLink { only_over: Some(1), ..link(is_hard, replace) }.place(&original(), &shared);
-            assert_eq!(result.unwrap_err().kind(), if replace { io::ErrorKind::Other } else { io::ErrorKind::AlreadyExists });
-            assert!(fs::read(&path).unwrap() == b"theirs" && names_in(&dir).len() == 2);
+            if replace {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+            } else {
+                assert!(result.unwrap().path == dir.join("b (2).bin") && fs::read(dir.join("b (2).bin")).unwrap() == data);
+            }
+            assert!(fs::read(&path).unwrap() == b"theirs" && names_in(&dir).len() == 3 - replace as usize);
         }
 
         // Whoever cancels does not wait for a large copy.
@@ -2893,6 +2937,101 @@ mod tests {
         names
     }
 
+    /// A part of it would look like the whole if the computer went down in between. Whatever others do meanwhile, they keep what is theirs.
+    #[test]
+    fn large_files_get_their_name_at_the_end() {
+        let dir = std::env::temp_dir().join(format!("dz-late-name-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.bin");
+        let shared = |entry: Entry| Shared { mark: Some(b"mark".to_vec()), ..Shared::new(HashMap::from([(0, entry)]), Arc::default()) };
+        let new = || Entry { mark: true, ..plain_entry(0, path.clone(), false) };
+        // What is there in the end after somebody has done something to the file while it was written, and to its name right before it got that.
+        let write = |shared: Shared, missing: &'static [Ability], before: &dyn Fn(&Path), at_the_end: fn(&Path)| {
+            let (mut file, name) = shared.create(&shared.entries[&0], true).unwrap();
+            file.write_all(b"mine").unwrap();
+            assert_eq!((names_in(&dir).len(), is_temporary(&name)), (1, !shared.names_first));
+            before(&name);
+            let intruder = move |path: &Path| if !is_temporary(path) { at_the_end(path) };
+            let result = without(missing, || with_intruder(intruder, || shared.finish(&shared.entries[&0], file, name, true)));
+            let made = lock(&shared.made).remove(&0);
+            assert!(made.is_some() == result.is_ok() && shared.clear_away().is_empty());
+            if let Some(made) = made {
+                assert!(!made.replaced && fs::read(&made.path).unwrap() == b"mine" && made.seen.unwrap().hold(&made.path).unwrap().is_some());
+                assert!(fs::read(mark_of(&made.path)).is_ok_and(|mark| mark == b"mark") || !disk_has(&dir, STREAMS));
+            }
+            let there: Vec<String> = names_in(&dir).iter().map(|name| format!("{name}: {}", fs::read_to_string(dir.join(name)).unwrap())).collect();
+            names_in(&dir).iter().for_each(|name| fs::remove_file(dir.join(name)).unwrap());
+            (result.map_err(|e| e.kind()), there.join(", "))
+        };
+        // Where it cannot get another name before it is closed, it gets one after that.
+        for missing in [&[][..], &[Ability::NameOpen], &[Ability::NameOpen, Ability::Reopen]] {
+            assert_eq!(write(shared(new()), missing, &|_| (), |_| ()), (Ok(()), "a.bin: mine".into()), "{missing:?}");
+            let expected = (Ok(()), "a (2).bin: mine, a.bin: theirs".into());
+            assert_eq!(write(shared(new()), missing, &|_| fs::write(&path, "theirs").unwrap(), |_| ()), expected, "{missing:?}");
+            // Somebody is faster twice, and then every time.
+            let is_faster = |path: &Path| if !path.ends_with("a (3).bin") { fs::write(path, "theirs").unwrap() };
+            let expected = (Ok(()), "a (2).bin: theirs, a (3).bin: mine, a.bin: theirs".into());
+            assert_eq!(write(shared(new()), missing, &|_| (), is_faster), expected, "{missing:?}");
+            let (result, there) = write(shared(new()), missing, &|_| (), |path| fs::write(path, "theirs").unwrap());
+            assert!(result == Err(io::ErrorKind::AlreadyExists) && !there.contains("mine") && there.matches("theirs").count() > 10, "{missing:?} {there}");
+            // An archive that is still to be extracted has only been moved away for a moment.
+            let mut protecting = shared(new());
+            protecting.protected.add(&path);
+            assert_eq!(write(protecting, missing, &|_| (), |_| ()), (Ok(()), "a (2).bin: mine".into()), "{missing:?}");
+        }
+        // It is found wherever it is, unless it is gone.
+        for missing in [&[][..], &[Ability::NameOpen]] {
+            assert_eq!(write(shared(new()), missing, &move_away, |_| ()), (Ok(()), "a.bin: mine".into()), "{missing:?}");
+            assert_eq!(write(shared(new()), missing, &delete, |_| ()), (Err(io::ErrorKind::NotFound), String::new()), "{missing:?}");
+        }
+        // Nothing is left of it where nobody can say what it is called by now.
+        for missing in [&[Ability::Places][..], &[Ability::Places, Ability::NameOpen]] {
+            assert_eq!(write(shared(new()), missing, &|_| (), |_| ()), (Ok(()), "a.bin: mine".into()), "{missing:?}");
+            assert_eq!(write(shared(new()), missing, &delete, |_| ()), (Err(io::ErrorKind::NotFound), String::new()), "{missing:?}");
+        }
+        // Whoever cancels at the last moment has nothing of it.
+        let cancelled = shared(new());
+        let control = cancelled.progress.control.clone();
+        assert_eq!(write(cancelled, &[], &|_| control.cancel(), |_| ()), (Err(io::ErrorKind::Interrupted), String::new()));
+
+        // What takes the name of a file that was there a moment ago does not take its time as well.
+        const YEAR_2020: u64 = 132_223_104_000_000_000;
+        let created = |path: &Path, year: u64| {
+            let times = Times { created: Some(YEAR_2020 - year * 315_360_000_000_000), accessed: None, modified: None };
+            apply_metadata(&File::options().write(true).open(path).unwrap(), times, 0);
+        };
+        fs::write(&path, "old").unwrap();
+        created(&path, 5);
+        fs::remove_file(&path).unwrap();
+        let timed = shared(Entry { times: Times { created: Some(YEAR_2020), accessed: None, modified: Some(YEAR_2020) }, ..new() });
+        let (file, name) = timed.create(&timed.entries[&0], true).unwrap();
+        timed.finish(&timed.entries[&0], file, name, true).unwrap();
+        let meta = path.metadata().unwrap();
+        assert_eq!((meta.creation_time(), meta.last_write_time()), (YEAR_2020, YEAR_2020));
+        fs::remove_file(&path).unwrap();
+
+        // On another computer, it has its name from the beginning. Small ones have it everywhere, and so do those that get no other one.
+        let on_server = || Shared { names_first: true, ..shared(new()) };
+        assert_eq!(write(on_server(), &[], &|_| (), |_| ()), (Ok(()), "a.bin: mine".into()));
+        let small = shared(new());
+        let begun = [small.create(&small.entries[&0], false), small.create(&small.entries[&0], false), on_server().create(&small.entries[&0], true)];
+        assert_eq!(names_in(&dir), ["a.bin"]);
+        assert_eq!(begun.map(|begun| begun.map_err(|e| e.kind()).map(|(_, name)| name)), [Ok(path.clone()), Err(io::ErrorKind::AlreadyExists), Err(io::ErrorKind::AlreadyExists)]);
+        fs::remove_file(&path).unwrap();
+        let in_the_way = |path: &Path| if is_temporary(path) { fs::write(path, "theirs").unwrap() };
+        assert_eq!(with_intruder(in_the_way, || small.create(&small.entries[&0], true)).unwrap().1, path);
+        names_in(&dir).iter().for_each(|name| fs::remove_file(dir.join(name)).unwrap());
+        // Where nobody may take anything out again, the hand that has written a file can still name it.
+        if disk_has(&dir, PERMISSIONS) {
+            let _one_way = OneWay::new(&dir);
+            let shared = shared(new());
+            let (file, name) = shared.create(&shared.entries[&0], true).unwrap();
+            shared.finish(&shared.entries[&0], file, name, true).unwrap();
+            assert_eq!((names_in(&dir), shared.place_of(0)), (vec!["a.bin".to_string()], Some(path.clone())));
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+
     /// Whether the size is known or not, and whether there is a thread for writing or not, the same comes out.
     #[test]
     fn large_files_grow_out_of_small_ones() {
@@ -2913,6 +3052,8 @@ mod tests {
                 data[..len].chunks(step).for_each(|piece| target.write(piece).unwrap());
                 let is_worth_it = len > MB && !(is_known && len < PIPE_FROM as usize);
                 assert_eq!(is_piped(&sink), has_room && is_worth_it, "{len} {step} {is_known}");
+                // Until then, nobody could take it for the whole.
+                assert!(names_in(&dir).iter().all(|name| is_temporary(Path::new(name))), "{len} {step} {is_known}");
                 sink.end(0, op_result::OK).unwrap();
                 write_rest(&sink.shared);
                 assert!(fs::read(dir.join("a.bin")).unwrap() == data[..len], "{len} {step} {is_known} {has_room}");

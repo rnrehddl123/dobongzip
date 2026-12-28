@@ -56,10 +56,11 @@ impl Originals {
             // One by one, because a whole folder would take along whatever has just come into it.
             recycle::recycle(&found.files.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), owner)?;
         }
-        found.folders.iter().rev().try_for_each(|folder| remove_empty(folder)).map_err(|(folder, e)| match e.kind() {
-            io::ErrorKind::DirectoryNotEmpty => some_left(),
-            _ => Error::io(tr("원본을 삭제하지", "delete the original"), &folder, &e),
-        })
+        match remove_empty(found.folders).into_iter().next() {
+            None => Ok(()),
+            Some((_, e)) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(some_left()),
+            Some((folder, e)) => Err(Error::io(tr("원본을 삭제하지", "delete the original"), &folder, &e)),
+        }
     }
 
     fn look(&self) -> Result<Found> {
@@ -117,19 +118,37 @@ fn still_the_same(files: &[(PathBuf, Identity)]) -> Result<Vec<(PathBuf, Identit
     let gone = std::mem::take(&mut *lock(&gone));
     Ok(files.iter().filter(|(path, _)| !gone.contains(path)).cloned().collect())
 }
-pub(crate) fn remove_empty(folder: &Path) -> std::result::Result<(), (PathBuf, io::Error)> {
-    let remove = || fs::remove_dir(folder).or_else(|e| if util::clear_read_only(folder) { fs::remove_dir(folder) } else { Err(e) });
-    for attempt in 0..6 {
-        match remove() {
+
+/// Deletes those of the folders that are empty, or are so without the others. Parents have to come before their children. Returns what
+/// stays, and why, this time with the children first. Nobody waits before all of them have been tried, and then for all of the others
+/// together: there may be hundreds of them.
+pub(crate) fn remove_empty(folders: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, io::Error)> {
+    const MOST_RETRIES: u32 = 5;
+    let (mut waiting, mut left) = (folders.into_iter().collect::<Vec<_>>(), Vec::new());
+    waiting.reverse();
+    for attempt in 0..=MOST_RETRIES {
+        // Something in these may still go.
+        let mut parents = HashSet::new();
+        for folder in std::mem::take(&mut waiting) {
+            let remove = || fs::remove_dir(&folder).or_else(|e| if util::clear_read_only(&folder) { fs::remove_dir(&folder) } else { Err(e) });
             // The last file in it may not be quite gone yet, because a virus scanner is holding on to it.
-            Err(e) if attempt < 5 && fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none()) && e.kind() != io::ErrorKind::NotFound => {
-                std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+            let is_empty = || fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none());
+            match remove() {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) if attempt < MOST_RETRIES && (parents.contains(&folder) || is_empty()) => {
+                    parents.extend(folder.parent().map(Path::to_path_buf));
+                    waiting.push(folder);
+                }
+                Err(e) => left.push((folder, e)),
             }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err((folder.to_path_buf(), e)),
-            _ => break,
         }
+        if waiting.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
     }
-    Ok(())
+    left
 }
 
 /// Deletes the files of an archive if all of them are still the ones that were opened. [`Error::Changed`] if not.
@@ -153,6 +172,54 @@ pub fn delete_same(files: &[(PathBuf, Option<Identity>)], for_good: bool, owner:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    /// Somebody is looking into a hundred folders that would be empty. That takes no longer than with one.
+    #[test]
+    fn nobody_waits_for_one_empty_folder_after_the_other() {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let dir = std::env::temp_dir().join(format!("dz-empty-folders-{}", util::unique_id()));
+        let make = || {
+            let mut folders = vec![dir.join("out")];
+            for number in 0..100 {
+                let outer = dir.join("out").join(format!("{number:02}"));
+                folders.extend([outer.clone(), outer.join("inner")]);
+                fs::create_dir_all(outer.join("inner")).unwrap();
+            }
+            folders
+        };
+        // Whoever has a folder open like that does not let anybody delete it.
+        let open = |folder: &PathBuf| fs::OpenOptions::new().read(true).share_mode(1).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder).unwrap();
+        let is_inner = |folder: &&PathBuf| folder.ends_with("inner");
+
+        let folders = make();
+        let readers: Vec<fs::File> = folders.iter().filter(is_inner).map(open).collect();
+        // Not everybody looks for so long. The folders around them go as well then.
+        let leaves = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(readers);
+        });
+        assert!(remove_empty(folders).is_empty() && !dir.join("out").exists());
+        leaves.join().unwrap();
+
+        let folders = make();
+        let readers: Vec<fs::File> = folders.iter().filter(is_inner).take(50).map(open).collect();
+        fs::write(dir.join("out").join("77").join("theirs.txt"), "x").unwrap();
+        let since = Instant::now();
+        let left = remove_empty(folders.clone());
+        assert!(since.elapsed() < Duration::from_secs(10), "{:?}", since.elapsed());
+        // Fifty of them, those around them, one with something else in it, and the one around all of that.
+        assert_eq!(left.len(), 102);
+        for (at, (folder, e)) in left.iter().enumerate() {
+            assert!(folder.exists() && util::is_in_use(e) == folder.ends_with("inner"), "{} {e}", folder.display());
+            assert!(!left[at..].iter().skip(1).any(|(other, _)| other.starts_with(folder)), "{} comes too early", folder.display());
+        }
+        assert_eq!(folders.iter().filter(|folder| folder.exists()).count(), 102);
+        drop(readers);
+        assert_eq!(remove_empty(folders).len(), 2);
+        util::remove_tree(&dir).unwrap();
+    }
 
     #[test]
     fn a_volume_that_is_gone_does_not_keep_the_others() {
