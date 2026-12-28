@@ -1,14 +1,11 @@
 //! Opening archives, listing their contents and running extraction passes.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions as FileOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
-use windows_core::Interface;
 
 use crate::error::{Error, Result};
 use crate::extract::Problem;
@@ -16,6 +13,7 @@ use crate::identity::Identity;
 use crate::lang::tr;
 use crate::trf;
 use crate::names::{self, VolumeKind, VolumeSet};
+use crate::platform;
 use crate::sevenzip::*;
 use crate::streams::*;
 use crate::{util, zipnames};
@@ -916,17 +914,8 @@ impl Target for SpillWriter {
             }
             // All of that is written at once.
             check_room(&temp, self.reserve.saturating_add((memory.size() + data.len()) as u64))?;
-            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-            const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
-            let mut file = FileOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .share_mode(0)
-                .attributes(FILE_ATTRIBUTE_TEMPORARY)
-                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-                .open(temp.join(format!("DobongZip-{}.tar", util::unique_id())))
-                .map_err(fail)?;
+            let path = temp.join(format!("DobongZip-{}.tar", util::unique_id()));
+            let mut file = platform::file::create_temporary(&path).map_err(fail)?;
             memory.write_to(&mut file).map_err(fail)?;
             *disk = Some(SpillFile { file, size: memory.size() as u64, checked: 0 });
             *memory = Pieces::default();
@@ -1144,4 +1133,5 @@ mod tests {
             assert_eq!(info.is_random_access_read(), expected, "{handler} {solid} {blocks:?}");
             assert!(!info.has_unpacked_inner() && (info.random_access() == (handler == "zip")));
         }
-    }}
+    }
+}

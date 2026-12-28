@@ -10,6 +10,7 @@ pub mod identity;
 pub mod lang;
 pub mod names;
 pub mod originals;
+mod platform;
 pub mod recycle;
 pub mod sevenzip;
 pub mod spans;
@@ -18,6 +19,8 @@ pub mod util;
 mod zipcrypt;
 pub mod zipnames;
 mod zipwrite;
+
+pub use dz_common::trf;
 
 pub use archive::{Archive, ArchiveInfo, Item, OpenOptions};
 pub use error::{Error, Result};

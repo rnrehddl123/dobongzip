@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dz_engine::create::modify;
+use dz_engine::create::{modify, Modified};
 use dz_engine::error::{os_message, Error, Result};
 use dz_engine::extract::{extract, ExtractOptions, Layout, Problem, Progress, Selection};
 use dz_engine::lang::{many, tr, Text};
@@ -263,7 +263,7 @@ struct Ending {
 enum Doing {
     Fetch(Task<Result<Fetched>>, Then),
     /// With what to say when it is done.
-    Change(Task<Result<Vec<Problem>>>, String),
+    Change(Task<Result<Modified>>, String),
     Recycle(Task<Result<()>>, usize),
     Drag(Arc<Ending>),
 }
@@ -1865,11 +1865,18 @@ fn outcome<T>(result: std::result::Result<Result<T>, Crashed>) -> Result<T> {
 
 /// Title and text of what has to be said about a change to an archive. Whoever has cancelled it only has to hear what could not be
 /// deleted again.
-fn trouble_with(result: &Result<Vec<Problem>>, progress: &Progress) -> Option<(&'static str, String)> {
+fn trouble_with(result: &Result<Modified>, progress: &Progress) -> Option<(&'static str, String)> {
+    const CHANGED: Text = Text("압축하는 동안 바뀐 파일이 있습니다", "Some files changed while they were being compressed");
     const LEFT: Text = Text("지우지 못한 임시 파일이 있습니다", "A temporary file could not be deleted");
     let left = tell_missing(&lock(&progress.left));
     match result {
-        Ok(problems) => problems.first().map(|p| (tr("일부 파일을 넣지 못했습니다", "Some files could not be added"), format!("{}\n{}", p.path, p.reason))),
+        Ok(done) => match (tell_missing(&done.failures), tell_missing(&done.changed)) {
+            (None, changed) => changed.map(|changed| (CHANGED.get(), changed)),
+            (Some(failed), changed) => {
+                let changed = changed.map_or(String::new(), |changed| format!("\n\n{}.\n{changed}", CHANGED.get()));
+                Some((tr("일부 파일을 넣지 못했습니다", "Some files could not be added"), format!("{failed}{changed}")))
+            }
+        },
         Err(Error::Cancelled) => left.map(|left| (LEFT.get(), left)),
         Err(e) => {
             let (title, reason) = (tr("압축파일을 바꾸지 못했습니다", "Could not change the archive"), e.to_string());
@@ -1882,7 +1889,7 @@ fn trouble_with(result: &Result<Vec<Problem>>, progress: &Progress) -> Option<(&
 }
 
 /// A change that is still going on, and what is to be known about it.
-type Change = (Task<Result<Vec<Problem>>>, Arc<Progress>);
+type Change = (Task<Result<Modified>>, Arc<Progress>);
 
 /// The window goes, and with it the place where it would say what went wrong. That is what nobody has read yet, and what comes of a change
 /// that is not over.
@@ -2266,7 +2273,7 @@ mod tests {
     fn what_stays_of_a_change_is_told() {
         let _com = shell::ShellThread::new();
         let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
-        let told = |result: Result<Vec<Problem>>, left: usize| {
+        let told = |result: Result<Modified>, left: usize| {
             let mut app = App::new(Start::Home, Config::default(), Waker::none());
             let progress = Arc::<Progress>::default();
             lock(&progress.left).extend(vec![Problem { path: r"C:\~dz-1.tmp".into(), reason: "held".into() }; left]);
@@ -2279,7 +2286,7 @@ mod tests {
             let Some(Dialog::Notice { title, text }) = app.dialog else { return (String::new(), app.toast.map_or(String::new(), |toast| toast.text)) };
             (title, text)
         };
-        assert_eq!(told(Ok(Vec::new()), 0), (String::new(), "done".into()));
+        assert_eq!(told(Ok(Modified::default()), 0), (String::new(), "done".into()));
         assert_eq!(told(Err(Error::Cancelled), 0), Default::default());
         let (failed, reason) = told(Err(Error::Changed), 0);
         assert_eq!(reason, Error::Changed.to_string());
@@ -2292,7 +2299,23 @@ mod tests {
         let denied = Error::io("압축파일을 바꾸지", Path::new(r"C:\a.zip"), &std::io::Error::from_raw_os_error(5));
         let (title, reason) = told(Err(denied), 0);
         assert!(title == failed && reason.starts_with("C:\\a.zip\n"), "{title} {reason}");
-        assert_eq!(told(Ok(vec![Problem { path: "a.txt".into(), reason: "locked".into() }]), 0).1, "a.txt\nlocked");
+        let failures = vec![Problem { path: "a.txt".into(), reason: "locked".into() }];
+        assert_eq!(told(Ok(Modified { failures, changed: Vec::new() }), 0).1, "a.txt\nlocked");
+    }
+
+    #[test]
+    fn files_that_failed_and_files_that_changed_are_told_apart() {
+        // The reasons do not matter for that.
+        let list = |names: &[&str]| -> Vec<Problem> { names.iter().map(|name| Problem { path: name.to_string(), reason: "이유".into() }).collect() };
+        let told = |failures: &[&str], changed: &[&str]| trouble_with(&Ok(Modified { failures: list(failures), changed: list(changed) }), &Progress::default());
+        let (failed, changed) = ("일부 파일을 넣지 못했습니다", "압축하는 동안 바뀐 파일이 있습니다");
+        assert_eq!(told(&[], &[]), None);
+        assert_eq!(told(&["a"], &[]), Some((failed, "a\n이유".into())));
+        assert_eq!(told(&[], &["b"]), Some((changed, "b\n이유".into())));
+        assert_eq!(told(&["a"], &["b"]), Some((failed, format!("a\n이유\n\n{changed}.\nb\n이유"))));
+        // Each of them is counted on its own.
+        let both = "a\n이유\n이런 파일이 1개 더 있습니다.\n\n압축하는 동안 바뀐 파일이 있습니다.\nb\n이유\n이런 파일이 2개 더 있습니다.";
+        assert_eq!(told(&["a", "x"], &["b", "y", "z"]), Some((failed, both.into())));
     }
 
     /// Nobody has to wait for a change to stop before the window goes, but what is left of it is still told.

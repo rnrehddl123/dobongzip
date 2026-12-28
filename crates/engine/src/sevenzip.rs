@@ -16,7 +16,9 @@ use windows::Win32::Foundation::{SysAllocStringLen, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
-use windows_core::{interface, s, IUnknown, Interface, BSTR, GUID, HRESULT};
+use windows_core::{interface, s, IUnknown, BSTR, GUID};
+/// What everybody needs who talks to 7-Zip, or whom it calls back.
+pub(crate) use windows_core::{implement, Interface, HRESULT};
 
 use crate::lang::tr;
 use crate::trf;

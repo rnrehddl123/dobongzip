@@ -2,36 +2,15 @@
 //! moment to the next, and two paths can lead to the same one.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::mem::offset_of;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{
-    ExtendedFileIdType, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OpenFileById, ReOpenFile, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_RENAME_INFO,
-    FILE_SHARE_MODE, FILE_STANDARD_INFO,
-};
-
 use crate::lang::tr;
+use crate::platform::file::{self, Rename, Stamp, DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FOR_ALL};
+use crate::platform::path::plain_path;
 use crate::util;
-
-const FILE_SHARE_READ: u32 = 1;
-const FILE_SHARE_WRITE: u32 = 2;
-const FILE_SHARE_DELETE: u32 = 4;
-/// Nobody else has to care about whoever opens a file like that.
-const FOR_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_READ_ATTRIBUTES: u32 = 0x80;
-const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-const DELETE: u32 = 0x1_0000;
 
 /// The same for all names of a file, as long as it exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,7 +37,7 @@ impl Identity {
 
     pub fn of_file(file: &File) -> io::Result<Identity> {
         let meta = file.metadata()?;
-        Ok(Identity { id: id_of(file)?, size: meta.len(), modified: meta.last_write_time() })
+        Ok(Identity { id: id_of(file)?, size: meta.len(), modified: Stamp::of(&meta).modified })
     }
 }
 
@@ -79,7 +58,7 @@ impl Seen {
 
     pub fn of_file(file: &File) -> io::Result<Seen> {
         let meta = file.metadata()?;
-        Ok(Seen { id: id_of(file).ok(), size: meta.len(), modified: meta.last_write_time() })
+        Ok(Seen { id: id_of(file).ok(), size: meta.len(), modified: Stamp::of(&meta).modified })
     }
 
     pub fn is(&self, file: &File) -> io::Result<bool> {
@@ -122,7 +101,7 @@ impl Seen {
 }
 
 pub(crate) fn hold(path: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+    file::open(path, FILE_SHARE_READ)
 }
 
 /// Opens a file from here that a link is to be made of, and is in nobody's way. Somebody may have written to it since it was `seen`, but it is
@@ -150,17 +129,12 @@ fn are_same(file: &File, other: &File) -> io::Result<Option<Seen>> {
 /// Creates a file that nobody else can write to as long as it is open here, and that [`delete_open`] can remove.
 pub(crate) fn create_own(path: &Path) -> io::Result<File> {
     // Some folders let everybody put something in and take nothing out.
-    create_movable(path).or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { create_with(path, 0) } else { Err(e) })
+    create_movable(path).or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { file::create(path, 0) } else { Err(e) })
 }
 
 /// The same, but it is an error in a folder where nobody could give it another name later.
 pub(crate) fn create_movable(path: &Path) -> io::Result<File> {
-    create_with(path, DELETE)
-}
-
-fn create_with(path: &Path, access: u32) -> io::Result<File> {
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE | access).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)
+    file::create(path, DELETE)
 }
 
 /// A finished file from here that is still to get its real name, or to be deleted again. As soon as it is closed, others can move it,
@@ -221,7 +195,7 @@ impl Own {
             None => self.find(access, FILE_SHARE_READ),
         };
         // Some disks let it be opened again even then.
-        if self.link.iter().chain(&file).any(is_gone) {
+        if self.link.iter().chain(&file).any(file::is_deleted) {
             return Err(gone());
         }
         let file = file?;
@@ -339,7 +313,7 @@ fn again(file: &File, path: &Path, access: u32, share: u32) -> io::Result<File> 
         if there.as_ref().is_ok_and(is_it) { there } else { moved().unwrap_or(there) }
     };
     let other = match reopen(file, access, share) {
-        Err(e) if !util::is_in_use(&e) && !is_gone(file) => by_name(),
+        Err(e) if !util::is_in_use(&e) && !file::is_deleted(file) => by_name(),
         result => result,
     }?;
     if are_same(file, &other)?.is_some() { Ok(other) } else { Err(another_one()) }
@@ -349,9 +323,7 @@ fn reopen(file: &File, access: u32, share: u32) -> io::Result<File> {
     if !can(Ability::Reopen) {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    let again = unsafe { ReOpenFile(HANDLE(file.as_raw_handle()), access, FILE_SHARE_MODE(share), flags) };
-    again.map(|handle| unsafe { File::from_raw_handle(handle.0) }).map_err(|_| io::Error::last_os_error())
+    file::reopen(file, access, share)
 }
 
 /// Where the file with this number is by now, if it is on the same disk as the folder of the path. `None` if there is no such file any
@@ -363,13 +335,9 @@ fn place_of_number(id: FileId, path: &Path) -> io::Result<Option<PathBuf>> {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let folder = look_at(path.parent().ok_or(io::ErrorKind::NotFound)?)?;
-    let number = FILE_ID_DESCRIPTOR_0 { ExtendedFileId: FILE_ID_128 { Identifier: id.number.to_le_bytes() } };
-    let wanted = FILE_ID_DESCRIPTOR { dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32, Type: ExtendedFileIdType, Anonymous: number };
-    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    let found = unsafe { OpenFileById(HANDLE(folder.as_raw_handle()), &wanted, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE(FOR_ALL), None, flags) };
-    match found.map(|handle| unsafe { File::from_raw_handle(handle.0) }).map_err(|_| io::Error::last_os_error()) {
-        Ok(file) if is_gone(&file) => Ok(None),
-        Ok(file) => path_of(&file).map(Some).ok_or_else(io::Error::last_os_error),
+    match file::open_by_number(&folder, id.number, FILE_READ_ATTRIBUTES, FOR_ALL) {
+        Ok(file) if file::is_deleted(&file) => Ok(None),
+        Ok(file) => place_of_file(&file).map(Some),
         Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER) => Ok(None),
         Err(e) => Err(e),
     }
@@ -377,42 +345,34 @@ fn place_of_number(id: FileId, path: &Path) -> io::Result<Option<PathBuf>> {
 
 /// Opens what is at the path itself, even if that is a link. It stays the same file whatever `share` lets others do with its name.
 fn grip(path: &Path, access: u32, share: u32) -> io::Result<File> {
-    OpenOptions::new().access_mode(access).share_mode(share).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+    file::open_itself(path, access, share)
 }
 
 /// Opens the file or folder that the path leads to without reading it, whoever is using it.
 fn look_at(path: &Path) -> io::Result<File> {
-    OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FOR_ALL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
+    file::open_target(path, FILE_READ_ATTRIBUTES, FOR_ALL)
 }
 
 /// Where an open file is at the moment. `None` on drives that only some programs know about.
 pub(crate) fn path_of(file: &File) -> Option<PathBuf> {
+    place_of_file(file).ok()
+}
+
+/// The same with the reason if there is none.
+fn place_of_file(file: &File) -> io::Result<PathBuf> {
     if !can(Ability::Places) {
-        return None;
+        return Err(io::ErrorKind::Unsupported.into());
     }
-    // No path is longer than that.
-    let mut room = vec![0u16; 1 << 15];
-    let length = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut room, FILE_NAME_NORMALIZED) } as usize;
-    room.get(..length).filter(|path| !path.is_empty()).map(util::plain_path)
+    file::path_of(file).map(|path| plain_path(&path))
 }
 
 fn id_of(file: &File) -> io::Result<FileId> {
-    let handle = HANDLE(file.as_raw_handle());
-    let mut info = FILE_ID_INFO::default();
-    let found = unsafe { GetFileInformationByHandleEx(handle, FileIdInfo, &mut info as *mut _ as *mut _, size_of_val(&info) as u32) };
-    let id = if found.is_ok() {
-        FileId { volume: info.VolumeSerialNumber, number: u128::from_le_bytes(info.FileId.Identifier), lasts: true }
-    } else {
-        // Older file systems and some servers only know this one.
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| io::Error::last_os_error())?;
-        FileId { volume: info.dwVolumeSerialNumber as u64, number: (info.nFileIndexHigh as u128) << 32 | info.nFileIndexLow as u128, lasts: false }
-    };
+    let (volume, number, lasts) = file::number_of(file)?;
     // That is what servers say that do not tell files apart.
-    if id.number == 0 || !can(Ability::Numbers) {
+    if number == 0 || !can(Ability::Numbers) {
         return Err(io::Error::other(tr("파일을 구별할 수 없는 저장 위치", "This storage location cannot tell files apart")));
     }
-    Ok(id)
+    Ok(FileId { volume, number, lasts })
 }
 
 /// Files that must stay what they are while something is written next to them. Every job of many has the same ones, so
@@ -491,14 +451,12 @@ fn delete_protected(file: &File, path: &Path) -> io::Result<()> {
 
 /// Like [`util::clear_read_only`], but it is this very file, whatever is at the path by now.
 fn clear_read_only(file: &File, path: &Path) -> bool {
-    const READ_ONLY: u32 = 0x1;
-    const NORMAL: u32 = 0x80;
-    let Some(attributes) = file.metadata().map(|meta| meta.file_attributes()).ok().filter(|attributes| attributes & READ_ONLY != 0) else { return false };
+    let attributes = file.metadata().map(|meta| Stamp::of(&meta).attributes);
+    let Some(attributes) = attributes.ok().filter(|attributes| attributes & file::FILE_ATTRIBUTE_READONLY != 0) else { return false };
     let Ok(hand) = again(file, path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FOR_ALL) else { return false };
     // Zero means that nothing changes, and that is right for the times.
-    let others = attributes & !READ_ONLY;
-    let info = FILE_BASIC_INFO { FileAttributes: if others == 0 { NORMAL } else { others }, ..Default::default() };
-    unsafe { SetFileInformationByHandle(HANDLE(hand.as_raw_handle()), FileBasicInfo, &info as *const _ as *const _, size_of_val(&info) as u32) }.is_ok()
+    let others = attributes & !file::FILE_ATTRIBUTE_READONLY;
+    file::set_stamp(&hand, 0, 0, 0, if others == 0 { file::FILE_ATTRIBUTE_NORMAL } else { others }).is_ok()
 }
 
 /// How a file takes the place of another one.
@@ -513,27 +471,13 @@ pub(crate) enum Way {
 /// room if there is a `way` for that, and otherwise it is an error. If one way does not work, it is up to the caller to try the other one:
 /// by then, something else may have that name.
 pub(crate) fn rename_open(file: &File, target: &Path, way: Option<Way>) -> io::Result<()> {
-    let name = util::long_path(target)?;
-    // The name goes on behind the end of the structure, and that one has to begin at a multiple of 8.
-    let size = offset_of!(FILE_RENAME_INFO, FileName) + size_of_val(name.as_slice());
-    let mut room = vec![0u64; size.div_ceil(8)];
-    let info = room.as_mut_ptr() as *mut FILE_RENAME_INFO;
-    unsafe {
-        // Without the zero at its end.
-        (*info).FileNameLength = size_of_val(&name[1..]) as u32;
-        (&raw mut (*info).FileName as *mut u16).copy_from_nonoverlapping(name.as_ptr(), name.len());
-    }
-    let (how, flags) = match way {
-        None => (FileRenameInfo, 0),
-        Some(Way::Older) => (FileRenameInfo, 1),
+    let how = match way {
+        None => Rename::IfFree,
+        Some(Way::Older) => Rename::Replace,
         Some(Way::Newer) if !can(Ability::FreeNames) => return Err(io::ErrorKind::Unsupported.into()),
-        // REPLACE_IF_EXISTS | POSIX_SEMANTICS
-        Some(Way::Newer) => (FileRenameInfoEx, 0x1 | 0x2),
+        Some(Way::Newer) => Rename::ReplaceOpen,
     };
-    unsafe {
-        (*info).Anonymous.Flags = flags;
-        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), how, info as *const _, size as u32).map_err(|_| io::Error::last_os_error())
-    }
+    file::rename(file, target, how)
 }
 
 /// Gives a new file its name by the hand that has written it. Up to then, nobody else has had a chance to get in the way. Whatever has that
@@ -544,30 +488,15 @@ pub(crate) fn name_open(file: &File, name: &Path) -> io::Result<()> {
     }
     rename_open(file, name, None)?;
     // Some disks even do that for a file that somebody has deleted. It goes away as soon as it is closed.
-    if is_gone(file) { Err(gone()) } else { Ok(()) }
+    if file::is_deleted(file) { Err(gone()) } else { Ok(()) }
 }
 
 /// Deletes a file by the hand that holds it, wherever it is by now. If somebody else has done so already, that is no problem.
 pub(crate) fn delete_open(file: &File) -> io::Result<()> {
-    // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE: the name is free at once, also while others still read.
-    let modern = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_INFO_EX_FLAGS(0x1 | 0x2 | 0x10) };
-    let plain = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    let handle = HANDLE(file.as_raw_handle());
-    unsafe {
-        if can(Ability::FreeNames) && SetFileInformationByHandle(handle, FileDispositionInfoEx, &modern as *const _ as *const _, size_of_val(&modern) as u32).is_ok() {
-            return Ok(());
-        }
-        SetFileInformationByHandle(handle, FileDispositionInfo, &plain as *const _ as *const _, size_of_val(&plain) as u32)
-            .map_err(|_| io::Error::last_os_error())
-            .or_else(|e| if is_gone(file) { Ok(()) } else { Err(e) })
+    if can(Ability::FreeNames) && file::delete_at_once(file).is_ok() {
+        return Ok(());
     }
-}
-
-/// Whether nothing is left of a file but what is open here.
-fn is_gone(file: &File) -> bool {
-    let mut info = FILE_STANDARD_INFO::default();
-    let found = unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileStandardInfo, &mut info as *mut _ as *mut _, size_of_val(&info) as u32) };
-    found.is_ok() && info.DeletePending != 0
+    file::delete(file).or_else(|e| if file::is_deleted(file) { Ok(()) } else { Err(e) })
 }
 
 #[cfg(test)]
@@ -576,7 +505,9 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
     use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
     use std::rc::Rc;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
 
     type Intruder = Box<dyn FnMut(&Path)>;

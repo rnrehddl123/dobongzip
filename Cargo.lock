@@ -14,9 +14,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dz-common"
+version = "1.8.3"
+
+[[package]]
 name = "dz-engine"
 version = "1.8.3"
 dependencies = [
+ "dz-common",
  "windows",
  "windows-core",
 ]

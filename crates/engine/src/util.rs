@@ -1,216 +1,37 @@
-use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, MOVE_FILE_FLAGS, OPEN_EXISTING,
-};
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
-};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+pub use dz_common::util::{cpu_count, fnv1a, for_each_parallel, format_count, format_size, unique_id};
 
-use crate::lang::many;
-use crate::trf;
-use windows_core::PCWSTR;
-
-/// Null-terminated UTF-16.
-pub fn wide(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain(Some(0)).collect()
-}
-
-pub fn wide_str(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
-}
-
-pub fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| (hash ^ *b as u64).wrapping_mul(0x0100_0000_01b3))
-}
-
-/// Unique within this machine: process id, time and a counter.
-pub fn unique_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, COUNTER.fetch_add(1, Ordering::Relaxed))
-}
+pub use crate::platform::file::rename_new;
+pub use crate::platform::path::{wide, wide_str};
+pub use crate::platform::system::{memory, Exclusive};
+pub use crate::platform::volume::{disk_info, is_remote, DiskInfo};
+use crate::platform::{system, volume};
 
 /// %LOCALAPPDATA%\DobongZip
 pub fn app_data_dir() -> PathBuf {
     let named = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute());
-    named.or_else(local_app_data).unwrap_or_else(std::env::temp_dir).join("DobongZip")
+    named.or_else(system::local_app_data).unwrap_or_else(std::env::temp_dir).join("DobongZip")
 }
 
-/// The same folder for programs that were started without the variable.
-fn local_app_data() -> Option<PathBuf> {
-    unsafe {
-        let path = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok()?;
-        let text = path.to_string();
-        CoTaskMemFree(Some(path.as_ptr() as *const _));
-        text.ok().map(PathBuf::from)
-    }
-}
+/// Pictures of windows are compared with older ones, so they always show this many free bytes. 0 stands for the real number.
+#[cfg(debug_assertions)]
+static PRETENDED_SPACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Human-readable size with three significant digits, as Explorer shows it.
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["", "KB", "MB", "GB", "TB", "PB"];
-    if bytes < 1024 {
-        return trf!("{bytes}바이트"; "{}", many(bytes, "byte"));
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    // 1023.9 KB must not round up to "1024 KB".
-    if value >= 999.5 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    let digits = if value >= 99.95 {
-        0
-    } else if value >= 9.995 {
-        1
-    } else {
-        2
-    };
-    format!("{value:.digits$} {}", UNITS[unit])
-}
-
-/// 1234567 -> "1,234,567"
-pub fn format_count(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+#[cfg(debug_assertions)]
+pub fn pretend_free_space(bytes: u64) {
+    PRETENDED_SPACE.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Free bytes available to this user on the volume that holds `path` (or its nearest existing parent).
 pub fn free_space(path: &Path) -> Option<u64> {
-    let existing = path.ancestors().find(|p| p.is_dir())?;
-    let name = wide(existing.as_os_str());
-    let mut free = 0u64;
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(name.as_ptr()), Some(&mut free), None, None).ok()? };
-    Some(free)
-}
-
-/// Root folder of the volume that holds `path` (or its nearest existing parent), null-terminated.
-fn volume_root(path: &Path) -> Option<Vec<u16>> {
-    let name = long_path(path.ancestors().find(|p| p.exists())?).ok()?;
-    let mut root = vec![0u16; name.len().max(512)];
-    unsafe { GetVolumePathNameW(PCWSTR(name.as_ptr()), &mut root) }.ok()?;
-    Some(root)
-}
-
-/// Whether `path` is on another computer. Where nobody can tell, it could be.
-pub fn is_remote(path: &Path) -> bool {
-    // UNKNOWN, NO_ROOT_DIR and REMOTE
-    volume_root(path).is_none_or(|root| matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 0 | 1 | 4))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiskInfo {
-    /// Physical disk number, when the volume lives on a single disk.
-    pub number: Option<u32>,
-    /// True only for drives that report a seek penalty (spinning disks).
-    pub rotational: bool,
-}
-
-/// What kind of disk holds `path`. Network shares and unknown devices count as non-rotational.
-pub fn disk_info(path: &Path) -> DiskInfo {
-    let unknown = DiskInfo { number: None, rotational: false };
-    let Some(root) = volume_root(path) else { return unknown };
-    unsafe {
-        let mut volume = [0u16; 64];
-        if GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut volume).is_err() {
-            return unknown;
-        }
-        // "\\?\Volume{...}\" names the root folder; without the last backslash it names the device.
-        let len = volume.iter().position(|c| *c == 0).unwrap_or(0);
-        if len > 0 && volume[len - 1] == b'\\' as u16 {
-            volume[len - 1] = 0;
-        }
-        // No access rights are needed for these queries, so this works without elevation.
-        let Ok(device) = CreateFileW(
-            PCWSTR(volume.as_ptr()),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        ) else {
-            return unknown;
-        };
-        let info = DiskInfo { number: device_number(device), rotational: seek_penalty(device) };
-        let _ = CloseHandle(device);
-        info
+    #[cfg(debug_assertions)]
+    if let bytes @ 1.. = PRETENDED_SPACE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(bytes);
     }
-}
-
-unsafe fn seek_penalty(device: HANDLE) -> bool {
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        ..Default::default()
-    };
-    let mut result = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut returned = 0;
-    DeviceIoControl(
-        device,
-        IOCTL_STORAGE_QUERY_PROPERTY,
-        Some(&query as *const _ as *const _),
-        size_of_val(&query) as u32,
-        Some(&mut result as *mut _ as *mut _),
-        size_of_val(&result) as u32,
-        Some(&mut returned),
-        None,
-    )
-    .is_ok()
-        && result.IncursSeekPenalty != 0
-}
-
-unsafe fn device_number(device: HANDLE) -> Option<u32> {
-    let mut result = STORAGE_DEVICE_NUMBER::default();
-    let mut returned = 0;
-    DeviceIoControl(
-        device,
-        IOCTL_STORAGE_GET_DEVICE_NUMBER,
-        None,
-        0,
-        Some(&mut result as *mut _ as *mut _),
-        size_of_val(&result) as u32,
-        Some(&mut returned),
-        None,
-    )
-    .ok()?;
-    Some(result.DeviceNumber)
-}
-
-/// (total, available) physical memory in bytes.
-pub fn memory() -> (u64, u64) {
-    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
-        (status.ullTotalPhys, status.ullAvailPhys)
-    } else {
-        (4 << 30, 1 << 30)
-    }
+    volume::free_space(path)
 }
 
 /// So much memory always stays free. With less than that, Windows starts writing to the disk, and everything gets slow.
@@ -227,27 +48,6 @@ pub fn try_vec(len: usize) -> Option<Vec<u8>> {
     data.try_reserve_exact(len).ok()?;
     data.resize(len, 0);
     Some(data)
-}
-
-pub fn cpu_count() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
-}
-
-/// Runs `work` for every item on up to `threads` threads. If Windows does not give any, this one does it all.
-pub fn for_each_parallel<T: Sync>(items: &[T], threads: usize, work: impl Fn(&T) + Sync) {
-    let next = AtomicUsize::new(0);
-    let run = || {
-        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
-            work(item);
-        }
-    };
-    std::thread::scope(|scope| {
-        let start = |_: &usize| std::thread::Builder::new().spawn_scoped(scope, run).is_ok();
-        // One item alone is not worth a thread.
-        if items.len() < 2 || (0..threads.min(items.len())).filter(start).count() == 0 {
-            run();
-        }
-    });
 }
 
 /// Threads for creating and deleting many files. Each operation mostly waits for virus scanners and
@@ -273,75 +73,11 @@ fn delete_protected(path: &Path, delete: fn(&Path) -> io::Result<()>) -> io::Res
     delete(path).or_else(|e| if clear_read_only(path) { delete(path) } else { Err(e) })
 }
 
-/// Gives a file another name on the same disk. Unlike `fs::rename`, this never takes the place of a file that has the
-/// name already.
-pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (long_path(from)?, long_path(to)?);
-    let moved = unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) };
-    moved.map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
-}
-
-/// Null-terminated, and in a form that Windows also takes when it has more than 260 characters.
-pub(crate) fn long_path(path: &Path) -> io::Result<Vec<u16>> {
-    let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
-    let prefix = |text: &str| text.encode_utf16().collect::<Vec<_>>();
-    let mut out = if full.len() < 240 || full.starts_with(&prefix(r"\\?\")) {
-        full
-    } else if full.starts_with(&prefix(r"\\")) {
-        [&prefix(r"\\?\UNC\"), &full[2..]].concat()
-    } else {
-        [prefix(r"\\?\"), full].concat()
-    };
-    out.push(0);
-    Ok(out)
-}
-
-/// A path as Windows calls it, in the form that everybody knows.
-pub(crate) fn plain_path(path: &[u16]) -> PathBuf {
-    let prefix = |text: &str| text.encode_utf16().collect::<Vec<_>>();
-    let plain = match path.strip_prefix(prefix(r"\\?\UNC\").as_slice()) {
-        Some(server) => [&prefix(r"\\"), server].concat(),
-        None => path.strip_prefix(prefix(r"\\?\").as_slice()).unwrap_or(path).to_vec(),
-    };
-    OsString::from_wide(&plain).into()
-}
-
 /// Whether somebody else is in the way of something. That may be over in a moment.
 pub(crate) fn is_in_use(error: &io::Error) -> bool {
     const SHARING_VIOLATION: i32 = 32;
     const ACCESS_DENIED: i32 = 5;
     matches!(error.raw_os_error(), Some(SHARING_VIOLATION | ACCESS_DENIED))
-}
-
-/// Something that only one thread of all programs of this user may do at a time, until this is dropped.
-pub struct Exclusive(HANDLE);
-
-impl Exclusive {
-    /// Waits for the others. `None` if `proceed` says no in the meantime, or if Windows does not play along.
-    pub fn take(name: &str, proceed: impl Fn() -> bool) -> Option<Exclusive> {
-        let name = wide_str(&format!(r"Local\DobongZip-{name}"));
-        let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.ok()?;
-        loop {
-            // "Abandoned" means that the other program crashed.
-            match unsafe { WaitForSingleObject(mutex, 50) } {
-                WAIT_OBJECT_0 | WAIT_ABANDONED => return Some(Exclusive(mutex)),
-                WAIT_TIMEOUT if proceed() => {}
-                _ => {
-                    let _ = unsafe { CloseHandle(mutex) };
-                    return None;
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Exclusive {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = ReleaseMutex(self.0);
-            let _ = CloseHandle(self.0);
-        }
-    }
 }
 
 /// Deletes a file even if it is write-protected.
@@ -385,21 +121,10 @@ pub fn remove_tree(root: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn sizes() {
-        assert_eq!(format_size(0), "0바이트");
-        assert_eq!(format_size(1023), "1023바이트");
-        assert_eq!(format_size(1024), "1.00 KB");
-        assert_eq!(format_size(1536), "1.50 KB");
-        assert_eq!(format_size(10 * 1024 * 1024), "10.0 MB");
-        assert_eq!(format_size(1024 * 1024 - 1), "1.00 MB");
-        assert_eq!(format_size(500 * 1024 * 1024 * 1024), "500 GB");
-        assert_eq!(format_count(0), "0");
-        assert_eq!(format_count(999), "999");
-        assert_eq!(format_count(1234567), "1,234,567");
-    }
+    use super::*;
+    use crate::platform::path::{long_path, plain_path};
 
     #[test]
     fn memory_is_only_taken_if_it_is_there() {
@@ -411,7 +136,7 @@ mod tests {
 
     #[test]
     fn the_data_folder_is_known_without_the_variable() {
-        let folder = local_app_data().unwrap();
+        let folder = system::local_app_data().unwrap();
         assert!(folder.is_absolute() && folder.is_dir(), "{folder:?}");
         assert_eq!(app_data_dir(), folder.join("DobongZip"));
     }

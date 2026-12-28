@@ -12,6 +12,9 @@ param(
     [Parameter(ValueFromRemainingArguments)][string[]]$Groups
 )
 Set-Location $PSScriptRoot\..
+# Before anything is built, because this takes no time.
+$crossed = @(& "$PSScriptRoot\boundary.ps1")
+if ($crossed) { $crossed | ForEach-Object { "FAILED: Windows is asked outside of platform: $_" }; exit 1 }
 if ($Films) {
     $missing = @(& "$PSScriptRoot\films.ps1")
     if ($missing) { $missing | ForEach-Object { "FAILED: $_" }; exit 1 }

@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Globalization::{LCMapStringEx, LCMAP_SORTKEY, NORM_IGNORECASE, SORT_DIGITSASNUMBERS};
-use windows_core::PCWSTR;
+pub use crate::platform::text::sort_key;
 
 use crate::error::{Error, Result};
 use crate::lang::tr;
@@ -244,24 +243,6 @@ pub fn exists(path: &Path) -> bool {
         Ok(_) => true,
         Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename),
     }
-}
-
-/// Sorting by these keys gives Explorer's order: "2.jpg" before "10.jpg".
-///
-/// Explorer itself compares names in pairs with `StrCmpLogicalW`, which contradicts itself as soon as there is
-/// something like "②" or "²" between ordinary digits. Sorting in Rust panics then. Keys cannot contradict each other.
-pub fn sort_key(name: &str) -> Vec<u8> {
-    let wide: Vec<u16> = name.encode_utf16().collect();
-    let flags = LCMAP_SORTKEY | (NORM_IGNORECASE | SORT_DIGITSASNUMBERS).0;
-    let map = |out: Option<&mut [u16]>| unsafe { LCMapStringEx(PCWSTR::null(), flags, &wide, out, None, None, Default::default()) };
-    if wide.is_empty() {
-        return Vec::new();
-    }
-    // Lengths are in bytes here, although the buffer is declared as UTF-16.
-    let length = map(None).max(0) as usize;
-    let mut key = vec![0; length];
-    map(Some(&mut key));
-    key.iter().flat_map(|unit| unit.to_le_bytes()).take(length).collect()
 }
 
 // ---- archive names ----

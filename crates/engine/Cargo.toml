@@ -7,6 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+dz-common = { path = "../common" }
 windows-core.workspace = true
 
 [dependencies.windows]

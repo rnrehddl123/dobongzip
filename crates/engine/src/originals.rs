@@ -22,6 +22,9 @@ pub struct Originals {
     /// the archive and is here all the same.
     pub(crate) files: HashMap<PathBuf, Option<Identity>>,
     pub(crate) folders: HashSet<PathBuf>,
+    /// Somebody wrote to one of the files while it was being read. That may not be seen any more by now, because its time can be put
+    /// back, so none of them may go, whatever they look like.
+    pub(crate) has_changed: bool,
 }
 
 /// What is there now. Everything in it may go.
@@ -36,6 +39,9 @@ impl Originals {
     /// Deletes all of them, or none if anything is different from when it was read: then the error is
     /// [`Error::Changed`]. If something only gets in the way while deleting, the rest stays and the error says so.
     pub fn delete(&self, for_good: bool, owner: Option<isize>) -> Result<()> {
+        if self.has_changed {
+            return Err(Error::Changed);
+        }
         let found = self.look()?;
         let some_left = || Error::Other(tr("지우는 동안 새로 생기거나 바뀐 파일은 남겼습니다.", "Files that appeared or changed during deletion were kept.").into());
         if for_good {

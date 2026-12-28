@@ -1,25 +1,20 @@
 //! Streams and callbacks that 7-Zip reads from and reports to.
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
-use windows_core::{implement, Interface, HRESULT};
+pub use dz_common::sync::lock;
 
 use crate::error::{Error, Result};
 use crate::identity::Identity;
 use crate::lang::tr;
+use crate::platform::file;
 use crate::sevenzip::*;
-
-/// Locks without caring about poisoning: these callbacks run inside 7-Zip and must not panic.
-pub fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Pause and cancel switch shared by every worker of a job.
 #[derive(Default)]
@@ -117,9 +112,7 @@ pub struct Files {
 
 /// Opens for reading and refuses files another program is still writing to.
 pub fn open_shared(path: &Path) -> io::Result<File> {
-    const FILE_SHARE_READ: u32 = 1;
-    const FILE_SHARE_DELETE: u32 = 4;
-    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)
+    file::open(path, file::FILE_SHARE_READ | file::FILE_SHARE_DELETE)
 }
 
 impl Files {
@@ -138,6 +131,11 @@ impl Files {
     /// Which files these are. `None` where nobody can tell.
     pub fn identities(&self) -> Vec<Option<Identity>> {
         self.parts.iter().map(|(file, _)| Identity::of_file(file).ok()).collect()
+    }
+
+    /// One after the other, still open.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &File> {
+        self.parts.iter().map(|(file, _)| file)
     }
 
     pub fn from_file(file: File) -> io::Result<Files> {
@@ -159,7 +157,7 @@ impl ReadAt for Files {
         let (file, start) = &self.parts[index];
         let end = self.parts.get(index + 1).map_or(self.size, |(_, next)| *next);
         let room = buffer.len().min((end - offset) as usize);
-        file.seek_read(&mut buffer[..room], offset - start)
+        file::read_at(file, &mut buffer[..room], offset - start)
     }
 }
 
@@ -241,7 +239,7 @@ impl ReadAt for Spill {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         match self {
             Spill::Memory(data) => Ok(data.read_at(buffer, offset)),
-            Spill::Disk(file, _) => file.seek_read(buffer, offset),
+            Spill::Disk(file, _) => file::read_at(file, buffer, offset),
         }
     }
 }

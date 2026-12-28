@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dz_engine::archive::{Archive, OpenOptions};
-use dz_engine::create::{create, test, verify_and_hold, CreateOptions};
+use dz_engine::create::{create, test, verify_and_hold, Changed, CreateOptions};
 use dz_engine::error::{Error, Result};
 use dz_engine::extract::{check_conflicts, extract, Conflict, ExtractOptions, Layout, Problem, Progress, Selection};
 use dz_engine::identity::{FileId, Identity, Protected};
-use dz_engine::lang::tr;
+use dz_engine::lang::{tr, Text};
 use dz_engine::trf;
 use dz_engine::names::VolumeSet;
 use dz_engine::originals;
@@ -180,6 +180,8 @@ pub enum Warning {
     Unchecked,
     /// Reading the new archive back showed errors, or it could not be read. What they are is among the problems.
     Doubtful,
+    /// All files were added, but some of them changed while they were being read.
+    Changed,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +190,8 @@ pub struct Finished {
     pub files: u64,
     pub bytes: u64,
     pub problems: Vec<Problem>,
+    /// Some files did not come out or are not in the archive. Those that only changed while they were being read do not count.
+    pub had_failures: bool,
     /// Is there whether something should be deleted or not.
     pub warning: Option<Warning>,
     pub original: Original,
@@ -208,6 +212,13 @@ fn judge(found: std::result::Result<&[Problem], &Error>, name: &str) -> (Vec<Pro
         Err(Error::Cancelled) => (Vec::new(), Some(Warning::Unchecked), Some(tr("검사를 취소해서", "the check was cancelled").into())),
         Err(e) => (vec![tell(name, &e.to_string())], Some(Warning::Doubtful), Some(tr("만든 압축파일을 검사하지 못해서", "the new archive could not be checked").into())),
     }
+}
+
+/// Those of the files that were written to while they were being read that nobody has heard of. Reading the archive back may have found
+/// some of them already. `bad` is what it has found, and there everything is called what it is called in the archive.
+fn tell_changed(bad: &[Problem], changed: &[Changed]) -> Vec<Problem> {
+    let told: HashSet<&str> = bad.iter().map(|problem| problem.path.as_str()).collect();
+    changed.iter().filter(|file| !told.contains(file.entry.as_str())).map(|file| file.problem.clone()).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -405,6 +416,7 @@ impl Job {
                     output: path.clone(),
                     files: good().count() as u64,
                     bytes: good().filter_map(|i| i.size).fold(0, u64::saturating_add),
+                    had_failures: !problems.is_empty(),
                     problems,
                     // That is among the problems already.
                     warning: None,
@@ -505,7 +517,7 @@ impl Job {
         };
         let picture = first_picture(&outcome.output, outcome.placed.values());
         let warning = info.defects().into_iter().next().map(|defect| Warning::Damaged(defect.reason));
-        Ok(Finished { output: outcome.output, files: outcome.files, bytes: outcome.bytes, problems, warning, original, picture })
+        Ok(Finished { output: outcome.output, files: outcome.files, bytes: outcome.bytes, problems, had_failures: !outcome.failures.is_empty(), warning, original, picture })
     }
 
     /// `changed` is the reason if something is not any more what it was when it was read.
@@ -535,10 +547,15 @@ impl Job {
         self.change(|s| s.name = file_name(&created.output));
         let bytes = created.volumes.iter().filter_map(|v| v.metadata().ok()).map(|m| m.len()).fold(0, u64::saturating_add);
 
+        let had_failures = !created.failures.is_empty();
         let mut problems = created.failures.clone();
+        const CHANGED: Text = Text("압축하는 동안 원본이 바뀌어서", "the originals changed while they were being compressed");
         // Why the originals have to stay.
-        let mut doubt = if !problems.is_empty() {
+        let mut doubt = if had_failures {
             Some(tr("넣지 못한 파일이 있어서", "some files could not be added").to_string())
+        } else if !created.changed.is_empty() {
+            // By now, they may look as if nothing had happened.
+            Some(CHANGED.get().to_string())
         } else if created.left_out {
             Some(tr("빼고 압축한 파일이 있어서", "some files were left out").to_string())
         } else if request.delete_sources && is_any_within(&created.volumes, &request.sources) {
@@ -550,6 +567,7 @@ impl Job {
         let mut warning = None;
         // As long as this is there, the archive stays as it was when it was checked.
         let mut held = None;
+        let mut untold = tell_changed(&[], &created.changed);
         if request.verify || request.delete_sources && doubt.is_none() {
             self.progress.start(0, 0);
             self.change(|s| {
@@ -561,18 +579,25 @@ impl Job {
             problems.extend(bad);
             warning = about;
             doubt = doubt.or(why);
+            if let Ok((bad, _)) = &found {
+                untold = tell_changed(bad, &created.changed);
+            }
             held = found.ok().filter(|(bad, _)| bad.is_empty()).map(|(_, hold)| hold);
+        }
+        problems.extend(untold);
+        if warning.is_none() && !had_failures && !created.changed.is_empty() {
+            warning = Some(Warning::Changed);
         }
         let original = match doubt {
             _ if !request.delete_sources => Original::Untouched,
             Some(why) => kept(&why),
             None => {
                 let for_good = self.config.delete_sources_for_good;
-                self.delete(for_good, tr("압축하는 동안 원본이 바뀌어서", "the originals changed while they were being compressed"), |owner| created.originals.delete(for_good, owner))
+                self.delete(for_good, CHANGED.get(), |owner| created.originals.delete(for_good, owner))
             }
         };
         drop(held);
-        Ok(Finished { output: created.output, files: created.files, bytes, problems, warning, original, picture: None })
+        Ok(Finished { output: created.output, files: created.files, bytes, problems, had_failures, warning, original, picture: None })
     }
 
     /// A compressed tar had to be unpacked before anybody could see what is in it. As long as its files are certainly the
@@ -1401,6 +1426,76 @@ pub mod tests {
     }
 
     #[test]
+    fn a_file_that_changed_is_told_once() {
+        let problem = |path: &str| Problem { path: path.into(), reason: "이유".into() };
+        let untold = |bad: &[&str], changed: &[(&str, &str)]| {
+            let bad: Vec<Problem> = bad.iter().map(|path| problem(path)).collect();
+            let changed: Vec<Changed> = changed.iter().map(|(entry, path)| Changed { entry: entry.to_string(), problem: problem(path) }).collect();
+            tell_changed(&bad, &changed).into_iter().map(|p| p.path).collect::<Vec<_>>()
+        };
+        assert_eq!(untold(&[], &[("in/a.txt", r"C:\in\a.txt")]), [r"C:\in\a.txt"]);
+        assert_eq!(untold(&["in/a.txt"], &[("in/a.txt", r"C:\in\a.txt"), ("in/b.txt", r"C:\in\b.txt")]), [r"C:\in\b.txt"]);
+        // Only the whole path counts.
+        assert_eq!(untold(&["a.txt"], &[("aa.txt", r"C:\aa.txt"), ("in/a.txt", r"C:\in\a.txt")]), [r"C:\aa.txt", r"C:\in\a.txt"]);
+        // Two files with the same name from different folders.
+        let twins = [("a (2).txt", r"C:\A\a.txt"), ("a.txt", r"C:\B\a.txt")];
+        assert_eq!(untold(&["a (2).txt"], &twins), [r"C:\B\a.txt"]);
+        assert_eq!(untold(&["a.txt"], &twins), [r"C:\A\a.txt"]);
+        assert!(untold(&["a (2).txt", "a.txt"], &twins).is_empty());
+    }
+
+    /// Somebody writes to a file in the middle of the work. As long as it is not deleted, there is no other harm in that.
+    #[test]
+    fn whoever_made_an_archive_hears_which_files_have_changed() {
+        const SIZE: u64 = 128 << 20;
+        let dir = Folder::new();
+        let source = dir.write(r"in\film.bin", "");
+        let config = Config { delete_sources_for_good: true, ..Config::default() };
+        let changed = |shrinks: bool, verify: bool, delete_sources: bool| {
+            fs::File::create(&source).unwrap().set_len(SIZE).unwrap();
+            let time = source.metadata().unwrap().modified().unwrap();
+            let options = CreateOptions { level: dz_engine::create::Level::Store, threads: Some(2), ..CreateOptions::new(dir.0.join("x.zip"), Format::Zip) };
+            let request = CreateRequest { sources: vec![dir.0.join("in")], options, verify, delete_sources };
+            let job = Job::start(vec![Request::Create(request)], config.clone(), Waker::none(), None);
+            let done = || job.progress.done.load(std::sync::atomic::Ordering::Relaxed);
+            while done() == 0 && !job.state().finished {
+                std::hint::spin_loop();
+            }
+            job.control().set_paused(true);
+            // Nobody runs more than a few pieces ahead of what is counted.
+            let is_early = job.state().phase == Phase::Compressing && (1..SIZE / 2).contains(&done());
+            if is_early {
+                let file = fs::File::options().write(true).open(&source).unwrap();
+                if shrinks { file.set_len(SIZE - 1).unwrap() } else { file.set_modified(std::time::UNIX_EPOCH).unwrap() }
+            }
+            job.control().set_paused(false);
+            while !job.state().finished {
+                if is_early && delete_sources && !shrinks && job.state().phase != Phase::Compressing {
+                    // As if nothing had happened.
+                    fs::File::options().write(true).open(&source).unwrap().set_modified(time).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let done = first_report(&job).result.unwrap();
+            fs::remove_file(&done.output).unwrap();
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            is_early.then_some(done)
+        };
+        for (shrinks, verify, delete_sources) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, true, true), (true, false, true)] {
+            let done = (0..30).find_map(|_| changed(shrinks, verify, delete_sources)).expect("too late every time");
+            assert!(!done.had_failures);
+            // Reading it back only notices what is missing. Nobody does that if the originals stay anyway and nobody has asked for it.
+            let is_noticed = shrinks && verify;
+            let path = if is_noticed { "in/film.bin" } else { source.to_str().unwrap() };
+            let told: Vec<(&str, bool)> = done.problems.iter().map(|p| (p.path.as_str(), p.reason.ends_with("압축하는 동안 파일이 바뀜"))).collect();
+            assert_eq!((told, done.files), (vec![(path, true)], 1), "{shrinks} {verify}");
+            assert_eq!(done.warning, Some(if is_noticed { Warning::Doubtful } else { Warning::Changed }), "{shrinks} {verify}");
+            assert_eq!(matches!(&done.original, Original::Kept(why) if why.contains("압축하는 동안 원본이 바뀌어서")), delete_sources, "{done:?}");
+            assert!(source.exists());
+        }
+    }
+
+    #[test]
     fn a_new_archive_that_was_not_checked_says_so() {
         let dir = Folder::new();
         let source = dir.write("in/a.bin", "");
@@ -1465,7 +1560,7 @@ pub mod tests {
         let reopen = || Archive::reopen(&old, None, &Arc::default());
         let add = [dir.write("c.txt", "c")];
         let added = modify(reopen().unwrap(), &Default::default(), &add, "", &[], &Arc::default());
-        assert!(added.unwrap().is_empty());
+        assert_eq!(added, Ok(Default::default()));
         assert!(open().info.items.iter().any(|i| i.path == "c.txt"));
         let before = fs::read(&path).unwrap();
         let result = reopen().and_then(|zip| modify(zip, &[id].into(), &[], "", &[], &Arc::default()));

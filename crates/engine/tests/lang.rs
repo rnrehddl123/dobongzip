@@ -90,7 +90,7 @@ fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
 fn nothing_is_only_in_korean() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
-    ["app/src", "engine/src"].iter().for_each(|folder| sources(&crates.join(folder), &mut files));
+    ["app/src", "common/src", "engine/src"].iter().for_each(|folder| sources(&crates.join(folder), &mut files));
     let (mut pairs, mut missing) = (0, Vec::new());
     for file in files.iter().filter(|f| !DATA.contains(&f.file_name().unwrap().to_str().unwrap())) {
         let source = fs::read_to_string(file).unwrap().replace("\r\n", "\n");

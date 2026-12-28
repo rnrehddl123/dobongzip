@@ -13,20 +13,17 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::windows::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-use windows_core::{implement, Interface, HRESULT};
-
 use crate::codec::{Codec, Deflater};
 use crate::crc::Crc;
-use crate::create::{is_compressed, Source, Sum, Taken};
+use crate::create::{is_compressed, Source, Sum, Taken, Watch};
 use crate::error::{os_message, Error, Result};
 use crate::extract::{Problem, Progress};
-use crate::identity::Identity;
+use crate::identity::{self, Identity};
+use crate::platform::file::{self, Stamp};
+use crate::platform::time;
 use crate::sevenzip::*;
 use crate::streams::{hresult_from_io, lock, Control, Failure};
 use crate::util;
@@ -176,6 +173,7 @@ struct Opened<'a> {
     size: u64,
     identity: Option<Identity>,
     times: Times,
+    watch: Arc<Watch>,
 }
 
 struct Large<'a> {
@@ -223,6 +221,7 @@ struct Entry {
     size: u64,
     identity: Option<Identity>,
     times: Times,
+    watch: Arc<Watch>,
     compressed: bool,
     cipher: Option<Cipher>,
 }
@@ -241,7 +240,7 @@ impl Opened<'_> {
         let mut data = util::try_vec(wanted).ok_or(Error::OutOfMemory)?;
         let mut filled = 0;
         while filled < wanted {
-            match self.file.seek_read(&mut data[filled..], offset + filled as u64) {
+            match file::read_at(&self.file, &mut data[filled..], offset + filled as u64) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -249,6 +248,9 @@ impl Opened<'_> {
             }
         }
         data.truncate(filled);
+        // Others may be reading the rest of it. Whoever is the last one sees whatever has happened to it, and only after that the end of
+        // the file gets into the archive.
+        self.watch.look(&self.file);
         Ok(Arc::new(data))
     }
 }
@@ -399,8 +401,11 @@ impl<'a> Job<'a> {
         let opened = File::open(&source.path).and_then(|file| {
             // The list of a folder can be out of date, but not this.
             let meta = file.metadata()?;
-            let times = Times { created: meta.creation_time(), accessed: meta.last_access_time(), modified: meta.last_write_time() };
-            Ok(Opened { index, source, size: meta.len(), identity: Identity::of_file(&file).ok(), times, file })
+            let Stamp { created, accessed, modified, .. } = Stamp::of(&meta);
+            let times = Times { created, accessed, modified };
+            let opened = Opened { index, source, size: meta.len(), identity: Identity::of_file(&file).ok(), times, watch: Arc::new(Watch::new(&meta)), file };
+            identity::meanwhile(&source.path);
+            Ok(opened)
         });
         opened.map_err(|e| {
             self.progress.done.fetch_add(source.size, Ordering::Relaxed);
@@ -412,7 +417,7 @@ impl<'a> Job<'a> {
     /// the only one who writes.
     fn begin(&self, opened: &Opened, compressed: bool) -> Result<Part> {
         let cipher = self.settings.password.as_deref().map(Cipher::new).transpose()?;
-        Ok(Part::Begin(Entry { index: opened.index, size: opened.size, identity: opened.identity, times: opened.times, compressed, cipher }))
+        Ok(Part::Begin(Entry { index: opened.index, size: opened.size, identity: opened.identity, times: opened.times, watch: opened.watch.clone(), compressed, cipher }))
     }
 
     fn load(&self, range: Range<usize>) -> Result<Vec<Loaded<'a>>> {
@@ -1141,25 +1146,16 @@ impl Record {
     }
 }
 
-windows_core::link!("kernel32.dll" "system" fn FileTimeToDosDateTime(time: *const FILETIME, date: *mut u16, clock: *mut u16) -> windows_core::BOOL);
-
 /// Local time as DOS has kept it, which is every second second since 1980. This is how 7-Zip does it as well.
 fn dos_time(modified: u64) -> u32 {
     const FIRST: u32 = 0x0021_0000;
     const LAST: u32 = 0xFF9F_BF7D;
-    let split = |time: u64| FILETIME { dwLowDateTime: time as u32, dwHighDateTime: (time >> 32) as u32 };
-    let mut local = FILETIME::default();
-    let known = unsafe { FileTimeToLocalFileTime(&split(modified), &mut local) }.is_ok();
-    let local = (local.dwHighDateTime as u64) << 32 | local.dwLowDateTime as u64;
     // Near the beginning and the end of time there is no other one than the universal one.
-    let local = if known && local.abs_diff(modified) <= 1 << 41 { local } else { modified };
-    let (mut date, mut clock) = (0, 0);
-    if unsafe { FileTimeToDosDateTime(&split(local), &mut date, &mut clock) }.as_bool() {
-        (date as u32) << 16 | clock as u32
-    } else if local >> 32 >= 0x01C0_0000 {
-        LAST
-    } else {
-        FIRST
+    let local = time::to_local(modified).filter(|local| local.abs_diff(modified) <= 1 << 41).unwrap_or(modified);
+    match time::to_dos(local) {
+        Some(time) => time,
+        None if local >> 32 >= 0x01C0_0000 => LAST,
+        None => FIRST,
     }
 }
 
@@ -1192,7 +1188,7 @@ impl Archive<'_> {
                 self.all.push(record);
             }
             Part::Unreadable(problem) => self.finished.unreadable.push(problem),
-            Part::Begin(Entry { index, size, identity, times, compressed, cipher }) => {
+            Part::Begin(Entry { index, size, identity, times, watch, compressed, cipher }) => {
                 // Even if nothing at all is gained, it does not get much larger.
                 let has_room = size.saturating_add(size / 1000 + 1024) >= TOO_LARGE;
                 let mut record = self.begin(Record { index, compressed, encrypted: cipher.is_some(), times, has_room, ..Default::default() })?;
@@ -1200,7 +1196,7 @@ impl Archive<'_> {
                     record.packed = Cipher::OVERHEAD;
                     self.output.write(&cipher.head)?;
                 }
-                self.current = Some((record, Taken { size, identity, sum: Arc::default() }, cipher));
+                self.current = Some((record, Taken { size, identity, sum: Arc::default(), watch }, cipher));
             }
             Part::Data { data, crc, length } => {
                 if let Some((record, _, cipher)) = &mut self.current {
@@ -1273,6 +1269,7 @@ mod tests {
     use crate::codec::tests::{both_ways, with_codec};
     use crate::{Archive as Opener, OpenOptions};
     use std::fs;
+    use std::os::windows::fs::FileExt;
     use std::path::{Path, PathBuf};
 
     struct Folder(PathBuf);
@@ -1580,7 +1577,8 @@ mod tests {
         let is_worth_it = |first: &[u8], rest: &[u8], is_closed: bool, one_reader: bool| {
             let source = dir.source("x.bin", &[first, rest].concat(), size);
             let file = File::options().read(!is_closed).write(is_closed).open(&source.path).unwrap();
-            let opened = Opened { index: 0, source: &source, file, size, identity: None, times: Times::default() };
+            let watch = Arc::new(Watch::new(&file.metadata().unwrap()));
+            let opened = Opened { index: 0, source: &source, file, size, identity: None, times: Times::default(), watch };
             let (settings, control) = (Settings { one_reader, ..settings(3, true, 1) }, Arc::default());
             Packer::new(&settings, &control).is_worth_it(&opened, &Arc::new(first.to_vec()))
         };

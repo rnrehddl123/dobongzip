@@ -8,20 +8,13 @@
 //! name when all of it is there, so that nobody takes a part of it for the whole.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{
-    FileAllocationInfo, FileBasicInfo, SetFileInformationByHandle, FILE_ALLOCATION_INFO, FILE_BASIC_INFO,
-};
 
 use crate::archive::{Archive, ArchiveInfo, Item, Link};
 use crate::codec::{self, Codec};
@@ -32,6 +25,7 @@ use crate::trf;
 use crate::names::{self, safe_components, unique_path};
 use crate::sevenzip::op_result;
 use crate::originals::remove_empty;
+use crate::platform::file::{self, Stamp};
 use crate::spans::{Spot, Unpacker, ZipIndex};
 use crate::streams::{lock, Control, Sink, Target};
 use crate::util;
@@ -402,15 +396,13 @@ pub fn check_conflicts(info: &ArchiveInfo, options: &ExtractOptions) -> Conflict
         }
         let found = disk.look_at(&path);
         // A folder with this name is no file that could be replaced. Only links have to be followed for that.
-        if found.as_ref().is_some_and(|meta| if meta.file_attributes() & REPARSE_POINT != 0 { path.is_file() } else { meta.is_file() }) {
+        if found.as_ref().is_some_and(|meta| if Stamp::of(meta).attributes & file::FILE_ATTRIBUTE_REPARSE_POINT != 0 { path.is_file() } else { meta.is_file() }) {
             files.push(path.clone());
         }
         known.insert(path, found.is_some());
     }
     ConflictCheck { files, known: Known(Arc::new(known)) }
 }
-
-const REPARSE_POINT: u32 = 0x400;
 
 /// Looks for files below `root`, and only asks Windows where there can be any: nothing is in a folder that is not there.
 struct Disk<'a> {
@@ -701,7 +693,7 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
 /// Whether an existing file is older than the one in the archive, which is from `modified`. Some formats only count every other second.
 fn is_older(path: &Path, modified: u64) -> bool {
     const TWO_SECONDS: u64 = 20_000_000;
-    let existing = path.symlink_metadata().map(|m| m.last_write_time()).unwrap_or(u64::MAX);
+    let existing = path.symlink_metadata().map(|m| Stamp::of(&m).modified).unwrap_or(u64::MAX);
     modified > existing.saturating_add(TWO_SECONDS)
 }
 
@@ -1127,12 +1119,13 @@ impl Shared {
         if util::free_space(&entry.path).is_some_and(|free| free < meta.len()) {
             return Err(io::Error::from_raw_os_error(DISK_FULL));
         }
-        let times = Times { created: Some(meta.creation_time()), accessed: Some(meta.last_access_time()), modified: Some(meta.last_write_time()) };
-        let entry = Entry { times, attributes: meta.file_attributes(), mark, ..entry };
+        let Stamp { attributes, created, accessed, modified } = Stamp::of(&meta);
+        let times = Times { created: Some(created), accessed: Some(accessed), modified: Some(modified) };
+        let entry = Entry { times, attributes, mark, ..entry };
         let is_large = meta.len() > SMALL_FILE as u64;
         let (mut file, path) = self.create(&entry, is_large)?;
         if is_large {
-            preallocate(&file, meta.len());
+            let _ = file::preallocate(&file, meta.len());
         }
         match self.copy_all(&mut source, &mut file) {
             Ok(()) => self.complete(&entry, file, path),
@@ -1221,34 +1214,7 @@ fn apply_metadata(file: &File, times: Times, attributes: u32) {
     // READONLY | HIDDEN | SYSTEM | ARCHIVE
     const KEEP: u32 = 0x1 | 0x2 | 0x4 | 0x20;
     let ticks = |t: Option<u64>| t.filter(|t| *t < i64::MAX as u64).unwrap_or(0) as i64;
-    let info = FILE_BASIC_INFO {
-        CreationTime: ticks(times.created),
-        LastAccessTime: ticks(times.accessed),
-        LastWriteTime: ticks(times.modified),
-        ChangeTime: 0,
-        FileAttributes: attributes & KEEP, // zero leaves attributes unchanged
-    };
-    unsafe {
-        let _ = SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileBasicInfo,
-            &info as *const _ as *const _,
-            size_of_val(&info) as u32,
-        );
-    }
-}
-
-/// Reserves space so large files do not fragment.
-fn preallocate(file: &File, size: u64) {
-    let info = FILE_ALLOCATION_INFO { AllocationSize: size as i64 };
-    unsafe {
-        let _ = SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileAllocationInfo,
-            &info as *const _ as *const _,
-            size_of_val(&info) as u32,
-        );
-    }
+    let _ = file::set_stamp(file, ticks(times.created), ticks(times.accessed), ticks(times.modified), attributes & KEEP);
 }
 
 /// Writes the chunks of one large file in their order while the next ones are still being decompressed.
@@ -1426,7 +1392,7 @@ impl FileTarget {
         match self.shared.create(entry, true) {
             Ok((file, path)) => {
                 if let Some(size) = entry.size.filter(|s| *s > start.len() as u64) {
-                    preallocate(&file, size);
+                    let _ = file::preallocate(&file, size);
                 }
                 Output::Large(LargeFile { file, path, pending: start, pipe: None })
             }
@@ -1842,9 +1808,7 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
         Err(error) => return clean_up(error),
     };
     for (path, times) in &plan.folder_times {
-        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        if let Ok(folder) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path) {
+        if let Ok(folder) = file::open_target(path, file::FILE_WRITE_ATTRIBUTES, file::FOR_ALL) {
             apply_metadata(&folder, *times, 0);
         }
     }
@@ -2132,7 +2096,9 @@ mod tests {
     };
     use crate::identity::Ability;
     use std::cell::{Cell, RefCell};
+    use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::rc::Rc;
     use std::time::Instant;
 

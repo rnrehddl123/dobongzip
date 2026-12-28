@@ -84,6 +84,8 @@ fn finished_title(purpose: Purpose, reports: &[Report]) -> &'static str {
     let failed = reports.iter().any(|r| r.result.as_ref().is_err_and(|e| !matches!(e, Error::Cancelled)));
     let is_any = |what: &dyn Fn(&Finished) -> bool| reports.iter().any(|r| r.result.as_ref().is_ok_and(what));
     let problems = is_any(&|f| !f.problems.is_empty());
+    let changed = is_any(&|f| f.warning == Some(Warning::Changed));
+    let failed_files = is_any(&|f| f.had_failures);
     let damaged = is_any(&|f| matches!(f.warning, Some(Warning::Damaged(_))));
     let unchecked = is_any(&|f| f.warning == Some(Warning::Unchecked));
     let doubtful = is_any(&|f| f.warning == Some(Warning::Doubtful));
@@ -97,8 +99,10 @@ fn finished_title(purpose: Purpose, reports: &[Report]) -> &'static str {
         Purpose::Create if failed => tr("압축하지 못했습니다", "Could not compress"),
         // Everything may be in there, so nobody says that files are missing.
         Purpose::Create if doubtful => tr("압축했지만 검사에서 문제가 생겼습니다", "Compressed, but the check failed"),
-        Purpose::Create if problems => tr("일부 파일을 넣지 못했습니다", "Some files could not be added"),
+        Purpose::Create if failed_files => tr("일부 파일을 넣지 못했습니다", "Some files could not be added"),
+        // Files that have changed are in the list, but this may be the only place that says so.
         Purpose::Create if unchecked => tr("압축했지만 검사는 취소했습니다", "Compressed, but not checked"),
+        Purpose::Create if changed => tr("압축하는 동안 바뀐 파일이 있습니다", "Some files changed while they were being compressed"),
         Purpose::Create => tr("압축했습니다", "Compressed"),
         Purpose::Test if failed || problems => tr("문제가 있습니다", "There are problems"),
         Purpose::Test => tr("이상 없습니다", "Everything is fine"),
@@ -609,7 +613,7 @@ mod tests {
 
     fn report(archive: &str, problems: &[(&str, &str)], original: Original) -> Report {
         let problems = problems.iter().map(|(path, reason)| Problem { path: path.to_string(), reason: reason.to_string() }).collect();
-        let done = Finished { output: PathBuf::new(), files: 1, bytes: 1, problems, warning: None, original, picture: None };
+        let done = Finished { output: PathBuf::new(), files: 1, bytes: 1, problems, had_failures: false, warning: None, original, picture: None };
         Report { purpose: Purpose::Extract, archive: archive.into(), result: Ok(done), left: Vec::new() }
     }
 
@@ -635,16 +639,22 @@ mod tests {
 
     #[test]
     fn the_title_says_what_it_is_about() {
-        let title = |purpose, problems: &[(&str, &str)], warning: Option<Warning>| {
+        let told = |purpose, problems: &[(&str, &str)], had_failures: bool, warning: Option<Warning>| {
             let mut report = report("a.zip", problems, Original::Untouched);
-            report.result.as_mut().unwrap().warning = warning;
+            let done = report.result.as_mut().unwrap();
+            (done.had_failures, done.warning) = (had_failures, warning);
             finished_title(purpose, &[report])
         };
+        let title = |purpose, problems: &[(&str, &str)], warning| told(purpose, problems, !problems.is_empty(), warning);
         let problem = [("b.txt", "이유")];
         assert_eq!((title(Purpose::Create, &[], None), title(Purpose::Create, &problem, None)), ("압축했습니다", "일부 파일을 넣지 못했습니다"));
         // Files that are in there but cannot be read again are not files that were left out.
         assert_eq!(title(Purpose::Create, &problem, Some(Warning::Doubtful)), "압축했지만 검사에서 문제가 생겼습니다");
+        assert_eq!(told(Purpose::Create, &problem, false, Some(Warning::Changed)), "압축하는 동안 바뀐 파일이 있습니다");
         assert_eq!(title(Purpose::Create, &[], Some(Warning::Unchecked)), "압축했지만 검사는 취소했습니다");
+        // All files are in there, and one of them has changed. Then somebody does not wait for the check.
+        assert_eq!(told(Purpose::Create, &problem, false, Some(Warning::Unchecked)), "압축했지만 검사는 취소했습니다");
+        assert_eq!(told(Purpose::Create, &problem, true, Some(Warning::Unchecked)), "일부 파일을 넣지 못했습니다");
         assert_eq!((title(Purpose::Extract, &problem, None), title(Purpose::Extract, &[], Some(Warning::Damaged("잘림".into())))), ("일부 파일을 풀지 못했습니다", "읽을 수 있는 것만 풀었습니다"));
         let failed = |error| [Report { result: Err(error), ..report("a.zip", &[], Original::Untouched) }];
         assert_eq!((finished_title(Purpose::Create, &failed(Error::OutOfMemory)), finished_title(Purpose::Create, &failed(Error::Cancelled))), ("압축하지 못했습니다", "취소했습니다"));

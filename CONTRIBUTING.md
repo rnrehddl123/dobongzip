@@ -19,6 +19,8 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 ## 구조
 
 - `crates\engine`: 내장한 `7z.dll`을 COM으로 부릅니다. 풀기, 만들기, 파일 이름 인코딩, 휴지통을 맡습니다. ZIP은 스스로도 만들고(`zipwrite.rs`, 암호는 `zipcrypt.rs`) 읽습니다(`spans.rs`).
+  - Windows에 무엇을 묻는 코드는 `platform`에만 둡니다. 7-Zip과 이어지는 `sevenzip.rs`만 예외입니다. 다른 곳에서 쓰면 `check.ps1`이 부르는 `boundary.ps1`이 실패합니다.
+- `crates\common`: 엔진과 앱이 함께 쓰는 번역과 작은 함수입니다. 표준 라이브러리만 씁니다. 엔진이 같은 이름으로 다시 내보냅니다.
 - `crates\codec`: ZIP을 더 빠르게 압축하고 푸는 `dz-codec.dll`입니다. zlib-rs를 씁니다. 작업 공간(workspace)에 들어 있지 않아 `check.ps1 -Tests all`과 `release.ps1`이 따로 빌드합니다. exe는 함께 빌드한 것과 SHA-256이 같은 코덱만 씁니다.
 - `crates\app`: Direct2D로 직접 그리는 UI입니다.
   - 바탕: `window.rs`, `gfx.rs`, `ui.rs`

@@ -2,11 +2,11 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-use windows_core::HRESULT;
+pub use dz_common::error::os_message;
 
 use crate::lang::tr;
 use crate::trf;
-use crate::sevenzip::{op_result, E_ABORT, E_NOTIMPL, E_OUTOFMEMORY, S_FALSE};
+use crate::sevenzip::{op_result, E_ABORT, E_NOTIMPL, E_OUTOFMEMORY, HRESULT, S_FALSE};
 use crate::util::format_size;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -78,18 +78,6 @@ impl fmt::Display for Error {
             }
             Error::OutOfMemory => f.write_str(tr("메모리가 부족해서 압축을 풀 수 없습니다.", "There is not enough memory to extract this.")),
             Error::Other(message) => f.write_str(message),
-        }
-    }
-}
-
-/// The system's own message without Rust's "(os error N)" suffix.
-pub fn os_message(error: &io::Error) -> String {
-    match error.raw_os_error() {
-        Some(5) => tr("접근이 거부되었습니다. 이 위치에 쓸 권한이 있는지 확인하세요.", "Access was denied. Check whether you may write to this location.").into(),
-        Some(32 | 33) => tr("다른 프로그램이 이 파일을 쓰고 있습니다. 다운로드 중이라면 끝난 뒤 다시 시도하세요.", "Another program is using this file. If it is being downloaded, try again when that is done.").into(),
-        _ => {
-            let text = error.to_string();
-            text.split(" (os error").next().unwrap_or(&text).trim().to_string()
         }
     }
 }

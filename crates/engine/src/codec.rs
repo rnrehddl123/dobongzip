@@ -4,25 +4,19 @@
 //! Loading it is the only thing that somebody else has to do. Whatever starts from then on uses it on its own account.
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, GETFINALPATHNAMEBYHANDLE_FLAGS};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-use windows_core::{s, PCWSTR};
-
 use crate::error::{Error, Result};
 use crate::lang::tr;
+use crate::platform::crypto::sha256;
+use crate::platform::library::Module;
+use crate::platform::{file, path};
 use crate::streams::lock;
 use crate::trf;
-use crate::util;
 
 /// What [`Codec::load`] can work with, see `dz_codec_version`.
 const VERSION: u32 = 1;
@@ -102,31 +96,30 @@ impl Codec {
             return Err(cannot_load(tr("전체 경로가 아님", "not a full path")));
         }
         let (file, real_path) = open_intact(path, proof).map_err(|e| cannot_load(&crate::error::os_message(&e)))?;
-        let wide = util::wide(real_path.as_os_str());
         // It needs nothing from its own folder, where other programs can leave files as well.
-        let module = unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(|e| cannot_load(&e.message()))?;
+        let module = Module::load(&real_path).map_err(|e| cannot_load(&e))?;
         // From here on, Windows itself does not let anybody write to it.
         drop(file);
         let wrong = || cannot_load(tr("형식이나 버전이 맞지 않음", "wrong kind or version"));
         macro_rules! find {
             ($name:literal as $kind:ty) => {
-                unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $kind>(GetProcAddress(module, s!($name)).ok_or_else(wrong)?) }
+                unsafe { std::mem::transmute::<NonNull<c_void>, $kind>(module.find($name).ok_or_else(wrong)?) }
             };
         }
-        let version = find!("dz_codec_version" as VersionFn);
+        let version = find!(c"dz_codec_version" as VersionFn);
         if unsafe { version() } != VERSION {
             return Err(wrong());
         }
         Ok(Codec {
             path: path.to_path_buf(),
             proof,
-            deflate_new: find!("dz_deflate_new" as DeflateNewFn),
-            deflate_chunk: find!("dz_deflate_chunk" as DeflateChunkFn),
-            deflate_free: find!("dz_deflate_free" as FreeFn),
-            inflate_new: find!("dz_inflate_new" as InflateNewFn),
-            inflate_reset: find!("dz_inflate_reset" as InflateResetFn),
-            inflate_step: find!("dz_inflate_step" as InflateStepFn),
-            inflate_free: find!("dz_inflate_free" as FreeFn),
+            deflate_new: find!(c"dz_deflate_new" as DeflateNewFn),
+            deflate_chunk: find!(c"dz_deflate_chunk" as DeflateChunkFn),
+            deflate_free: find!(c"dz_deflate_free" as FreeFn),
+            inflate_new: find!(c"dz_inflate_new" as InflateNewFn),
+            inflate_reset: find!(c"dz_inflate_reset" as InflateResetFn),
+            inflate_step: find!(c"dz_inflate_step" as InflateStepFn),
+            inflate_free: find!(c"dz_inflate_free" as FreeFn),
         })
     }
 
@@ -149,8 +142,7 @@ fn cannot_load(why: &str) -> Error {
 /// Opens the file if it is the right one, and tells where it really is, without any links on the way there. As long as it is
 /// open here, nobody can write to it, delete it, or give it or one of its folders another name.
 fn open_intact(path: &Path, proof: Option<Proof>) -> io::Result<(File, PathBuf)> {
-    const FILE_SHARE_READ: u32 = 1;
-    let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
+    let mut file = file::open(path, file::FILE_SHARE_READ)?;
     if let Some((size, sum)) = proof {
         let wrong = || io::Error::other(tr("파일 내용이 다름", "the file is not the right one"));
         if file.metadata()?.len() != size as u64 {
@@ -162,26 +154,8 @@ fn open_intact(path: &Path, proof: Option<Proof>) -> io::Result<(File, PathBuf)>
             return Err(wrong());
         }
     }
-    let mut name = vec![0; 1 << 15];
-    let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut name, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
-    match name.get(..len) {
-        Some(name) if len > 0 => Ok((file, std::ffi::OsString::from_wide(name).into())),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
-// Declared here, because that takes no further part of the "windows" crate.
-windows_core::link!("bcrypt.dll" "system" fn BCryptHash(algorithm: *mut c_void, secret: *const u8, secret_len: u32, input: *const u8, input_len: u32, output: *mut u8, output_len: u32) -> i32);
-
-fn sha256(data: &[u8]) -> io::Result<[u8; 32]> {
-    /// Stands for the algorithm without having to open it.
-    const BCRYPT_SHA256_ALG_HANDLE: *mut c_void = 0x41 as _;
-    let len = u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut sum = [0; 32];
-    match unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), len, sum.as_mut_ptr(), 32) } {
-        0 => Ok(sum),
-        status => Err(io::Error::other(format!("BCryptHash: 0x{status:08X}"))),
-    }
+    let real_path = path::from_wide(&file::path_of(&file)?);
+    Ok((file, real_path))
 }
 
 const OK: i32 = 0;
@@ -273,8 +247,9 @@ impl Drop for Inflater {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::util;
     use std::cell::Cell;
-    use std::fs;
+    use std::fs::{self, OpenOptions};
 
     thread_local! {
         static CHOSEN: Cell<Option<&'static Codec>> = const { Cell::new(None) };

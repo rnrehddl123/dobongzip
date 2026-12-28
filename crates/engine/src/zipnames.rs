@@ -5,11 +5,10 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use windows::Win32::Globalization::{
-    IsDBCSLeadByteEx, MultiByteToWideChar, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
-};
+pub use crate::platform::text::{decode, decode_damaged};
 
 use crate::crc::Crc;
+use crate::platform::text::is_lead_byte;
 
 pub const UTF8: u32 = 65001;
 pub const KOREAN: u32 = 949;
@@ -238,29 +237,6 @@ pub fn detect(names: &[Vec<u8>]) -> u32 {
     best.0
 }
 
-pub fn decode(page: u32, bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        return Some(String::new());
-    }
-    unsafe {
-        let len = MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, bytes, None);
-        if len <= 0 {
-            return None;
-        }
-        let mut wide = vec![0; len as usize];
-        MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut wide));
-        String::from_utf16(&wide).ok()
-    }
-}
-
-/// The same for a text that may be damaged. Something else stands in the place of what cannot be read.
-pub fn decode_damaged(page: u32, bytes: &[u8]) -> String {
-    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
-    let mut wide = vec![0; unsafe { MultiByteToWideChar(page, flags, bytes, None) }.max(0) as usize];
-    let count = unsafe { MultiByteToWideChar(page, flags, bytes, Some(&mut wide)) }.max(0) as usize;
-    String::from_utf16_lossy(&wide[..count.min(wide.len())])
-}
-
 /// How much `bytes` looks like real text in `page`. Negative means "unlikely".
 fn score(page: u32, bytes: &[u8]) -> f64 {
     let Some(text) = decode(page, bytes) else { return -60.0 };
@@ -277,7 +253,7 @@ fn score(page: u32, bytes: &[u8]) -> f64 {
         }
         let half_width_kana = (0xFF61..=0xFF9F).contains(&code);
         // Some stand alone, such as these kana and the euro sign.
-        i += if unsafe { IsDBCSLeadByteEx(page, lead) }.is_ok() { 2 } else { 1 };
+        i += if is_lead_byte(page, lead) { 2 } else { 1 };
         let is_kana = (0x3041..=0x30FF).contains(&code);
         let is_hangul = (0xAC00..=0xD7A3).contains(&code);
         let is_ideograph = (0x4E00..=0x9FFF).contains(&code);

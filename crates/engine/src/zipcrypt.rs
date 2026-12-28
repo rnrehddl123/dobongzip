@@ -5,10 +5,10 @@
 //! end, which tells whether anything has been changed. What AES encrypts are only the numbers of the blocks, and the data is added to
 //! what comes out of that.
 
-use std::ffi::c_void;
 use std::ptr;
 
 use crate::error::{Error, Result};
+use crate::platform::crypto::{self, Aes, HmacSha1};
 use crate::trf;
 
 const SALT: usize = 16;
@@ -20,40 +20,8 @@ const KEY: usize = 32;
 const ROUNDS: u64 = 1000;
 const BLOCK: usize = 16;
 
-/// These stand for the algorithms without having to open them.
-const BCRYPT_HMAC_SHA1_ALG_HANDLE: *mut c_void = 0xA1 as _;
-const BCRYPT_AES_ECB_ALG_HANDLE: *mut c_void = 0x1B1 as _;
-const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-
-// Declared here for the same reason as in codec.rs.
-windows_core::link!("bcrypt.dll" "system" fn BCryptGenRandom(algorithm: *mut c_void, data: *mut u8, len: u32, flags: u32) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptDeriveKeyPBKDF2(prf: *mut c_void, password: *const u8, password_len: u32, salt: *const u8, salt_len: u32, rounds: u64, key: *mut u8, key_len: u32, flags: u32) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptGenerateSymmetricKey(algorithm: *mut c_void, key: *mut *mut c_void, object: *mut u8, object_len: u32, secret: *const u8, secret_len: u32, flags: u32) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptEncrypt(key: *mut c_void, input: *const u8, input_len: u32, padding: *const c_void, iv: *mut u8, iv_len: u32, output: *mut u8, output_len: u32, written: *mut u32, flags: u32) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptDestroyKey(key: *mut c_void) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptCreateHash(algorithm: *mut c_void, hash: *mut *mut c_void, object: *mut u8, object_len: u32, secret: *const u8, secret_len: u32, flags: u32) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptHashData(hash: *mut c_void, input: *const u8, input_len: u32, flags: u32) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptFinishHash(hash: *mut c_void, output: *mut u8, output_len: u32, flags: u32) -> i32);
-windows_core::link!("bcrypt.dll" "system" fn BCryptDestroyHash(hash: *mut c_void) -> i32);
-
-fn checked(status: i32) -> Result<()> {
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(Error::Other(trf!("Windows의 암호화 기능을 쓰지 못했습니다 (0x{status:08X}).", "The encryption of Windows did not work (0x{status:08X}).")))
-    }
-}
-
-/// Something that Windows keeps, and how to give it back.
-struct Handle(*mut c_void, unsafe extern "system" fn(*mut c_void) -> i32);
-
-// Only one thread at a time has it, and it does not matter which one that is.
-unsafe impl Send for Handle {}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { (self.1)(self.0) };
-    }
+fn failed(status: i32) -> Error {
+    Error::Other(trf!("Windows의 암호화 기능을 쓰지 못했습니다 (0x{status:08X}).", "The encryption of Windows did not work (0x{status:08X})."))
 }
 
 /// Both keys, and what tells whether the password is right.
@@ -70,8 +38,8 @@ impl Drop for Keys {
 pub(crate) struct Cipher {
     /// What comes before the data.
     pub head: [u8; SALT + CHECK],
-    aes: Handle,
-    hmac: Handle,
+    aes: Aes,
+    hmac: HmacSha1,
     /// The number of the next block.
     next: u128,
     /// What the last number has become, and how much of that is used up.
@@ -86,23 +54,17 @@ impl Cipher {
     /// This takes about a millisecond, because it is meant to.
     pub fn new(password: &str) -> Result<Cipher> {
         let mut salt = [0; SALT];
-        checked(unsafe { BCryptGenRandom(ptr::null_mut(), salt.as_mut_ptr(), SALT as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) })?;
+        crypto::random(&mut salt).map_err(failed)?;
         Cipher::with_salt(password, salt)
     }
 
     fn with_salt(password: &str, salt: [u8; SALT]) -> Result<Cipher> {
         let mut keys = Keys([0; _]);
-        let len = keys.0.len() as u32;
-        checked(unsafe {
-            BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA1_ALG_HANDLE, password.as_ptr(), password.len() as u32, salt.as_ptr(), SALT as u32, ROUNDS, keys.0.as_mut_ptr(), len, 0)
-        })?;
+        crypto::derive_key(password.as_bytes(), &salt, ROUNDS, &mut keys.0).map_err(failed)?;
         let (aes_key, rest) = keys.0.split_at(KEY);
         let (hmac_key, check) = rest.split_at(KEY);
-        let mut raw = ptr::null_mut();
-        checked(unsafe { BCryptGenerateSymmetricKey(BCRYPT_AES_ECB_ALG_HANDLE, &mut raw, ptr::null_mut(), 0, aes_key.as_ptr(), KEY as u32, 0) })?;
-        let aes = Handle(raw, BCryptDestroyKey);
-        checked(unsafe { BCryptCreateHash(BCRYPT_HMAC_SHA1_ALG_HANDLE, &mut raw, ptr::null_mut(), 0, hmac_key.as_ptr(), KEY as u32, 0) })?;
-        let hmac = Handle(raw, BCryptDestroyHash);
+        let aes = Aes::new(aes_key).map_err(failed)?;
+        let hmac = HmacSha1::new(hmac_key).map_err(failed)?;
         let mut head = [0; SALT + CHECK];
         head[..SALT].copy_from_slice(&salt);
         head[SALT..].copy_from_slice(check);
@@ -125,7 +87,7 @@ impl Cipher {
             end.copy_from_slice(&self.last[..self.used]);
         }
         out.iter_mut().zip(data).for_each(|(out, byte)| *out ^= byte);
-        checked(unsafe { BCryptHashData(self.hmac.0, out.as_ptr(), out.len() as u32, 0) })
+        self.hmac.update(out).map_err(failed)
     }
 
     /// What the next numbers become.
@@ -137,14 +99,12 @@ impl Cipher {
             *block = self.next.to_le_bytes();
             self.next += 1;
         }
-        let (place, len, mut written) = (blocks.as_mut_ptr() as *mut u8, size_of_val(blocks) as u32, 0);
-        checked(unsafe { BCryptEncrypt(self.aes.0, place, len, ptr::null(), ptr::null_mut(), 0, place, len, &mut written, 0) })
+        self.aes.encrypt(blocks).map_err(failed)
     }
 
     /// What comes behind the data.
     pub fn finish(self) -> Result<[u8; CODE]> {
-        let mut sum = [0; 20];
-        checked(unsafe { BCryptFinishHash(self.hmac.0, sum.as_mut_ptr(), sum.len() as u32, 0) })?;
+        let sum = self.hmac.finish().map_err(failed)?;
         Ok(*sum.first_chunk().unwrap())
     }
 }

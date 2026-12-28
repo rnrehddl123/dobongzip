@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::*;
-use dz_engine::create::{create, modify, test, verify_and_hold, verify_created, CreateOptions, Created, Kind, Level};
+use dz_engine::create::{create, modify, test, verify_and_hold, verify_created, CreateOptions, Created, Kind, Level, Modified};
 use dz_engine::extract::{Conflict, ExtractOptions, Layout, Progress};
 use dz_engine::identity::Protected;
 use dz_engine::names::{distinct_archives, JUNK};
@@ -251,7 +251,7 @@ fn an_old_list_never_changes_an_archive() {
     let path = dir.write("docs.zip", two("a.txt", "b.txt"));
     let (one, other) = (open(&path).unwrap(), open(&path).unwrap());
     let (listed, a) = (other.info.clone(), number(&other, "a.txt"));
-    assert_eq!(modify(one, &Default::default(), &[dir.write("in/c.txt", "c")], "", &[], &Arc::default()).unwrap(), []);
+    assert_eq!(modify(one, &Default::default(), &[dir.write("in/c.txt", "c")], "", &[], &Arc::default()).unwrap(), Modified::default());
     let before = fs::read(&path).unwrap();
     assert_eq!(remove(other, a).err(), Some(Error::Changed));
     assert_eq!(Archive::reopen(&listed, None, &Arc::default()).err(), Some(Error::Changed));
@@ -259,7 +259,7 @@ fn an_old_list_never_changes_an_archive() {
     // With the new list, it works.
     let now = open(&path).unwrap();
     let a = number(&now, "a.txt");
-    assert_eq!((remove(now, a).unwrap(), names(&path)), (vec![], vec!["b.txt".to_string(), "c.txt".into()]));
+    assert_eq!((remove(now, a).unwrap(), names(&path)), (Modified::default(), vec!["b.txt".to_string(), "c.txt".into()]));
 
     // The same length and even the same time, but the items are the other way round.
     let (first, second) = (two("a.txt", "b.txt"), two("b.txt", "a.txt"));
@@ -526,12 +526,12 @@ fn a_new_file_only_replaces_the_one_that_was_meant() {
     };
     let list = |items: &[(&str, &str)]| items.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect::<Vec<_>>();
     let usual = RawZip::default().file("b.txt", "b").file("a.txt", "old");
-    assert_eq!(edit("usual.zip", usual), (Ok(vec![]), list(&[("a.txt", "new"), ("b.txt", "b")])));
+    assert_eq!(edit("usual.zip", usual), (Ok(Modified::default()), list(&[("a.txt", "new"), ("b.txt", "b")])));
     let other_case = RawZip::default().file("A.TXT", "old");
-    assert_eq!(edit("case.zip", other_case), (Ok(vec![]), list(&[("a.txt", "new")])));
+    assert_eq!(edit("case.zip", other_case), (Ok(Modified::default()), list(&[("a.txt", "new")])));
     // The other one only looks the same to Windows.
     let similar = RawZip::default().file("A.txt", "upper").file("a.txt", "lower");
-    assert_eq!(edit("similar.zip", similar), (Ok(vec![]), list(&[("A.txt", "upper"), ("a.txt", "new")])));
+    assert_eq!(edit("similar.zip", similar), (Ok(Modified::default()), list(&[("A.txt", "upper"), ("a.txt", "new")])));
 
     let twice = RawZip::default().file("a.txt", "one").file("a.txt", "two");
     let (result, items) = edit("twice.zip", twice);

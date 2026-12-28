@@ -6,13 +6,10 @@ use std::ffi::{c_void, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::mem::ManuallyDrop;
-use std::os::windows::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
-
-use windows_core::{implement, Interface, HRESULT};
 
 use crate::archive::{Archive, ArchiveInfo, Item, OpenOptions as ArchiveOptions};
 use crate::codec::{self, Codec};
@@ -20,10 +17,11 @@ use crate::crc::Crc;
 use crate::error::{os_message, Error, Result};
 use crate::extract::{take_back, when_free, Held, Problem, Progress};
 use crate::identity::{self, Identity, Own, Protected, Seen, Way};
-use crate::lang::tr;
+use crate::lang::{tr, Text};
 use crate::trf;
 use crate::names;
 use crate::originals::Originals;
+use crate::platform::file::{self, Stamp};
 use crate::sevenzip::*;
 use crate::spans::{Spot, Unpacker, ZipIndex};
 use crate::streams::{hresult_from_io, lock, open_shared, Failure, Files, InStream, ReadAt, Sink, Target};
@@ -151,6 +149,9 @@ pub struct Created {
     pub files: u64,
     /// Files that could not be read and are missing from the archive.
     pub failures: Vec<Problem>,
+    /// Files that somebody has written to while they were being read. They are in the archive and count as such, but maybe not all of
+    /// them, or with something old next to something new.
+    pub changed: Vec<Changed>,
     /// Something stayed out because of its name, and it was more than what Windows leaves everywhere.
     pub left_out: bool,
     /// The volumes as they were when they were finished. `None` where nobody can tell.
@@ -159,6 +160,24 @@ pub struct Created {
     contents: Vec<Content>,
     /// For deleting what is in the archive now.
     pub originals: Originals,
+}
+
+/// A file that somebody has written to while it was being read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Changed {
+    /// What it is called in the archive, with `/` separators. That can be another name: of two files called "a.txt", one becomes "a (2).txt".
+    pub entry: String,
+    /// With the path that it was read from.
+    pub problem: Problem,
+}
+
+/// What has to be said about an archive after [`modify`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Modified {
+    /// Files that could not be read and are not in there.
+    pub failures: Vec<Problem>,
+    /// Files that are in there, but were written to at the same time, see [`Created::changed`].
+    pub changed: Vec<Problem>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +189,8 @@ struct Content {
     /// Of what 7-Zip has read. `None` if it did not read everything.
     crc: Option<u32>,
 }
+
+pub const CHANGED: Text = Text("압축하는 동안 파일이 바뀜", "The file changed while it was being compressed");
 
 /// Why a password cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,13 +332,14 @@ fn scan(sources: &[PathBuf], prefix: &str, exclude: Option<&Itself>, leave_out: 
                 Err(e) => fail(&e),
             }
         }
+        let stamp = Stamp::of(&meta);
         found.push(Source {
             is_dir: meta.is_dir(),
             size: if meta.is_dir() { 0 } else { meta.len() },
-            attributes: meta.file_attributes(),
-            created: meta.creation_time(),
-            accessed: meta.last_access_time(),
-            modified: meta.last_write_time(),
+            attributes: stamp.attributes,
+            created: stamp.created,
+            accessed: stamp.accessed,
+            modified: stamp.modified,
             path,
             name,
         });
@@ -339,8 +361,7 @@ fn split_results<T>(entries: impl Iterator<Item = io::Result<T>>) -> (Vec<T>, Ve
 /// What the list of a folder tells about an ordinary file. Asking for every single file takes much longer. An empty file
 /// may be one that somebody is still writing to, and what is behind a link or in the cloud is not in the list.
 fn listed(entry: &fs::DirEntry) -> Option<fs::Metadata> {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    entry.metadata().ok().filter(|meta| meta.is_file() && meta.len() > 0 && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    entry.metadata().ok().filter(|meta| meta.is_file() && meta.len() > 0 && Stamp::of(meta).attributes & file::FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
 
 /// This file or folder with everything in it, if nobody would miss any of it. A folder may be called like junk and hold
@@ -631,16 +652,17 @@ fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrit
     }
     let (volumes, seen): (Vec<_>, Vec<_>) = pieces.into_iter().map(|piece| (piece.path, piece.seen)).unzip();
     let files = files.saturating_sub(failures.len() - left_out) as u64;
+    let changed = changed_files(&changes, &taken);
     let (contents, mut originals) = account_for(sources, &changes, &taken, &failures);
     originals.files.extend(junk.files);
     originals.folders.extend(junk.folders);
-    Ok(Created { output: volumes[0].clone(), volumes, files, failures, left_out: by_name, seen, contents, originals })
+    Ok(Created { output: volumes[0].clone(), volumes, files, failures, changed, left_out: by_name, seen, contents, originals })
 }
 
 /// What went into the archive, and from where.
 fn account_for(sources: &[PathBuf], changes: &[Change], taken: &HashMap<u32, Taken>, failures: &[Problem]) -> (Vec<Content>, Originals) {
     let mut contents = Vec::with_capacity(changes.len());
-    let mut originals = Originals { roots: sources.to_vec(), ..Default::default() };
+    let mut originals = Originals { roots: sources.to_vec(), has_changed: taken.values().any(Taken::has_changed), ..Default::default() };
     let failed: HashSet<&str> = failures.iter().map(|f| f.path.as_str()).collect();
     for (index, change) in (0..).zip(changes) {
         let Change::Add(source) = change else { continue };
@@ -667,6 +689,14 @@ fn account_for(sources: &[PathBuf], changes: &[Change], taken: &HashMap<u32, Tak
         originals.files.insert(source.path.clone(), identity);
     }
     (contents, originals)
+}
+
+/// Those of the new files that were not left alone while they were being read.
+fn changed_files(changes: &[Change], taken: &HashMap<u32, Taken>) -> Vec<Changed> {
+    let is_changed = |index: &u32| taken.get(index).is_some_and(Taken::has_changed);
+    let added = (0..).zip(changes).filter_map(|(index, change)| if let Change::Add(source) = change { Some((index, source)) } else { None });
+    let tell = |source: &Source| Changed { entry: source.name.replace('\\', "/"), problem: Problem { path: source.path.to_string_lossy().into_owned(), reason: CHANGED.get().into() } };
+    added.filter(|(index, _)| is_changed(index)).map(|(_, source)| tell(source)).collect()
 }
 
 /// Reads a finished archive back completely. Used before deleting the originals.
@@ -721,7 +751,7 @@ pub fn verify_and_hold(created: &Created, password: Option<String>, progress: &A
                         list.swap_remove(at);
                         continue;
                     }
-                    None if list.swap_remove(0).0 != content.size => tr("압축하는 동안 파일이 바뀜", "The file changed while it was being compressed"),
+                    None if list.swap_remove(0).0 != content.size => CHANGED.get(),
                     None => tr("압축파일에 들어 있는 내용이 원본과 다름", "The content in the archive differs from the original"),
                 }
             }
@@ -964,8 +994,8 @@ impl Sink for TestSink {
     }
 }
 /// Adds files to and removes items from an existing archive. The original is only replaced once the
-/// new version is complete, and not at all if a file cannot be read that should replace one in the archive.
-/// `leave_out` is the same as for new archives.
+/// new version is complete, and not at all if a file that should replace one in the archive cannot be read or is written to
+/// at the same time. `leave_out` is the same as for new archives.
 ///
 /// The numbers in `remove` belong to the list in [`Archive::info`]. If the file is another one by now or has other items,
 /// it stays as it is, and the error is [`Error::Changed`].
@@ -976,7 +1006,7 @@ pub fn modify(
     folder: &str,
     leave_out: &[String],
     progress: &Arc<Progress>,
-) -> Result<Vec<Problem>> {
+) -> Result<Modified> {
     let info = archive.info.clone();
     let kind = match info.format.as_str() {
         "zip" => Kind::Zip,
@@ -1019,13 +1049,21 @@ pub fn modify(
     changes.extend(found.into_iter().map(Change::Add));
 
     let writer = Writer::SevenZip(handler);
-    let Written { mut parts, .. } = write_archive(&writer, Arc::new(changes), &options, progress, &mut failures)?;
+    let changes = Arc::new(changes);
+    let Written { mut parts, taken } = write_archive(&writer, changes.clone(), &options, progress, &mut failures)?;
     drop(writer);
-    if let Some(lost) = failures.iter().find(|f| replacements.contains(&f.path)) {
+    let changed: Vec<Problem> = changed_files(&changes, &taken).into_iter().map(|file| file.problem).collect();
+    let is_replacement = |file: &&Problem| replacements.contains(&file.path);
+    let refusal = if let Some(lost) = failures.iter().find(is_replacement) {
         // Neither the old file nor the new one would be in there.
-        let error = Error::Other(trf!("새 파일을 읽지 못해서 압축파일을 바꾸지 않았습니다.\n{}\n{}", "A new file could not be read, so the archive was not changed.\n{}\n{}", lost.path, lost.reason));
+        Some(trf!("새 파일을 읽지 못해서 압축파일을 바꾸지 않았습니다.\n{}\n{}", "A new file could not be read, so the archive was not changed.\n{}\n{}", lost.path, lost.reason))
+    } else {
+        // The old file is whole, and nobody knows that of the new one.
+        changed.iter().find(is_replacement).map(|file| trf!("압축하는 동안 새 파일이 바뀌어서 압축파일을 바꾸지 않았습니다.\n{}", "A new file changed while it was being compressed, so the archive was not changed.\n{}", file.path))
+    };
+    if let Some(reason) = refusal {
         discard(parts, progress);
-        return Err(error);
+        return Err(Error::Other(reason));
     }
     // Nobody waits until all of it is on the disk. For a large archive, that takes several times as long as everything else, and it would
     // only help if the power fails in the next few seconds.
@@ -1034,7 +1072,7 @@ pub fn modify(
         progress.leave(take_back(vec![new]));
         return Err(error);
     }
-    Ok(failures)
+    Ok(Modified { failures, changed })
 }
 
 /// Puts the new version in the place of the old one.
@@ -1119,6 +1157,41 @@ pub(crate) struct Taken {
     pub size: u64,
     pub identity: Option<Identity>,
     pub sum: Arc<Mutex<Sum>>,
+    pub watch: Arc<Watch>,
+}
+
+impl Taken {
+    /// Whether somebody has written to it before all of it was read.
+    fn has_changed(&self) -> bool {
+        let is_short = lock(&self.sum).of(self.size).is_none();
+        is_short || self.identity.is_some_and(|file| file.size != self.size) || self.watch.has_changed()
+    }
+}
+
+/// Notices if somebody writes to a file that is open for reading. Its length alone does not tell if as much is there as before.
+/// Windows may only set the time when the other one closes the file, so whoever still holds on to it then can go unnoticed.
+pub(crate) struct Watch {
+    /// Length and time.
+    before: (u64, u64),
+    has_changed: AtomicBool,
+}
+
+impl Watch {
+    /// With what is known about the file before anything of it is read.
+    pub fn new(meta: &fs::Metadata) -> Watch {
+        Watch { before: (meta.len(), Stamp::of(meta).modified), has_changed: AtomicBool::new(false) }
+    }
+
+    /// To be called after reading. It does not matter who else is still reading, as long as everybody does so.
+    pub fn look(&self, file: &File) {
+        if file.metadata().is_ok_and(|now| (now.len(), Stamp::of(&now).modified) != self.before) {
+            self.has_changed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn has_changed(&self) -> bool {
+        self.has_changed.load(Ordering::Relaxed)
+    }
 }
 
 /// The checksum of the beginning of a file, as far as it has been read. It does not matter whether some of it is read
@@ -1152,6 +1225,14 @@ impl Sum {
 struct Summed {
     files: Files,
     sum: Arc<Mutex<Sum>>,
+    watch: Arc<Watch>,
+}
+
+/// 7-Zip lets go of it when it has read everything.
+impl Drop for Summed {
+    fn drop(&mut self) {
+        self.files.files().for_each(|file| self.watch.look(file));
+    }
 }
 
 impl ReadAt for Summed {
@@ -1338,7 +1419,7 @@ impl Volumes {
             let index = (self.position / limit) as usize;
             let offset = self.position % limit;
             let room = (limit - offset).min(data.len() as u64) as usize;
-            let written = self.part(index)?.seek_write(&data[..room], offset)?;
+            let written = file::write_at(self.part(index)?, &data[..room], offset)?;
             if written == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -1528,13 +1609,14 @@ impl IArchiveUpdateCallback_Impl for UpdateCallback_Impl {
             // Files in use elsewhere can often still be read, so share as much as possible.
             match File::open(&source.path) {
                 Ok(file) => {
-                    let files = Files::from_file(file);
+                    let files = file.metadata().and_then(|meta| Ok((Watch::new(&meta), Files::from_file(file)?)));
                     match files {
-                        Ok(files) => {
-                            let sum = Arc::<Mutex<Sum>>::default();
-                            let taken = Taken { size: files.size(), identity: files.identities().remove(0), sum: sum.clone() };
+                        Ok((watch, files)) => {
+                            let (sum, watch) = (Arc::<Mutex<Sum>>::default(), Arc::new(watch));
+                            let taken = Taken { size: files.size(), identity: files.identities().remove(0), sum: sum.clone(), watch: watch.clone() };
                             lock(&self.taken).insert(index, taken);
-                            *stream = IInStream::from(InStream::new(Arc::new(Summed { files, sum }), 4 << 20)).into_raw();
+                            identity::meanwhile(&source.path);
+                            *stream = IInStream::from(InStream::new(Arc::new(Summed { files, sum, watch }), 4 << 20)).into_raw();
                             S_OK
                         }
                         Err(e) => hresult_from_io(&e),
@@ -1586,6 +1668,7 @@ mod tests {
     use crate::identity::Ability;
     use crate::spans::tests::only_7_zip;
     use std::cell::{Cell, RefCell};
+    use std::os::windows::fs::{FileExt, MetadataExt};
     use std::os::windows::io::AsRawHandle;
     use std::rc::Rc;
     use std::time::Instant;
@@ -2091,9 +2174,9 @@ mod tests {
             assert!(fs::read(&path).unwrap().iter().all(|byte| *byte == b'x') && fs::read(dir.0.join("moved.bin")).unwrap() == old);
             fs::rename(dir.0.join("moved.bin"), &path).unwrap();
         }
-        assert_eq!(change(&[], 1, |_, _| ()), (Ok(vec![]), both.clone()));
+        assert_eq!(change(&[], 1, |_, _| ()), (Ok(Modified::default()), both.clone()));
         // The second time, it is too late to cancel.
-        assert_eq!(change(OLD_DRIVE, 2, |_, progress| progress.control.cancel()), (Ok(vec![]), both));
+        assert_eq!(change(OLD_DRIVE, 2, |_, progress| progress.control.cancel()), (Ok(Modified::default()), both));
         assert_eq!(listing(&path).len(), 2);
     }
 
@@ -2136,12 +2219,224 @@ mod tests {
         for read in [data.len() - 1, data.len()] {
             let mut crc = Crc::default();
             crc.update(&data[..read]);
-            let taken = Taken { size: read as u64, identity: Identity::of(&path).ok(), sum: Arc::new(Mutex::new(Sum::known(crc.value(), read as u64))) };
+            let taken = Taken { size: read as u64, identity: Identity::of(&path).ok(), sum: Arc::new(Mutex::new(Sum::known(crc.value(), read as u64))), watch: Arc::new(Watch::new(&path.metadata().unwrap())) };
+            assert_eq!(taken.has_changed(), read < data.len());
             let (contents, originals) = account_for(&sources, &changes, &HashMap::from([(0, taken)]), &[]);
             // Whatever has been read is in there, and nothing is wrong with that.
             assert_eq!((contents[0].size, contents[0].crc), (read as u64, Some(crc.value())));
             let is_all = read == data.len();
             assert_eq!((originals.delete(true, None), path.exists()), (if is_all { Ok(()) } else { Err(Error::Changed) }, !is_all));
+        }
+    }
+
+    /// What somebody does to a file that is open for reading.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Touch {
+        Shorten,
+        Extend,
+        /// Its length stays the same.
+        Overwrite,
+        Nothing,
+    }
+
+    const TOUCHES: [Touch; 4] = [Touch::Shorten, Touch::Extend, Touch::Overwrite, Touch::Nothing];
+
+    impl Touch {
+        fn apply(self, path: &Path) {
+            let file = File::options().write(true).open(path).unwrap();
+            let len = file.metadata().unwrap().len();
+            match self {
+                Touch::Shorten => file.set_len(len / 2).unwrap(),
+                Touch::Extend => assert_eq!(file.seek_write(b"more", len).unwrap(), 4),
+                Touch::Overwrite => assert_eq!(file.seek_write(b"other", len - 5).unwrap(), 5),
+                Touch::Nothing => {}
+            }
+        }
+    }
+
+    /// Somebody writes to a file as soon as it is open here, and nothing else happens to the others.
+    fn with_touch<T>(touch: Touch, path: &Path, work: impl FnOnce() -> T) -> T {
+        let (path, count) = (path.to_path_buf(), Rc::<Cell<u32>>::default());
+        let own = count.clone();
+        let intruder = move |at: &Path| {
+            if at == path {
+                own.set(own.get() + 1);
+                touch.apply(at);
+            }
+        };
+        let result = with_intruder(intruder, work);
+        assert_eq!(count.get(), 1, "{touch:?}");
+        result
+    }
+
+    /// A file from an hour ago, so that whoever writes to it now changes its time for certain.
+    fn write_old(dir: &Folder, name: &str, data: &[u8]) -> PathBuf {
+        let path = dir.write(name, data);
+        let time = SystemTime::now() - std::time::Duration::from_secs(3600);
+        File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        path
+    }
+
+    fn told(entry: &str, path: &Path) -> Changed {
+        Changed { entry: entry.into(), problem: Problem { path: path.to_string_lossy().into_owned(), reason: CHANGED.get().into() } }
+    }
+
+    /// Whoever writes the archive, it says which files have changed. They still count, and nobody deletes them.
+    #[test]
+    fn files_that_change_while_they_are_read_are_told() {
+        let dir = Folder::new("changing");
+        // One that is read at once, and one in several pieces.
+        for size in [300_000, 5_000_000] {
+            for (kind, level, password, is_own) in [
+                (Kind::Zip, Level::Store, None, true),
+                (Kind::Zip, Level::Normal, None, true),
+                (Kind::Zip, Level::Store, Some("secret"), false),
+                (Kind::SevenZip, Level::Store, None, false),
+                (Kind::SevenZip, Level::Fast, None, false),
+            ] {
+                for touch in TOUCHES {
+                    let name = format!("{size} {kind:?} {level:?} {password:?} {touch:?}");
+                    let path = write_old(&dir, "in\\film.bin", &noise(size, 3));
+                    let calm = write_old(&dir, "in/calm.txt", b"nobody writes to this one");
+                    write_old(&dir, "in/empty.txt", b"");
+                    let password = password.map(str::to_string);
+                    // The intruder only knows this thread.
+                    let options = CreateOptions { level, threads: Some(1), password: password.clone(), ..CreateOptions::new(dir.0.join(format!("x.{}", kind.extension())), kind) };
+                    let sources = [dir.0.join("in")];
+                    assert_eq!(own_settings(&sources, &options).is_some(), is_own, "{name}");
+                    let created = with_touch(touch, &path, || create(&sources, &options, &Arc::default())).unwrap();
+
+                    let is_calm = touch == Touch::Nothing;
+                    let expected = if is_calm { vec![] } else { vec![told("in/film.bin", &path)] };
+                    assert_eq!((created.changed.as_slice(), created.files, created.failures.as_slice()), (expected.as_slice(), 3, &[][..]), "{name}");
+                    // Only what is missing can be seen in the archive.
+                    let problems = verify_created(&created, password, &Arc::default()).unwrap();
+                    assert_eq!(problems.len(), (touch == Touch::Shorten) as usize, "{name}: {problems:?}");
+                    let deleted = created.originals.delete(true, None);
+                    assert_eq!((deleted, path.exists(), calm.exists()), (if is_calm { Ok(()) } else { Err(Error::Changed) }, !is_calm, !is_calm), "{name}");
+                    created.volumes.iter().for_each(|volume| fs::remove_file(volume).unwrap());
+                }
+            }
+        }
+    }
+
+    /// Several threads read the pieces of a large file, and somebody writes to it when a part of the archive is there already.
+    #[test]
+    fn a_change_in_the_middle_of_a_file_is_told() {
+        let dir = Folder::new("changing-middle");
+        for threads in [1, 4] {
+            for touch in TOUCHES {
+                let path = write_old(&dir, "film.bin", &noise(40_000_000, 3));
+                let options = CreateOptions { level: Level::Store, threads: Some(threads), volume_size: Some(4 << 20), ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
+                let (at, mut times) = (path.clone(), 0);
+                let intruder = move |name: &Path| {
+                    times += name.extension().is_some_and(|extension| extension == "tmp") as u32;
+                    if times == 2 {
+                        times += 1;
+                        touch.apply(&at);
+                    }
+                };
+                let created = with_intruder(intruder, || create(std::slice::from_ref(&path), &options, &Arc::default())).unwrap();
+                assert_eq!((created.changed.len(), created.files, created.failures.len()), ((touch != Touch::Nothing) as usize, 1, 0), "{threads} {touch:?}");
+                created.volumes.iter().for_each(|volume| fs::remove_file(volume).unwrap());
+            }
+        }
+    }
+
+    /// Somebody writes to a file that is just being read, and puts its time back after that. From outside, it is the same as before.
+    #[test]
+    fn a_change_counts_even_if_the_time_is_put_back() {
+        let dir = Folder::new("time-put-back");
+        for (kind, password, volume_size) in [(Kind::Zip, None, Some(4 << 20)), (Kind::Zip, Some("secret"), None), (Kind::SevenZip, None, None)] {
+            let name = format!("{kind:?} {password:?}");
+            let path = write_old(&dir, "film.bin", &noise(20_000_000, 3));
+            let calm = write_old(&dir, "calm.txt", b"nobody writes to this one");
+            let (known, time) = (Identity::of(&path).unwrap(), path.metadata().unwrap().modified().unwrap());
+            let options = CreateOptions { level: Level::Store, threads: Some(1), password: password.map(str::to_string), volume_size, ..CreateOptions::new(dir.0.join("x.new"), kind) };
+            let (at, steps) = (path.clone(), Rc::<Cell<u32>>::default());
+            let own = steps.clone();
+            let intruder = move |name: &Path| {
+                // In the middle of the file where the volumes tell how far it has got, and otherwise before the first byte of it.
+                let is_open = if volume_size.is_some() { name.to_string_lossy().ends_with(".2.tmp") } else { name == at };
+                let is_read = name != at && name.extension().is_none_or(|extension| extension != "tmp");
+                if own.get() == 0 && is_open {
+                    Touch::Overwrite.apply(&at);
+                    own.set(1);
+                } else if own.get() == 1 && is_read {
+                    // The archive is just getting its name.
+                    File::options().write(true).open(&at).unwrap().set_modified(time).unwrap();
+                    own.set(2);
+                }
+            };
+            let created = with_intruder(intruder, || create(&[path.clone(), calm.clone()], &options, &Arc::default())).unwrap();
+            assert_eq!((steps.get(), Identity::of(&path).unwrap() == known), (2, true), "{name}");
+            assert!(fs::read(&path).unwrap() != noise(20_000_000, 3), "{name}");
+
+            assert_eq!(created.changed, [told("film.bin", &path)], "{name}");
+            for for_good in [true, false] {
+                assert_eq!(created.originals.delete(for_good, None), Err(Error::Changed), "{name}");
+            }
+            assert!(path.exists() && calm.exists(), "{name}");
+            created.volumes.iter().for_each(|volume| fs::remove_file(volume).unwrap());
+        }
+    }
+
+    /// One of them gets another name in the archive. Whichever has changed, nobody takes it for the other one.
+    #[test]
+    fn a_changed_file_is_known_by_its_name_in_the_archive() {
+        let dir = Folder::new("changed-twin");
+        for (kind, level, number, entry) in [(Kind::Zip, Level::Store, 0, "a (2).txt"), (Kind::Zip, Level::Store, 1, "a.txt"), (Kind::SevenZip, Level::Fast, 0, "a (2).txt")] {
+            let twins = [write_old(&dir, "1/a.txt", &noise(300_000, 3)), write_old(&dir, "2/a.txt", &noise(300_000, 5))];
+            let options = CreateOptions { level, threads: Some(1), ..CreateOptions::new(dir.0.join("x.new"), kind) };
+            let created = with_touch(Touch::Shorten, &twins[number], || create(&twins, &options, &Arc::default())).unwrap();
+            assert_eq!(created.changed, [told(entry, &twins[number])], "{kind:?}");
+            // Whoever reads the archive back calls it the same.
+            let problems = verify_created(&created, None, &Arc::default()).unwrap();
+            assert_eq!(problems.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), [entry], "{kind:?}");
+            fs::remove_file(created.output).unwrap();
+        }
+    }
+
+    /// The same when files are added to an archive. One that would replace something in there leaves everything as it was.
+    #[test]
+    fn files_that_change_while_they_are_added_are_told() {
+        let dir = Folder::new("changing-added");
+        for kind in [Kind::Zip, Kind::SevenZip] {
+            for touch in TOUCHES {
+                let name = format!("{kind:?} {touch:?}");
+                // Nobody compresses this one, so it is read by the thread that the intruder knows.
+                let path = write_old(&dir, "film.mp4", &noise(5_000_000, 3));
+                let archive = create(&[path.clone(), write_old(&dir, "kept.txt", b"kept")], &CreateOptions::new(dir.0.join(format!("x.{}", kind.extension())), kind), &Arc::default()).unwrap().output;
+                for folder in ["", "new"] {
+                    let path = write_old(&dir, "film.mp4", &noise(5_000_000, 5));
+                    let (calm, gone) = (write_old(&dir, "calm.txt", b"calm"), write_old(&dir, "locked.txt", b"locked"));
+                    // What cannot be read comes first.
+                    let _holder = std::os::windows::fs::OpenOptionsExt::share_mode(File::options().read(true), 0).open(&gone).unwrap();
+                    let old = Archive::open(&archive, &ArchiveOptions::default()).unwrap();
+                    let (before, names, progress) = (fs::read(&archive).unwrap(), dir.names(), Arc::<Progress>::default());
+                    let result = with_touch(touch, &path, || modify(old, &HashSet::new(), &[path.clone(), calm, gone.clone()], folder, &[], &progress));
+                    assert_eq!((dir.names(), lock(&progress.left).len()), (names, 0), "{name} {folder}");
+                    if touch != Touch::Nothing && folder.is_empty() {
+                        let Err(Error::Other(reason)) = result else { panic!("{name}: {result:?}") };
+                        assert!(reason.starts_with("압축하는 동안 새 파일이 바뀌어서") && reason.ends_with(path.to_str().unwrap()), "{name}: {reason}");
+                        assert!(fs::read(&archive).unwrap() == before, "{name}");
+                        continue;
+                    }
+                    let Modified { failures, changed } = result.unwrap();
+                    assert_eq!(failures.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), [gone.to_str().unwrap()], "{name} {folder}");
+                    let expected = if touch == Touch::Nothing { vec![] } else { vec![told("", &path).problem] };
+                    assert_eq!(changed, expected, "{name} {folder}");
+                }
+                let changed = Archive::open(&archive, &ArchiveOptions::default()).unwrap();
+                let is_calm = touch == Touch::Nothing;
+                assert_eq!(changed.info.items.iter().filter(|i| !i.is_dir).count(), if is_calm { 5 } else { 4 }, "{name}");
+                assert_eq!(test(&changed, &Arc::default()), Ok(vec![]), "{name}");
+                // The one from before is still whole.
+                let film = changed.info.items.iter().find(|i| i.path == "film.mp4").unwrap().index;
+                assert!(changed.read(film, 5_000_000).unwrap() == noise(5_000_000, if is_calm { 5 } else { 3 }), "{name}");
+                drop(changed);
+                fs::remove_file(archive).unwrap();
+            }
         }
     }
 

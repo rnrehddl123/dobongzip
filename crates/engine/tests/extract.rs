@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::*;
-use dz_engine::create::{create, modify, password_problem, test, verify, CreateOptions, Kind, Level, Method, PasswordProblem};
+use dz_engine::create::{create, modify, password_problem, test, verify, CreateOptions, Kind, Level, Method, Modified, PasswordProblem};
 use dz_engine::util::for_each_parallel;
 use dz_engine::extract::{check_conflicts, extract, find_conflicts, preview_output, Conflict, ExtractOptions, Layout, Marks, Progress, Selection};
 use dz_engine::identity::Protected;
@@ -844,7 +844,7 @@ fn a_file_named_like_the_new_archive_is_not_left_out() {
     }
     // An archive still cannot be put into itself.
     let path = create(&[dir.path("in/a.txt")], &CreateOptions::new(dir.path("in/self.zip"), Kind::Zip), &Arc::default()).unwrap().output;
-    assert_eq!(modify(open(&path).unwrap(), &Default::default(), &[dir.path("in")], "", &[], &Arc::default()).unwrap(), []);
+    assert_eq!(modify(open(&path).unwrap(), &Default::default(), &[dir.path("in")], "", &[], &Arc::default()).unwrap(), Modified::default());
     assert!(open(&path).unwrap().info.items.iter().all(|i| !i.path.contains("self.zip")));
 }
 
@@ -1018,8 +1018,8 @@ fn archives_can_be_changed() {
         let remove = archive.info.items.iter().filter(|i| i.path == "a.txt").map(|i| i.index).collect();
         let new = dir.write("new/b.txt", "newer b");
         let extra = dir.write("new/d.txt", "d");
-        assert_eq!(modify(archive, &remove, &[new], "", &[], &Arc::default()).unwrap(), []);
-        assert_eq!(modify(open(&path).unwrap(), &Default::default(), &[extra], "sub", &[], &Arc::default()).unwrap(), []);
+        assert_eq!(modify(archive, &remove, &[new], "", &[], &Arc::default()).unwrap(), Modified::default());
+        assert_eq!(modify(open(&path).unwrap(), &Default::default(), &[extra], "sub", &[], &Arc::default()).unwrap(), Modified::default());
 
         let archive = open(&path).unwrap();
         assert_eq!(test(&archive, &Arc::default()).unwrap(), []);
@@ -1043,13 +1043,13 @@ fn changing_goes_right_in_unusual_cases() {
 
     // The folder may be written like "sub/", and the file in it is still replaced.
     let path = make("slash.zip", None);
-    assert_eq!(modify(open(&path).unwrap(), &nothing, std::slice::from_ref(&new), "/sub/", &[], &Arc::default()).unwrap(), []);
+    assert_eq!(modify(open(&path).unwrap(), &nothing, std::slice::from_ref(&new), "/sub/", &[], &Arc::default()).unwrap(), Modified::default());
     assert_eq!(names(&path), ["a.txt", "sub/c.txt"]);
 
     // Someone still reads the old version, for instance to draw thumbnails.
     let reader = open(&path).unwrap();
     let remove = |path: &Path| open(path).unwrap().info.items.iter().filter(|i| i.path == "a.txt").map(|i| i.index).collect();
-    assert_eq!(modify(open(&path).unwrap(), &remove(&path), &[], "", &[], &Arc::default()).unwrap(), []);
+    assert_eq!(modify(open(&path).unwrap(), &remove(&path), &[], "", &[], &Arc::default()).unwrap(), Modified::default());
     assert_eq!(names(&path), ["sub/c.txt"]);
     let old = reader.info.items.iter().find(|i| i.path == "a.txt").unwrap().index;
     assert_eq!(reader.read(old, 100).unwrap(), b"a");
@@ -1057,7 +1057,7 @@ fn changing_goes_right_in_unusual_cases() {
 
     // Other programs allow passwords that cannot be used for new files. Deleting needs no password at all.
     let path = make("secret.zip", Some("abc"));
-    assert_eq!(modify(open_with(&path, "한글암호").unwrap(), &remove(&path), &[], "", &[], &Arc::default()).unwrap(), []);
+    assert_eq!(modify(open_with(&path, "한글암호").unwrap(), &remove(&path), &[], "", &[], &Arc::default()).unwrap(), Modified::default());
     assert_eq!(names(&path), ["sub/c.txt"]);
     let refused = modify(open_with(&path, "한글암호").unwrap(), &nothing, std::slice::from_ref(&new), "", &[], &Arc::default());
     assert!(matches!(refused, Err(Error::Other(m)) if m.contains("영문")));
@@ -1090,8 +1090,8 @@ fn an_unreadable_file_does_not_replace_the_one_in_the_archive() {
         drop(locked);
         // A file that replaces nothing is only reported.
         let _locked = hold(&d);
-        let failures = modify(open(&path).unwrap(), &Default::default(), &[b.clone(), d.clone()], "", &[], &Arc::default()).unwrap();
-        assert!(failures.len() == 1 && failures[0].path.ends_with("d.txt"), "{failures:?}");
+        let Modified { failures, changed } = modify(open(&path).unwrap(), &Default::default(), &[b.clone(), d.clone()], "", &[], &Arc::default()).unwrap();
+        assert!(failures.len() == 1 && failures[0].path.ends_with("d.txt") && changed.is_empty(), "{failures:?} {changed:?}");
         let archive = open(&path).unwrap();
         let names: Vec<_> = archive.info.items.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(names, ["a.txt", "B.txt"], "{kind:?}");
@@ -1299,7 +1299,7 @@ fn archives_keep_names_as_they_are() {
             names
         };
         assert_eq!(names(), [format!("{folder}/{file}")], "{name}");
-        assert_eq!(modify(open(&path).unwrap(), &Default::default(), &[new.clone(), same.clone()], &folder, &[], &Arc::default()).unwrap(), []);
+        assert_eq!(modify(open(&path).unwrap(), &Default::default(), &[new.clone(), same.clone()], &folder, &[], &Arc::default()).unwrap(), Modified::default());
         let mut expected = vec![format!("{folder}/{file}"), format!("{folder}/{added}"), format!("{folder}/바다.txt")];
         expected.sort();
         assert_eq!(names(), expected, "{name}");
