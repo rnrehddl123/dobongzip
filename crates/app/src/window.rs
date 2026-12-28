@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
+use dz_engine::lang::tr;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::*;
@@ -22,6 +24,7 @@ use crate::config::WindowSize;
 use crate::crash;
 use crate::dragdrop;
 use crate::gfx::{forget_device, Canvas, Color, Rect, Shown};
+use crate::session;
 use crate::theme::{Theme, DARK, LIGHT};
 use crate::ui::{Caption, Cursor, Frame, Key, State, Ui};
 
@@ -831,6 +834,23 @@ fn step(elapsed: f32, was_moving: bool) -> f32 {
     }
 }
 
+/// Windows ends this program as soon as all of its windows have heard that, so whatever is half done has to be cleaned up before the
+/// answer. If that takes more than a few seconds, Windows says why, and somebody can decide whether to wait.
+unsafe fn finish_work(hwnd: HWND) {
+    if !session::is_busy() {
+        return;
+    }
+    let reason = tr("만들다 만 파일을 치우고 있습니다. 곧 끝납니다.", "Removing half-finished files. This will not take long.");
+    let _ = ShutdownBlockReasonCreate(hwnd, &HSTRING::from(reason));
+    let mut message = MSG::default();
+    while session::is_busy() {
+        // Whoever cleans up may have to hear something from this window before it can go on.
+        MsgWaitForMultipleObjects(None, false, 20, QS_SENDMESSAGE);
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    let _ = ShutdownBlockReasonDestroy(hwnd);
+}
+
 fn caption_of(hit: usize) -> Option<Caption> {
     match hit as u32 {
         HTMINBUTTON => Some(Caption::Minimize),
@@ -1101,6 +1121,16 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             } else {
                 window.invalidate();
             }
+            Some(0)
+        }
+        // Nobody has refused to let Windows end, or to be logged off.
+        WM_ENDSESSION if wparam.0 != 0 => {
+            session::end();
+            if let Ok(mut core) = window.core.try_borrow_mut() {
+                core.view.closing();
+            }
+            window.remember_place();
+            finish_work(hwnd);
             Some(0)
         }
         WM_NCDESTROY => {

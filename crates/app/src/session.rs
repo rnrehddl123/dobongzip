@@ -1,12 +1,14 @@
-//! Temporary folders for files that other programs look at.
+//! Temporary folders for files that other programs look at, and what has to be over before this program ends.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use dz_engine::streams::lock;
 use dz_engine::util;
 
 fn base() -> PathBuf {
@@ -152,6 +154,69 @@ pub fn wait_for_others() {
     drop(ENDED.wait_while(active, |n| *n > 0));
 }
 
+// ---- when Windows ends ----
+
+/// Has some work stop and clean up. It may take a while until it has done so.
+type Stop = Box<dyn Fn() + Send>;
+
+/// All of the work that would leave something half done behind if this program was gone from one moment to the next.
+#[derive(Default)]
+struct Works {
+    all: Mutex<Vec<(u64, Stop)>>,
+    next: AtomicU64,
+    is_ending: AtomicBool,
+}
+
+static WORKS: Works = Works { all: Mutex::new(Vec::new()), next: AtomicU64::new(0), is_ending: AtomicBool::new(false) };
+
+/// Goes along with such work until that is over.
+pub struct Unfinished<'a>(&'a Works, u64);
+
+impl Unfinished<'static> {
+    pub fn new(stop: impl Fn() + Send + 'static) -> Unfinished<'static> {
+        WORKS.add(stop)
+    }
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.all).retain(|(number, _)| *number != self.1);
+    }
+}
+
+impl Works {
+    fn add(&self, stop: impl Fn() + Send + 'static) -> Unfinished<'_> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut all = lock(&self.all);
+        if self.is_ending.load(Ordering::Relaxed) {
+            // It has come too late.
+            stop();
+        }
+        all.push((number, Box::new(stop)));
+        Unfinished(self, number)
+    }
+
+    fn stop(&self) {
+        let all = lock(&self.all);
+        self.is_ending.store(true, Ordering::Relaxed);
+        all.iter().for_each(|(_, stop)| stop());
+    }
+}
+
+/// Windows is about to end, or somebody logs off. Everything stops, and [`is_busy`] says when it has done so.
+pub fn end() {
+    WORKS.stop();
+}
+
+/// Nobody can read a message any more.
+pub fn is_ending() -> bool {
+    WORKS.is_ending.load(Ordering::Relaxed)
+}
+
+pub fn is_busy() -> bool {
+    !lock(&WORKS.all).is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +251,31 @@ mod tests {
         clean_up_in(&base);
         assert_eq!(names(), ["c.lock", "d", "d.lock", "e.gone", "e.lock", "other.txt"]);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn everything_stops_when_windows_ends() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        let (works, stopped) = (Works::default(), Arc::<[AtomicUsize; 3]>::default());
+        let add = |number: usize| {
+            let stopped = stopped.clone();
+            works.add(move || {
+                stopped[number].fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        let count = || [0, 1, 2].map(|number| stopped[number].load(Ordering::Relaxed));
+        let (first, second) = (add(0), add(1));
+        assert_eq!((count(), lock(&works.all).len()), ([0, 0, 0], 2));
+        // This one is over before that.
+        drop(first);
+        works.stop();
+        assert_eq!(count(), [0, 1, 0]);
+        // Whoever only begins now stops at once.
+        let third = add(2);
+        assert_eq!((count(), lock(&works.all).len()), ([0, 1, 1], 2));
+        drop((second, third));
+        assert!(lock(&works.all).is_empty());
     }
 
     #[test]

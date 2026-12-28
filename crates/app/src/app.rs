@@ -38,7 +38,7 @@ use crate::partsform::PartsForm;
 use crate::place::{is_same_archive, outputs, Bundle, Folder, Inside, Place};
 use crate::player::{Films, Player};
 use crate::reader::{self, Reader, Volume};
-use crate::session::{Session, StayAlive, WindowSession};
+use crate::session::{self, Session, StayAlive, Unfinished, WindowSession};
 use crate::settings::Tab;
 use crate::setup::{self, Offer};
 use crate::setupform::SetupForm;
@@ -1451,8 +1451,10 @@ impl App {
         };
         let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
         let (own, info, password, leave_out) = (progress.clone(), bundle.info.clone(), bundle.password.clone(), left_out(&self.common.config));
+        let control = progress.control.clone();
+        let unfinished = Unfinished::new(move || control.cancel());
         let task = Task::start(self.common.waker, move || {
-            let _alive = alive;
+            let (_alive, _unfinished) = (alive, unfinished);
             let archive = Archive::reopen(&info, password, &own.control)?;
             modify(archive, &gone, &add, &folder, &leave_out, &own)
         });
@@ -1879,13 +1881,25 @@ fn trouble_with(result: &Result<Vec<Problem>>, progress: &Progress) -> Option<(&
     }
 }
 
-/// The window goes before a change is over, and with it the place where it would say what went wrong.
-fn tell_later(task: Task<Result<Vec<Problem>>>, progress: Arc<Progress>) {
+/// A change that is still going on, and what is to be known about it.
+type Change = (Task<Result<Vec<Problem>>>, Arc<Progress>);
+
+/// The window goes, and with it the place where it would say what went wrong. That is what nobody has read yet, and what comes of a change
+/// that is not over.
+fn tell_later(unread: Vec<(String, String)>, change: Option<Change>) {
+    let say = |title: &str, text: &str| {
+        if !session::is_ending() {
+            shell::say_alone(&format!("{title}\n\n{text}"));
+        }
+    };
     let alive = StayAlive::new();
     std::thread::spawn(move || {
         let _alive = alive;
-        if let Some((title, text)) = trouble_with(&outcome(task.wait()), &progress) {
-            shell::say_alone(&format!("{title}\n\n{text}"));
+        unread.iter().for_each(|(title, text)| say(title, text));
+        if let Some((task, progress)) = change {
+            if let Some((title, text)) = trouble_with(&outcome(task.wait()), &progress) {
+                say(title, &text);
+            }
         }
     });
 }
@@ -2096,12 +2110,15 @@ impl View for App {
 
     fn closing(&mut self) -> bool {
         // An archive is only replaced once its new version is complete, so stopping halfway is safe.
-        if let Some(work) = self.work.take() {
+        let change = self.work.take().and_then(|work| {
             work.progress.control.cancel();
-            if let Doing::Change(task, _) = work.doing {
-                // Large blocks of a 7z take seconds to stop, and nobody should have to watch that.
-                tell_later(task, work.progress);
-            }
+            if let Doing::Change(task, _) = work.doing { Some((task, work.progress)) } else { None }
+        });
+        let notice = |dialog| if let Dialog::Notice { title, text } = dialog { Some((title, text)) } else { None };
+        let unread: Vec<_> = self.unread.drain(..).filter_map(notice).collect();
+        if change.is_some() || !unread.is_empty() {
+            // Large blocks of a 7z take seconds to stop, and nobody should have to watch that.
+            tell_later(unread, change);
         }
         if let Some(front) = &mut self.front {
             front.remember();
@@ -2300,5 +2317,14 @@ mod tests {
             let said = std::mem::take(&mut *lock(&SAID));
             assert!(said.len() == left.len() && said.iter().all(|text| text.ends_with("\n\nC:\\~dz-1.tmp\nheld")), "{said:?}");
         }
+
+        // Something has gone wrong while the settings were open, and then the window is closed.
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        app.dialog = Some(Dialog::settings(Tab::General));
+        app.fail("title", "first");
+        app.fail("title", "second");
+        assert!(lock(&SAID).is_empty() && app.closing() && app.unread.is_empty());
+        until(|| lock(&SAID).len() == 2);
+        assert_eq!(std::mem::take(&mut *lock(&SAID)), ["title\n\nfirst", "title\n\nsecond"]);
     }
 }

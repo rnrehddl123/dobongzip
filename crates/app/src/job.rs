@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{
 use crate::config::{Config, NewFolder, SameNames};
 use crate::opening::{open_with, Desk, Passwords};
 use crate::place;
+use crate::session::Unfinished;
 use crate::tree::{kind_of, Kind};
 use crate::window::Waker;
 
@@ -311,8 +312,10 @@ impl Job {
             waker,
             config,
         });
-        let own = job.clone();
+        let (own, half_done) = (job.clone(), job.clone());
+        let unfinished = Unfinished::new(move || half_done.cancel());
         std::thread::spawn(move || {
+            let _unfinished = unfinished;
             let _gentle = own.config.gentle.then(Gentle::new);
             let begun = Instant::now();
             own.work(requests, notify);
