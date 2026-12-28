@@ -12,7 +12,7 @@ use crate::epub::{Book, Spot, PICTURE};
 use crate::gfx::{Align, Rect};
 use crate::task::Task;
 use crate::theme::{icon, BODY, SMALL, STRONG};
-use crate::ui::{id, Cursor, Ui};
+use crate::ui::{id, Cursor, Id, Ui};
 use crate::window::Waker;
 
 /// More places than this do not help anybody.
@@ -93,17 +93,17 @@ impl Sidebar {
         if self.open.is_none() && shown < 0.01 {
             return None;
         }
-        let (c, t) = (ui.c, ui.t);
+        let (c, t, style) = (ui.c, ui.t, ui.style);
         let card = c.snapped(area.moved(-28.0 * (1.0 - shown), 0.0));
         let blocked = ui.is_blocked();
         ui.block(blocked || self.open.is_none());
         // Clicks between the rows do not reach the page.
         ui.touch(id("sidebar-card"), card);
         let mut choice = None;
-        c.shadow(card.moved(0.0, 5.0), 14.0, 20.0, if t.dark { 0.5 } else { 0.2 } * shown);
+        style.shadow(c, card.moved(0.0, 5.0), style.dialog, 20.0, if t.dark { 0.5 } else { 0.2 } * shown);
         c.layer(card.inset(-1.0), 0.0, shown, || {
-            c.fill(card, 14.0, t.popup);
-            c.border(card, 14.0, t.popup_line, 1.0);
+            c.fill(card, style.dialog, t.popup);
+            c.border(card, style.dialog, t.popup_line, style.edge(c));
             let mut rows = card.inset_xy(0.0, 12.0);
             let tabs = rows.cut_top(34.0, 10.0).inset_xy(12.0, 0.0);
             let mut at = Tab::ALL.iter().position(|tab| *tab == self.last).unwrap_or(0);
@@ -141,7 +141,7 @@ impl Sidebar {
         list(ui, "contents", area, entries.len(), ROW, |ui, number, area| {
             let entry = &entries[number];
             let (is_current, t) = (current == Some(number), ui.t);
-            if row(ui, ("entry", number), area, is_current) {
+            if row(ui, id(("entry", number)), area, is_current) {
                 choice = Some(Choice::Place(entry.spot));
             }
             let mut inner = area.inset_xy(20.0, 0.0);
@@ -167,7 +167,7 @@ impl Sidebar {
         let mut choice = None;
         list(ui, "marks", area, about.marks.len(), 56.0, |ui, number, area| {
             let (spot, t) = (about.marks[number], ui.t);
-            if row(ui, ("mark-row", number), area, false) {
+            if row(ui, id(("mark-row", number)), area, false) {
                 choice = Some(Choice::Place(spot));
             }
             let mut inner = area.inset_xy(20.0, 0.0);
@@ -216,7 +216,7 @@ impl Sidebar {
         }
         list(ui, "hits", area, finder.hits.len(), ROW, |ui, number, area| {
             let spot = finder.hits[number];
-            if row(ui, ("hit", number), area, finder.current == Some(number)) {
+            if row(ui, id(("hit", number)), area, finder.current == Some(number)) {
                 choice = Some(Choice::Hit(number));
             }
             let inner = area.inset_xy(20.0, 0.0);
@@ -247,15 +247,15 @@ fn list(ui: &mut Ui, key: &str, area: Rect, count: usize, height: f32, mut draw:
 }
 
 /// The ground of a row that can be clicked.
-fn row(ui: &mut Ui, key: impl std::hash::Hash, area: Rect, is_current: bool) -> bool {
-    let touch = ui.touch(id(key), area);
+fn row(ui: &mut Ui, id: Id, area: Rect, is_current: bool) -> bool {
+    let touch = ui.touch(id, area);
     let ground = area.inset_xy(10.0, 1.0);
     if is_current {
-        ui.c.fill(ground, 8.0, ui.t.tint);
+        ui.c.fill(ground, ui.style.tool, ui.t.tint);
     }
     if touch.hovered {
         ui.s.cursor = Cursor::Hand;
-        ui.c.fill(ground, 8.0, ui.t.hover);
+        ui.c.fill(ground, ui.style.tool, ui.t.hover);
     }
     touch.clicked
 }

@@ -11,17 +11,20 @@ use dz_engine::util::{self, format_count, format_size, free_space};
 use dz_engine::{ArchiveInfo, Item};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::app::{title_bar, Common, Go, Step, Then, BAR};
+use crate::app::{crumb_row, slim_title_bar, title_bar, Common, Go, Step, Then, BAR, SLIM};
 use crate::comic;
-use crate::config::{self, Config, NewFolder, ViewMode};
+use crate::command::{self, Facts, Where};
+use crate::config::{self, Config, Design, NewFolder, ViewMode};
 use crate::content::{Column, Content, Totals};
 use crate::edit::Edit;
 use crate::epub::is_book_file;
+use crate::factsview::Copied;
 use crate::forms::{Dialog, ExtractForm};
 use crate::gfx::{Align, Color, Font, Rect};
 use crate::icons::chip;
 use crate::job::{extract_options, ExtractRequest, Request};
 use crate::loader::{Detail, Loader, Preview};
+use crate::media;
 use crate::paper::opens_here;
 use crate::place::{Bundle, Place};
 use crate::player::plays_here;
@@ -30,6 +33,7 @@ use crate::store::affordable;
 use crate::stream;
 use crate::task::Task;
 use crate::theme::{icon, Theme, BODY, SMALL, SMALL_STRONG, TITLE};
+use crate::toolbar::{self, Hit};
 use crate::tree::{kind_of, kind_of_file, Kind};
 use crate::ui::{id, Id, Key, Look, Menu, MenuItem, MenuResult, Ui};
 use crate::viewer::{Album, Begin, Origin};
@@ -41,8 +45,16 @@ const ROW: f32 = 36.0;
 const LABEL: f32 = 26.0;
 const GAP: f32 = 12.0;
 
+// The classic design has its bars above each other, below the title.
+pub const TOOLS: f32 = 40.0;
+pub const ADDRESS: f32 = 32.0;
+/// Rows of the list, the headings above them and the line at the lower edge.
+pub const LINE: f32 = 26.0;
+/// Room for the scroll bar.
+const BAR_WIDTH: f32 = 14.0;
+
 /// Even cells in one or more columns.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct Grid {
     columns: usize,
     w: f32,
@@ -56,6 +68,10 @@ impl Grid {
         Grid { columns: 1, w: width - 12.0, h: ROW, gap: 0.0, pad: 6.0 }
     }
 
+    fn classic(width: f32) -> Grid {
+        Grid { columns: 1, w: width, h: LINE, gap: 0.0, pad: 0.0 }
+    }
+
     fn gallery(width: f32, tile: f32) -> Grid {
         const PAD: f32 = 16.0;
         let room = width - 2.0 * PAD;
@@ -67,12 +83,14 @@ impl Grid {
 
     /// Relative to the beginning of the content.
     fn cell(&self, i: usize) -> Rect {
-        let (row, column) = (i / self.columns, i % self.columns);
+        // Until something has been drawn there are no columns, but keys may ask already.
+        let columns = self.columns.max(1);
+        let (row, column) = (i / columns, i % columns);
         Rect::new(self.pad + column as f32 * (self.w + self.gap), self.pad + row as f32 * (self.h + self.gap), self.w, self.h)
     }
 
     fn height(&self, count: usize) -> f32 {
-        count.div_ceil(self.columns) as f32 * (self.h + self.gap) - self.gap + 2.0 * self.pad
+        count.div_ceil(self.columns.max(1)) as f32 * (self.h + self.gap) - self.gap + 2.0 * self.pad
     }
 
     fn visible(&self, offset: f32, height: f32, count: usize) -> std::ops::Range<usize> {
@@ -80,6 +98,25 @@ impl Grid {
         let first = ((offset - self.pad) / step).floor().max(0.0) as usize * self.columns;
         let last = ((offset + height - self.pad) / step).ceil().max(0.0) as usize * self.columns;
         first.min(count)..last.min(count)
+    }
+}
+
+/// Holds on to a row while everything around it gets another size, because the design changes.
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor {
+    row: usize,
+    /// How far it is from the upper edge. Negative if it is not all there.
+    above: f32,
+    grid: Grid,
+    design: Design,
+}
+
+impl Anchor {
+    /// How far to scroll in another grid. As many rows as before stay above it, as long as it can still be seen then.
+    fn offset(&self, grid: &Grid, height: f32) -> f32 {
+        let above = self.above * (grid.h + grid.gap) / (self.grid.h + self.grid.gap).max(1.0);
+        let lowest = (height - grid.h - 2.0 * grid.pad).max(0.0);
+        (grid.cell(self.row).y - grid.pad - above.min(lowest)).max(0.0)
     }
 }
 
@@ -120,8 +157,12 @@ impl Effort {
         matches!(self, Effort::Nothing | Effort::Done)
     }
 
+    fn words(self) -> Text {
+        if self.is_at_once() { Text("바로 재생", "Play now") } else { Text("풀면서 재생", "Extract and play") }
+    }
+
     fn label(self) -> &'static str {
-        if self.is_at_once() { tr("바로 재생", "Play now") } else { tr("풀면서 재생", "Extract and play") }
+        self.words().get()
     }
 
     fn tone(self, theme: &Theme) -> Color {
@@ -174,6 +215,8 @@ pub struct Memory {
     pub gallery: Option<bool>,
     /// Scrolls to what is selected instead.
     pub find: bool,
+    /// Takes the place of `scroll` if the design is another one by then.
+    pub anchor: Option<Anchor>,
 }
 
 pub struct Shelf {
@@ -198,6 +241,15 @@ pub struct Shelf {
     gallery: Option<bool>,
     grid: Grid,
     page: usize,
+    /// Where the rows are.
+    view: Rect,
+    /// Columns of the classic design, by their place in a row.
+    columns: Vec<(Column, Rect)>,
+    /// The design of the last frame of this folder, and what to hold on to when it changes.
+    design: Option<Design>,
+    anchor: Option<Anchor>,
+    /// The button of the toolbar that a menu belongs to.
+    below: Rect,
     /// Row and mouse position where the button went down.
     pressed: Option<(usize, (f32, f32))>,
     /// Pictures on the screen, with the corner radius of their thumbnails.
@@ -215,38 +267,13 @@ pub struct Shelf {
     released: bool,
     /// All films of an archive in their order. Those of a folder on disk are in its rows already.
     films: Vec<u32>,
+    /// Whether there is any picture in the archive. Looking for one takes a while in large archives.
+    has_pictures: bool,
     /// The film that the button at the bottom speaks of, for this version of the content.
     first: Option<(u64, Option<u32>)>,
     /// When the free memory was looked at, and how much there was.
     free: Option<(f64, u64)>,
     forecast: Option<Result<Forecast, Task<Forecast>>>,
-}
-
-mod command {
-    pub const OPEN: u32 = 1;
-    pub const LOOK: u32 = 2;
-    pub const EXTRACT: u32 = 3;
-    pub const EXTRACT_DELETE: u32 = 4;
-    pub const EXTRACT_TO: u32 = 5;
-    pub const COPY: u32 = 6;
-    pub const REMOVE: u32 = 7;
-    pub const COMPRESS: u32 = 8;
-    pub const REVEAL: u32 = 9;
-    pub const ADD: u32 = 10;
-    pub const TEST: u32 = 11;
-    pub const COMMENT: u32 = 12;
-    pub const RELOAD: u32 = 13;
-    pub const SELECT_ALL: u32 = 14;
-    pub const UNLOCK: u32 = 15;
-    pub const READ: u32 = 16;
-    pub const ELSEWHERE: u32 = 17;
-    pub const PRIVATE: u32 = 18;
-    pub const WATCH: u32 = 19;
-    pub const BY_NAME: u32 = 20;
-    pub const BY_DATE: u32 = 21;
-    pub const BY_SIZE: u32 = 22;
-    /// Followed by one for each of the encodings.
-    pub const ENCODING: u32 = 100;
 }
 
 /// How names in old ZIP files may be encoded.
@@ -268,11 +295,15 @@ fn search_id() -> Id {
     id("search")
 }
 
+/// Button at the end of the path in the classic design. The keyboard goes there instead of into the path, which cannot be typed.
+const COPY_PATH: &str = "copy-path";
+
 impl Shelf {
     pub fn new(place: Place, folder: u32, waker: Waker) -> Shelf {
-        let content = Content::new(place.tree().clone(), folder);
+        let content = Content::new(place.tree().clone(), folder).with_info(info(&place));
         let forecast = forecast(&place, waker);
         let films = films(&place);
+        let has_pictures = place.tree().cover(0).is_some();
         let mut shelf = Shelf {
             place,
             content,
@@ -289,6 +320,11 @@ impl Shelf {
             gallery: None,
             grid: Grid::default(),
             page: 1,
+            view: Rect::default(),
+            columns: Vec::new(),
+            design: None,
+            anchor: None,
+            below: Rect::default(),
             pressed: None,
             cells: Vec::new(),
             key: 0,
@@ -298,6 +334,7 @@ impl Shelf {
             goal: None,
             released: false,
             films,
+            has_pictures,
             first: None,
             free: None,
             forecast,
@@ -335,6 +372,8 @@ impl Shelf {
         self.slides = true;
         self.arrivals.clear();
         self.goal = None;
+        self.design = None;
+        self.anchor = None;
         self.pressed = None;
         self.menu = None;
         self.cells.clear();
@@ -363,8 +402,9 @@ impl Shelf {
         self.arrivals.clear();
         self.rests = false;
         self.films = films(&place);
+        self.has_pictures = tree.cover(0).is_some();
         self.first = None;
-        self.content.renew(tree, folder);
+        self.content.renew(tree, info(&place), folder);
         self.forecast = forecast(&place, self.waker);
         self.place = place;
         self.released = false;
@@ -388,7 +428,24 @@ impl Shelf {
                 chain.reverse();
                 crumbs.extend(on_disk(&chain[0].way));
                 let own = chain.pop();
-                crumbs.extend(chain.into_iter().map(|b| (b.info.file_name(), Step::Place(Place::Archive(b)))));
+                for (i, b) in chain.iter().enumerate() {
+                    crumbs.push((b.info.file_name(), Step::Place(Place::Archive(b.clone()), 0)));
+                    // Intermediate directories inside `b` leading to the next nested archive.
+                    let next = chain.get(i + 1).or(own.as_ref());
+                    if let Some(member) = next.and_then(|n| n.inside.as_ref()).map(|ins| ins.member.as_str()) {
+                        let mut parts: Vec<&str> = member.split('/').filter(|p| !p.is_empty()).collect();
+                        if !parts.is_empty() {
+                            parts.pop();
+                        }
+                        let mut at = 0u32;
+                        for part in parts {
+                            if let Some(child) = b.tree.get(at).children.iter().copied().find(|c| b.tree.get(*c).is_dir() && b.tree.get(*c).name == part) {
+                                at = child;
+                                crumbs.push((part.to_string(), Step::Place(Place::Archive(b.clone()), at)));
+                            }
+                        }
+                    }
+                }
                 crumbs.extend(own.map(|b| (b.info.file_name(), Step::Inside(0))));
                 let mut folders = Vec::new();
                 let mut at = self.content.folder;
@@ -404,13 +461,51 @@ impl Shelf {
 
     pub fn memory(&self, ui: &Ui) -> Memory {
         let selected = self.content.chosen.iter().map(|n| self.content.tree.get(*n).name.clone()).collect();
-        Memory { scroll: ui.scroll_offset(self.key), selected, gallery: self.gallery, find: false }
+        let anchor = self.design.and_then(|design| self.hold(ui, design));
+        Memory { scroll: ui.scroll_offset(self.key), selected, gallery: self.gallery, find: false, anchor }
+    }
+
+    /// Where the list is at the moment, by the row that somebody looks at: the one with the keyboard, or else the first one.
+    fn hold(&self, ui: &Ui, design: Design) -> Option<Anchor> {
+        let (grid, height) = (self.grid, self.view.h);
+        let last = self.content.rows.len().checked_sub(1).filter(|_| grid.columns > 0)?;
+        let offset = ui.scroll_offset(self.key);
+        let is_seen = |row: &usize| grid.cell(*row).y >= offset && grid.cell(*row).bottom() <= offset + height;
+        let row = self.content.cursor.filter(is_seen).unwrap_or(grid.visible(offset, height, last + 1).start.min(last));
+        Some(Anchor { row, above: grid.cell(row).y - grid.pad - offset, grid, design })
+    }
+
+    /// Notices that the design is another one than before, so that the same rows stay in sight.
+    fn follow(&mut self, ui: &mut Ui, design: Design) {
+        self.anchor = match self.design.replace(design) {
+            Some(before) if before != design => self.hold(ui, before),
+            Some(_) => return,
+            None => self.anchor.filter(|anchor| anchor.design != design),
+        };
+        if design == Design::Classic || !self.content.column.is_extra() {
+            return;
+        }
+        // All rows are somewhere else now. Only the one with the keyboard is worth following.
+        self.content.drop_extra_order();
+        match (self.content.cursor, &mut self.anchor) {
+            (Some(cursor), anchor) => {
+                if let Some(anchor) = anchor {
+                    anchor.row = cursor;
+                }
+                self.goal = Some(true);
+            }
+            (None, anchor) => {
+                *anchor = None;
+                ui.scroll_to(self.key, 0.0);
+            }
+        }
     }
 
     pub fn restore(&mut self, ui: &mut Ui, memory: &Memory) {
         self.gallery = memory.gallery;
         self.content.select_names(&memory.selected);
         ui.scroll_to(self.key, memory.scroll);
+        self.anchor = memory.anchor;
         self.goal = memory.find.then_some(true);
     }
 
@@ -495,6 +590,12 @@ impl Shelf {
         self.thumbs.as_mut()?.small(picture)?.preview()
     }
 
+    /// The middle of one of the pictures that can be seen. For drawing samples.
+    #[cfg(debug_assertions)]
+    pub fn middle_of_tile(&self, number: usize) -> Option<(f32, f32)> {
+        self.cells.get(number).map(|(_, rect, _)| (rect.cx(), rect.cy()))
+    }
+
     #[cfg(debug_assertions)]
     pub fn is_loading(&self) -> bool {
         self.thumbs.as_ref().is_some_and(Loader::is_loading) || matches!(self.forecast, Some(Err(_)))
@@ -528,7 +629,8 @@ impl Shelf {
 
     fn is_gallery(&self, config: &Config) -> bool {
         self.gallery.unwrap_or(match config.view {
-            ViewMode::Auto => self.content.all.is_album() && self.bundle().is_none_or(|b| b.has_quick_pictures() && !b.is_locked()),
+            // The classic design shows a list until somebody wants something else.
+            ViewMode::Auto => config.design == Design::Default && self.content.all.is_album() && self.bundle().is_none_or(|b| b.has_quick_pictures() && !b.is_locked()),
             ViewMode::List => false,
             ViewMode::Gallery => true,
         })
@@ -552,31 +654,192 @@ impl Shelf {
         if ui.s.focus.is_none() && !ui.is_blocked() {
             ui.s.focus = Some(search_id());
         }
-        let (t, window) = (ui.t, ui.window());
+        self.follow(ui, common.config.design);
         let gallery = self.is_gallery(&common.config);
         if !ui.is_blocked() {
-            self.keys(ui, &mut go);
+            self.keys(ui, &common.config, &mut go);
         }
-        title_bar(ui, common, &self.crumbs, &mut go);
-        self.head(ui, Rect::new(20.0, BAR, window.w - 40.0, HEAD), gallery);
-        let card = Rect::new(12.0, BAR + HEAD, window.w - 24.0, window.h - BAR - HEAD - FOOT);
-        ui.c.fill(card, 12.0, t.card);
-        ui.c.border(card, 12.0, t.card_line, 1.0);
-        self.entries(ui, card, gallery, common, &mut go);
-        self.foot(ui, Rect::new(20.0, window.h - FOOT, window.w - 40.0, FOOT), &common.config, &mut go);
+        if common.config.design == Design::Classic {
+            self.classic(ui, common, gallery, &mut go);
+        } else {
+            self.cards(ui, common, gallery, &mut go);
+        }
         ui.block(blocked);
         self.menus(ui, common, &mut go);
         go
+    }
+
+    /// The default design.
+    fn cards(&mut self, ui: &mut Ui, common: &mut Common, gallery: bool, go: &mut Option<Go>) {
+        let (t, style, window) = (ui.t, ui.style, ui.window());
+        title_bar(ui, common, &self.crumbs, go);
+        self.head(ui, Rect::new(20.0, BAR, window.w - 40.0, HEAD), gallery);
+        let card = Rect::new(12.0, BAR + HEAD, window.w - 24.0, window.h - BAR - HEAD - FOOT);
+        ui.c.fill(card, style.card, t.card);
+        ui.c.border(card, style.card, t.card_line, style.edge(ui.c));
+        self.entries(ui, card, gallery, common, go);
+        self.foot(ui, Rect::new(20.0, window.h - FOOT, window.w - 40.0, FOOT), &common.config, go);
+    }
+
+    /// The classic design: everything in rows from edge to edge.
+    fn classic(&mut self, ui: &mut Ui, common: &mut Common, gallery: bool, go: &mut Option<Go>) {
+        let (c, t, window, edge) = (ui.c, ui.t, ui.window(), ui.style.edge(ui.c));
+        slim_title_bar(ui, common, Some(&self.place.name()), go);
+        let mut area = Rect::new(0.0, SLIM, window.w, window.h - SLIM);
+        let tools = area.cut_top(TOOLS, 0.0);
+        let address = area.cut_top(ADDRESS, 0.0);
+        let status = area.cut_bottom(LINE, 0.0);
+        c.fill(area, 0.0, t.card);
+        for y in [tools.y, address.bottom(), status.y] {
+            c.fill(Rect::new(0.0, c.snap(y), window.w, edge), 0.0, t.text.fade(0.14));
+        }
+        self.tools(ui, tools.inset_xy(8.0, 0.0), &common.config, go);
+        self.address(ui, address.inset_xy(8.0, 3.0), common, gallery, go);
+        self.entries(ui, area, gallery, common, go);
+        self.status_bar(ui, status.inset_xy(10.0, 0.0), &common.config);
+    }
+
+    fn tools(&mut self, ui: &mut Ui, area: Rect, config: &Config, go: &mut Option<Go>) {
+        let facts = self.facts(config);
+        match toolbar::toolbar(ui, area, &toolbar::standard(&facts)) {
+            Some(Hit::Run(command)) => *go = self.command(command, config),
+            Some(Hit::Menu(menu, below)) => {
+                self.below = below;
+                *go = self.command(menu, config);
+            }
+            Some(Hit::Rest(below, rest)) => {
+                self.below = below;
+                self.menu = Some(Menu::below(below, spaced(rest.into_iter().map(|command| menu_item(&facts, command, None, "")))));
+            }
+            None => {}
+        }
+    }
+
+    /// Where this is, and ways to somewhere else.
+    fn address(&mut self, ui: &mut Ui, mut row: Rect, common: &Common, gallery: bool, go: &mut Option<Go>) {
+        let (c, t, style) = (ui.c, ui.t, ui.style);
+        const SIDE: f32 = 28.0;
+        for (key, glyph, tip, enabled) in [
+            ("back", icon::BACK, tr("뒤로 (Alt+←)", "Back (Alt+←)"), common.back),
+            ("forward", icon::FORWARD, tr("앞으로 (Alt+→)", "Forward (Alt+→)"), common.forward),
+            ("up", icon::UP, tr("위로 (Alt+↑)", "Up (Alt+↑)"), true),
+            ("home", icon::HOME, tr("처음 화면", "Home"), true),
+            ("reload", icon::REFRESH, tr("새로 고침 (F5)", "Refresh (F5)"), true),
+        ] {
+            if ui.icon_button(key, row.cut_left(SIDE, 1.0), glyph, tip, enabled) {
+                *go = match key {
+                    "back" => Some(Go::Back),
+                    "forward" => Some(Go::Forward),
+                    "up" => self.up(),
+                    "home" => Some(Go::Home),
+                    _ => Some(Go::Reload),
+                };
+            }
+        }
+        row.cut_left(5.0, 0.0);
+        let width = (ui.window().w * 0.22).clamp(140.0, 240.0);
+        self.search_field(ui, row.cut_right(width, 8.0));
+        let mut views = row.cut_right(2.0 * SIDE + 1.0, 8.0);
+        if ui.toggle_button("as-list", views.cut_left(SIDE, 1.0), icon::LIST, tr("목록으로 보기", "View as list"), true, !gallery) {
+            self.gallery = Some(false);
+        }
+        if ui.toggle_button("as-gallery", views, icon::GRID, tr("사진으로 보기", "View as pictures"), true, gallery) {
+            self.gallery = Some(true);
+        }
+        c.fill(row, style.control, t.field);
+        c.border(row, style.control, t.text.fade(0.13), style.edge(c));
+        let copy = row.cut_right(SIDE, 0.0);
+        if ui.icon_button(COPY_PATH, copy.inset(2.0), icon::COPY, tr("경로 복사 (Ctrl+L을 누르고 Enter)", "Copy path (Ctrl+L, then Enter)"), true) {
+            *go = self.command(command::COPY_PATH, &common.config);
+        }
+        crumb_row(ui, row, &self.crumbs, go);
+    }
+
+    /// What is worth knowing about all of this, the most important things first.
+    fn status(&self, config: &Config, theme: &Theme) -> Vec<(String, Color)> {
+        let (picked, dim) = (&self.content.picked, theme.dim);
+        let some = picked.entries > 0;
+        let mut parts = Vec::new();
+        if let Place::Archive(bundle) = &self.place {
+            if let Some(missing) = &bundle.info.missing_volume {
+                parts.push((trf!("{missing} 없음", "{missing} is missing"), theme.danger));
+            } else if bundle.info.damaged {
+                parts.push((tr("손상됨", "Damaged").to_string(), theme.danger));
+            }
+            if bundle.is_locked() {
+                parts.push((tr("잠김", "Locked").to_string(), theme.warn));
+            }
+            let needed = if some { Some(picked.bytes) } else { bundle.tree.get(0).size };
+            let free = if let Some(Ok(forecast)) = &self.forecast { forecast.free } else { None };
+            if let Some((needed, free)) = needed.zip(free).filter(|(needed, free)| free < needed) {
+                parts.push((trf!("공간이 모자랍니다 · {} 필요, {} 남음", "Needs {} · only {} free", format_size(needed), format_size(free)), theme.danger));
+            }
+        }
+        if some {
+            parts.push((self.selection(), theme.text));
+        }
+        let place = match &self.place {
+            Place::Folder(folder) => folder.free.map(|free| trf!("남은 공간 {}", "{} free", format_size(free))),
+            Place::Archive(bundle) => self.destination(bundle, some, config),
+        };
+        let place = place.map(|place| (place, dim));
+        let mut totals = vec![(self.summary(), dim)];
+        if let Place::Archive(bundle) = &self.place {
+            totals.push((format_label(&bundle.info.format), dim));
+            if bundle.info.is_split() {
+                totals.push((trf!("{}개로 분할", "Split into {}", bundle.info.volumes.len()), dim));
+            }
+            if let Some(name) = bundle.code_page.or(bundle.info.code_page).and_then(encoding) {
+                totals.push((trf!("이름: {name}", "Names: {name}"), dim));
+            }
+        }
+        parts.into_iter().chain(place).chain(totals).filter(|(text, _)| !text.is_empty()).collect()
+    }
+
+    fn status_bar(&self, ui: &mut Ui, mut row: Rect, config: &Config) {
+        const BETWEEN: f32 = 10.0;
+        let (c, t, edge) = (ui.c, ui.t, ui.style.edge(ui.c));
+        let mut parts = self.status(config, &t);
+        let width = |parts: &[(String, Color)]| parts.iter().map(|(text, _)| c.text_width(text, SMALL).ceil() + 2.0 * BETWEEN + 1.0).sum::<f32>() - 2.0 * BETWEEN;
+        while parts.len() > 1 && width(&parts) > row.w {
+            parts.pop();
+        }
+        for (i, (text, color)) in parts.iter().enumerate() {
+            if i > 0 {
+                let line = row.cut_left(1.0, BETWEEN);
+                c.fill(Rect::new(c.snap(line.x), line.y + 6.0, edge, line.h - 12.0), 0.0, t.text.fade(0.2));
+            }
+            let place = row.cut_left(c.text_width(text, SMALL).ceil(), BETWEEN);
+            c.text(place, text, SMALL, Align::Left, *color);
+        }
+    }
+
+    /// How much was found, or everything that is there.
+    fn summary(&self) -> String {
+        if self.content.is_searching() {
+            trf!("찾은 항목 {}개", format_count(self.content.rows.len() as u64); "Found {}", many(self.content.rows.len() as u64, "item"))
+        } else {
+            describe(&self.content.all, self.bundle().is_some())
+        }
+    }
+
+    fn search_field(&mut self, ui: &mut Ui, field: Rect) {
+        let hint = if self.bundle().is_some() { tr("압축파일 안에서 찾기", "Find in archive") } else { tr("이 폴더에서 찾기", "Find in this folder") };
+        let (changed, _) = ui.field("search", field, &mut self.search, Some(icon::SEARCH), hint, false);
+        if changed {
+            self.content.search(&self.search.text());
+            ui.scroll_to(self.key, 0.0);
+        }
     }
 
     fn head(&mut self, ui: &mut Ui, mut area: Rect, gallery: bool) {
         let (c, t) = (ui.c, ui.t);
         let more = area.cut_right(36.0, 4.0).center(36.0, 34.0);
         if ui.icon_button("more", more, icon::MORE, tr("더 보기", "More"), true) {
-            self.menu = Some(Menu::below(more, self.general_menu()));
+            self.menu = Some(Menu::below(more, self.general_menu(Design::Default)));
         }
         let mut views = area.cut_right(72.0, 8.0).center(72.0, 34.0);
-        c.fill(views, 9.0, t.text.fade(0.05));
+        c.fill(views, ui.style.control, t.text.fade(0.05));
         views = views.inset(2.0);
         if ui.toggle_button("as-list", views.cut_left(34.0, 0.0), icon::LIST, tr("목록으로 보기", "View as list"), true, !gallery) {
             self.gallery = Some(false);
@@ -586,12 +849,7 @@ impl Shelf {
         }
         let width = (ui.window().w * 0.24).clamp(150.0, 260.0);
         let field = area.cut_right(width, 14.0).center(width, 34.0);
-        let hint = if self.bundle().is_some() { tr("압축파일 안에서 찾기", "Find in archive") } else { tr("이 폴더에서 찾기", "Find in this folder") };
-        let (changed, _) = ui.field("search", field, &mut self.search, Some(icon::SEARCH), hint, false);
-        if changed {
-            self.content.search(&self.search.text());
-            ui.scroll_to(self.key, 0.0);
-        }
+        self.search_field(ui, field);
 
         // Name and what is inside.
         let folder = self.content.folder;
@@ -619,25 +877,17 @@ impl Shelf {
         let mut x = title.x + shown + 11.0;
         for (label, glyph, bad) in &chips {
             let (text, back) = if *bad { (t.danger, t.danger.fade(0.13)) } else { (t.accent, t.tint) };
-            x += chip(c, x, title.cy() + 1.0, label, *glyph, text, back) + 6.0;
+            x += chip(ui, x, title.cy() + 1.0, label, *glyph, text, back) + 6.0;
         }
         let mut x = rows.x;
-        let summary = if self.content.is_searching() {
-            trf!("찾은 항목 {}개", format_count(self.content.rows.len() as u64); "Found {}", many(self.content.rows.len() as u64, "item"))
-        } else {
-            describe(&self.content.all, self.bundle().is_some())
-        };
-        x += c.text(rows, &summary, SMALL, Align::Left, t.dim);
+        x += c.text(rows, &self.summary(), SMALL, Align::Left, t.dim);
         if let Some(bundle) = self.bundle().filter(|_| folder == 0) {
             if let Some(code_page) = bundle.code_page.or(bundle.info.code_page) {
                 let label = trf!("이름: {}", "Names: {}", encoding(code_page).unwrap_or(tr("이름 인코딩", "encoding")));
                 x += c.text_width("  ·  ", SMALL);
                 c.text(Rect { x: x - 12.0, w: 12.0, ..rows }, "·", SMALL, Align::Left, t.dim);
                 if ui.link("encoding", x, rows.y, rows.h, &label, SMALL) {
-                    let items = ENCODINGS.iter().enumerate().map(|(i, (cp, name))| {
-                        MenuItem::new(command::ENCODING + i as u32, None, name.get()).checked(*cp == bundle.code_page)
-                    });
-                    self.menu = Some(Menu::below(Rect::new(x, rows.y, 60.0, rows.h), items.collect()));
+                    self.menu = Some(Menu::below(Rect::new(x, rows.y, 60.0, rows.h), encodings(bundle.code_page)));
                 }
             }
         }
@@ -645,9 +895,16 @@ impl Shelf {
 
     fn entries(&mut self, ui: &mut Ui, card: Rect, gallery: bool, common: &mut Common, go: &mut Option<Go>) {
         let (c, t) = (ui.c, ui.t);
-        let mut view = card.inset(1.0);
+        let design = common.config.design;
+        let is_classic = design == Design::Classic;
+        let mut view = if is_classic { card } else { card.inset(1.0) };
         if !gallery && !self.content.rows.is_empty() {
-            self.columns(ui, view.cut_top(33.0, 0.0));
+            if is_classic {
+                self.columns = classic_columns(view.w - BAR_WIDTH, self.bundle().is_some());
+                self.classic_headings(ui, view.cut_top(LINE, 0.0), view.bottom());
+            } else {
+                self.headings(ui, view.cut_top(33.0, 0.0));
+            }
         }
         if ui.s.input.ctrl && ui.s.input.wheel != 0.0 && gallery && ui.is_over(view) {
             let by = std::mem::take(&mut ui.s.input.wheel);
@@ -665,11 +922,16 @@ impl Shelf {
         if empty.right && self.menu.is_none() {
             let at = ui.s.input.mouse;
             self.content.clear();
-            self.menu = Some(Menu::at(at, self.general_menu()));
+            self.menu = Some(Menu::at(at, self.general_menu(design)));
         }
         let count = self.content.rows.len();
-        self.grid = if gallery { Grid::gallery(view.w, common.config.tile as f32) } else { Grid::list(view.w) };
+        self.grid = match (gallery, design) {
+            (true, _) => Grid::gallery(view.w, common.config.tile as f32),
+            (false, Design::Default) => Grid::list(view.w),
+            (false, Design::Classic) => Grid::classic(view.w),
+        };
         self.page = view.h as usize;
+        self.view = view;
         self.cells.clear();
         if count == 0 {
             self.pressed = None;
@@ -679,6 +941,9 @@ impl Shelf {
             }
             self.nothing(ui, view);
             return;
+        }
+        if let Some(anchor) = self.anchor.take() {
+            ui.scroll_to(self.key, anchor.offset(&self.grid, view.h));
         }
         self.scroll_to_goal(ui);
         let height = self.grid.height(count);
@@ -693,9 +958,11 @@ impl Shelf {
         let mut draw = |ui: &mut Ui| {
             for i in visible.clone() {
                 let cell = self.grid.cell(i).moved(view.x, view.y - offset);
-                self.interact(ui, i, if gallery { cell } else { Rect { x: view.x, w: view.w - 14.0, ..cell } }, go);
+                self.interact(ui, i, if gallery { cell } else { Rect { x: view.x, w: view.w - BAR_WIDTH, ..cell } }, go);
                 if gallery {
                     self.tile(ui, i, cell, common);
+                } else if is_classic {
+                    self.classic_row(ui, i, cell, common);
                 } else {
                     self.row(ui, i, cell, common);
                 }
@@ -714,10 +981,10 @@ impl Shelf {
         ui.scroll_bar(self.key, view, height);
 
         // Rows fade out at the lower edge as long as there is more.
-        if offset + view.h < height - 1.0 {
+        if ui.style.gradients && offset + view.h < height - 1.0 {
             let shade = Rect::new(view.x, view.bottom() - 18.0, view.w - 14.0, 18.0);
             let back = if t.dark { Color::BLACK } else { Color::hex(0x7C9A90) };
-            c.gradient(shade, 11.0, (0.0, shade.y), (0.0, shade.bottom()), &[(0.0, back.alpha(0.0)), (1.0, back.alpha(0.10))]);
+            c.gradient(shade, ui.style.card - 1.0, (0.0, shade.y), (0.0, shade.bottom()), &[(0.0, back.alpha(0.0)), (1.0, back.alpha(0.10))]);
         }
     }
 
@@ -731,7 +998,7 @@ impl Shelf {
     }
 
     /// Headings that sort the list.
-    fn columns(&mut self, ui: &mut Ui, area: Rect) {
+    fn headings(&mut self, ui: &mut Ui, area: Rect) {
         let t = ui.t;
         let [name, modified, size] = column_places(area.inset_xy(6.0, 0.0));
         let columns = [(Column::Name, name, tr("이름", "Name")), (Column::Modified, modified, tr("수정한 날짜", "Modified")), (Column::Size, size, tr("크기", "Size"))];
@@ -760,16 +1027,82 @@ impl Shelf {
         ui.c.fill(Rect::new(area.x + 12.0, area.bottom() - 1.0, area.w - 24.0, 1.0 / ui.c.scale), 0.0, t.line);
     }
 
+    /// The same for the classic design, where lines between the columns go on down to `bottom`.
+    fn classic_headings(&mut self, ui: &mut Ui, area: Rect, bottom: f32) {
+        let (c, t, edge) = (ui.c, ui.t, ui.style.edge(ui.c));
+        c.fill(area, 0.0, t.text.fade(0.035));
+        c.fill(Rect::new(area.x, c.snap(area.bottom()) - edge, area.w, edge), 0.0, t.text.fade(0.14));
+        for (column, place) in self.columns.clone() {
+            let rect = place.moved(area.x, area.y);
+            let id = id(("column", column as u8));
+            let touch = ui.touch(id, rect);
+            if touch.hovered {
+                c.fill(rect, 0.0, t.hover);
+            }
+            if column != Column::Name {
+                c.fill(Rect::new(c.snap(rect.x), area.y, edge, bottom - area.y), 0.0, t.text.fade(0.08));
+            }
+            let is_current = self.content.column == column;
+            let font = if is_current { SMALL_STRONG } else { SMALL };
+            let label = heading(column);
+            let mut inner = rect.inset_xy(CELL, 0.0);
+            let width = c.text_width(label, font);
+            if is_right(column) {
+                inner = Rect { x: (inner.right() - width).max(inner.x), ..inner };
+            }
+            c.text(Rect { w: width + 2.0, ..inner }, label, font, Align::Left, if is_current || touch.hovered { t.text } else { t.dim });
+            if is_current {
+                let glyph = if self.content.descending { icon::SORT_DOWN } else { icon::SORT_UP };
+                let x = if is_right(column) { inner.x - 14.0 } else { inner.x + width + 5.0 };
+                c.icon(Rect::new(x, rect.y, 10.0, rect.h), glyph, 8.0, t.accent);
+            }
+            if touch.clicked {
+                self.content.sort_by(column);
+            }
+        }
+    }
+
+    fn classic_row(&mut self, ui: &mut Ui, i: usize, rect: Rect, common: &mut Common) {
+        let (c, t) = (ui.c, ui.t);
+        let node_id = self.content.rows[i];
+        self.highlight(ui, i, rect, 0.0);
+        for (column, place) in self.columns.clone() {
+            let cell = place.moved(rect.x, rect.y).inset_xy(CELL, 0.0);
+            let node = self.content.tree.get(node_id);
+            let text = match column {
+                Column::Name => {
+                    self.name_cell(ui, node_id, rect, cell, NameSizes { slot: 20.0, gap: 7.0, picture: 20.0, symbol: 18.0 }, common);
+                    continue;
+                }
+                Column::Size => node.size.map(format_size).unwrap_or_default(),
+                Column::Modified => node.modified.map(shell::format_time).unwrap_or_default(),
+                _ => self.content.detail(node_id, column),
+            };
+            c.text(cell, &text, SMALL.tabular(), if is_right(column) { Align::Right } else { Align::Left }, t.dim);
+        }
+    }
+
     fn row(&mut self, ui: &mut Ui, i: usize, rect: Rect, common: &mut Common) {
         let (c, t) = (ui.c, ui.t);
         let node_id = self.content.rows[i];
+        self.highlight(ui, i, rect, ui.style.item);
+        let [name, modified, size] = column_places(rect);
+        self.name_cell(ui, node_id, rect, name, NameSizes { slot: 26.0, gap: 10.0, picture: 26.0, symbol: 20.0 }, common);
+        let node = self.content.tree.get(node_id);
+        if let Some(ticks) = node.modified.filter(|_| modified.w > 0.0) {
+            c.text(modified, &shell::format_time(ticks), SMALL.tabular(), Align::Right, t.dim);
+        }
+        if let Some(bytes) = node.size {
+            c.text(size, &format_size(bytes), SMALL.tabular(), Align::Right, t.dim);
+        }
+    }
+
+    /// Symbol or picture, name, and what else there is to say about it, in a row that takes up `rect`.
+    fn name_cell(&mut self, ui: &mut Ui, node_id: u32, rect: Rect, mut name: Rect, sizes: NameSizes, common: &mut Common) {
+        let (c, t) = (ui.c, ui.t);
         let tree = self.content.tree.clone();
         let node = tree.get(node_id);
-        self.highlight(ui, i, rect, 7.0);
-        let [name, modified, size] = column_places(rect);
-
-        let mut name = name;
-        let slot = name.cut_left(26.0, 10.0);
+        let slot = name.cut_left(sizes.slot, sizes.gap);
         if let Some(percent) = self.percent_read(node_id).filter(|_| name.w > 160.0) {
             let read = name.cut_right(48.0, 10.0);
             let (text, color) = if percent == 100 { (tr("다 읽음", "Read").to_string(), t.dim) } else { (format!("{percent}%"), t.accent) };
@@ -780,12 +1113,12 @@ impl Shelf {
         let shown = if node.kind == Kind::Image { self.arrival(ui, node_id, picture.is_some()) } else { 1.0 };
         match picture {
             Some(image) => {
-                let rect = slot.center(26.0, 26.0);
-                c.image_cover(&image, rect, 5.0, 1.0, shown);
-                self.cells.push((node_id, rect, 5.0));
+                let rect = slot.center(sizes.picture, sizes.picture);
+                c.image_cover(&image, rect, ui.style.mark, 1.0, shown);
+                self.cells.push((node_id, rect, ui.style.mark));
             }
             None => {
-                let rect = slot.center(20.0, 20.0);
+                let rect = slot.center(sizes.symbol, sizes.symbol);
                 common.icons.draw(c, &t, rect, &node.name, node.is_dir(), 1.0);
                 if node.kind == Kind::Image {
                     self.cells.push((node_id, rect, 4.0));
@@ -805,12 +1138,6 @@ impl Shelf {
             let place = tree.path(node.parent);
             c.text(rest, &place.replace('/', " › "), SMALL, Align::Left, t.faint);
         }
-        if let Some(ticks) = node.modified.filter(|_| modified.w > 0.0) {
-            c.text(modified, &shell::format_time(ticks), SMALL.tabular(), Align::Right, t.dim);
-        }
-        if let Some(bytes) = node.size {
-            c.text(size, &format_size(bytes), SMALL.tabular(), Align::Right, t.dim);
-        }
     }
 
     /// Background of selected rows and of the one under the mouse.
@@ -825,12 +1152,16 @@ impl Shelf {
         }
         ui.c.fill(rect, radius, t.hover.fade(hover));
         if self.content.cursor == Some(i) && self.show_cursor {
-            ui.c.border(rect, radius, t.accent.fade(0.75), 1.0);
+            ui.c.border(rect, radius, t.accent.fade(0.75), ui.style.edge(ui.c));
         }
     }
 
     /// How much of a thumbnail can be seen.
     fn arrival(&mut self, ui: &mut Ui, node: u32, has_come: bool) -> f32 {
+        if ui.style.static_mode && has_come {
+            self.arrivals.insert(node, Arrival::There);
+            return 1.0;
+        }
         let (arrival, shown) = Arrival::next(self.arrivals.get(&node).copied(), has_come, ui.s.time, self.frames);
         self.arrivals.insert(node, arrival);
         ui.s.animating |= matches!(arrival, Arrival::Fading(_));
@@ -838,8 +1169,8 @@ impl Shelf {
     }
 
     fn tile(&mut self, ui: &mut Ui, i: usize, rect: Rect, common: &mut Common) {
-        const RADIUS: f32 = 10.0;
-        let (c, t) = (ui.c, ui.t);
+        let (c, t, style) = (ui.c, ui.t, ui.style);
+        let radius = style.tile;
         let node_id = self.content.rows[i];
         let tree = self.content.tree.clone();
         let node = tree.get(node_id);
@@ -849,7 +1180,7 @@ impl Shelf {
         let hover = ui.glide(self.key ^ id(("over", node_id)), over as u8 as f32, 0.16);
         let lit = ui.glide(self.key ^ id(("lit", node_id)), selected as u8 as f32, 0.14);
         if lit > 0.0 {
-            c.fill(rect.inset_xy(-5.0, -5.0), RADIUS + 4.0, t.tint.fade(lit));
+            c.fill(rect.inset_xy(-5.0, -5.0), radius + 4.0, t.tint.fade(lit));
         }
 
         // A picture, or a stack of them for a folder.
@@ -858,7 +1189,7 @@ impl Shelf {
         let picture = cover.and_then(|n| self.place.picture_id(n)).zip(self.thumbs.as_mut()).map(|(p, thumbs)| (thumbs.is_broken(p), p));
         let sheet = if node.is_dir() && matches!(picture, Some((false, _))) {
             for (side, top, strength) in [(16.0, 2.0, 0.10), (9.0, 6.0, 0.18)] {
-                c.fill(Rect::new(face.x + side, face.y + top, face.w - 2.0 * side, 30.0), RADIUS, t.text.fade(strength));
+                c.fill(Rect::new(face.x + side, face.y + top, face.w - 2.0 * side, 30.0), radius, t.text.fade(strength));
             }
             Rect::new(face.x, face.y + 11.0, face.w, face.h - 11.0)
         } else {
@@ -870,18 +1201,18 @@ impl Shelf {
         match image {
             Some(image) => {
                 if hover > 0.0 {
-                    c.shadow(sheet.moved(0.0, 3.0), RADIUS, 9.0, 0.22 * hover);
+                    style.shadow(c, sheet.moved(0.0, 3.0), radius, 9.0, 0.22 * hover);
                 }
                 if shown < 1.0 {
-                    c.fill(sheet, RADIUS, t.text.fade(0.05));
+                    c.fill(sheet, radius, t.text.fade(0.05));
                 }
-                c.image_cover(&image, sheet, RADIUS, 1.0 + 0.045 * hover, shown);
-                c.border(sheet, RADIUS, t.text.fade(0.08), 1.0);
+                c.image_cover(&image, sheet, radius, 1.0 + style.grow(0.045 * hover), shown);
+                c.border(sheet, radius, t.text.fade(0.08), style.edge(c));
                 if node.is_dir() {
                     // Number of files on a dark veil.
                     let veil = Rect::new(sheet.x, sheet.bottom() - 44.0, sheet.w, 44.0);
                     let stops = [(0.0, Color::BLACK.alpha(0.0)), (1.0, Color::BLACK.alpha(0.55))];
-                    c.layer(sheet, RADIUS, 1.0, || c.gradient(veil, 0.0, (0.0, veil.y), (0.0, veil.bottom()), &stops));
+                    c.layer(sheet, radius, 1.0, || c.gradient(veil, 0.0, (0.0, veil.y), (0.0, veil.bottom()), &stops));
                     let mut line = Rect::new(sheet.x + 11.0, sheet.bottom() - 27.0, sheet.w - 22.0, 20.0);
                     c.icon(line.cut_left(14.0, 6.0), icon::FOLDER, 13.0, Color::WHITE);
                     c.text(line, &format_count(node.files as u64), SMALL_STRONG, Align::Left, Color::WHITE);
@@ -889,7 +1220,7 @@ impl Shelf {
             }
             None => {
                 let waiting = is_picture && matches!(picture, Some((false, _)));
-                c.fill(sheet, RADIUS, t.text.fade(0.045 + 0.03 * hover));
+                c.fill(sheet, radius, t.text.fade(0.045 + 0.03 * hover));
                 if !waiting {
                     let side = (face.w * 0.42).min(72.0);
                     common.icons.draw(c, &t, face.center(side, side), &node.name, node.is_dir(), 1.0);
@@ -897,7 +1228,7 @@ impl Shelf {
             }
         }
         if is_picture {
-            self.cells.push((node_id, sheet, RADIUS));
+            self.cells.push((node_id, sheet, radius));
         }
         if let Some(percent) = self.percent_read(node_id) {
             // Below the number of files on folders, and visible on pictures of any color.
@@ -910,13 +1241,13 @@ impl Shelf {
             c.icon(Rect::new(face.right() - 24.0, face.y + 7.0, 16.0, 16.0), icon::LOCK, 12.0, t.dim);
         }
         if lit > 0.0 {
-            c.border(sheet.inset(-1.0), RADIUS + 1.0, t.accent.fade(lit), 2.5);
+            c.border(sheet.inset(-1.0), radius + 1.0, t.accent.fade(lit), 2.5);
             let badge = (sheet.right() - 15.0, sheet.y + 15.0);
             c.circle(badge, 9.5 * lit, t.accent);
             c.icon(Rect::new(badge.0 - 8.0, badge.1 - 8.0, 16.0, 16.0), icon::CHECK, 10.0, t.on_accent.fade(lit));
         }
         if self.content.cursor == Some(i) && self.show_cursor && !selected {
-            c.border(sheet.inset(-2.0), RADIUS + 2.0, t.accent.fade(0.7), 1.0);
+            c.border(sheet.inset(-2.0), radius + 2.0, t.accent.fade(0.7), style.edge(c));
         }
         let label = Rect::new(rect.x + 2.0, face.bottom() + 5.0, rect.w - 4.0, LABEL - 6.0);
         c.text(label, &node.name, SMALL, Align::Center, t.text.fade(0.82 + 0.18 * lit.max(hover)));
@@ -1026,7 +1357,8 @@ impl Shelf {
     fn has_chosen_book(&self, config: &Config) -> bool {
         let [node] = self.content.chosen.as_slice() else { return false };
         let node = self.content.tree.get(*node);
-        node.kind == Kind::Book || opens_here(&node.name, config)
+        // A folder may be called "manual.pdf" as well.
+        node.kind == Kind::Book || node.kind == Kind::Paper && opens_here(&node.name, config)
     }
 
     /// Opens the viewer. One picture stands for all around it; several mean exactly those.
@@ -1108,18 +1440,30 @@ impl Shelf {
 
     // ---- keyboard ----
 
-    fn keys(&mut self, ui: &mut Ui, go: &mut Option<Go>) {
+    fn keys(&mut self, ui: &mut Ui, config: &Config, go: &mut Option<Go>) {
+        if std::mem::take(&mut ui.s.input.back) {
+            *go = Some(Go::Back);
+        }
+        if std::mem::take(&mut ui.s.input.forward) {
+            *go = Some(Go::Forward);
+        }
+        if !ui.s.input.composing.is_empty() {
+            // Until a syllable is finished, all keys belong to it.
+            return;
+        }
         let searching = !self.search.is_empty();
-        // From a button, these keys lead back to the list.
-        let leads_back = |k: &Key| !k.ctrl && !k.alt && [VK_DOWN, VK_UP, VK_NEXT, VK_PRIOR].contains(&VIRTUAL_KEY(k.code));
+        let is_classic = config.design == Design::Classic;
+        let in_tools = is_classic && toolbar::has_keyboard(ui, &toolbar::standard(&self.facts(config)));
+        // From a button, these keys lead back to the list. In the toolbar, one of them opens a menu.
+        let leads_back = |k: &Key| !(in_tools && k.code == VK_DOWN.0) && !k.ctrl && !k.alt && [VK_DOWN, VK_UP, VK_NEXT, VK_PRIOR].contains(&VIRTUAL_KEY(k.code));
         if ui.s.input.keys.iter().any(leads_back) {
             ui.s.focus = Some(search_id());
         }
         let free = ui.is_focused(search_id()) || ui.s.focus.is_none();
-        if ui.key_with(VK_LEFT, false, true) || std::mem::take(&mut ui.s.input.back) {
+        if ui.key_with(VK_LEFT, false, true) {
             *go = Some(Go::Back);
         }
-        if ui.key_with(VK_RIGHT, false, true) || std::mem::take(&mut ui.s.input.forward) {
+        if ui.key_with(VK_RIGHT, false, true) {
             *go = Some(Go::Forward);
         }
         if ui.key_with(VK_UP, false, true) {
@@ -1134,6 +1478,24 @@ impl Shelf {
         }
         if ui.key_with(VK_W, true, false) {
             ui.s.close = true;
+        }
+        if ui.key_with(VK_O, true, false) {
+            *go = self.command(command::OPEN_FILE, config);
+        }
+        if ui.key_with(VK_N, true, false) {
+            *go = self.command(if self.bundle().is_some() { command::PACK_FILES } else { command::COMPRESS }, config);
+        }
+        if ui.key_shift(VK_F10) || ui.key(VK_APPS) {
+            self.menu_by_key(ui, config);
+        }
+        if is_classic {
+            self.move_between_bars(ui, in_tools);
+            if ui.is_focused(id(COPY_PATH)) && ui.key_with(VK_C, true, false) {
+                *go = self.command(command::COPY_PATH, config);
+            }
+            if !free && ui.key(VK_ESCAPE) {
+                ui.s.focus = Some(search_id());
+            }
         }
         if ui.key(VK_ESCAPE) {
             if searching || !self.search.quiet {
@@ -1192,7 +1554,7 @@ impl Shelf {
                 self.content.select_all();
             }
             if ui.key(VK_DELETE) {
-                *go = self.command(command::REMOVE);
+                *go = self.command(command::REMOVE, config);
             }
             // The space bar looks at a picture or opens a file, but does not start a search for " ".
             if ui.s.input.text == " " {
@@ -1207,11 +1569,49 @@ impl Shelf {
             self.goal = Some(false);
         }
         if !self.content.chosen.is_empty() && ui.key_with(VK_C, true, false) {
-            *go = self.command(command::COPY);
+            *go = self.command(command::COPY, config);
         }
         if ui.key(VK_RETURN) {
             *go = self.enter_pressed();
         }
+    }
+
+    /// From the toolbar to the path, to the list and around again.
+    fn move_between_bars(&self, ui: &mut Ui, in_tools: bool) {
+        let bars = [toolbar::tool_id(command::OPEN_FILE), id(COPY_PATH), search_id()];
+        let at = match ui.s.focus {
+            _ if in_tools => 0,
+            Some(focus) if focus != search_id() => 1,
+            _ => 2,
+        };
+        let to = if ui.key_shift(VK_F6) {
+            Some((at + 2) % 3)
+        } else if ui.key(VK_F6) {
+            Some((at + 1) % 3)
+        } else {
+            (ui.key_with(VK_L, true, false) || ui.key_with(VK_D, false, true)).then_some(1)
+        };
+        if let Some(to) = to {
+            ui.s.focus = Some(bars[to]);
+            ui.s.focus_ring = true;
+        }
+    }
+
+    /// What the right mouse button would open at the row with the keyboard.
+    fn menu_by_key(&mut self, ui: &Ui, config: &Config) {
+        let row = self.content.cursor.filter(|row| *row < self.content.rows.len());
+        if let Some(row) = row.filter(|row| !self.content.is_selected(self.content.rows[*row])) {
+            self.content.move_to(row, false);
+        }
+        let corner = Rect::new(self.view.x + 8.0, self.view.y + 8.0, 0.0, 0.0);
+        // Before anything was drawn, no row has a place.
+        let cell = row.filter(|_| self.grid.columns > 0).map(|row| self.grid.cell(row).moved(self.view.x, self.view.y - ui.scroll_offset(self.key)));
+        let seen = cell.filter(|cell| cell.y >= self.view.y && cell.bottom() <= self.view.bottom() + 1.0);
+        self.menu = Some(if self.content.chosen.is_empty() {
+            Menu::below(corner, self.general_menu(config.design))
+        } else {
+            Menu::below(seen.map_or(corner, |cell| Rect { x: cell.x + 30.0, ..cell }), self.entry_menu())
+        });
     }
 
     fn enter_pressed(&self) -> Option<Go> {
@@ -1261,12 +1661,76 @@ impl Shelf {
         dz_engine::names::distinct_archives(&folder.paths(&nodes)).into_iter().map(|p| ExtractRequest::new(p, delete)).collect()
     }
 
-    fn command(&mut self, command: u32) -> Option<Go> {
+    /// What decides about the commands at the moment.
+    fn facts(&self, config: &Config) -> Facts {
+        let picked = &self.content.picked;
+        let some = picked.entries > 0;
+        let films = |are_there: bool| match () {
+            _ if !are_there => Err(command::NO_FILM),
+            _ if !config.open_videos => Err(Text("설정에서 동영상 재생을 꺼 두었습니다", "Playing videos is turned off in Settings")),
+            _ if !media::is_there() => Err(Text("Windows에 ‘미디어 기능 팩’이 없습니다", "Windows has no ‘Media Feature Pack’")),
+            _ => Ok(Text("재생", "Play")),
+        };
+        let one = if let [node] = self.content.chosen.as_slice() { Some(self.content.tree.get(*node)) } else { None };
+        let is_film = one.is_some_and(|node| node.kind == Kind::Video && plays_here(config));
+        let is_paper = one.is_some_and(|node| node.kind == Kind::Paper && opens_here(&node.name, config));
+        let facts = Facts { chosen: self.content.chosen.len(), elsewhere: is_film || is_paper, ..Facts::FOLDER };
+        match &self.place {
+            Place::Folder(_) => Facts {
+                archives_only: picked.archives > 0 && picked.archives == picked.entries,
+                pictures: if some { picked.pictures } else { self.content.all.pictures } > 0,
+                films: films(if some { picked.videos } else { self.content.all.videos } > 0),
+                reads: self.has_chosen_book(config),
+                private: one.is_some_and(|node| is_film || matches!(node.kind, Kind::Folder | Kind::Archive | Kind::Image)) && !config.is_secret()
+                    || self.has_chosen_book(config) && !config.is_secret(),
+                ..facts
+            },
+            Place::Archive(bundle) => {
+                let book = is_book_file(&bundle.info.path);
+                Facts {
+                    at: Where::Archive,
+                    nested: bundle.inside.is_some(),
+                    book,
+                    fixed: bundle.why_fixed(),
+                    locked: bundle.is_locked(),
+                    comment: !bundle.info.comment.trim().is_empty(),
+                    encoding: bundle.code_page.or(bundle.info.code_page).is_some(),
+                    pictures: self.has_pictures,
+                    films: films(!self.films.is_empty()),
+                    reads: book || self.has_chosen_book(config),
+                    ..facts
+                }
+            }
+        }
+    }
+
+    /// Whether the archives may go away once everything in them was extracted. Otherwise nobody is asked about it either.
+    fn may_delete(&self, config: &Config) -> bool {
+        let is_whole = self.bundle().is_none() || self.content.chosen.is_empty();
+        is_whole && self.facts(config).why_not(command::EXTRACT_DELETE).is_none()
+    }
+
+    /// Does nothing if the button or menu should not have offered it.
+    fn command(&mut self, command: u32, config: &Config) -> Option<Go> {
+        if self.facts(config).why_not(command).is_some() {
+            return None;
+        }
+        if matches!(command, command::MENU_EXTRACT | command::MENU_PACK | command::MENU_VIEW | command::MENU_ENCODING) {
+            self.menu = Some(Menu::below(self.below, self.tool_menu(command, config)));
+            return None;
+        }
         let chosen = self.content.chosen.clone();
         let jobs = |requests: Vec<ExtractRequest>| (!requests.is_empty()).then(|| Go::Jobs(requests.into_iter().map(Request::Extract).collect()));
         match (command, &self.place) {
-            (command::OPEN, _) | (command::READ, Place::Folder(_)) => self.enter_pressed(),
-            (command::READ, Place::Archive(_)) => Some(Go::Read(Begin::Resume)),
+            (command::READ, Place::Archive(bundle)) if is_book_file(&bundle.info.path) => Some(Go::Read(Begin::Resume)),
+            (command::OPEN | command::READ, _) => self.enter_pressed(),
+            (command::OPEN_FILE, _) => Some(Go::PickFile),
+            (command::PACK_FILES | command::PACK_FOLDER, _) => Some(Go::PickSources { folder: command == command::PACK_FOLDER }),
+            (command::AS_LIST | command::AS_GALLERY, _) => {
+                self.gallery = Some(command == command::AS_GALLERY);
+                None
+            }
+            (command::COPY_PATH, _) => Some(Go::Say(Copied { what: tr("경로", "Path").into(), text: self.full_path() }.take())),
             (command::LOOK, _) => self.look(&chosen),
             (command::WATCH, _) => self.watch(&chosen),
             (command::SELECT_ALL, _) => {
@@ -1286,6 +1750,23 @@ impl Shelf {
                 self.content.sort_by(Column::Size);
                 None
             }
+            // Only the classic design has these.
+            (command::BY_PACKED, _) => {
+                self.content.sort_by(Column::Packed);
+                None
+            }
+            (command::BY_RATIO, _) => {
+                self.content.sort_by(Column::Ratio);
+                None
+            }
+            (command::BY_METHOD, _) => {
+                self.content.sort_by(Column::Method);
+                None
+            }
+            (command::BY_CRC, _) => {
+                self.content.sort_by(Column::Crc);
+                None
+            }
             (command::REVEAL, place) => {
                 let single = chosen.first().filter(|_| chosen.len() == 1);
                 let path = match (place, single) {
@@ -1296,7 +1777,8 @@ impl Shelf {
             }
 
             (command::EXTRACT, Place::Archive(bundle)) => jobs(vec![if chosen.is_empty() { self.whole(bundle, false) } else { self.part(bundle) }]),
-            (command::EXTRACT, Place::Folder(_)) => jobs(self.chosen_archives(false)),
+            (command::EXTRACT_ALL, Place::Archive(bundle)) => jobs(vec![self.whole(bundle, false)]),
+            (command::EXTRACT | command::EXTRACT_ALL, Place::Folder(_)) => jobs(self.chosen_archives(false)),
             (command::EXTRACT_DELETE, Place::Archive(bundle)) if bundle.inside.is_none() => jobs(vec![self.whole(bundle, true)]),
             (command::EXTRACT_DELETE, Place::Folder(_)) => jobs(self.chosen_archives(true)),
             (command::EXTRACT_TO, place) => {
@@ -1310,8 +1792,7 @@ impl Shelf {
                     }
                 };
                 // The archive only goes away together with everything in it.
-                let nested = self.bundle().is_some_and(|b| b.inside.is_some());
-                let can_delete = !nested && requests.iter().all(|r| r.selection.is_none());
+                let can_delete = self.may_delete(config) && requests.iter().all(|r| r.selection.is_none());
                 (!requests.is_empty()).then(|| Go::Ask(Dialog::Extract(Box::new(ExtractForm::new(requests, home, what, can_delete)))))
             }
 
@@ -1398,7 +1879,91 @@ impl Shelf {
         items
     }
 
-    fn general_menu(&self) -> Vec<MenuItem> {
+    /// The path in full: where the outermost archive is, those inside of it, and the folders in there.
+    fn full_path(&self) -> String {
+        let Place::Archive(bundle) = &self.place else { return self.place.path().to_string_lossy().into_owned() };
+        let mut parts = Vec::new();
+        let mut at = self.content.folder;
+        while at != 0 {
+            let folder = self.content.tree.get(at);
+            parts.push(folder.name.clone());
+            at = folder.parent;
+        }
+        // An inner archive lies in a temporary folder, which is nobody's business.
+        let mut own = bundle;
+        while let Some(inside) = &own.inside {
+            if inside.member.is_empty() {
+                parts.push(own.info.file_name());
+            } else {
+                parts.push(inside.member.replace('/', "\\"));
+            }
+            own = &inside.outer;
+        }
+        parts.push(own.info.path.to_string_lossy().into_owned());
+        parts.reverse();
+        parts.join("\\")
+    }
+
+    /// What a button of the toolbar opens.
+    fn tool_menu(&mut self, menu: u32, config: &Config) -> Vec<MenuItem> {
+        let mut facts = self.facts(config);
+        let in_archive = facts.at == Where::Archive;
+        match menu {
+            command::MENU_EXTRACT => {
+                let all = menu_item(&facts, command::EXTRACT_ALL, Some(icon::ZIP), "");
+                // Without anything chosen, the same command would mean all of it.
+                let chosen = menu_item(&facts, command::EXTRACT, Some(icon::EXPORT), if facts.chosen > 0 { "" } else { tr("풀 항목을 선택하세요", "Select what to extract") });
+                let chosen = in_archive.then(|| chosen.enabled(facts.chosen > 0));
+                let delete = menu_item(&facts, command::EXTRACT_DELETE, Some(icon::TRASH), "");
+                spaced(std::iter::once(all).chain(chosen).chain([delete]))
+            }
+            command::MENU_PACK => vec![menu_item(&facts, command::PACK_FILES, Some(icon::DOCUMENT), "Ctrl+N"), menu_item(&facts, command::PACK_FOLDER, Some(icon::FOLDER), "")],
+            command::MENU_ENCODING => encodings(self.bundle().and_then(|bundle| bundle.code_page)),
+            _ => {
+                if let (Ok(_), true) = (facts.films, in_archive) {
+                    let effort = self.next_film().and_then(|film| self.effort(film, config, util::memory().1));
+                    facts.films = effort.map_or(facts.films, |effort| Ok(effort.words()));
+                }
+                let gallery = self.is_gallery(config);
+                let mut items = vec![menu_item(&facts, command::AS_LIST, None, "").checked(!gallery), menu_item(&facts, command::AS_GALLERY, None, "").checked(gallery)];
+                items.push(MenuItem::separator());
+                items.extend(self.orders(in_archive));
+                items.push(MenuItem::separator());
+                items.push(menu_item(&facts, command::LOOK, Some(icon::PICTURE), ""));
+                items.push(menu_item(&facts, command::READ, Some(icon::BOOK), ""));
+                items.push(menu_item(&facts, command::WATCH, Some(icon::PLAY), ""));
+                items.push(menu_item(&facts, command::ELSEWHERE, Some(icon::DOCUMENT), ""));
+                if in_archive {
+                    items.push(MenuItem::separator());
+                    items.push(menu_item(&facts, command::UNLOCK, Some(icon::LOCK), ""));
+                    items.push(menu_item(&facts, command::COMMENT, Some(icon::INFO), ""));
+                } else {
+                    items.push(menu_item(&facts, command::PRIVATE, Some(icon::EYE_OFF), ""));
+                    items.push(MenuItem::separator());
+                }
+                items.push(menu_item(&facts, command::REVEAL, Some(icon::FOLDER), ""));
+                items.push(menu_item(&facts, command::SELECT_ALL, None, "Ctrl+A"));
+                items
+            }
+        }
+    }
+
+    /// What the list can be sorted by.
+    fn orders(&self, with_extra: bool) -> impl Iterator<Item = MenuItem> + use<> {
+        const ORDERS: [(u32, Column, Text); 7] = [
+            (command::BY_NAME, Column::Name, Text("이름순", "By name")),
+            (command::BY_DATE, Column::Modified, Text("날짜순", "By date")),
+            (command::BY_SIZE, Column::Size, Text("크기순", "By size")),
+            (command::BY_PACKED, Column::Packed, Text("압축 크기순", "By packed size")),
+            (command::BY_RATIO, Column::Ratio, Text("압축률순", "By ratio")),
+            (command::BY_METHOD, Column::Method, Text("압축 방식순", "By method")),
+            (command::BY_CRC, Column::Crc, Text("CRC순", "By CRC")),
+        ];
+        let current = self.content.column;
+        ORDERS.into_iter().filter(move |(_, column, _)| with_extra || !column.is_extra()).map(move |(command, column, label)| MenuItem::new(command, None, label.get()).checked(current == column))
+    }
+
+    fn general_menu(&self, design: Design) -> Vec<MenuItem> {
         let mut items = Vec::new();
         match &self.place {
             Place::Archive(bundle) => {
@@ -1425,22 +1990,19 @@ impl Shelf {
         items.push(MenuItem::separator());
         items.push(MenuItem::new(command::SELECT_ALL, None, tr("모두 선택", "Select all")).hint("Ctrl+A"));
         items.push(MenuItem::separator());
-        for (command, column, label) in
-            [(command::BY_NAME, Column::Name, tr("이름순", "By name")), (command::BY_DATE, Column::Modified, tr("날짜순", "By date")), (command::BY_SIZE, Column::Size, tr("크기순", "By size"))]
-        {
-            items.push(MenuItem::new(command, None, label).checked(self.content.column == column));
-        }
+        items.extend(self.orders(design == Design::Classic && self.bundle().is_some()));
         items
     }
 
-    fn menus(&mut self, ui: &mut Ui, _: &mut Common, go: &mut Option<Go>) {
+    fn menus(&mut self, ui: &mut Ui, common: &Common, go: &mut Option<Go>) {
         let Some(menu) = &mut self.menu else { return };
         match menu.frame(ui) {
             MenuResult::Open => {}
             MenuResult::Closed => self.menu = None,
             MenuResult::Chosen(command) => {
                 self.menu = None;
-                *go = self.command(command);
+                // The menu may have been made with settings of another window. The design is the one that can be seen.
+                *go = self.command(command, &Config { design: common.config.design, ..Config::load() });
             }
         }
         ui.s.animating |= self.menu.is_none();
@@ -1452,13 +2014,65 @@ impl Shelf {
         let (c, t) = (ui.c, ui.t);
         let picked = self.content.picked;
         let some = picked.entries > 0;
-        let folder_has_pictures = self.content.all.pictures > 0;
         // Whether a film has to be unpacked can be seen before somebody plays it.
         let film = if self.films.is_empty() || !plays_here(config) { None } else { self.next_film() };
         let free = film.map(|_| self.free_memory(ui.s.time));
         let effort = film.zip(free).and_then(|(film, free)| self.effort(film, config, free));
-        // From right to left: command, symbol, label, whether it may shrink to its symbol.
-        let mut buttons: Vec<(u32, char, &str, bool)> = Vec::new();
+        let buttons = self.foot_buttons(config, effort);
+        let width = |ui: &Ui, label: &str, small: bool| if small { 40.0 } else { ui.button_width(label, true) };
+        let mut shrunk = 0;
+        loop {
+            let mut left = shrunk;
+            let total: f32 = buttons
+                .iter()
+                .map(|(_, _, label, may)| {
+                    let small = *may && left > 0;
+                    left -= small as usize;
+                    width(ui, label, small) + 8.0
+                })
+                .sum();
+            if area.w - total > 190.0 || shrunk > buttons.len() {
+                break;
+            }
+            shrunk += 1;
+        }
+        let mut row = area.center(area.w, 38.0);
+        let mut left = shrunk;
+        for (i, (command, glyph, label, may)) in buttons.into_iter().enumerate() {
+            let small = may && left > 0;
+            left -= small as usize;
+            let rect = row.cut_right(width(ui, label, small), 8.0);
+            let look = if i == 0 { Look::Primary } else { Look::Normal };
+            let effort = effort.filter(|_| command == command::WATCH);
+            if ui.button_colored(("foot", command), rect, Some(glyph), if small { "" } else { label }, look, effort.map(|e| e.tone(&t))) {
+                *go = self.command(command, config);
+            }
+            let tip = match effort {
+                Some(effort) if small => format!("{label}\n{}", effort.reason()),
+                Some(effort) => effort.reason().to_string(),
+                None if small => label.to_string(),
+                None => String::new(),
+            };
+            ui.tip(id(("foot-tip", command)), rect, ui.is_over(rect), &tip);
+        }
+
+        let mut rows = row.center(row.w, 42.0);
+        let (first, second) = self.notes(some, config);
+        let bad = matches!((&self.forecast, self.bundle()), (Some(Ok(f)), Some(b)) if !some && f.free.is_some_and(|free| free < b.info.unpacked_size()));
+        if second.is_empty() {
+            c.text(rows, &first, BODY, Align::Left, t.dim);
+        } else {
+            c.text(rows.cut_top(22.0, 0.0), &first, BODY, Align::Left, t.text);
+            c.text(rows, &second, SMALL, Align::Left, if bad { t.danger } else { t.dim });
+        }
+    }
+
+    /// From right to left: command, symbol, label, whether it may shrink to its symbol. `effort` is that of the film to play.
+    fn foot_buttons(&self, config: &Config, effort: Option<Effort>) -> Vec<(u32, char, &'static str, bool)> {
+        let picked = &self.content.picked;
+        let some = picked.entries > 0;
+        let folder_has_pictures = self.content.all.pictures > 0;
+        let mut buttons = Vec::new();
         match &self.place {
             Place::Archive(bundle) => {
                 let is_book = is_book_file(&bundle.info.path);
@@ -1473,7 +2087,7 @@ impl Shelf {
                 if let Some(effort) = effort {
                     buttons.push((command::WATCH, icon::PLAY, effort.label(), true));
                 }
-                if bundle.tree.cover(0).is_some() {
+                if self.has_pictures {
                     buttons.push((command::LOOK, icon::PICTURE, tr("사진 보기", "View pictures"), true));
                 }
             }
@@ -1505,96 +2119,65 @@ impl Shelf {
                 buttons.push((command::COMPRESS, icon::ZIP, tr("이 폴더 압축", "Compress folder"), true));
             }
         }
-        let width = |ui: &Ui, label: &str, small: bool| if small { 40.0 } else { ui.button_width(label, true) };
-        let mut shrunk = 0;
-        loop {
-            let mut left = shrunk;
-            let total: f32 = buttons
-                .iter()
-                .map(|(_, _, label, may)| {
-                    let small = *may && left > 0;
-                    left -= small as usize;
-                    width(ui, label, small) + 8.0
-                })
-                .sum();
-            if area.w - total > 190.0 || shrunk > buttons.len() {
-                break;
-            }
-            shrunk += 1;
-        }
-        let mut row = area.center(area.w, 38.0);
-        let mut left = shrunk;
-        for (i, (command, glyph, label, may)) in buttons.into_iter().enumerate() {
-            let small = may && left > 0;
-            left -= small as usize;
-            let rect = row.cut_right(width(ui, label, small), 8.0);
-            let look = if i == 0 { Look::Primary } else { Look::Normal };
-            let effort = effort.filter(|_| command == command::WATCH);
-            if ui.button_colored(("foot", command), rect, Some(glyph), if small { "" } else { label }, look, effort.map(|e| e.tone(&t))) {
-                *go = self.command(command);
-            }
-            let tip = match effort {
-                Some(effort) if small => format!("{label}\n{}", effort.reason()),
-                Some(effort) => effort.reason().to_string(),
-                None if small => label.to_string(),
-                None => String::new(),
-            };
-            ui.tip(id(("foot-tip", command)), rect, ui.is_over(rect), &tip);
-        }
+        buttons
+    }
 
-        let mut rows = row.center(row.w, 42.0);
-        let (first, second) = self.notes(some, &picked, config);
-        let bad = matches!((&self.forecast, self.bundle()), (Some(Ok(f)), Some(b)) if !some && f.free.is_some_and(|free| free < b.info.unpacked_size()));
-        if second.is_empty() {
-            c.text(rows, &first, BODY, Align::Left, t.dim);
-        } else {
-            c.text(rows.cut_top(22.0, 0.0), &first, BODY, Align::Left, t.text);
-            c.text(rows, &second, SMALL, Align::Left, if bad { t.danger } else { t.dim });
+    /// "3개 선택 · 14.8 MB"
+    fn selection(&self) -> String {
+        let picked = &self.content.picked;
+        let size = if picked.bytes > 0 { format!(" · {}", format_size(picked.bytes)) } else { String::new() };
+        trf!("{}개 선택{size}", "{} selected{size}", format_count(picked.entries as u64))
+    }
+
+    /// Where the archive would be extracted to, or what is selected in it. `None` as long as nobody knows.
+    fn destination(&self, bundle: &Bundle, some: bool, config: &Config) -> Option<String> {
+        let folder = |name: &str| trf!("‘{name}’ 폴더에 풉니다", "To folder ‘{name}’");
+        if some {
+            let as_it_is = self.content.chosen.len() == 1 || config.new_folder == NewFolder::Never;
+            return Some(match &config.extract_to {
+                _ if !as_it_is => folder(&bundle.info.base_name()),
+                Some(place) => folder(&folder_name(place)),
+                None => tr("압축파일이 있는 곳에 풉니다", "To where the archive is").into(),
+            });
         }
+        let Some(Ok(forecast)) = &self.forecast else { return None };
+        let name = folder_name(&forecast.output);
+        Some(match &forecast.place {
+            Some(place) => trf!("‘{place}’ 안에 ‘{name}’{} 풉니다", if forecast.is_file { " 파일로" } else { " 폴더로" }; "To ‘{name}’ in ‘{place}’"),
+            None if forecast.is_file => trf!("‘{name}’ 파일로 풉니다", "To file ‘{name}’"),
+            None => folder(&name),
+        })
     }
 
     /// What is selected and where it would go.
-    fn notes(&self, some: bool, picked: &Totals, config: &Config) -> (String, String) {
-        let chosen = || {
-            let size = if picked.bytes > 0 { format!(" · {}", format_size(picked.bytes)) } else { String::new() };
-            trf!("{}개 선택{size}", "{} selected{size}", format_count(picked.entries as u64))
-        };
+    fn notes(&self, some: bool, config: &Config) -> (String, String) {
         match &self.place {
             Place::Folder(folder) => {
                 let free = folder.free.map(|f| trf!("남은 공간 {}", "{} free", format_size(f))).unwrap_or_default();
-                if some { (chosen(), free) } else { (free, String::new()) }
+                if some { (self.selection(), free) } else { (free, String::new()) }
             }
             Place::Archive(bundle) => {
-                let folder = |name: &str| trf!("‘{name}’ 폴더에 풉니다", "To folder ‘{name}’");
-                let forecast = match &self.forecast {
-                    Some(Ok(f)) => Some(f),
-                    _ => None,
-                };
+                let place = self.destination(bundle, some, config).unwrap_or_default();
                 if some {
-                    let as_it_is = self.content.chosen.len() == 1 || config.new_folder == NewFolder::Never;
-                    let target = match &config.extract_to {
-                        _ if !as_it_is => folder(&bundle.info.base_name()),
-                        Some(place) => folder(&folder_name(place)),
-                        None => tr("압축파일이 있는 곳에 풉니다", "To where the archive is").into(),
-                    };
-                    return (chosen(), target);
+                    return (self.selection(), place);
                 }
-                let Some(forecast) = forecast else { return Default::default() };
-                let name = folder_name(&forecast.output);
-                let first = match &forecast.place {
-                    Some(place) => trf!("‘{place}’ 안에 ‘{name}’{} 풉니다", if forecast.is_file { " 파일로" } else { " 폴더로" }; "To ‘{name}’ in ‘{place}’"),
-                    None if forecast.is_file => trf!("‘{name}’ 파일로 풉니다", "To file ‘{name}’"),
-                    None => folder(&name),
-                };
+                let Some(Ok(forecast)) = &self.forecast else { return Default::default() };
                 let needed = bundle.info.unpacked_size();
                 let second = match forecast.free {
                     Some(free) if free < needed => trf!("공간이 모자랍니다 · {} 필요, {} 남음", "Needs {} · only {} free", format_size(needed), format_size(free)),
                     Some(free) => trf!("풀면 {} · 남은 공간 {}", "Uses {} · {} free", format_size(needed), format_size(free)),
                     None => trf!("풀면 {}", "Uses {}", format_size(needed)),
                 };
-                (first, second)
+                (place, second)
             }
         }
+    }
+}
+
+fn info(place: &Place) -> Option<Arc<ArchiveInfo>> {
+    match place {
+        Place::Archive(bundle) => Some(bundle.info.clone()),
+        Place::Folder(_) => None,
     }
 }
 
@@ -1656,6 +2239,67 @@ fn column_places(mut row: Rect) -> [Rect; 3] {
     [row, modified, size]
 }
 
+/// Puts a line above everything dangerous.
+pub fn spaced(items: impl Iterator<Item = MenuItem>) -> Vec<MenuItem> {
+    items.flat_map(|item| command::is_dangerous(item.id).then(MenuItem::separator).into_iter().chain([item])).collect()
+}
+
+/// Room at both sides of a column in the classic design.
+pub const CELL: f32 = 7.0;
+
+/// How large things at the beginning of a row are.
+struct NameSizes {
+    slot: f32,
+    gap: f32,
+    picture: f32,
+    symbol: f32,
+}
+
+/// The columns that have room in a row this wide. The name keeps enough of it, and what matters least goes first.
+fn classic_columns(width: f32, is_archive: bool) -> Vec<(Column, Rect)> {
+    const WIDTHS: [(Column, f32); 6] =
+        [(Column::Size, 84.0), (Column::Packed, 84.0), (Column::Ratio, 64.0), (Column::Modified, 126.0), (Column::Method, 104.0), (Column::Crc, 82.0)];
+    const LEAST: f32 = 180.0;
+    let mut others: Vec<_> = WIDTHS.into_iter().filter(|(column, _)| is_archive || !column.is_extra()).collect();
+    let name = |others: &[(Column, f32)]| width - others.iter().map(|(_, w)| w).sum::<f32>();
+    for column in [Column::Crc, Column::Method, Column::Ratio, Column::Packed, Column::Modified] {
+        if name(&others) >= LEAST {
+            break;
+        }
+        others.retain(|(own, _)| *own != column);
+    }
+    let mut row = Rect::new(0.0, 0.0, width, LINE);
+    let first = (Column::Name, row.cut_left(name(&others).max(0.0), 0.0));
+    std::iter::once(first).chain(others.into_iter().map(|(column, w)| (column, row.cut_left(w, 0.0)))).collect()
+}
+
+fn heading(column: Column) -> &'static str {
+    match column {
+        Column::Name => tr("이름", "Name"),
+        Column::Size => tr("크기", "Size"),
+        Column::Packed => tr("압축 크기", "Packed"),
+        Column::Ratio => tr("압축률", "Ratio"),
+        Column::Modified => tr("수정한 날짜", "Modified"),
+        Column::Method => tr("압축 방식", "Method"),
+        Column::Crc => "CRC",
+    }
+}
+
+/// Numbers stand below each other.
+fn is_right(column: Column) -> bool {
+    matches!(column, Column::Size | Column::Packed | Column::Ratio | Column::Crc)
+}
+
+fn encodings(current: Option<u32>) -> Vec<MenuItem> {
+    ENCODINGS.iter().enumerate().map(|(i, (code_page, name))| MenuItem::new(command::ENCODING + i as u32, None, name.get()).checked(*code_page == current)).collect()
+}
+
+/// A command as the menus of the classic design show it. What cannot be used says why where the shortcut would be.
+pub fn menu_item(facts: &Facts, command: u32, glyph: Option<char>, hint: &str) -> MenuItem {
+    let why = facts.why_not(command);
+    MenuItem::new(command, glyph, facts.label(command)).hint(why.unwrap_or(hint)).enabled(why.is_none())
+}
+
 /// "폴더 2개 · 파일 35개 · 14.8 MB"
 fn describe(all: &Totals, deep: bool) -> String {
     let own_files = all.entries - all.folders;
@@ -1704,9 +2348,15 @@ mod tests {
     use dz_engine::create::{Kind as Format, Level};
     use dz_engine::{Archive, OpenOptions};
 
+    use crate::gfx::{self, Canvas};
+    use crate::place::Inside;
+    use crate::session::{Session, WindowSession};
     use crate::store::Store;
     use crate::stream::tests::{film, Folder};
+    use crate::style::UiStyle;
+    use crate::theme::DARK;
     use crate::tree::Tree;
+    use crate::ui::State;
 
     fn open(path: &Path) -> Arc<ArchiveInfo> {
         Archive::open(path, &OpenOptions::default()).unwrap().info.clone()
@@ -1844,5 +2494,379 @@ mod tests {
         let request = |name: &str| ExtractRequest::new(Path::new(r"Q:\폴더").join(name), false);
         assert_eq!(title_of(&[request("사진.zip")]), "사진.zip");
         assert_eq!(title_of(&[request("a.zip"), request("b.7z")]), "압축파일 2개");
+    }
+
+    // ---- commands, columns and the two designs ----
+
+    fn folder(dir: &Folder) -> Shelf {
+        Shelf::new(Place::Folder(Rc::new(crate::place::Folder::read(&dir.0).unwrap())), 0, Waker::none())
+    }
+
+    fn bundle(path: &Path, inside: Option<Rc<Inside>>) -> Rc<Bundle> {
+        let info = open(path);
+        let (tree, store) = (Arc::new(Tree::build(&info)), Arc::new(Store::files(Vec::new())));
+        Rc::new(Bundle { info, tree, store, password: None, code_page: None, way: Vec::new(), inside, book: None })
+    }
+
+    fn archive(path: &Path) -> Shelf {
+        Shelf::new(Place::Archive(bundle(path, None)), 0, Waker::none())
+    }
+
+    /// Selects entries of the folder that is shown.
+    fn choose(shelf: &mut Shelf, names: &[&str]) {
+        let nodes: Vec<u32> = shelf.content.rows.iter().copied().filter(|n| names.contains(&shelf.content.tree.get(*n).name.as_str())).collect();
+        assert_eq!(nodes.len(), names.len(), "{names:?}");
+        shelf.content.select(&nodes);
+    }
+
+    /// The default design hides what cannot be used, so the guard behind the buttons must never refuse one that is there.
+    #[test]
+    fn everything_the_default_design_offers_can_be_used() {
+        let dir = Folder::new("offers");
+        let files: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.mp4", "d.mp4", "e.txt", "f.epub", "g.bin", "속/h.jpg"].map(|name| dir.write(name, "x")).into();
+        let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
+        let plain = dir.pack(&files[6..7], "b.7z", Format::SevenZip, |_| {});
+        let split = dir.pack(&[dir.write("큰 것.bin", film(300_000))], "c.zip", Format::Zip, |o| (o.level, o.volume_size) = (Level::Store, Some(100_000)));
+        let book = dir.0.join("d.epub");
+        std::fs::copy(&zip, &book).unwrap();
+        let inner = bundle(&zip, Some(Rc::new(Inside { outer: bundle(&plain, None), member: "a.zip".into(), session: WindowSession::new(Session::new().unwrap()) })));
+        let config = Config { no_records: false, ..Config::load() };
+        let mut shelves = vec![folder(&dir), archive(&zip), archive(&plain), archive(&split), archive(&book), Shelf::new(Place::Archive(inner), 0, Waker::none())];
+        let mut seen = 0;
+        for shelf in &mut shelves {
+            let names: Vec<String> = shelf.content.rows.iter().map(|n| shelf.content.tree.get(*n).name.clone()).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let of = |end: &str| names.iter().copied().filter(|name| name.ends_with(end)).collect::<Vec<_>>();
+            let mut choices = vec![Vec::new(), names.clone(), of(".jpg"), of(".mp4"), of(".zip"), [of(".jpg"), of(".mp4")].concat()];
+            choices.extend(names.iter().map(|name| vec![*name]));
+            for chosen in choices {
+                choose(shelf, &chosen);
+                let effort = (!shelf.films.is_empty() && plays_here(&config)).then_some(Effort::Memory);
+                let mut commands: Vec<u32> = shelf.foot_buttons(&config, effort).iter().map(|button| button.0).collect();
+                let menus = [shelf.general_menu(Design::Default), if chosen.is_empty() { Vec::new() } else { shelf.entry_menu() }];
+                commands.extend(menus.iter().flatten().map(|item| item.id).filter(|command| *command != MenuItem::separator().id));
+                let facts = shelf.facts(&config);
+                for command in commands {
+                    assert_eq!(facts.why_not(command), None, "{command} for {chosen:?} in {}", shelf.place.name());
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 300, "{seen}");
+    }
+
+    #[test]
+    fn the_guard_stops_what_is_not_offered() {
+        let dir = Folder::new("guard");
+        let zip = dir.pack(&[dir.write("a.txt", "x")], "a.zip", Format::Zip, |_| {});
+        let config = Config::default();
+        let mut shelf = archive(&zip);
+        for command in [command::REMOVE, command::COPY, command::LOOK, command::WATCH, command::READ, command::UNLOCK, command::COMMENT, command::COMPRESS, command::ENCODING, command::MENU_ENCODING] {
+            assert!(shelf.command(command, &config).is_none() && shelf.menu.is_none(), "{command}");
+        }
+        assert!(matches!(shelf.command(command::OPEN_FILE, &config), Some(Go::PickFile)));
+        assert!(matches!(shelf.command(command::PACK_FOLDER, &config), Some(Go::PickSources { folder: true })));
+        choose(&mut shelf, &["a.txt"]);
+        assert!(matches!(shelf.command(command::REMOVE, &config), Some(Go::Ask(_))));
+        // All of it, whatever is selected.
+        for (command, is_part) in [(command::EXTRACT, true), (command::EXTRACT_ALL, false)] {
+            let Some(Go::Jobs(jobs)) = shelf.command(command, &config) else { panic!("nothing is extracted") };
+            assert!(matches!(jobs.as_slice(), [Request::Extract(request)] if request.selection.is_some() == is_part));
+        }
+        let mut shelf = folder(&dir);
+        choose(&mut shelf, &["a.txt", "a.zip"]);
+        assert!(shelf.command(command::EXTRACT_DELETE, &config).is_none());
+        choose(&mut shelf, &["a.zip"]);
+        assert!(matches!(shelf.command(command::EXTRACT_DELETE, &config), Some(Go::Jobs(jobs)) if jobs.len() == 1));
+    }
+
+    /// Whether the question where to extract to also asks about deleting the archive. That is seen by what the keyboard can reach.
+    fn asks_about_deleting(shelf: &mut Shelf, config: &Config) -> bool {
+        let Some(Go::Ask(mut dialog)) = shelf.command(command::EXTRACT_TO, config) else { panic!("nobody is asked where to extract to") };
+        assert!(matches!(dialog, Dialog::Extract(_)));
+        let (canvas, mut state, mut common) = (Canvas::offscreen(640.0, 700.0, 1.0).unwrap(), State::default(), Common::sample(config.clone()));
+        let mut reaches = |key: &str| {
+            state.focus = Some(id(key));
+            let mut ui = Ui::begin(&canvas, DARK, &mut state);
+            assert!(dialog.frame(&mut ui, &mut common).is_none());
+            ui.end();
+            state.focus.is_some()
+        };
+        assert!(reaches("new-folder"));
+        reaches("then-delete")
+    }
+
+    #[test]
+    fn a_book_is_never_deleted_after_it_was_extracted() {
+        let dir = Folder::new("may-delete");
+        let zip = dir.pack(&[dir.write("a.txt", "x"), dir.write("b.txt", "x")], "a.zip", Format::Zip, |_| {});
+        let book = dir.0.join("b.epub");
+        std::fs::copy(&zip, &book).unwrap();
+        let config = Config::default();
+        assert!(asks_about_deleting(&mut archive(&zip), &config));
+        // Nothing is selected, so all of the book is extracted.
+        let mut shelf = archive(&book);
+        assert!(shelf.content.chosen.is_empty() && !shelf.may_delete(&config));
+        assert!(!asks_about_deleting(&mut shelf, &config));
+        // The rest of it would be lost.
+        for path in [&zip, &book] {
+            let mut shelf = archive(path);
+            choose(&mut shelf, &["a.txt"]);
+            assert!(!asks_about_deleting(&mut shelf, &config), "{path:?}");
+        }
+        // It is only a copy of what is in the other one.
+        let inside = Inside { outer: bundle(&zip, None), member: "a.zip".into(), session: WindowSession::new(Session::new().unwrap()) };
+        assert!(!asks_about_deleting(&mut Shelf::new(Place::Archive(bundle(&zip, Some(Rc::new(inside)))), 0, Waker::none()), &config));
+        let mut shelf = folder(&dir);
+        choose(&mut shelf, &["a.zip"]);
+        assert!(asks_about_deleting(&mut shelf, &config));
+    }
+
+    #[test]
+    fn a_folder_with_the_name_of_a_book_cannot_be_read() {
+        let dir = Folder::new("manual");
+        for name in ["manual.pdf/a.bin", "manual.txt/a.bin", "real.pdf", "real.txt", "real.epub"] {
+            dir.write(name, "x");
+        }
+        let config = Config::default();
+        let mut shelf = folder(&dir);
+        for (name, reads) in [("manual.pdf", false), ("manual.txt", false), ("real.pdf", true), ("real.txt", true), ("real.epub", true)] {
+            choose(&mut shelf, &[name]);
+            assert_eq!(shelf.facts(&config).why_not(command::READ).is_none(), reads, "{name}");
+            assert_eq!(shelf.foot_buttons(&config, None).iter().any(|button| button.0 == command::READ), reads, "{name}");
+        }
+        choose(&mut shelf, &["manual.pdf"]);
+        assert!(shelf.command(command::READ, &config).is_none());
+    }
+
+    #[test]
+    fn menus_of_the_toolbar_say_what_is_missing() {
+        let dir = Folder::new("tool-menus");
+        let zip = dir.pack(&[dir.write("a.txt", "x")], "a.zip", Format::Zip, |_| {});
+        let book = dir.0.join("b.epub");
+        std::fs::copy(&zip, &book).unwrap();
+        let config = Config { design: Design::Classic, ..Config::default() };
+        let items = |shelf: &mut Shelf, menu| shelf.tool_menu(menu, &config).into_iter().map(|item| (item.id, item.enabled, item.hint)).collect::<Vec<_>>();
+        let line = || (u32::MAX, false, String::new());
+        let mut shelf = archive(&zip);
+        let extract = |chosen: bool, why: &str| {
+            let missing = if chosen { "" } else { "풀 항목을 선택하세요" };
+            vec![(command::EXTRACT_ALL, true, String::new()), (command::EXTRACT, chosen, missing.into()), line(), (command::EXTRACT_DELETE, why.is_empty(), why.into())]
+        };
+        assert_eq!(items(&mut shelf, command::MENU_EXTRACT), extract(false, ""));
+        choose(&mut shelf, &["a.txt"]);
+        assert_eq!(items(&mut shelf, command::MENU_EXTRACT), extract(true, ""));
+        assert_eq!(items(&mut archive(&book), command::MENU_EXTRACT), extract(false, "전자책에는 쓸 수 없습니다"));
+        let mut shelf = folder(&dir);
+        choose(&mut shelf, &["a.zip"]);
+        assert_eq!(items(&mut shelf, command::MENU_EXTRACT).iter().map(|item| item.0).collect::<Vec<_>>(), [command::EXTRACT_ALL, u32::MAX, command::EXTRACT_DELETE]);
+        // Only an archive can be sorted by what only an archive has.
+        let orders = |shelf: &Shelf, design| shelf.general_menu(design).iter().filter(|item| (command::BY_NAME..=command::BY_CRC).contains(&item.id)).count();
+        assert_eq!([Design::Default, Design::Classic].map(|design| (orders(&shelf, design), orders(&archive(&zip), design))), [(3, 3), (3, 7)]);
+    }
+
+    #[test]
+    fn columns_give_way_to_the_name() {
+        use Column::*;
+        let names = |width: f32, is_archive| classic_columns(width - BAR_WIDTH, is_archive).into_iter().map(|(column, _)| column).collect::<Vec<_>>();
+        assert_eq!(names(640.0, true), [Name, Size, Packed, Ratio, Modified]);
+        assert_eq!(names(1040.0, true), [Name, Size, Packed, Ratio, Modified, Method, Crc]);
+        assert_eq!([640.0, 1040.0].map(|width| names(width, false)), [[Name, Size, Modified]; 2]);
+        assert_eq!(names(300.0, true), [Name, Size]);
+        for width in 200..1400 {
+            let columns = classic_columns(width as f32, true);
+            assert!(columns.windows(2).all(|pair| pair[0].1.right() == pair[1].1.x), "{width}");
+            assert!((columns.last().unwrap().1.right() - width as f32).abs() < 0.01 && (columns[0].1.w >= 180.0 || columns.len() == 2), "{width}");
+        }
+    }
+
+    #[test]
+    fn pictures_are_only_shown_as_a_list_by_themselves_in_the_classic_design() {
+        let dir = Folder::new("album");
+        ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].iter().for_each(|name| drop(dir.write(name, "x")));
+        let mut shelf = folder(&dir);
+        let gallery = |shelf: &Shelf, design| [ViewMode::Auto, ViewMode::List, ViewMode::Gallery].map(|view| shelf.is_gallery(&Config { design, view, ..Config::default() }));
+        assert_eq!(gallery(&shelf, Design::Default), [true, false, true]);
+        assert_eq!(gallery(&shelf, Design::Classic), [false, false, true]);
+        // Whoever has chosen something for this folder gets that in both.
+        for wanted in [true, false] {
+            shelf.gallery = Some(wanted);
+            assert_eq!([Design::Default, Design::Classic].map(|design| gallery(&shelf, design)), [[wanted; 3]; 2]);
+        }
+    }
+
+    const HEIGHT: f32 = 540.0;
+
+    /// Does what a frame would do about the place in the list, and returns how far it is scrolled then.
+    fn lay_out(shelf: &mut Shelf, state: &mut State, canvas: &Canvas, design: Design) -> f32 {
+        let mut ui = Ui::begin(canvas, DARK, state);
+        shelf.follow(&mut ui, design);
+        shelf.grid = if design == Design::Classic { Grid::classic(640.0) } else { Grid::list(640.0) };
+        (shelf.view, shelf.page) = (Rect::new(0.0, 100.0, 640.0, HEIGHT), HEIGHT as usize);
+        if let Some(anchor) = shelf.anchor.take() {
+            ui.scroll_to(shelf.key, anchor.offset(&shelf.grid, HEIGHT));
+        }
+        shelf.scroll_to_goal(&mut ui);
+        let height = shelf.grid.height(shelf.content.rows.len());
+        let offset = ui.scroll(shelf.key, shelf.view, height);
+        ui.end();
+        offset
+    }
+
+    #[test]
+    fn the_same_rows_stay_in_sight_when_the_design_changes() {
+        let dir = Folder::new("anchor");
+        let files: Vec<PathBuf> = (0..200).map(|i| dir.write(&format!("in/{i:03}.txt"), "x")).collect();
+        let mut shelf = archive(&dir.pack(&files, "a.zip", Format::Zip, |_| {}));
+        let (canvas, mut state) = (Canvas::offscreen(640.0, 700.0, 1.0).unwrap(), State::default());
+        state.style = &UiStyle::CLASSIC;
+        let (default, classic) = (Design::Default, Design::Classic);
+        assert_eq!([default, classic, default].map(|design| lay_out(&mut shelf, &mut state, &canvas, design)), [0.0; 3]);
+        let at = |shelf: &Shelf, state: &mut State, offset: f32| Ui::begin(&canvas, DARK, state).scroll_to(shelf.key, offset);
+        // Nothing is selected, so it goes by the first row, of which a part may be hidden.
+        for offset in [36.0 * 50.0, 36.0 * 50.0 + 18.0, 36.0 * 70.0 + 35.0] {
+            at(&shelf, &mut state, offset);
+            assert_eq!(lay_out(&mut shelf, &mut state, &canvas, default), offset);
+            let small = lay_out(&mut shelf, &mut state, &canvas, classic);
+            assert!((small - offset / 36.0 * 26.0).abs() < 1.0, "{small} for {offset}");
+            assert!((lay_out(&mut shelf, &mut state, &canvas, default) - offset).abs() < 1.5, "{offset}");
+        }
+        // The row with the keyboard stays where it can be seen, even if it was at the lower edge.
+        lay_out(&mut shelf, &mut state, &canvas, classic);
+        at(&shelf, &mut state, 26.0 * 100.0);
+        shelf.content.move_to(119, false);
+        lay_out(&mut shelf, &mut state, &canvas, classic);
+        let offset = lay_out(&mut shelf, &mut state, &canvas, default);
+        let cell = shelf.grid.cell(119);
+        assert!(cell.y >= offset && cell.bottom() <= offset + HEIGHT, "{offset}");
+
+        // An order that the default design cannot show is dropped, and the selected file is found again.
+        lay_out(&mut shelf, &mut state, &canvas, classic);
+        shelf.content.sort_by(Column::Crc);
+        let node = shelf.content.chosen[0];
+        let offset = lay_out(&mut shelf, &mut state, &canvas, default);
+        assert_eq!((shelf.content.column, shelf.content.cursor.map(|c| shelf.content.rows[c])), (Column::Name, Some(node)));
+        let cell = shelf.grid.cell(shelf.content.cursor.unwrap());
+        assert!(cell.y >= offset && cell.bottom() <= offset + HEIGHT, "{offset}");
+        lay_out(&mut shelf, &mut state, &canvas, classic);
+        shelf.content.clear();
+        shelf.content.sort_by(Column::Ratio);
+        at(&shelf, &mut state, 1000.0);
+        assert_eq!(lay_out(&mut shelf, &mut state, &canvas, default), 0.0);
+
+        // Coming back to a page. In the same design it is exactly where it was.
+        at(&shelf, &mut state, 1234.0);
+        let memory = shelf.memory(&Ui::begin(&canvas, DARK, &mut state));
+        for (design, expected) in [(default, 1234.0), (classic, 1234.0 / 36.0 * 26.0)] {
+            shelf.enter(0);
+            shelf.restore(&mut Ui::begin(&canvas, DARK, &mut state), &memory);
+            assert!((lay_out(&mut shelf, &mut state, &canvas, design) - expected).abs() < 1.0, "{design:?}");
+        }
+        drop(canvas);
+        gfx::shutdown();
+    }
+
+    /// What lies in a temporary folder is not a path that anybody could use.
+    #[test]
+    fn the_path_of_an_inner_archive_leads_through_the_outer_one() {
+        let dir = Folder::new("full-path");
+        let inner = dir.pack(&[dir.write("in/속/글.txt", "x").parent().unwrap().to_path_buf()], "안쪽.zip", Format::Zip, |_| {});
+        let nested_dir = dir.0.join("nest/Series/Vol1");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::copy(&inner, nested_dir.join("안쪽.zip")).unwrap();
+        let outer = dir.pack(&[dir.0.join("nest/Series")], "바깥.zip", Format::Zip, |_| {});
+        let outer_bundle = bundle(&outer, None);
+        let session = WindowSession::new(Session::new().unwrap());
+        let mut shelf = Shelf::new(Place::Archive(bundle(&inner, Some(Rc::new(Inside { outer: outer_bundle.clone(), member: "Series/Vol1/안쪽.zip".into(), session })))), 0, Waker::none());
+        let path = |end: &str| format!("{}\\{end}", dir.0.display());
+        assert_eq!(shelf.full_path(), path(r"바깥.zip\Series\Vol1\안쪽.zip"));
+        let labels: Vec<&str> = shelf.crumbs.iter().map(|(label, _)| label.as_str()).collect();
+        assert!(labels.ends_with(&["바깥.zip", "Series", "Vol1", "안쪽.zip"]), "{labels:?}");
+        shelf.enter(shelf.content.tree.find("속").unwrap());
+        assert_eq!(shelf.full_path(), path(r"바깥.zip\Series\Vol1\안쪽.zip\속"));
+        assert_eq!(archive(&outer).full_path(), path("바깥.zip"));
+        assert_eq!(folder(&dir).full_path(), dir.0.display().to_string());
+    }
+
+    /// Whoever types faster than the window comes up must not bring it down.
+    #[test]
+    fn keys_may_come_before_the_first_frame() {
+        let dir = Folder::new("early-keys");
+        let zip = dir.pack(&[dir.write("a.txt", "x"), dir.write("b.txt", "x")], "a.zip", Format::Zip, |_| {});
+        let canvas = Canvas::offscreen(640.0, 700.0, 1.0).unwrap();
+        for design in [Design::Default, Design::Classic] {
+            for code in [VK_DOWN, VK_UP, VK_NEXT, VK_PRIOR, VK_HOME, VK_END, VK_LEFT, VK_RIGHT, VK_RETURN, VK_SPACE, VK_DELETE, VK_BACK, VK_ESCAPE, VK_F6, VK_F10, VK_APPS, VK_A, VK_C, VK_L, VK_N, VK_O] {
+                for (ctrl, shift, cursor) in [(false, false, None), (false, false, Some(1)), (false, true, Some(1)), (true, false, Some(1))] {
+                    let (mut shelf, mut state) = (archive(&zip), State::default());
+                    assert_eq!(shelf.grid.columns, 0);
+                    shelf.content.cursor = cursor;
+                    state.input.keys = vec![Key { code: code.0, ctrl, shift, alt: false, again: false }];
+                    let mut ui = Ui::begin(&canvas, DARK, &mut state);
+                    shelf.keys(&mut ui, &Config { design, ..Config::default() }, &mut None);
+                    shelf.memory(&ui);
+                }
+            }
+        }
+        assert_eq!((Grid::default().cell(3).x, Grid::default().height(3), Grid::default().visible(0.0, 0.0, 3)), (0.0, 0.0, 0..0));
+        drop(canvas);
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn keys_reach_everything_that_buttons_do() {
+        let dir = Folder::new("shelf-keys");
+        let zip = dir.pack(&[dir.write("a.txt", "x"), dir.write("b.txt", "x")], "a.zip", Format::Zip, |_| {});
+        let (canvas, mut state) = (Canvas::offscreen(640.0, 700.0, 1.0).unwrap(), State::default());
+        let mut press = |shelf: &mut Shelf, design: Design, focus: Id, composing: &str, (code, ctrl, shift, alt): (VIRTUAL_KEY, bool, bool, bool)| {
+            state.focus = Some(focus);
+            state.input.composing = composing.into();
+            state.input.keys = vec![Key { code: code.0, ctrl, shift, alt, again: false }];
+            let mut go = None;
+            shelf.menu = None;
+            shelf.keys(&mut Ui::begin(&canvas, DARK, &mut state), &Config { design, ..Config::default() }, &mut go);
+            state.input.keys.clear();
+            (go, state.focus)
+        };
+        let plain = |code| (code, false, false, false);
+        let ctrl = |code| (code, true, false, false);
+        let list = search_id();
+        for design in [Design::Default, Design::Classic] {
+            let mut shelf = archive(&zip);
+            assert!(matches!(press(&mut shelf, design, list, "", ctrl(VK_O)).0, Some(Go::PickFile)));
+            // Also from a button.
+            assert!(matches!(press(&mut shelf, design, 7, "", ctrl(VK_N)).0, Some(Go::PickSources { folder: false })));
+            assert!(matches!(press(&mut folder(&dir), design, list, "", ctrl(VK_N)).0, Some(Go::Compress(_))));
+            // While a syllable is being written, keys mean something else.
+            assert!(press(&mut shelf, design, list, "ㅎ", ctrl(VK_O)).0.is_none());
+            for key in [plain(VK_APPS), (VK_F10, false, true, false)] {
+                shelf.content.clear();
+                press(&mut shelf, design, list, "", key);
+                assert!(shelf.menu.is_some() && shelf.content.chosen.is_empty());
+                shelf.content.cursor = Some(1);
+                press(&mut shelf, design, list, "", key);
+                assert!(shelf.menu.is_some());
+                assert_eq!(shelf.content.chosen, [shelf.content.rows[1]]);
+            }
+            // F10 alone is not that key.
+            press(&mut shelf, design, list, "", plain(VK_F10));
+            assert!(shelf.menu.is_none());
+        }
+
+        let mut shelf = archive(&zip);
+        let (tools, path) = (toolbar::tool_id(command::OPEN_FILE), id(COPY_PATH));
+        let mut goes = |design, from, key| press(&mut shelf, design, from, "", key).1.unwrap();
+        for (from, next) in [(tools, path), (path, list), (list, tools)] {
+            assert_eq!(goes(Design::Classic, from, plain(VK_F6)), next);
+            assert_eq!(goes(Design::Classic, next, (VK_F6, false, true, false)), from);
+            assert_eq!(goes(Design::Default, list, plain(VK_F6)), list);
+        }
+        for key in [ctrl(VK_L), (VK_D, false, false, true)] {
+            assert_eq!([goes(Design::Classic, list, key), goes(Design::Default, list, key)], [path, list]);
+        }
+        // Down opens a menu of the toolbar, and leads to the list from anywhere else.
+        assert_eq!([tools, path].map(|from| goes(Design::Classic, from, plain(VK_DOWN))), [tools, list]);
+        assert_eq!([tools, path].map(|from| goes(Design::Classic, from, plain(VK_ESCAPE))), [list, list]);
+        drop(canvas);
+        gfx::shutdown();
     }
 }

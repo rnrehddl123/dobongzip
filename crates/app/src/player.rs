@@ -238,7 +238,7 @@ impl Card {
         const LINE: f32 = 21.0;
         const LINES: u32 = 6;
         const SOURCE: Text = Text("공식 출처 ffmpeg.org", "Official source: ffmpeg.org");
-        let (c, t) = (ui.c, ui.t);
+        let (c, t, style) = (ui.c, ui.t, ui.style);
         let width = (area.w - 24.0).min(492.0);
         let lines = c.paragraph_height(width - 48.0 - 62.0, &self.text, BODY, LINE, LINES);
         let bar = if self.progress.is_some() { 40.0 } else { 0.0 };
@@ -251,12 +251,12 @@ impl Card {
         ui.no_drag(card);
         let mut chosen = None;
         c.layer(card.inset(-40.0), 0.0, shown, || {
-            c.shadow(card.moved(0.0, 8.0), 16.0, 26.0, 0.5);
-            c.fill(card, 16.0, BAR.alpha(0.97));
-            c.border(card, 16.0, t.popup_line, 1.0);
+            style.shadow(c, card.moved(0.0, 8.0), style.offer, 26.0, 0.5);
+            c.fill(card, style.offer, BAR.alpha(0.97));
+            c.border(card, style.offer, t.popup_line, style.edge(c));
             let mut body = card.inset_xy(24.0, 22.0);
             let badge = Rect { h: 48.0, ..body.cut_left(48.0, 14.0) };
-            c.fill(badge, 13.0, t.tint);
+            c.fill(badge, style.panel, t.tint);
             c.icon(badge, self.glyph, 22.0, t.accent);
             c.text(body.cut_top(26.0, 4.0), self.title, HEADING, Align::Left, t.text);
             c.paragraph(body.cut_top(lines, 0.0), &self.text, BODY, Align::Left, t.dim, LINE, LINES);
@@ -268,7 +268,7 @@ impl Card {
                 c.fill(line, 2.5, Color::WHITE.alpha(0.12));
                 let part = if whole > 0 { (done as f32 / whole as f32).min(1.0) } else { 0.0 };
                 let filled = Rect { w: (line.w * part).max(5.0), ..line };
-                c.gradient(filled, 2.5, (line.x, 0.0), (line.right(), 0.0), &[(0.0, t.glow1), (1.0, t.glow2)]);
+                style.blend(c, filled, 2.5, (line.x, 0.0), (line.right(), 0.0), [t.glow1, t.glow2], t.accent);
                 let said = match done {
                     0 => tr("연결하는 중…", "Connecting…").to_string(),
                     done if done < whole => format!("{} / {}", format_size(done), format_size(whole)),
@@ -1333,8 +1333,8 @@ impl Player {
             ui.s.cursor = Cursor::Hand;
         }
         let lit = ui.glide(id("middle") ^ 1, touch.hovered as u8 as f32, 0.16);
-        c.circle(center, 36.0 + 1.5 * lit, BAR.alpha((0.74 + 0.16 * lit) * shown));
-        c.ring(center, 36.0 + 1.5 * lit, Color::WHITE.alpha(0.16 * shown), 1.0);
+        c.circle(center, 36.0 + ui.style.grow(1.5 * lit), BAR.alpha((0.74 + 0.16 * lit) * shown));
+        c.ring(center, 36.0 + ui.style.grow(1.5 * lit), Color::WHITE.alpha(0.16 * shown), 1.0);
         c.icon(button, if self.playback.is_over() { icon::RETURN } else { icon::PLAY }, 26.0, t.text.fade(shown));
         if touch.clicked {
             self.toggle(ui);
@@ -1349,8 +1349,10 @@ impl Player {
             self.note = None;
             return;
         }
-        pill(ui, view.y + HEAD + 30.0, text, chrome::ON_PICTURES, (left as f32 * 5.0).min(1.0));
-        ui.wake_in((left - 0.2).max(1.0 / 60.0));
+        // It fades out in the end, or is simply gone.
+        let (shown, fade) = if ui.style.static_mode { (1.0, 0.0) } else { ((left as f32 * 5.0).min(1.0), 0.2) };
+        pill(ui, view.y + HEAD + 30.0, text, chrome::ON_PICTURES, shown);
+        ui.wake_in((left - fade).max(1.0 / 60.0));
     }
 
     fn overlays(&mut self, ui: &mut Ui) {
@@ -1506,7 +1508,7 @@ impl Player {
         let place = row.cut_left(SPEED, 0.0);
         let touch = ui.touch(id("speed"), place);
         ui.tip(id("speed"), place, touch.hovered, tr("재생 속도", "Speed"));
-        c.fill(place.inset_xy(2.0, 5.0), 7.0, if touch.hovered { t.hover } else { Color::CLEAR });
+        c.fill(place.inset_xy(2.0, 5.0), ui.style.item, if touch.hovered { t.hover } else { Color::CLEAR });
         let is_usual = self.speed == 1.0;
         c.text(place, &format!("{}x", self.speed), if is_usual { SMALL.tabular() } else { SMALL_STRONG.tabular() }, Align::Center, if is_usual { t.text } else { t.accent });
         if touch.clicked {
@@ -1549,7 +1551,7 @@ impl Player {
         let track = Rect { y: line.cy() - 1.5, h: 3.0, ..line };
         c.fill(track, 1.5, Color::WHITE.alpha(0.18));
         c.fill(Rect { w: track.w * at, ..track }, 1.5, ink.fade(0.9));
-        c.circle((track.x + track.w * at, line.cy()), 4.5 + 1.5 * wide, ink);
+        c.circle((track.x + track.w * at, line.cy()), 4.5 + ui.style.grow(1.5 * wide), ink);
     }
 
     fn seek_bar(&mut self, ui: &mut Ui, area: Rect) {

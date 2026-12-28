@@ -15,9 +15,6 @@ use crate::shell;
 use crate::theme::{icon, SMALL, SMALL_STRONG, STRONG};
 use crate::ui::{id, Look, Ui};
 
-const ROW: f32 = 52.0;
-const HEAD: f32 = 40.0;
-
 /// Who gets to see an option.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum For {
@@ -78,10 +75,10 @@ impl<'a, 'c> Page<'a, 'c> {
     fn row(&mut self) -> Rect {
         let heading = std::mem::take(&mut self.heading);
         if !heading.is_empty() {
-            let row = self.rows.cut_top(HEAD, 0.0);
+            let row = self.rows.cut_top(self.ui.style.option_head, 0.0);
             self.ui.c.text(Rect { y: row.y + 8.0, h: row.h - 8.0, ..row }, heading, SMALL_STRONG, Align::Left, self.ui.t.accent);
         }
-        self.rows.cut_top(ROW, 0.0)
+        self.rows.cut_top(self.ui.style.option_row, 0.0)
     }
 
     /// Whether the row for a setting is to be drawn. Takes part in counting and in resetting.
@@ -109,6 +106,16 @@ impl<'a, 'c> Page<'a, 'c> {
     /// A row with alternatives: next to each other if they fit there, otherwise in a list.
     pub fn choose<T: PartialEq + Copy>(&mut self, label: &str, detail: &str, options: &[(&str, T)], value: &mut T) -> bool {
         let names: Vec<&str> = options.iter().map(|(name, _)| *name).collect();
+        let before = options.iter().position(|(_, v)| v == value).unwrap_or(0);
+        let at = self.choose_name(label, detail, &names, before);
+        if at != before {
+            *value = options[at].1;
+        }
+        at != before
+    }
+
+    /// Returns which of them is chosen now.
+    fn choose_name(&mut self, label: &str, detail: &str, names: &[&str], mut at: usize) -> usize {
         let mut row = self.row();
         let widest = names.iter().map(|name| self.ui.c.text_width(name, STRONG)).fold(0.0, f32::max);
         let cell = (widest + 20.0).max(if names.len() > 3 { 78.0 } else { 100.0 });
@@ -117,13 +124,13 @@ impl<'a, 'c> Page<'a, 'c> {
         let width = if side_by_side { all } else { (widest + 52.0).clamp(132.0, row.w * 0.5) };
         let control = row.cut_right(width.ceil(), 14.0).center(width.ceil(), 36.0);
         self.explain(row, label, detail);
-        let mut at = options.iter().position(|(_, v)| v == value).unwrap_or(0);
         let key = ("option", self.scope, label);
-        let changed = if side_by_side { self.ui.segments(key, control, &names, &mut at) } else { self.ui.picker(key, control, &names, &mut at) };
-        if changed {
-            *value = options[at].1;
+        if side_by_side {
+            self.ui.segments(key, control, names, &mut at);
+        } else {
+            self.ui.picker(key, control, names, &mut at);
         }
-        changed
+        at
     }
 
     pub fn choice<T: PartialEq + Copy>(&mut self, who: For, label: &str, detail: &str, options: &[(&str, T)], field: Field<T>) {
@@ -277,7 +284,8 @@ mod tests {
         page.heading("아무것도 없는 제목");
         page.number(Experts, "time", "", &[10, 30], |n| n.to_string(), |c| &mut c.controls_time);
         page.choice(Experts, "size", "", &[("작게", Amount::Small), ("보통", Amount::Usual)], |c| &mut c.film_size);
-        let rows = (page.bottom() - HEAD) / ROW;
+        let style = page.ui.style;
+        let rows = (page.bottom() - style.option_head) / style.option_row;
         (rows as usize, page.changed, page.hidden)
     }
 

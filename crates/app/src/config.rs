@@ -12,6 +12,7 @@ use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
 use crate::registry::{self, Found};
+use crate::style::UiStyle;
 use crate::window::ThemeChoice;
 
 /// Development builds have settings of their own, so that trying them out does not disturb the installed program.
@@ -130,6 +131,14 @@ numbered_elsewhere! {
 }
 
 alternatives! {
+    /// Shapes and motion of all windows. The colors are another setting.
+    Design {
+        /// Round, with shadows, and everything glides to its place.
+        Default,
+        /// Flat, with more in less space, and nothing moves by itself.
+        Classic,
+    }
+
     /// What everything is written in.
     Language {
         /// That of Windows.
@@ -264,6 +273,15 @@ alternatives! {
     Solid { Auto, Files, Small, Medium, Large, Everything }
 }
 
+impl Design {
+    pub fn style(self) -> &'static UiStyle {
+        match self {
+            Design::Default => &UiStyle::DEFAULT,
+            Design::Classic => &UiStyle::CLASSIC,
+        }
+    }
+}
+
 impl Language {
     /// Every window is written in it from the next frame on.
     pub fn apply(self) {
@@ -315,6 +333,7 @@ macro_rules! settings {
 
 settings! {
     theme: ThemeChoice = ThemeChoice::System, "Theme";
+    design: Design = Design::Default, "Design";
     language: Language = Language::System, "Language";
     /// Shows every setting there is instead of the most important ones.
     expert: bool = false, "Expert";
@@ -354,6 +373,8 @@ settings! {
     controls_time: u32 = 17, "ControlsTime", 5..=100;
     /// Small pictures along the lower edge.
     film: bool = true, "Film";
+    /// The same for photos in the classic design. Comics go by the one above in both of them.
+    classic_film: bool = false, "ClassicFilm";
     film_size: Amount = Amount::Usual, "FilmSize";
     counter: Counter = Counter::Briefly, "Counter";
     background: Background = Background::Black, "Background";
@@ -566,6 +587,39 @@ impl Config {
     }
 }
 
+// ---- choosing a design ----
+
+/// Tests and samples have nothing to do with what is set on this computer.
+fn is_apart() -> bool {
+    #[cfg(debug_assertions)]
+    if is_sample() {
+        return true;
+    }
+    cfg!(test)
+}
+
+/// The design that somebody has chosen, maybe in another window.
+pub fn saved_design() -> Option<Design> {
+    if is_apart() { None } else { design_of(registry::read_u32(KEY, "Design")) }
+}
+
+/// A number that means nothing is no answer to the question, so it is asked again.
+fn design_of(number: Option<u32>) -> Option<Design> {
+    number.and_then(|number| Design::restore(Value::Number(number)))
+}
+
+/// Whether nobody has to be asked for a design any more.
+pub fn has_saved_design() -> bool {
+    is_apart() || saved_design().is_some()
+}
+
+/// Other than [`Config::save`], this writes down what is usual as well, because it is an answer to a question.
+pub fn save_design(design: Design) {
+    if let (false, Value::Number(number)) = (is_apart() || is_private(), design.store()) {
+        registry::write_u32(KEY, "Design", number);
+    }
+}
+
 // ---- leaving no record ----
 
 /// Whether this program was started only for that, whatever is set for all the others.
@@ -648,11 +702,17 @@ pub fn add_recent(path: &Path) {
 }
 
 pub fn forget_recent(path: &Path) {
+    if is_apart() {
+        return;
+    }
     let text = path.to_string_lossy();
     change_list("Recent", |list| list.retain(|p| !p.eq_ignore_ascii_case(&text)));
 }
 
 pub fn clear_recent() {
+    if is_apart() {
+        return;
+    }
     in_turn(KEY, || registry::delete_value(KEY, "Recent"));
 }
 
@@ -971,6 +1031,7 @@ mod tests {
         // All of them different from what they are at first.
         let changed = Config {
             theme: ThemeChoice::Dark,
+            design: Design::Classic,
             language: Language::English,
             expert: true,
             view: ViewMode::Gallery,
@@ -996,6 +1057,7 @@ mod tests {
             controls: Controls::Always,
             controls_time: 50,
             film: false,
+            classic_film: true,
             film_size: Amount::Small,
             counter: Counter::Never,
             background: Background::White,
@@ -1094,7 +1156,7 @@ mod tests {
         let mut names = Vec::new();
         Config { trim: true, last_folder: None, ..usual.clone() }.write(&usual, |name, value| names.push((name.to_string(), value)));
         assert_eq!(names, [("Trim".to_string(), Value::Number(1))]);
-        let odd = HashMap::from([("Theme", 77), ("Tile", 5), ("Comics", 0), ("Flip", 9), ("After", 2)].map(|(name, n)| (name.to_string(), Value::Number(n))));
+        let odd = HashMap::from([("Theme", 77), ("Design", 9), ("Tile", 5), ("Comics", 0), ("Flip", 9), ("After", 2)].map(|(name, n)| (name.to_string(), Value::Number(n))));
         assert_eq!(read(&odd), Config { tile: 88, flip: false, after: After::Stay, ..usual });
         // More than fits into 32 bits.
         assert_eq!([Config::default().video_room(), changed.video_room()], [1 << 30, 4 << 30]);
@@ -1105,12 +1167,32 @@ mod tests {
     fn old_settings_keep_their_meaning() {
         let config = |name: &'static str, number| Config::read(move |n, _| (n == name).then_some(Value::Number(number)));
         assert_eq!(config("Theme", 1).theme, ThemeChoice::Light);
+        // Whoever comes from a version without designs keeps the one there was, with the small pictures as they were set.
+        let old = config("Film", 0);
+        assert_eq!((old.design, old.film, old.classic_film), (Design::Default, false, false));
+        assert_eq!([0, 1, 2].map(|n| config("Design", n).design), [Design::Default, Design::Classic, Design::Default]);
         assert_eq!((config("After", 1).after, config("After", 2).after), (After::OpenFolder, After::Stay));
         assert_eq!((config("View", 1).view, config("View", 2).view), (ViewMode::List, ViewMode::Gallery));
         assert_eq!((config("Comics", 1).comics, config("Comics", 2).comics), (PageMode::Comic, PageMode::Strip));
         assert!(!config("Flip", 0).flip && config("OnePage", 1).one_page && config("DeleteForGood", 1).delete_for_good);
         assert_eq!([0, 1, 2].map(|n| config("BookFont", n).book_font), [BookFont::Plain, BookFont::Serif, BookFont::Book]);
         assert_eq!((PageMode::Single as u32, PageMode::Comic as u32, PageMode::Strip as u32), (0, 1, 2));
+    }
+
+    /// Otherwise a question would come up in the middle of tests and samples.
+    #[test]
+    fn nobody_asks_a_test_for_a_design() {
+        assert!(has_saved_design() && saved_design().is_none());
+        // This must not reach the registry either.
+        save_design(Design::Classic);
+        assert!(saved_design().is_none());
+        assert!(!Design::Default.style().static_mode && Design::Classic.style().static_mode);
+    }
+
+    #[test]
+    fn a_design_that_does_not_exist_was_not_chosen_by_anybody() {
+        assert_eq!([Some(0), Some(1)].map(design_of), [Some(Design::Default), Some(Design::Classic)]);
+        assert_eq!([None, Some(2), Some(9), Some(u32::MAX)].map(design_of), [None; 4]);
     }
 
     #[test]

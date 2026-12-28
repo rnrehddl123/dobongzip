@@ -3,8 +3,9 @@
 use dz_engine::extract::Conflict;
 use dz_engine::lang::tr;
 use dz_engine::trf;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 
+use crate::config::Design;
 use crate::edit::{set_clipboard, Edit};
 use crate::gfx::{Align, Font, Rect};
 use crate::paper;
@@ -55,7 +56,7 @@ impl PasswordBox {
         if !std::mem::replace(&mut self.started, true) {
             ui.s.focus = Some(field_id);
         }
-        let shake = self.wrong_since.map_or(0.0, |since| {
+        let shake = self.wrong_since.filter(|_| !ui.style.static_mode).map_or(0.0, |since| {
             let t = (ui.s.time - since) as f32;
             if t < 0.45 {
                 ui.s.animating = true;
@@ -122,7 +123,7 @@ pub fn conflict(ui: &mut Ui, count: usize, example: &str, expert: bool) -> Optio
         ];
         for (choice, label, detail) in choices.into_iter().filter(|c| expert || c.0 != Conflict::OverwriteOlder) {
             let row = body.cut_top(44.0, 6.0);
-            if choice_row(ui, ("conflict", choice as u8), row, label, detail) {
+            if choice_row(ui, id(("conflict", choice as u8)), row, label, detail) {
                 result = Some(Some(choice));
             }
         }
@@ -138,24 +139,73 @@ pub fn conflict(ui: &mut Ui, count: usize, example: &str, expert: bool) -> Optio
 }
 
 /// Clickable row with a title and an explanation.
-pub fn choice_row(ui: &mut Ui, key: impl std::hash::Hash, row: Rect, label: &str, detail: &str) -> bool {
-    let id = id(key);
-    let t = ui.t;
+pub fn choice_row(ui: &mut Ui, id: Id, row: Rect, label: &str, detail: &str) -> bool {
+    let (t, style) = (ui.t, ui.style);
     let touch = ui.touch(id, row);
-    let (_, by_key) = ui.focusable(id, row, 9.0);
+    let (_, by_key) = ui.focusable(id, row, style.control);
     let hover = ui.glide(id, touch.hovered as u8 as f32, 0.16);
     if touch.hovered {
         ui.s.cursor = crate::ui::Cursor::Hand;
     }
-    ui.c.fill(row, 9.0, t.raised);
-    ui.c.fill(row, 9.0, t.hover.fade(hover));
-    ui.c.border(row, 9.0, t.raised_line.mix(t.accent, hover * 0.7), 1.0);
+    ui.c.fill(row, style.control, t.raised);
+    ui.c.fill(row, style.control, t.hover.fade(hover));
+    ui.c.border(row, style.control, t.raised_line.mix(t.accent, hover * 0.7), style.edge(ui.c));
     let mut inner = row.inset_xy(14.0, 0.0);
     let arrow = inner.cut_right(12.0, 8.0);
     ui.c.icon(arrow, icon::CHEVRON, 11.0, t.faint.mix(t.accent, hover));
     let width = ui.c.text_width(label, STRONG);
     ui.c.text(inner.cut_left(width, 12.0), label, STRONG, Align::Left, t.text);
     ui.c.text(inner, detail, SMALL, Align::Left, t.dim);
+    touch.clicked || by_key
+}
+
+/// Asks for a design, and `chosen` is what can be seen behind the question. Returns what is chosen now, and whether it stays.
+pub fn designs(ui: &mut Ui, mut chosen: Design) -> (Design, bool) {
+    let mut done = false;
+    let (c, t) = (ui.c, ui.t);
+    ui.dialog("design", 400.0, 270.0, |ui, card| {
+        let mut body = card.inset_xy(24.0, 20.0);
+        c.text(body.cut_top(24.0, 2.0), tr("디자인을 고르세요", "Choose a design"), HEADING, Align::Left, t.text);
+        c.text(body.cut_top(18.0, 14.0), tr("나중에 설정에서 바꿀 수 있습니다", "You can change it later in the settings"), SMALL, Align::Left, t.dim);
+        let designs = [
+            (Design::Default, tr("기본", "Default"), tr("둥글고 부드럽게 움직입니다", "Rounded, with smooth motion")),
+            (Design::Classic, tr("고전", "Classic"), tr("납작하고 촘촘하며, 움직이는 효과가 없습니다", "Flat and compact, without motion")),
+        ];
+        for (design, label, detail) in designs {
+            if design_row(ui, id(("design", design as u8)), body.cut_top(56.0, 8.0), label, detail, chosen == design) {
+                chosen = design;
+            }
+        }
+        let ok = Rect::new(body.right() - 92.0, card.bottom() - 54.0, 92.0, 36.0);
+        // The keys come last, because Enter belongs to whatever has the keyboard.
+        done = ui.button("design-ok", ok, None, tr("확인", "OK"), Look::Primary) || ui.key(VK_ESCAPE) || ui.key(VK_RETURN);
+        if ui.key(VK_UP) {
+            chosen = Design::Default;
+        }
+        if ui.key(VK_DOWN) {
+            chosen = Design::Classic;
+        }
+    });
+    (chosen, done)
+}
+
+/// One of several things of which one is chosen, with an explanation below its name.
+fn design_row(ui: &mut Ui, id: Id, row: Rect, label: &str, detail: &str, on: bool) -> bool {
+    let (c, t, style) = (ui.c, ui.t, ui.style);
+    let touch = ui.touch(id, row);
+    let (_, by_key) = ui.focusable(id, row, style.control);
+    let hover = ui.glide(id, touch.hovered as u8 as f32, 0.14);
+    let lit = ui.glide(id ^ 1, on as u8 as f32, 0.16);
+    if touch.hovered {
+        ui.s.cursor = crate::ui::Cursor::Hand;
+    }
+    c.fill(row, style.control, t.raised.fade(1.0 - lit));
+    c.fill(row, style.control, t.tint.fade(lit));
+    c.fill(row, style.control, t.hover.fade(hover));
+    c.border(row, style.control, t.raised_line.mix(t.accent, lit), style.edge(c) + 0.5 * lit);
+    let mut inner = row.inset_xy(14.0, 0.0);
+    c.icon(inner.cut_right(16.0, 10.0), icon::CHECK, 14.0, t.accent.fade(lit));
+    ui.labels(inner, label, detail);
     touch.clicked || by_key
 }
 
@@ -225,6 +275,34 @@ mod tests {
         ui.end();
         c.end(false).unwrap();
         result
+    }
+
+    #[test]
+    fn a_design_can_be_chosen_without_the_mouse() {
+        let _com = ImagingThread::new();
+        let c = Canvas::offscreen(480.0, 320.0, 1.0).unwrap();
+        let answer = |chosen, focus: Option<Id>, key: VIRTUAL_KEY| {
+            let mut state = State::default();
+            state.focus = focus;
+            state.input.keys.push(Key { code: key.0, ctrl: false, shift: false, alt: false, again: false });
+            c.begin(Color::CLEAR);
+            let mut ui = Ui::begin(&c, DARK, &mut state);
+            let result = designs(&mut ui, chosen);
+            ui.end();
+            c.end(false).unwrap();
+            result
+        };
+        for chosen in [Design::Default, Design::Classic] {
+            // All of these keep what can be seen.
+            for key in [VK_RETURN, VK_ESCAPE] {
+                assert_eq!(answer(chosen, None, key), (chosen, true));
+            }
+            assert_eq!((answer(chosen, None, VK_UP), answer(chosen, None, VK_DOWN)), ((Design::Default, false), (Design::Classic, false)));
+            // Enter only chooses the one that has the keyboard.
+            assert_eq!(answer(chosen, Some(id(("design", Design::Classic as u8))), VK_RETURN), (Design::Classic, false));
+        }
+        drop(c);
+        shutdown();
     }
 
     #[test]

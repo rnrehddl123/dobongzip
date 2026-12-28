@@ -85,7 +85,11 @@ impl Watch {
         const LINGER: f64 = 0.4;
         let (view, time, mouse) = (ui.stage(), ui.s.time, ui.s.input.mouse);
         let on_bar = ui.s.input.on_bar || ui.s.input.caption.is_some();
-        let inside = view.contains(mouse) || on_bar;
+        // What is there already keeps the mouse for longer than it takes to bring it out.
+        let head = if self.out.head { 64.0 } else { 40.0 };
+        // The buttons of the window lie above a column at the side as well.
+        let on_top = on_bar || ui.window().contains(mouse) && mouse.1 < head;
+        let inside = view.contains(mouse) || on_top;
         if mouse != self.mouse && inside {
             self.awake_until = self.awake_until.max(time + seconds);
             // At first it is the window that has come and not the mouse.
@@ -93,11 +97,9 @@ impl Watch {
         }
         self.mouse = mouse;
 
-        // What is there already keeps the mouse for longer than it takes to bring it out.
-        let head = if self.out.head { 64.0 } else { 40.0 };
         let foot = foot * if self.out.foot { 1.0 } else { 0.62 };
         if inside && (self.moved || when != Controls::Near) {
-            if on_bar || mouse.1 < head {
+            if on_top {
                 self.near_until.0 = time + LINGER;
             } else if mouse.1 >= view.bottom() - foot {
                 self.near_until.1 = time + LINGER;
@@ -141,10 +143,10 @@ fn ground(t: &Theme) -> Color {
 
 /// The card that tools lie on. Clicks between them do not reach the page below.
 pub fn tool_card(ui: &mut Ui, bar: Rect) {
-    let (c, t) = (ui.c, ui.t);
-    c.shadow(bar.moved(0.0, 3.0), 13.0, 14.0, if t.dark { 0.45 } else { 0.18 });
-    c.fill(bar, 13.0, ground(&t).alpha(0.94));
-    c.border(bar, 13.0, if t.dark { Color::WHITE.alpha(0.09) } else { t.popup_line }, 1.0);
+    let (c, t, style) = (ui.c, ui.t, ui.style);
+    style.shadow(c, bar.moved(0.0, 3.0), style.panel, 14.0, if t.dark { 0.45 } else { 0.18 });
+    c.fill(bar, style.panel, ground(&t).alpha(0.94));
+    c.border(bar, style.panel, if t.dark { Color::WHITE.alpha(0.09) } else { t.popup_line }, style.edge(c));
     ui.touch(id("tools"), bar);
 }
 
@@ -162,8 +164,8 @@ pub const ON_LETTERS: f32 = 1.0;
 pub fn pill(ui: &Ui, cy: f32, text: &str, dense: f32, shown: f32) {
     let width = ui.c.text_width(text, STRONG) + 32.0;
     let rect = Rect::new(ui.stage().cx() - width / 2.0, cy - 17.0, width, 34.0);
-    ui.c.fill(rect, 17.0, ground(&ui.t).alpha(dense * shown));
-    ui.c.border(rect, 17.0, ui.t.popup_line.fade(shown), 1.0);
+    ui.c.fill(rect, ui.style.pill, ground(&ui.t).alpha(dense * shown));
+    ui.c.border(rect, ui.style.pill, ui.t.popup_line.fade(shown), ui.style.edge(ui.c));
     ui.c.text(rect, text, STRONG, Align::Center, ui.t.text.fade(shown));
 }
 
@@ -233,7 +235,7 @@ pub fn seek_bar_until(ui: &mut Ui, area: Rect, above: f32, at: f32, ready: Optio
         ui.s.cursor = Cursor::Hand;
     }
     let wide = ui.glide(id("seek"), active as u8 as f32, 0.16);
-    let height = 3.0 + 2.0 * wide;
+    let (height, knob) = if ui.style.static_mode { (4.0, 5.0) } else { (3.0 + 2.0 * wide, 3.5 + 2.5 * wide) };
     let track = Rect::new(area.x, area.cy() - height / 2.0, area.w, height);
     let ink = if t.dark { Color::WHITE } else { t.text };
     c.fill(track, height / 2.0, ink.alpha(0.18 + 0.08 * wide));
@@ -246,14 +248,14 @@ pub fn seek_bar_until(ui: &mut Ui, area: Rect, above: f32, at: f32, ready: Optio
     }
     let x = area.x + area.w * turn(at);
     c.fill(until(at), height / 2.0, t.accent.fade(0.9));
-    c.circle((x, area.cy()), 3.5 + 2.5 * wide, t.accent);
+    c.circle((x, area.cy()), knob, t.accent);
     if active {
         let label = label(under_mouse);
         let width = c.text_width(&label, SMALL_STRONG.tabular()).max(18.0) + 16.0;
         let x = (area.x + area.w * turn(under_mouse) - width / 2.0).clamp(area.x, (area.right() - width).max(area.x));
         let bubble = Rect::new(x, above - 30.0, width, 24.0);
-        c.shadow(bubble.moved(0.0, 2.0), 8.0, 8.0, if t.dark { 0.4 } else { 0.18 });
-        c.fill(bubble, 8.0, t.popup);
+        ui.style.shadow(c, bubble.moved(0.0, 2.0), ui.style.tool, 8.0, if t.dark { 0.4 } else { 0.18 });
+        c.fill(bubble, ui.style.tool, t.popup);
         c.text(bubble, &label, SMALL_STRONG.tabular(), Align::Center, t.text);
     }
     touch.held.then_some(under_mouse)
@@ -295,7 +297,7 @@ impl Ending {
     /// Draws a card above `bottom`, which hides what is behind it as much as `dense` says. In the end it says whether
     /// the offer was taken.
     pub fn frame(&mut self, ui: &mut Ui, bottom: f32, dense: f32, offer: &Offer) -> Option<bool> {
-        let (c, t, view) = (ui.c, ui.t, ui.stage());
+        let (c, t, style, view) = (ui.c, ui.t, ui.style, ui.stage());
         let card = Rect::new(0.0, bottom - 100.0, (view.w - 32.0).min(520.0), 88.0);
         let card = Rect { x: c.snap(view.cx() - card.w / 2.0), ..card };
         let mut left = self.until - ui.s.time;
@@ -315,12 +317,12 @@ impl Ending {
         let mut open = false;
         let card = card.moved(0.0, 12.0 * (1.0 - shown));
         c.layer(card.inset(-40.0), 0.0, shown, || {
-            c.shadow(card.moved(0.0, 5.0), 16.0, 20.0, if t.dark { 0.5 } else { 0.22 });
-            c.fill(card, 16.0, ground(&t).alpha(dense));
-            c.border(card, 16.0, t.popup_line, 1.0);
+            style.shadow(c, card.moved(0.0, 5.0), style.offer, 20.0, if t.dark { 0.5 } else { 0.22 });
+            c.fill(card, style.offer, ground(&t).alpha(dense));
+            c.border(card, style.offer, t.popup_line, style.edge(c));
             let mut row = card.inset_xy(16.0, 0.0);
             let badge = row.cut_left(52.0, 14.0).center(52.0, 52.0);
-            c.fill(badge, 13.0, t.tint);
+            c.fill(badge, style.panel, t.tint);
             c.icon(badge, offer.glyph, 24.0, t.accent);
             let width = ui.button_width(offer.label, false);
             open = ui.button("open-volume", row.cut_right(width, 14.0).center(width, 38.0), None, offer.label, Look::Primary);
@@ -351,6 +353,36 @@ pub fn below_title(view: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In the full screen, where Windows does not say that the mouse is on the title.
+    #[test]
+    fn the_buttons_of_the_window_come_out_above_a_column() {
+        let c = crate::gfx::Canvas::offscreen(1200.0, 800.0, 1.0).unwrap();
+        let out = |when: Controls, aside: f32, mouse: (f32, f32)| {
+            let mut state = crate::ui::State::default();
+            state.fullscreen = true;
+            let mut watch = Watch::new(true);
+            for _ in 0..3 {
+                state.time += 0.1;
+                state.input.mouse = mouse;
+                let mut ui = Ui::begin(&c, crate::theme::DARK, &mut state);
+                ui.s.aside = aside;
+                watch.follow(&mut ui, when, 1.0, FOOT, false);
+                ui.end();
+            }
+            (watch.out.head, watch.out.foot)
+        };
+        for (aside, mouse, near, moving) in [
+            (0.0, (1180.0, 10.0), (true, false), (true, true)),
+            (400.0, (1180.0, 10.0), (true, false), (true, true)),
+            (400.0, (300.0, 10.0), (true, false), (true, true)),
+            // Nothing else in the column brings anything out.
+            (400.0, (1000.0, 400.0), (false, false), (false, false)),
+            (400.0, (1000.0, 790.0), (false, false), (false, false)),
+        ] {
+            assert_eq!([Controls::Near, Controls::Moving].map(|when| out(when, aside, mouse)), [near, moving], "{aside} {mouse:?}");
+        }
+    }
 
     #[test]
     fn controls_come_out_when_they_are_wanted() {

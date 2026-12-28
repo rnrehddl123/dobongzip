@@ -182,7 +182,7 @@ impl UpdateForm {
             let mut row = Rect::new(body.x, card.bottom() - 58.0, body.w, 38.0);
             if let Some(label) = &busy {
                 let place = row.cut_right(ui.button_width(label, false).max(92.0), 8.0);
-                c.fill(place, 9.0, t.raised);
+                c.fill(place, ui.style.control, t.raised);
                 c.text(place, label, BODY.tabular(), Align::Center, t.dim);
                 let spin = Rect::new(body.x, row.y, 20.0, row.h);
                 ui.spinner((spin.cx(), spin.cy()), 7.5);

@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use crate::chrome;
 use crate::comic;
 use crate::compress::{left_out, CompressForm};
-use crate::config::{self, Config, WindowSize};
+use crate::config::{self, Config, Design, WindowSize};
 use crate::dragdrop::{Outgoing, Prepare};
 use crate::epub::{is_book_file, Fault};
 use crate::forms::Dialog;
@@ -57,6 +57,8 @@ use crate::window::{self, View, Waker};
 
 /// Height of the title bar.
 pub const BAR: f32 = 46.0;
+/// The same in the classic design.
+pub const SLIM: f32 = 34.0;
 
 /// What all pages share.
 pub struct Common {
@@ -64,8 +66,8 @@ pub struct Common {
     pub config: Config,
     pub icons: Icons,
     /// Whether the arrows in the title bar lead anywhere.
-    back: bool,
-    forward: bool,
+    pub back: bool,
+    pub forward: bool,
     outbox: Sender<Go>,
 }
 
@@ -82,12 +84,20 @@ impl Common {
     }
 }
 
+#[cfg(test)]
+impl Common {
+    /// For a page without a window around it. What it asks for from Windows does not get anywhere.
+    pub fn sample(config: Config) -> Common {
+        Common { waker: Waker::none(), config, icons: Icons::new(Waker::none()), back: false, forward: false, outbox: channel().0 }
+    }
+}
+
 /// Part of the path in the title bar.
 #[derive(Clone)]
 pub enum Step {
     Home,
     Path(PathBuf),
-    Place(Place),
+    Place(Place, u32),
     Inside(u32),
 }
 
@@ -111,7 +121,7 @@ pub enum Go {
     Leave,
     /// File or folder on disk.
     Path(PathBuf),
-    Place(Place),
+    Place(Place, u32),
     /// Folder of the archive that is being shown.
     Inside(u32),
     /// Pictures of the current place; none means all of them.
@@ -139,6 +149,8 @@ pub enum Go {
     Reveal(PathBuf),
     PickFile,
     PickAdditions,
+    /// Asks for files, or for a folder, to make a new archive of.
+    PickSources { folder: bool },
     Ask(Dialog),
     /// Tells something in passing.
     Say(String),
@@ -166,7 +178,7 @@ impl From<Step> for Go {
         match step {
             Step::Home => Go::Home,
             Step::Path(path) => Go::Path(path),
-            Step::Place(place) => Go::Place(place),
+            Step::Place(place, folder) => Go::Place(place, folder),
             Step::Inside(folder) => Go::Inside(folder),
         }
     }
@@ -245,8 +257,8 @@ struct Loading {
 
 /// What came out of an archive for something else than extracting it.
 struct Fetched {
-    /// A file to go on with in this window.
-    inner: Option<(Session, PathBuf)>,
+    /// A file to go on with in this window, and its logical path inside the outer archive.
+    inner: Option<(Session, PathBuf, String)>,
     /// Links that lead nowhere, and why nothing came of them.
     missing: Vec<Problem>,
 }
@@ -328,6 +340,17 @@ impl Start {
             Start::Path(path) | Start::Look(path) if kind_of(&path.to_string_lossy()) == Kind::Video => Some((Color::BLACK, DARK)),
             _ => self.is_for_pictures().then(|| (viewer::backdrop(config), DARK)),
         }
+    }
+
+    /// Whoever begins with this may be asked for a design first. Nobody is kept from a picture, a book or a film, and nothing is
+    /// asked by a window that leaves no records.
+    fn asks_design(&self, config: &Config, has_chosen: bool) -> bool {
+        let is_calm = match self {
+            Start::Home => true,
+            Start::Path(_) => self.ground(config).is_none(),
+            _ => false,
+        };
+        is_calm && !has_chosen && !config.is_secret()
     }
 
     fn window_size(&self, config: &Config) -> WindowSize {
@@ -474,6 +497,8 @@ pub struct App {
     left_over: Option<Option<Next>>,
     /// The better font is to be offered. The same is true for that.
     offers_font: Option<bool>,
+    /// Nobody has chosen a design yet. The question waits until there is something behind it to try it out on.
+    asks_design: bool,
     news: Option<Task<std::result::Result<Option<Release>, String>>>,
     /// Waits until the viewer is closed.
     next: Option<(PathBuf, Arrival)>,
@@ -533,6 +558,7 @@ impl App {
             has_looked: false,
             left_over: None,
             offers_font: None,
+            asks_design: false,
             news: None,
             next: None,
             produced: Vec::new(),
@@ -549,13 +575,37 @@ impl App {
     /// Nothing is on its way any more. For drawing samples.
     #[cfg(debug_assertions)]
     pub fn is_calm(&self) -> bool {
-        let busy = self.start.is_some() || self.replacement.is_some() || self.loading.is_some() || self.work.is_some() || self.flight.is_some();
+        self.flight.is_none() && !self.is_loading()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn is_loading(&self) -> bool {
+        let busy = self.start.is_some() || self.replacement.is_some() || self.loading.is_some() || self.work.is_some();
         // What nobody sees does not go on.
         let covered = self.front.is_some();
-        !busy
-            && !self.shelf.as_ref().is_some_and(|s| !covered && s.is_loading())
-            && !self.front.as_ref().is_some_and(Front::is_loading)
-            && !self.common.icons.is_loading()
+        busy
+            || self.shelf.as_ref().is_some_and(|s| !covered && s.is_loading())
+            || self.front.as_ref().is_some_and(Front::is_loading)
+            || self.common.icons.is_loading()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn pretend_drives(&mut self, drives: Vec<PathBuf>) {
+        if let Some(home) = &mut self.home {
+            home.pretend_drives(drives);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn show_pictures(&mut self) {
+        if let Some(shelf) = &mut self.shelf {
+            shelf.show_pictures();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn middle_of_tile(&self, number: usize) -> Option<(f32, f32)> {
+        self.shelf.as_ref()?.middle_of_tile(number)
     }
 
     #[cfg(debug_assertions)]
@@ -739,6 +789,11 @@ impl App {
     }
 
     fn begin(&mut self, ui: &mut Ui, start: Start) {
+        /// Several folders may be opened at once, and one question is enough for all of them.
+        static HAS_ASKED: AtomicBool = AtomicBool::new(false);
+        if start.asks_design(&self.common.config, config::has_saved_design()) {
+            self.asks_design = !HAS_ASKED.swap(true, Ordering::Relaxed);
+        }
         match start {
             Start::Home => {
                 // Samples and trial runs are not to be installed.
@@ -858,6 +913,44 @@ impl App {
     fn ask_no_more(&mut self) {
         (self.left_over, self.offers_font) = (Some(None), Some(false));
         self.toast.take_if(|toast| toast.no.is_some());
+    }
+
+    /// Another window has got an answer to the question for a design, which may have a process of its own. So this one does not ask any
+    /// more, and does not wait for an answer that would take the place of the other one. Returns whether the question has just gone away.
+    fn heed_answer(&mut self, saved: Option<Design>) -> bool {
+        let is_open = matches!(self.dialog, Some(Dialog::Design));
+        let Some(design) = saved.filter(|_| is_open || self.asks_design) else { return false };
+        self.asks_design = false;
+        self.dialog.take_if(|_| is_open);
+        // Also if somebody was just trying out another one.
+        window::set_design(design);
+        is_open
+    }
+
+    /// Asks for a design as soon as there is a page behind the question. If something else has come up, it is left for next time.
+    fn ask_design(&mut self, has_chosen: bool) {
+        self.asks_design &= !has_chosen;
+        if !self.asks_design || self.loading.is_some() {
+            return;
+        }
+        let is_busy = self.dialog.is_some() || self.front.is_some() || self.work.is_some();
+        if is_busy || self.has_page() {
+            self.asks_design = false;
+        }
+        if !is_busy && self.has_page() {
+            self.dialog = Some(Dialog::Design);
+        }
+    }
+
+    /// Another window may have changed the design, or somebody is trying one out.
+    fn follow_design(&mut self) {
+        let design = window::design();
+        if self.common.config.design != design {
+            self.common.config.design = design;
+            if let Some(Front::Show(show)) = &mut self.front {
+                show.follow_design(design);
+            }
+        }
     }
 
     /// Tells about a new version while nothing else is going on. Whoever looks at pictures is left alone.
@@ -1188,7 +1281,8 @@ impl App {
         let Some((start, coming)) = &mut self.flight else { return 1.0 };
         let coming = *coming;
         let start = *start.get_or_insert(ui.s.time);
-        let passed = ((ui.s.time - start) / SECONDS).clamp(0.0, 1.0) as f32;
+        // Even then there is one more frame, because the colors of the window follow only after it.
+        let passed = if ui.style.static_mode { 1.0 } else { ((ui.s.time - start) / SECONDS).clamp(0.0, 1.0) as f32 };
         let eased = 1.0 - (1.0 - passed).powi(3);
         ui.s.animating = true;
         if passed >= 1.0 {
@@ -1220,7 +1314,7 @@ impl App {
             Go::Leave if self.before.is_empty() => ui.s.close = true,
             Go::Leave => self.travel(ui, true),
             Go::Path(path) => self.open_path(ui, path, Arrival::default()),
-            Go::Place(place) => self.visit(ui, Spot { place: Some(place), ..Default::default() }),
+            Go::Place(place, folder) => self.visit(ui, Spot { place: Some(place), folder, ..Default::default() }),
             Go::Inside(folder) => self.visit(ui, Spot { place, folder, memory: Memory::default() }),
             Go::CloseViewer => self.leave_viewer(ui, Leave::Back),
             Go::Reload => self.reload(ui, How::Update),
@@ -1333,6 +1427,14 @@ impl App {
                 let files = shell::pick_files(hwnd, tr("압축파일에 넣을 파일 고르기", "Choose files to add to the archive"), false, None);
                 (!files.is_empty()).then_some(Go::Add(files))
             }),
+            Go::PickSources { folder } => self.common.ask_outside(ui, move |hwnd| {
+                let sources: Vec<PathBuf> = if folder {
+                    shell::pick_folder(hwnd, tr("압축할 폴더 고르기", "Choose a folder to compress"), None).into_iter().collect()
+                } else {
+                    shell::pick_files(hwnd, tr("압축할 파일 고르기", "Choose files to compress"), false, None)
+                };
+                (!sources.is_empty()).then_some(Go::Compress(sources))
+            }),
         }
     }
 
@@ -1367,7 +1469,10 @@ impl App {
             let session = Session::new().map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &std::env::temp_dir(), &e))?;
             let (mut paths, missing) = pull(&info, &tree, password, selection, &session.root, &nodes, base, &own)?;
             match then {
-                Then::Archive | Then::Paper => return Ok(Fetched { inner: Some((session, paths.remove(0))), missing: Vec::new() }),
+                Then::Archive | Then::Paper => {
+                    let member = nodes.first().map(|id| tree.path(*id)).unwrap_or_default();
+                    return Ok(Fetched { inner: Some((session, paths.remove(0), member)), missing: Vec::new() });
+                }
                 Then::Clipboard => {
                     shell::copy_files(waker.owner(), &paths).map_err(|e| Error::Other(trf!("복사하지 못했습니다. {}", "Could not copy. {}", e.message())))?;
                     session.keep();
@@ -1470,11 +1575,11 @@ impl App {
                 let then = *then;
                 self.work = None;
                 match outcome(result) {
-                    Ok(Fetched { inner: Some((session, path)), .. }) if then == Then::Paper => {
+                    Ok(Fetched { inner: Some((session, path, _)), .. }) if then == Then::Paper => {
                         let paper = Paper::start(&path, Some(session), self.common.waker);
                         self.load(ui, Coming::Paper(Box::new(paper)), Arrival::default());
                     }
-                    Ok(Fetched { inner: Some((session, path)), .. }) => self.open_inner(ui, session, path),
+                    Ok(Fetched { inner: Some((session, path, member)), .. }) => self.open_inner(ui, session, path, member),
                     Ok(Fetched { missing, .. }) if then == Then::Clipboard => match tell_missing(&missing) {
                         Some(text) => self.fail(tr("나머지만 복사했습니다", "Copied only the rest"), &text),
                         None => self.say(ui, tr("복사했습니다. 원하는 곳에 붙여 넣으세요", "Copied. Paste it wherever you like"), None),
@@ -1527,11 +1632,11 @@ impl App {
     }
 
     /// An archive inside of the current one.
-    fn open_inner(&mut self, ui: &mut Ui, session: Session, path: PathBuf) {
+    fn open_inner(&mut self, ui: &mut Ui, session: Session, path: PathBuf, member: String) {
         let Some(Place::Archive(outer)) = self.shelf.as_ref().map(|s| s.place.clone()) else { return };
         let then = reads(&path);
         let opening = Opening::start(&path, None, outer.password.clone(), then.is_some(), self.common.waker);
-        let inside = Some(Rc::new(Inside { outer, session: WindowSession::new(session) }));
+        let inside = Some(Rc::new(Inside { outer, member, session: WindowSession::new(session) }));
         self.load(ui, Coming::Archive(Box::new(opening)), Arrival { inside, then, ..Default::default() });
     }
 
@@ -1615,14 +1720,14 @@ impl App {
         if shown < 0.01 {
             return;
         }
-        let (c, t) = (ui.c, ui.t);
+        let (c, t, style) = (ui.c, ui.t, ui.style);
         c.fill(window, 0.0, t.base.alpha(shown));
         let is_film = matches!(self.front, Some(Front::Player(_)));
         for (zone, rect) in self.zones(window) {
             let over = rect.contains(ui.s.input.mouse);
             let lit = ui.glide(id(("zone", zone as u8)), over as u8 as f32, 0.14);
-            c.fill(rect, 16.0, t.tint.fade(shown * (0.35 + 0.65 * lit)));
-            c.border(rect, 16.0, t.accent.fade(shown * (0.30 + 0.70 * lit)), 2.0);
+            c.fill(rect, style.offer, t.tint.fade(shown * (0.35 + 0.65 * lit)));
+            c.border(rect, style.offer, t.accent.fade(shown * (0.30 + 0.70 * lit)), 2.0);
             let (glyph, title, detail) = match zone {
                 Zone::Add => (icon::ADD, tr("이 압축파일에 넣기", "Add to this archive"), tr("지금 보고 있는 폴더에 들어갑니다", "Goes into the folder you are looking at")),
                 Zone::Open if is_film => (icon::FOLDER_OPEN, tr("열기", "Open"), tr("자막은 이 동영상에 보이고, 다른 파일은 새로 엽니다. 동영상과 자막을 함께 놓아도 됩니다", "Subtitles are shown with this video, and other files are opened. You can drop a video together with its subtitles")),
@@ -1630,7 +1735,7 @@ impl App {
             };
             let width = rect.w - 28.0;
             let height = 84.0 + c.paragraph_height(width, detail, SMALL, 18.0, 2);
-            let mut rows = rect.center(width, height).moved(0.0, 6.0 * (1.0 - lit));
+            let mut rows = rect.center(width, height).moved(0.0, style.grow(6.0 * (1.0 - lit)));
             c.icon(rows.cut_top(46.0, 8.0), glyph, 34.0, t.accent.fade(shown));
             c.text(rows.cut_top(28.0, 2.0), title, TITLE, Align::Center, t.text.fade(shown));
             c.paragraph(rows, detail, SMALL, Align::Center, t.dim.fade(shown), 18.0, 2);
@@ -1642,18 +1747,21 @@ impl App {
     /// Progress and messages at the lower edge. Returns the action of a message.
     fn pills(&mut self, ui: &mut Ui) -> Option<Go> {
         const H: f32 = 42.0;
-        let (c, t, window) = (ui.c, ui.t, ui.window());
-        let mut bottom = window.bottom() - 80.0;
+        let (c, t, style, window) = (ui.c, ui.t, ui.style, ui.window());
+        // The bar at the lower edge is not as high in the classic design.
+        let is_low = self.has_page() && self.common.config.design == Design::Classic;
+        let mut bottom = window.bottom() - if is_low { 38.0 } else { 80.0 };
         let mut go = None;
-        // The folders of the start page must not be covered for as long as it takes somebody to answer.
-        if self.shelf.is_none() && self.toast.as_ref().is_some_and(|t| t.no.is_some()) {
+        // The folders of the start page must not be covered for as long as it takes somebody to answer. In the classic design they are at
+        // the top.
+        if !is_low && self.shelf.is_none() && self.toast.as_ref().is_some_and(|t| t.no.is_some()) {
             bottom -= 62.0;
         }
         let card = |bottom: f32, width: f32, shown: f32| {
             let rect = Rect::new(c.snap(window.cx() - width / 2.0), bottom - H + 10.0 * (1.0 - shown), width, H);
-            c.shadow(rect.moved(0.0, 4.0), 13.0, 16.0, 0.26 * shown);
-            c.fill(rect, 13.0, t.popup.fade(shown));
-            c.border(rect, 13.0, t.popup_line.fade(shown), 1.0);
+            style.shadow(c, rect.moved(0.0, 4.0), style.panel, 16.0, 0.26 * shown);
+            c.fill(rect, style.panel, t.popup.fade(shown));
+            c.border(rect, style.panel, t.popup_line.fade(shown), style.edge(c));
             rect
         };
         if let Some(work) = &self.work {
@@ -1732,14 +1840,14 @@ impl App {
         if passed < PATIENCE {
             ui.wake_in(PATIENCE - passed);
         } else {
-            let (c, t) = (ui.c, ui.t);
+            let (c, t, style) = (ui.c, ui.t, ui.style);
             let label = if fraction > 0.0 { trf!("여는 중… {}%", "Opening… {}%", (fraction * 100.0) as u32) } else { tr("여는 중…", "Opening…").to_string() };
             let card = ui.window().center(168.0, 142.0);
             let shown = ui.glide_from(id(("loading", loading.since.to_bits())), 0.0, 1.0, 0.15);
             c.layer(card.inset(-40.0), 0.0, shown, || {
-                c.shadow(card.moved(0.0, 6.0), 14.0, 22.0, 0.26);
-                c.fill(card, 14.0, t.popup);
-                c.border(card, 14.0, t.popup_line, 1.0);
+                style.shadow(c, card.moved(0.0, 6.0), style.dialog, 22.0, 0.26);
+                c.fill(card, style.dialog, t.popup);
+                c.border(card, style.dialog, t.popup_line, style.edge(c));
                 ui.spinner((card.cx(), card.y + 38.0), 13.0);
                 c.text(Rect::new(card.x, card.y + 62.0, card.w, 22.0), &label, BODY.tabular(), Align::Center, t.dim);
                 stop |= ui.button("stop-loading", Rect::new(card.cx() - 36.0, card.y + 96.0, 72.0, 32.0), None, tr("취소", "Cancel"), Look::Normal);
@@ -1756,8 +1864,7 @@ impl App {
             (None, Some(shelf)) => Some(shelf.place.name()),
             (None, None) => None,
         };
-        let own = if config::is_private() { tr("도봉집 (기록 안 함)", "DobongZip (no history)") } else { tr("도봉집", "DobongZip") };
-        let title = name.map_or(own.to_string(), |n| format!("{n} - {own}"));
+        let title = window_title(name.as_deref());
         if self.title != title {
             self.title.clone_from(&title);
             ui.later(move |hwnd| window::set_title(hwnd, &title));
@@ -1938,12 +2045,14 @@ fn launch(session: Session, file: &Path, protect: bool) -> Result<()> {
     Ok(())
 }
 
-/// Title bar with arrows, the way to the current place, settings and the buttons of the window.
-pub fn title_bar(ui: &mut Ui, common: &Common, crumbs: &[(String, Step)], go: &mut Option<Go>) {
-    let (c, t, window) = (ui.c, ui.t, ui.window());
-    ui.drag_area(Rect { h: BAR, ..window });
-    let taken = ui.caption_buttons(BAR, true, true);
-    let mut row = Rect::new(10.0, 6.0, window.w - taken - 16.0, 34.0);
+/// What the window is called with this open in it.
+fn window_title(name: Option<&str>) -> String {
+    let own = if config::is_private() { tr("도봉집 (기록 안 함)", "DobongZip (no history)") } else { tr("도봉집", "DobongZip") };
+    name.map_or(own.to_string(), |n| format!("{n} - {own}"))
+}
+
+/// Settings, and a sign if nothing is recorded, at the right end of a title bar.
+fn title_tools(ui: &mut Ui, common: &Common, row: &mut Rect, go: &mut Option<Go>) {
     let settings = row.cut_right(36.0, 10.0);
     ui.no_drag(settings);
     if ui.icon_button("settings", settings, icon::SETTINGS, tr("설정", "Settings"), true) {
@@ -1952,10 +2061,30 @@ pub fn title_bar(ui: &mut Ui, common: &Common, crumbs: &[(String, Step)], go: &m
     if common.config.is_secret() {
         let sign = row.cut_right(24.0, 2.0);
         ui.no_drag(sign);
-        c.icon(sign, icon::EYE_OFF, 14.0, t.dim);
+        ui.c.icon(sign, icon::EYE_OFF, 14.0, ui.t.dim);
         let tip = if config::is_private() { chrome::PRIVATE.get() } else { tr("무엇을 열었는지 기록하지 않습니다 (설정)", "What you open is not recorded (Settings)") };
         ui.tip(id("no-records"), sign, ui.is_over(sign), tip);
     }
+}
+
+/// Title bar of the classic design: [`SLIM`] high, with what is open in it, settings and the buttons of the window.
+pub fn slim_title_bar(ui: &mut Ui, common: &Common, name: Option<&str>, go: &mut Option<Go>) {
+    let (c, t, window) = (ui.c, ui.t, ui.window());
+    ui.drag_area(Rect { h: SLIM, ..window });
+    let taken = ui.caption_buttons(SLIM, true, true);
+    let mut row = Rect::new(9.0, 3.0, window.w - taken - 13.0, SLIM - 6.0);
+    title_tools(ui, common, &mut row, go);
+    emblem(c, row.cut_left(16.0, 8.0).center(16.0, 16.0));
+    c.text(row, &window_title(name), BODY, Align::Left, if ui.s.active_window { t.text } else { t.dim });
+}
+
+/// Title bar with arrows, the way to the current place, settings and the buttons of the window.
+pub fn title_bar(ui: &mut Ui, common: &Common, crumbs: &[(String, Step)], go: &mut Option<Go>) {
+    let (c, t, window) = (ui.c, ui.t, ui.window());
+    ui.drag_area(Rect { h: BAR, ..window });
+    let taken = ui.caption_buttons(BAR, true, true);
+    let mut row = Rect::new(10.0, 6.0, window.w - taken - 16.0, 34.0);
+    title_tools(ui, common, &mut row, go);
     if crumbs.is_empty() && !common.back && !common.forward {
         emblem(c, Rect::new(18.0, 13.0, 20.0, 20.0));
         c.text(Rect::new(47.0, 6.0, 200.0, 34.0), tr("도봉집", "DobongZip"), STRONG, Align::Left, t.text);
@@ -1971,21 +2100,27 @@ pub fn title_bar(ui: &mut Ui, common: &Common, crumbs: &[(String, Step)], go: &m
     }
     row.cut_left(5.0, 0.0);
     let home = row.cut_left(34.0, 0.0);
-    let Some(last) = crumbs.len().checked_sub(1) else {
+    if crumbs.is_empty() {
         emblem(c, home.center(20.0, 20.0));
         c.text(Rect { x: row.x + 4.0, ..row }, tr("도봉집", "DobongZip"), STRONG, Align::Left, t.text);
         return;
-    };
+    }
     ui.no_drag(home);
     let touch = ui.touch(id("home"), home);
     let hover = ui.glide(id("home"), touch.hovered as u8 as f32, 0.14);
-    c.fill(home, 8.0, t.hover.fade(hover));
+    c.fill(home, ui.style.tool, t.hover.fade(hover));
     emblem(c, home.center(20.0, 20.0));
     ui.tip(id("home"), home, touch.hovered, tr("처음 화면", "Home"));
     if touch.clicked {
         *go = Some(Go::Home);
     }
+    crumb_row(ui, row, crumbs, go);
+}
 
+/// The way to the current place. Each step leads there.
+pub fn crumb_row(ui: &mut Ui, mut row: Rect, crumbs: &[(String, Step)], go: &mut Option<Go>) {
+    let (c, t) = (ui.c, ui.t);
+    let Some(last) = crumbs.len().checked_sub(1) else { return };
     // As many steps as fit, counted from the end. The first one is the start page.
     const ARROW: f32 = 15.0;
     let width = |i: usize| c.text_width(&crumbs[i].0, if i == last { STRONG } else { BODY }).min(280.0).ceil() + 15.0;
@@ -2019,7 +2154,7 @@ pub fn title_bar(ui: &mut Ui, common: &Common, crumbs: &[(String, Step)], go: &m
         ui.no_drag(rect);
         let touch = ui.touch(id, rect);
         let hover = ui.glide(id, touch.hovered as u8 as f32, 0.14);
-        c.fill(rect.inset_xy(0.0, 2.0), 7.0, t.hover.fade(hover));
+        c.fill(rect.inset_xy(0.0, 2.0), ui.style.item, t.hover.fade(hover));
         c.text(rect.inset_xy(7.0, 0.0), label, BODY, Align::Left, t.dim.mix(t.text, hover));
         if touch.clicked {
             *go = Some(step.clone().into());
@@ -2030,14 +2165,26 @@ pub fn title_bar(ui: &mut Ui, common: &Common, crumbs: &[(String, Step)], go: &m
 impl View for App {
     fn frame(&mut self, ui: &mut Ui) {
         self.receive(ui);
+        // Before anything is done with a click on the question. This is asked again and again, but only until somebody has answered.
+        let is_waiting = self.asks_design || matches!(self.dialog, Some(Dialog::Design));
+        let is_answered = is_waiting && self.heed_answer(config::saved_design());
+        if is_answered {
+            ui.s.focus = None;
+            ui.s.animating = true;
+        }
+        self.follow_design();
         self.supervise(ui);
+        if self.asks_design {
+            self.ask_design(config::has_saved_design());
+        }
         self.look_for_news(ui);
         self.common.back = !self.before.is_empty();
         self.common.forward = !self.after.is_empty();
         let shown = self.advance_flight(ui);
         let covered = self.front.is_some() && shown >= 1.0;
         let waiting = self.loading.as_ref().is_some_and(|l| l.arrival.how != How::Quietly);
-        let modal = self.dialog.is_some() || waiting;
+        // A click that was meant for the question does not go to what was below it.
+        let modal = self.dialog.is_some() || waiting || is_answered;
         let mut go = None;
 
         ui.block(modal || self.front.is_some());
@@ -2129,6 +2276,10 @@ impl View for App {
         }
         if let Some(front) = &mut self.front {
             front.remember();
+        }
+        if matches!(self.dialog, Some(Dialog::Design)) {
+            // Nobody has decided, so other windows go back to what they were.
+            window::set_design(Config::load().design);
         }
         true
     }
@@ -2232,6 +2383,161 @@ mod tests {
             assert_eq!(films_among(tree, nodes, 0), None);
         }
         assert!(is_called(tree, a, "a.mp4") && !is_called(tree, b, "a.mp4") && !is_called(tree, 999, "a.mp4"));
+    }
+
+    #[test]
+    fn the_design_is_asked_for_once_and_only_where_it_does_not_disturb() {
+        let path = |name: &str| Start::Path(PathBuf::from(format!(r"Q:\nowhere\{name}")));
+        let config = Config::default();
+        for start in [Start::Home, path("folder"), path("a.zip"), path("a.7z")] {
+            assert!(start.asks_design(&config, false) && !start.asks_design(&config, true));
+            // Nothing is written down there, so the answer would be lost.
+            assert!(!start.asks_design(&Config { no_records: true, ..config.clone() }, false));
+            // Tests and samples are never asked.
+            assert!(!start.asks_design(&config, config::has_saved_design()));
+        }
+        let others = ["a.jpg", "a.cbz", "a.pdf", "a.epub", "a.txt", "a.mp4"].map(path).into_iter();
+        let places = [Start::Look("a.zip".into()), Start::Settings, Start::Install, Start::Welcome, Start::Update, Start::Updated, Start::Uninstall];
+        assert!(others.chain(places).all(|start| !start.asks_design(&config, false)));
+
+        // What a window that has just come up does with that.
+        let app = |prepare: fn(&mut App)| {
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            app.asks_design = true;
+            prepare(&mut app);
+            app.ask_design(false);
+            app
+        };
+        let is_asked = |app: &App| matches!(app.dialog, Some(Dialog::Design));
+        let mut plain = app(|_| {});
+        assert!(is_asked(&plain) && !plain.asks_design);
+        plain.dialog = None;
+        plain.ask_design(false);
+        assert!(!is_asked(&plain));
+        // There is nothing behind it yet.
+        let mut early = app(|app| app.home = None);
+        assert!(!is_asked(&early) && early.asks_design);
+        early.home = Some(Home::new());
+        early.ask_design(false);
+        assert!(is_asked(&early));
+        // Another window has got the answer in the meantime.
+        let mut late = app(|app| app.home = None);
+        late.home = Some(Home::new());
+        late.ask_design(true);
+        assert!(!is_asked(&late) && !late.asks_design);
+        // Something else has come first, so it does not come after that either.
+        let mut busy = app(|app| app.dialog = Some(Dialog::notice("", "")));
+        busy.dialog = None;
+        busy.ask_design(false);
+        assert!(!is_asked(&busy) && !busy.asks_design);
+    }
+
+    #[test]
+    fn an_answer_in_another_window_is_enough() {
+        let app = |asks_design: bool, dialog: Option<Dialog>| {
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            (app.asks_design, app.dialog) = (asks_design, dialog);
+            app
+        };
+        // Somebody tries out one design here and decides for the other one there.
+        for (tried, saved) in [(Design::Classic, Design::Default), (Design::Default, Design::Classic)] {
+            let mut open = app(false, Some(Dialog::Design));
+            window::try_design(tried);
+            assert!(!open.heed_answer(None) && matches!(open.dialog, Some(Dialog::Design)) && window::design() == tried);
+            assert!(open.heed_answer(Some(saved)) && open.dialog.is_none());
+            open.follow_design();
+            assert_eq!((window::design(), open.common.config.design), (saved, saved));
+            // Nothing is left of the question.
+            open.ask_design(false);
+            assert!(open.dialog.is_none() && !open.heed_answer(Some(tried)) && window::design() == saved);
+        }
+        // It was about to come up, but something else is there.
+        let mut soon = app(true, Some(Dialog::notice("", "")));
+        window::set_design(Design::Default);
+        assert!(!soon.heed_answer(Some(Design::Classic)) && matches!(soon.dialog, Some(Dialog::Notice { .. })));
+        assert!(!soon.asks_design && window::design() == Design::Classic);
+        window::set_design(Design::Default);
+    }
+
+    #[test]
+    fn a_window_follows_the_design() {
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        window::try_design(Design::Classic);
+        app.follow_design();
+        assert_eq!(app.common.config, Config { design: Design::Classic, ..Config::default() });
+        window::set_design(Design::Default);
+        app.follow_design();
+        assert_eq!(app.common.config, Config::default());
+    }
+
+    /// No frame is drawn for nothing: neither with the start page alone nor with the question on top of it.
+    #[test]
+    fn a_static_window_comes_to_rest_at_once() {
+        let _com = shell::ShellThread::new();
+        let c = Canvas::offscreen(1040.0, 700.0, 1.0).unwrap();
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        // This test is not to look for a new version.
+        (app.start, app.has_looked) = (None, true);
+        app.ask_no_more();
+        let mut state = State::default();
+        (state.style, state.active_window, state.input.mouse) = (Design::Classic.style(), true, (300.0, 640.0));
+        for dialog in [None, Some(Dialog::Design)] {
+            app.dialog = dialog;
+            let mut frames = 0;
+            loop {
+                (state.time, state.dt) = (state.time + 1.0 / 60.0, 1.0 / 60.0);
+                c.begin(Color::BLACK);
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                app.frame(&mut ui);
+                ui.end();
+                c.end(false).unwrap();
+                frames += 1;
+                if !state.animating {
+                    break;
+                }
+                assert!(frames < 4, "still moving");
+            }
+        }
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    /// The viewer goes away in a single frame, but nothing else of what comes with that is left out.
+    #[test]
+    fn the_viewer_comes_and_goes_at_once_in_a_static_design() {
+        let _com = shell::ShellThread::new();
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+
+        for (style, is_static) in [(Design::Classic.style(), true), (Design::Default.style(), false)] {
+            let album = Album { store: Arc::new(Store::files(Vec::new())), entries: vec![viewer::Entry { id: 0, name: "1.png".into(), size: 0 }], origin: Origin::Folder(r"Q:\nowhere".into()), whole: true, is_book: false, right_to_left: false };
+            let mut show = Show::new(album, Begin::First, None, &Config::default(), Waker::none());
+            show.changed = true;
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            let mut state = State::default();
+            (state.style, state.time) = (style, 5.0);
+            (app.front, app.flight) = (Some(Front::Show(Box::new(show))), Some((None, true)));
+            let shown = app.advance_flight(&mut Ui::begin(&c, DARK, &mut state));
+            // The colors of the window follow in the frame after that.
+            assert_eq!((shown, app.flight.is_none(), state.animating), if is_static { (1.0, true, true) } else { (0.0, false, true) });
+
+            app.flight = Some((None, false));
+            app.toast = Some(Toast { text: "deleted".into(), action: None, no: None, until: 6.0 });
+            let shown = app.advance_flight(&mut Ui::begin(&c, DARK, &mut state));
+            assert_eq!((shown, app.front.is_none(), app.stale), if is_static { (0.0, true, true) } else { (1.0, false, false) });
+            if !is_static {
+                state.time += 1.0;
+                assert_eq!(app.advance_flight(&mut Ui::begin(&c, DARK, &mut state)), 0.0);
+            }
+            assert!(state.animating && app.stale && app.front.is_none() && app.flight.is_none());
+            // There is time to read what has been said meanwhile.
+            assert_eq!(app.toast.unwrap().until, state.time + 4.0);
+            // Nothing goes on after that.
+            app.toast = None;
+            assert_eq!(app.advance_flight(&mut Ui::begin(&c, DARK, &mut state)), 1.0);
+            assert!(!state.animating);
+        }
+        drop(c);
+        crate::gfx::shutdown();
     }
 
     /// Waits for something that is on its way, but not forever.

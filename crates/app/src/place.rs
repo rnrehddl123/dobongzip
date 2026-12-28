@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use dz_engine::extract::Selection;
 use dz_engine::identity::Identity;
+use dz_engine::lang::Text;
 use dz_engine::{names, util, ArchiveInfo, Item};
 
 use crate::epub::Fault;
@@ -77,6 +78,8 @@ pub struct Bundle {
 
 pub struct Inside {
     pub outer: Rc<Bundle>,
+    /// Logical path of this archive inside `outer` (e.g. `"Series/Vol1/inner.zip"`).
+    pub member: String,
     /// Holds the inner archive as a file, as long as anything refers to it.
     #[allow(dead_code)]
     pub session: WindowSession,
@@ -105,7 +108,22 @@ impl Bundle {
 
     /// Whether files can be added and removed.
     pub fn can_change(&self) -> bool {
-        self.inside.is_none() && !self.info.is_split() && !self.info.damaged && matches!(self.info.format.as_str(), "zip" | "7z")
+        self.why_fixed().is_none()
+    }
+
+    /// Why files can be neither added nor removed.
+    pub fn why_fixed(&self) -> Option<Text> {
+        if self.inside.is_some() {
+            Some(Text("다른 압축파일 안에 있어 바꿀 수 없습니다", "It is inside another archive, so it cannot be changed"))
+        } else if self.info.is_split() {
+            Some(Text("분할된 압축파일은 바꿀 수 없습니다", "Split archives cannot be changed"))
+        } else if self.info.damaged {
+            Some(Text("손상된 압축파일은 바꿀 수 없습니다", "Damaged archives cannot be changed"))
+        } else if !matches!(self.info.format.as_str(), "zip" | "7z") {
+            Some(Text("ZIP과 7Z만 바꿀 수 있습니다", "Only ZIP and 7Z archives can be changed"))
+        } else {
+            None
+        }
     }
 
     /// Showing single pictures does not mean reading gigabytes of other files first.

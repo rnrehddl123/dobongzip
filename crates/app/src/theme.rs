@@ -94,6 +94,8 @@ pub const TITLE: Font = Font::new(20.0, 700);
 pub mod icon {
     pub const BACK: char = '\u{E72B}';
     pub const FORWARD: char = '\u{E72A}';
+    pub const UP: char = '\u{E74A}';
+    pub const HOME: char = '\u{E80F}';
     pub const CHEVRON: char = '\u{E76C}';
     pub const CHEVRON_LEFT: char = '\u{E76B}';
     pub const SEARCH: char = '\u{E721}';
@@ -155,4 +157,5 @@ pub mod icon {
     pub const REPEAT: char = '\u{E8EE}';
     pub const SUBTITLES: char = '\u{E7F0}';
     pub const MUSIC: char = '\u{E8D6}';
+    pub const GLOBE: char = '\u{E774}';
 }

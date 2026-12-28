@@ -1,13 +1,20 @@
 //! Draws windows into image files without showing them, for looking at the design. Not part of release builds.
+//!
+//! `DobongZip --shots <folder> [group] [light|dark] [--design default|classic] [--scale 1|1.25|1.5|1.75|2] [--lang ko|en]
+//! [--font pretendard|malgun] [--tree]`
+//!
+//! With `--tree`, every kind of picture has a folder of its own: `<folder>\<design>\<lang>\<theme>\<font>\<dpi>`. The samples that can
+//! be seen in them are always in `<folder>\demo`, and "none" as the group only makes those.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use dz_engine::create::{create, CreateOptions, Kind, Level};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::app::{App, Start};
-use crate::config::{self, Config};
+use crate::config::{self, Config, Design};
 use crate::gfx::{self, Align, Canvas, Color, Font, Pixels, Rect};
 use crate::job::{CreateRequest, ExtractRequest, Request};
 use crate::mountain::{landscape, Scenery};
@@ -15,7 +22,121 @@ use crate::player::{Films, Player};
 use crate::theme::{Theme, BODY, DARK, LIGHT, TITLE};
 use crate::ui::{Key, State, Ui};
 use crate::viewer::Origin;
-use crate::window::{set_theme, ThemeChoice, View, Waker};
+use crate::window::{self, set_theme, ThemeChoice, View, Waker};
+
+/// So many percent of the usual size, for all windows.
+static SCALE: AtomicU32 = AtomicU32::new(150);
+
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Face {
+    Pretendard,
+    /// What Windows has.
+    Malgun,
+}
+
+/// What somebody wants to see.
+#[derive(Debug, PartialEq)]
+pub struct Order {
+    /// Only what begins like this.
+    only: Option<String>,
+    is_dark: Option<bool>,
+    design: Design,
+    scale: u32,
+    is_english: Option<bool>,
+    /// `None` takes the one that everybody sees on this computer.
+    face: Option<Face>,
+    is_tree: bool,
+}
+
+impl Order {
+    pub fn parse(words: &[&str]) -> Result<Order, String> {
+        let mut order = Order { only: None, is_dark: None, design: Design::Default, scale: 150, is_english: None, face: None, is_tree: false };
+        let (mut words, mut plain) = (words.iter().copied(), Vec::new());
+        while let Some(word) = words.next() {
+            if !word.starts_with("--") {
+                plain.push(word);
+                continue;
+            }
+            if word == "--tree" {
+                order.is_tree = true;
+                continue;
+            }
+            let value = words.next().unwrap_or_default();
+            match (word, value) {
+                ("--design", "default") => order.design = Design::Default,
+                ("--design", "classic") => order.design = Design::Classic,
+                ("--lang", "ko" | "en") => order.is_english = Some(value == "en"),
+                ("--font", "pretendard") => order.face = Some(Face::Pretendard),
+                ("--font", "malgun") => order.face = Some(Face::Malgun),
+                ("--scale", _) => {
+                    let percent = value.parse::<f32>().map_or(0, |scale| (scale * 100.0).round() as u32);
+                    order.scale = Some(percent).filter(|p| [100, 125, 150, 175, 200].contains(p)).ok_or(format!("there is no scale {value:?}"))?;
+                }
+                _ => return Err(format!("nobody knows {word} {value:?}")),
+            }
+        }
+        match plain.as_slice() {
+            [] => {}
+            [only] => order.only = Some(only.to_string()),
+            [only, theme @ ("light" | "dark")] => (order.only, order.is_dark) = (Some(only.to_string()), Some(*theme == "dark")),
+            _ => return Err(format!("what is that supposed to mean: {plain:?}")),
+        }
+        Ok(order)
+    }
+
+    /// Where the pictures go.
+    fn place(&self, root: &Path, dark: bool) -> PathBuf {
+        if !self.is_tree {
+            return root.to_path_buf();
+        }
+        let names = [
+            if self.design == Design::Classic { "classic" } else { "default" },
+            if self.is_english == Some(true) { "en" } else { "ko" },
+            if dark { "dark" } else { "light" },
+            if self.face == Some(Face::Malgun) { "malgun" } else { "pretendard" },
+        ];
+        names.iter().fold(root.to_path_buf(), |path, name| path.join(name)).join(self.scale.to_string())
+    }
+
+    pub fn run(mut self, folder: &Path) {
+        crate::registry::FROZEN.store(true, Ordering::Relaxed);
+        window::set_design(self.design);
+        use_sample(Config::default());
+        std::fs::create_dir_all(folder).unwrap();
+        if self.is_tree {
+            // The names of the folders have to be true.
+            self.is_english.get_or_insert(dz_engine::lang::is_english());
+            self.face.get_or_insert(Face::Pretendard);
+        }
+        if let Some(english) = self.is_english {
+            dz_engine::lang::set_english(english);
+        }
+        match self.face {
+            None => samples(folder),
+            Some(face) => {
+                // Some of the samples have letters in them, which must not depend on what this one is written with.
+                let made = std::process::Command::new(std::env::current_exe().unwrap()).arg("--shots").arg(folder).arg("none").env_remove("DOBONGZIP_FACE").status();
+                assert!(made.unwrap().success(), "there are no samples");
+                // Nobody has written anything yet, so it is not too late for this.
+                std::env::set_var("DOBONGZIP_FACE", if face == Face::Malgun { "Malgun Gothic" } else { "Pretendard Variable,Pretendard,own" });
+                let (name, is_best) = crate::typeface::about();
+                assert!(is_best == (face == Face::Pretendard), "{face:?} is not on this computer, only {name}");
+            }
+        }
+        SCALE.store(self.scale, Ordering::Relaxed);
+        dz_engine::util::pretend_free_space(164 << 30);
+
+        if self.only.as_deref() != Some("none") {
+            draw(&self, folder);
+        }
+    }
+}
+
+/// Everything is drawn with these settings from now on, but in the design that was asked for.
+fn use_sample(config: Config) {
+    config::use_sample(Config { design: window::design(), ..config });
+}
 
 /// A window that exists only in memory.
 pub struct Screen {
@@ -26,7 +147,7 @@ pub struct Screen {
 
 impl Screen {
     fn new(width: f32, height: f32, dark: bool) -> Screen {
-        let canvas = Canvas::offscreen(width, height, 1.5).unwrap();
+        let canvas = Canvas::offscreen(width, height, SCALE.load(Ordering::Relaxed) as f32 / 100.0).unwrap();
         let mut state = State::default();
         state.active_window = true;
         state.monitor = (2560, 1440);
@@ -36,11 +157,16 @@ impl Screen {
     }
 
     fn frame(&mut self, view: &mut dyn View) {
-        self.state.dt = 1.0 / 60.0;
+        self.frame_after(view, 1.0 / 60.0);
+    }
+
+    fn frame_after(&mut self, view: &mut dyn View, seconds: f32) {
+        self.state.dt = seconds;
         self.state.time += self.state.dt as f64;
         let own = view.backdrop();
         let (color, theme) = own.unwrap_or((self.theme.base, self.theme));
         self.canvas.begin(color);
+        self.state.style = window::design().style();
         let mut ui = Ui::begin(&self.canvas, theme, &mut self.state);
         view.frame(&mut ui);
         ui.end();
@@ -164,6 +290,31 @@ fn workshop(root: &Path) -> PathBuf {
     let folder = root.join(format!("source-{}", dz_engine::util::unique_id()));
     std::fs::create_dir_all(&folder).unwrap();
     folder
+}
+
+/// A folder for what is written while pictures are drawn. Others may be drawing the same ones at the same time. Its own name must
+/// not be seen in them, because it is another one each time.
+struct Desk(PathBuf);
+
+impl Desk {
+    fn new(root: &Path) -> Desk {
+        let folder = root.join(format!("work-{}", dz_engine::util::unique_id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        Desk(folder)
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        // Something that was closed just now may still be on its way out, or a virus scanner is looking at it.
+        for _ in 0..40 {
+            if dz_engine::util::remove_tree(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("{} could not be deleted", self.0.display());
+    }
 }
 
 /// Two volumes, made once. The first one has a drawing across two pages.
@@ -508,21 +659,30 @@ fn telling(folder: &Path) -> PathBuf {
     names[0].clone()
 }
 
-/// `only` limits it to names that start like this, `theme` to "light" or "dark". "none" only makes the samples.
-pub fn run(folder: &Path, only: Option<&str>, theme: Option<&str>) {
-    crate::registry::FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
-    config::use_sample(Config::default());
-    std::fs::create_dir_all(folder).unwrap();
+/// All of them, whatever is wanted: some pictures show the folder that they are in.
+fn samples(folder: &Path) {
+    demo(folder);
+    packed_films(folder);
+    comics(folder);
+    old_comic(folder);
+    books(folder);
+    papers(folder);
+    telling(folder);
+}
+
+fn draw(order: &Order, folder: &Path) {
     let archive = demo(folder);
-    let wanted = |name: &str| only.is_none_or(|o| name.starts_with(o));
+    let wanted = |name: &str| order.only.as_ref().is_none_or(|o| name.starts_with(o));
     let drawn = std::cell::Cell::new(0);
     for dark in [false, true] {
-        if theme.is_some_and(|t| (t == "dark") != dark) {
+        if order.is_dark.is_some_and(|d| d != dark) {
             continue;
         }
+        let place = order.place(folder, dark);
+        std::fs::create_dir_all(&place).unwrap();
         let file = |name: &str| {
             drawn.set(drawn.get() + 1);
-            folder.join(format!("{name}-{}.png", if dark { "dark" } else { "light" }))
+            place.join(format!("{name}-{}.png", if dark { "dark" } else { "light" }))
         };
         if wanted("job") {
             job(&archive, folder, dark, &file);
@@ -569,20 +729,26 @@ pub fn run(folder: &Path, only: Option<&str>, theme: Option<&str>) {
         }
     }
     // Whoever has misspelled a name must not believe that everything looks right.
-    assert!(drawn.get() > 0 || only == Some("none"), "there are no pictures called {only:?} in {theme:?}");
+    assert!(drawn.get() > 0, "there are no pictures called {:?}, or not in this theme", order.only);
 }
 
 fn job(archive: &Path, folder: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
-    use crate::jobview::JobView;
-    let output = folder.join(if dark { "out-dark" } else { "out-light" });
-    let _ = std::fs::remove_dir_all(&output);
-    let start = |request: Request| JobView::new(vec![request], Config::default(), Waker::none(), None);
+    use crate::config::NewFolder;
+    use crate::job::Phase;
+    use crate::jobview::{JobView, Pretended};
+    let desk = Desk::new(folder);
+    let output = desk.0.join("out");
+    let start = |request: Request| {
+        let mut view = JobView::new(vec![request], Config::default(), Waker::none(), None);
+        view.pretend_folder(&output, r"D:\사진\산행");
+        view
+    };
     let request = || ExtractRequest { destination: Some(output.clone()), ..ExtractRequest::new(archive.to_path_buf(), false) };
 
     let mut view = start(Request::Extract(request()));
     let mut screen = Screen::new(500.0, 330.0, dark);
     screen.run(&mut view, 0.25);
-    view.pretend(Some((0.63, 182 << 20, 2890 << 20)));
+    view.pretend(Some(Pretended::default()));
     screen.run(&mut view, 2.0);
     screen.save(&file("job-running"));
     view.pretend(None);
@@ -609,10 +775,8 @@ fn job(archive: &Path, folder: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf
     screen.save(&file("job-error"));
 
     let locked = output.join("비밀.7z");
-    if !locked.is_file() {
-        let options = CreateOptions { password: Some("1234".into()), encrypt_names: true, ..CreateOptions::new(locked.clone(), Kind::SevenZip) };
-        create(&[folder.join("demo/source/준비물.txt")], &options, &Default::default()).unwrap();
-    }
+    let options = CreateOptions { password: Some("1234".into()), encrypt_names: true, ..CreateOptions::new(locked.clone(), Kind::SevenZip) };
+    create(&[folder.join("demo/source/준비물.txt")], &options, &Default::default()).unwrap();
     let mut view = start(Request::Extract(ExtractRequest { destination: Some(output.clone()), ..ExtractRequest::new(locked, false) }));
     let mut screen = Screen::new(500.0, 330.0, dark);
     screen.run(&mut view, 0.8);
@@ -629,7 +793,35 @@ fn job(archive: &Path, folder: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf
     let mut screen = Screen::new(500.0, 330.0, dark);
     screen.run(&mut view, 1.8);
     screen.save(&file("job-created"));
-    let _ = std::fs::remove_dir_all(&output);
+    if window::design() != Design::Classic {
+        return;
+    }
+
+    // Only the bar shows the difference between all of these.
+    let opening = Pretended { phase: Phase::Opening, fraction: 0.0, done: 0, total: 0, files: (0, 0), ..Pretended::default() };
+    let second = Pretended { number: 1, count: 3, ..Pretended::default() };
+    for (name, pretended, pauses) in [("job-opening", opening, false), ("job-paused", Pretended::default(), true), ("job-queue", second, false)] {
+        let mut view = start(Request::Extract(request()));
+        let mut screen = Screen::new(500.0, 330.0, dark);
+        screen.run(&mut view, 0.25);
+        view.pretend(Some(pretended));
+        screen.run(&mut view, 1.0);
+        if pauses {
+            view.pause();
+            screen.run(&mut view, 0.1);
+        }
+        screen.save(&file(name));
+    }
+
+    // Everything is there already the second time.
+    let config = Config { new_folder: NewFolder::Never, ..Config::default() };
+    let request = || Request::Extract(ExtractRequest { destination: Some(output.join("same")), ..ExtractRequest::new(archive.to_path_buf(), false) });
+    for _ in 0..2 {
+        let mut view = JobView::new(vec![request()], config.clone(), Waker::none(), None);
+        let mut screen = Screen::new(500.0, 330.0, dark);
+        screen.run(&mut view, 1.5);
+        screen.save(&file("job-conflict"));
+    }
 }
 
 /// The main window with its own clock.
@@ -661,6 +853,30 @@ impl Stage {
         self.screen.run(&mut self.app, seconds);
     }
 
+    /// The same for pictures of something that moves. What has been loaded by then must not depend on how fast this computer is.
+    fn run_loaded(&mut self, seconds: f32) {
+        for _ in 0..(seconds * 60.0).ceil() as u32 {
+            self.load();
+            self.screen.frame(&mut self.app);
+        }
+        self.load();
+    }
+
+    /// Runs until everything is loaded while the clock of the window stands still.
+    fn load(&mut self) {
+        let mut calm = 0;
+        for _ in 0..6000 {
+            self.screen.frame_after(&mut self.app, 0.0);
+            calm = if self.app.is_loading() { 0 } else { calm + 1 };
+            // What has only just come into view is asked for a little later.
+            if calm > 5 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("never loaded");
+    }
+
     fn click(&mut self, x: f32, y: f32) {
         self.screen.click(&mut self.app, x, y, false);
     }
@@ -678,6 +894,13 @@ impl Stage {
 
     fn key(&mut self, code: VIRTUAL_KEY) {
         self.screen.key(&mut self.app, code);
+    }
+
+    /// In the classic design, with the keyboard, because where the button is depends on the font and the language.
+    fn open_view_menu(&mut self) {
+        self.screen.state.focus = Some(crate::toolbar::tool_id(crate::command::MENU_VIEW));
+        self.key(VK_DOWN);
+        self.run(0.2);
     }
 
     /// Presses the mouse button at one place and lets go of it at another one.
@@ -714,6 +937,11 @@ impl Stage {
 
 const SIZE: (f32, f32) = (1040.0, 700.0);
 
+/// Where to click for a row of the list, counted from zero. In the default design that is `usual`.
+fn row(number: usize, usual: f32) -> f32 {
+    if window::design() == Design::Classic { 145.0 + 26.0 * number as f32 } else { usual }
+}
+
 fn home(dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     let recent = [
         r"D:\사진\도봉산 가을 산행.zip",
@@ -736,37 +964,77 @@ fn home(dark: bool, file: &dyn Fn(&str) -> PathBuf) {
         stage.settle();
         stage.save(file(name));
     }
+    if window::design() != Design::Classic {
+        return;
+    }
+
+    let small = (640.0, 470.0);
+    use_sample(Config { no_records: true, ..Config::default() });
+    for (name, recent) in [("home-secret", &recent[..]), ("home-secret-empty", &[])] {
+        let mut stage = Stage::new(Start::Home, SIZE, dark);
+        stage.app.pretend_recent(recent.iter().map(PathBuf::from).collect());
+        stage.settle();
+        stage.save(file(name));
+    }
+    use_sample(Config::default());
+    // More drives than there is room for, and a row with the mouse over it.
+    let mut stage = Stage::new(Start::Home, small, dark);
+    stage.app.pretend_recent(recent.iter().map(PathBuf::from).collect());
+    stage.app.pretend_drives(('C'..='N').map(|letter| format!(r"{letter}:\").into()).collect());
+    stage.screen.mouse(120.0, row(2, 0.0));
+    stage.settle();
+    stage.run(0.6);
+    stage.save(file("home-drives"));
+    stage.screen.state.focus = Some(crate::ui::id("more-drives"));
+    stage.key(VK_DOWN);
+    stage.run(0.2);
+    stage.save(file("home-drives-menu"));
 }
 
 fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     let mut stage = Stage::new(Start::Path(archive.to_path_buf()), SIZE, dark);
     stage.settle();
     stage.save(file("shelf-archive"));
-    stage.click(300.0, 260.0);
-    stage.right_click(300.0, 260.0);
+    let at = row(3, 260.0);
+    stage.click(300.0, at);
+    stage.right_click(300.0, at);
     stage.run(0.4);
     stage.save(file("shelf-menu"));
     stage.key(VK_ESCAPE);
     stage.key(VK_ESCAPE);
 
     // Into the folder with the pictures.
-    stage.double_click(300.0, 190.0);
-    stage.run(0.05);
+    stage.double_click(300.0, row(1, 190.0));
+    stage.run_loaded(0.05);
     stage.save(file("shelf-enter"));
     stage.settle();
-    stage.screen.mouse(420.0, 330.0);
+    let is_classic = window::design() == Design::Classic;
+    let mut tile = (420.0, 330.0);
+    if is_classic {
+        // Nothing but the menu leads from the list to the pictures with the keyboard.
+        stage.open_view_menu();
+        stage.save(file("shelf-view-menu"));
+        stage.key(VK_DOWN);
+        stage.key(VK_DOWN);
+        stage.key(VK_RETURN);
+        stage.settle();
+        tile = stage.app.middle_of_tile(1).expect("the menu shows no pictures");
+    }
+    stage.screen.mouse(tile.0, tile.1);
     stage.run(0.6);
     stage.save(file("shelf-gallery"));
 
     // A thumbnail grows into the viewer and shrinks back.
-    stage.double_click(420.0, 330.0);
-    for (name, seconds) in [("flight-1", 0.034), ("flight-2", 0.05), ("flight-3", 0.09)] {
-        stage.run(seconds);
+    stage.double_click(tile.0, tile.1);
+    let flights = [("flight-1", 0.034), ("flight-2", 0.05), ("flight-3", 0.09)];
+    // Without motion, it is there with the first of them.
+    for (name, seconds) in flights.into_iter().take(if is_classic { 1 } else { 3 }) {
+        stage.run_loaded(seconds);
         stage.save(file(name));
     }
     stage.settle();
     stage.key(VK_ESCAPE);
-    stage.run(0.08);
+    stage.run_loaded(0.08);
     stage.save(file("flight-back"));
     stage.settle();
 
@@ -780,7 +1048,7 @@ fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBu
     let folder = archive.parent().unwrap().to_path_buf();
     let mut stage = Stage::new(Start::Path(folder), SIZE, dark);
     stage.settle();
-    stage.click(300.0, 198.0);
+    stage.click(300.0, row(1, 198.0));
     stage.settle();
     stage.save(file("shelf-folder"));
 
@@ -792,7 +1060,11 @@ fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBu
     for (name, archive) in [("shelf-film-stored", archive), ("shelf-film-packed", films)] {
         let mut stage = Stage::new(Start::Path(archive.to_path_buf()), SIZE, dark);
         stage.settle();
-        stage.screen.mouse(560.0, 666.0);
+        if is_classic {
+            stage.open_view_menu();
+        } else {
+            stage.screen.mouse(560.0, 666.0);
+        }
         stage.run(0.8);
         stage.save(file(name));
     }
@@ -846,6 +1118,12 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
         }
         stage.key(VK_ESCAPE);
         stage.run(0.1);
+    }
+    // Only with the new design, because it looks the same in both of them but for the shapes.
+    if window::design() == Design::Classic {
+        stage.app.ask(Dialog::Design);
+        stage.run(0.8);
+        stage.save(file("dialog-design"));
     }
 }
 
@@ -923,12 +1201,13 @@ fn facts(first: &Path, file: &dyn Fn(&str) -> PathBuf) {
 
 /// The same for films.
 fn facts_of_films(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
-    config::use_sample(Config { video_volume: 0, video_loop: true, ..Config::default() });
+    use_sample(Config { video_volume: 0, video_loop: true, ..Config::default() });
     let mut stage = Stage::new(Start::Path(film.to_path_buf()), (1100.0, 720.0), true);
     stage.settle();
     stage.key(VK_SPACE);
-    // Everything can be seen from before.
+    // Everything can be seen from before. The controls go away again.
     stage.settle();
+    stage.run(4.0);
     stage.screen.mouse(900.0, 200.0);
     stage.run(0.5);
     stage.save(file("facts-film"));
@@ -942,17 +1221,23 @@ fn facts_of_films(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
     stage.save(file("facts-film-brief"));
     stage.key(VK_NEXT);
     stage.settle();
+    stage.run(4.0);
     stage.save(file("facts-film-card"));
-    config::use_sample(Config::default());
+    use_sample(Config::default());
 }
 
 fn player(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
     // Nobody wants to hear it.
-    config::use_sample(Config { video_volume: 0, video_loop: true, ..Config::default() });
+    use_sample(Config { video_volume: 0, video_loop: true, ..Config::default() });
     let mut stage = Stage::new(Start::Path(film.to_path_buf()), (1100.0, 720.0), true);
     stage.settle();
     stage.key(VK_SPACE);
     stage.screen.mouse(520.0, 640.0);
+    stage.run(0.6);
+    // It has come to a stop somewhere. This is always the same place.
+    stage.click(334.0, 709.0);
+    stage.screen.mouse(520.0, 640.0);
+    stage.settle();
     stage.run(0.6);
     stage.save(file("player"));
     stage.click(727.0, 676.0);
@@ -992,7 +1277,7 @@ fn player(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
     screen.click(&mut page, 710.0, 421.0, false);
     screen.run(&mut page, 0.5);
     screen.save(&file("player-bring"));
-    config::use_sample(Config::default());
+    use_sample(Config::default());
 }
 
 /// What can be set, for beginners or for experts.
@@ -1028,7 +1313,7 @@ fn options(archive: &Path, folder: &Path, dark: bool, expert: bool, file: &dyn F
             stage.screen.frame(&mut stage.app);
         }
     };
-    config::use_sample(Config { expert, ..Config::default() });
+    use_sample(Config { expert, ..Config::default() });
     for tab in Tab::ALL {
         scroll_through(Dialog::settings(tab), (644.0, 664.0), &format!("{tab:?}"), &|_| {});
     }
@@ -1049,11 +1334,11 @@ fn options(archive: &Path, folder: &Path, dark: bool, expert: bool, file: &dyn F
 
     // Something has been changed, which beginners get to know as well.
     let method = dz_engine::create::Method::Lzma;
-    config::use_sample(Config { expert, zip_method: method, threads: 2, counter: Counter::Never, ..Config::default() });
+    use_sample(Config { expert, zip_method: method, threads: 2, counter: Counter::Never, ..Config::default() });
     scroll_through(Dialog::settings(Tab::Compressing), (644.0, 664.0), "changed", &|stage| {
         if expert {
             // The list of all sizes.
-            stage.click(541.0, 540.0);
+            stage.click(541.0, if window::design() == Design::Classic { 463.0 } else { 540.0 });
             stage.run(0.4);
             stage.save(file("options-expert-list"));
             stage.key(VK_ESCAPE);
@@ -1064,7 +1349,8 @@ fn options(archive: &Path, folder: &Path, dark: bool, expert: bool, file: &dyn F
     }
 
     // Files with the same names.
-    let output = folder.join(if dark { "same-dark" } else { "same-light" });
+    let desk = Desk::new(folder);
+    let output = desk.0.join("same");
     let config = Config { expert: true, new_folder: NewFolder::Never, ..Config::default() };
     let request = || Request::Extract(ExtractRequest { destination: Some(output.clone()), ..ExtractRequest::new(archive.to_path_buf(), false) });
     for _ in 0..2 {
@@ -1073,14 +1359,13 @@ fn options(archive: &Path, folder: &Path, dark: bool, expert: bool, file: &dyn F
         screen.run(&mut view, 1.5);
         screen.save(&file("options-expert-same-names"));
     }
-    let _ = std::fs::remove_dir_all(&output);
 }
 
 /// What the viewer makes of its options.
 fn viewer_options(archive: &Path, file: &dyn Fn(&str) -> PathBuf) {
     use crate::config::{Amount, Background, Controls, Counter, PageMode, PhotoSize};
     let look = |config: Config| {
-        config::use_sample(config);
+        use_sample(config);
         let mut stage = Stage::new(Start::Look(archive.to_path_buf()), (1100.0, 720.0), false);
         stage.screen.mouse(500.0, 300.0);
         stage.settle();
@@ -1119,7 +1404,7 @@ fn viewer_options(archive: &Path, file: &dyn Fn(&str) -> PathBuf) {
         stage.run(0.5);
         stage.save(file(&format!("options-viewer-comic-{name}")));
     }
-    config::use_sample(Config::default());
+    use_sample(Config::default());
 }
 
 /// All icons in the sizes of Explorer, without any scaling.
@@ -1159,6 +1444,8 @@ fn comic(archive: &Path, file: &dyn Fn(&str) -> PathBuf) {
     stage.run(0.2);
     stage.save(file("comic-open"));
     stage.settle();
+    // What was said about the pages is gone.
+    stage.run(4.0);
     stage.screen.mouse(1200.0, 400.0);
     stage.run(0.4);
     stage.save(file("comic-pair"));
@@ -1253,7 +1540,7 @@ fn clear_comic(archive: &Path, file: &dyn Fn(&str) -> PathBuf) {
 pub fn leaf(path: &Path, folder: &Path) {
     const SIZE: (f32, f32) = (1280.0, 800.0);
     crate::registry::FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
-    config::use_sample(Config::default());
+    use_sample(Config::default());
     std::fs::create_dir_all(folder).unwrap();
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let clock = std::time::Instant::now();
@@ -1321,7 +1608,7 @@ fn paper(root: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     // Out of an archive, and back into it.
     let mut stage = Stage::new(Start::Path(root.join("읽을거리.zip")), SIZE, dark);
     stage.settle();
-    stage.double_click(300.0, 198.0);
+    stage.double_click(300.0, row(1, 198.0));
     stage.settle();
     stage.save(file("paper-inside"));
     stage.key(VK_ESCAPE);
@@ -1334,17 +1621,21 @@ fn paper(root: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     let files = [("산에서 온 편지.txt", 42), ("산행일기 화집.pdf", 100), ("읽을거리.zip", 7)].map(|(name, read)| (own(Origin::Archive(root.join(name))), read));
     let covers = [("정상에서", 65), ("내려오는 길", 100)].map(|(name, read)| (own(Origin::Folder(folders.join(name))), read));
     config::use_sample_progress(files.into_iter().chain(covers).collect());
-    config::use_sample(Config { no_records: true, ..Config::default() });
+    use_sample(Config { no_records: true, ..Config::default() });
     for (name, folder) in [("files", root), ("covers", &folders)] {
         let mut stage = Stage::new(Start::Path(folder.to_path_buf()), SIZE, dark);
         stage.settle();
         stage.save(file(&format!("paper-read-{name}")));
-        stage.click(960.0, 75.0);
+        if window::design() == Design::Classic {
+            stage.app.show_pictures();
+        } else {
+            stage.click(960.0, 75.0);
+        }
         stage.settle();
         stage.save(file(&format!("paper-read-{name}-tiles")));
     }
     config::use_sample_progress(Default::default());
-    config::use_sample(Config::default());
+    use_sample(Config::default());
 }
 
 /// Books with text.
@@ -1367,7 +1658,9 @@ fn book(first: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     stage.save(file("book-pages"));
 
     // The number of a note, letters that are selected, and a mark.
-    stage.click(253.5, 358.7);
+    // It is somewhere else in the font that Windows has.
+    let note = if crate::typeface::about().1 { 253.5 } else { 289.5 };
+    stage.click(note, 358.7);
     stage.run(0.4);
     stage.save(file("book-note"));
     stage.key(VK_ESCAPE);
@@ -1425,7 +1718,7 @@ fn book(first: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     stage.save(file("book-files"));
     let folder = first.parent().unwrap();
     let mut stage = open(folder, SIZE);
-    stage.click(300.0, 198.0);
+    stage.click(300.0, row(1, 198.0));
     stage.settle();
     stage.save(file("book-folder"));
     for (name, picture) in [("잠긴 책.epub", "book-locked"), ("빈 책.epub", "book-empty")] {
@@ -1451,11 +1744,31 @@ fn book(first: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     stage.save(file("book-small-dress"));
 
     // Another font, larger letters, and paper that does not depend on the theme.
-    config::use_sample(Config { paper: Paper::Cream, book_font: BookFont::Serif, book_size: 21, justify: false, ..Config::default() });
+    use_sample(Config { paper: Paper::Cream, book_font: BookFont::Serif, book_size: 21, justify: false, ..Config::default() });
     let mut stage = open(first, (860.0, 1000.0));
     stage.key(VK_RIGHT);
     stage.settle();
     stage.run(3.0);
     stage.save(file("book-cream"));
-    config::use_sample(Config::default());
+    use_sample(Config::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orders_say_what_to_draw_and_where() {
+        let place = |words: &[&str], dark| Order::parse(words).unwrap().place(Path::new("out"), dark);
+        let usual = Order::parse(&["job", "dark"]).unwrap();
+        assert_eq!((usual.only.as_deref(), usual.is_dark, usual.scale, usual.face), (Some("job"), Some(true), 150, None));
+        assert_eq!(place(&["job", "dark"], true), Path::new("out"));
+        assert_eq!(place(&["--tree"], false), Path::new(r"out\default\ko\light\pretendard\150"));
+        let all = ["facts", "--tree", "--design", "classic", "dark", "--scale", "1.25", "--lang", "en", "--font", "malgun"];
+        assert_eq!(place(&all, true), Path::new(r"out\classic\en\dark\malgun\125"));
+        // Nobody should look at something else than what was asked for.
+        for wrong in [&["job", "drak"][..], &["job", "dark", "more"], &["--scale", "1.3"], &["--scale"], &["--font", "arial"], &["--lang"], &["--desing", "classic"]] {
+            assert!(Order::parse(wrong).is_err(), "{wrong:?}");
+        }
+    }
 }

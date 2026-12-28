@@ -62,8 +62,8 @@ impl Licenses {
                 ui.scroll_to("license-text", 0.0);
                 ui.reset_motion(id("license-text"));
             }
-            c.fill(body, 9.0, t.raised);
-            c.border(body, 9.0, t.raised_line, 1.0);
+            c.fill(body, ui.style.control, t.raised);
+            c.border(body, ui.style.control, t.raised_line, ui.style.edge(c));
             let content = self.lines.len() as f32 * LINE + 24.0;
             let offset = ui.scroll("license-text", body, content);
             ui.push_clip(body.inset(1.0));

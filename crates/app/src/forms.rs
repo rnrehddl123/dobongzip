@@ -18,13 +18,14 @@ use crate::job::{extract_options, ExtractRequest, Request};
 use crate::licenses::Licenses;
 use crate::options::{For::Experts, Page};
 use crate::partsform::PartsForm;
-use crate::prompts::{choice_row, confirm, notice, HEADING};
+use crate::prompts::{choice_row, confirm, designs, notice, HEADING};
 use crate::settings::{Settings, Tab, SAME_NAMES};
 use crate::setupform::SetupForm;
 use crate::shell;
 use crate::theme::{icon, SMALL, STRONG};
-use crate::ui::{id, Cursor, Look, Ui};
+use crate::ui::{id, Cursor, Id, Look, Ui};
 use crate::updateform::UpdateForm;
+use crate::window;
 
 pub enum Dialog {
     Notice { title: String, text: String },
@@ -38,6 +39,8 @@ pub enum Dialog {
     Update(UpdateForm),
     Parts(PartsForm),
     Licenses(Licenses),
+    /// Comes once, as long as nobody has chosen one.
+    Design,
 }
 
 impl Dialog {
@@ -74,6 +77,20 @@ impl Dialog {
             Dialog::Update(form) => form.frame(ui, common.waker),
             Dialog::Parts(form) => form.frame(ui, common.waker),
             Dialog::Licenses(licenses) => licenses.frame(ui).then_some(None),
+            Dialog::Design => {
+                let (chosen, done) = designs(ui, common.config.design);
+                if chosen != common.config.design {
+                    // The window behind it shows what that means.
+                    common.config.design = chosen;
+                    window::try_design(chosen);
+                    ui.s.animating = true;
+                }
+                if done {
+                    config::save_design(chosen);
+                    window::set_design(chosen);
+                }
+                done.then_some(None)
+            }
         }
     }
 }
@@ -94,13 +111,13 @@ fn archives(ui: &mut Ui, files: &[PathBuf]) -> Option<Option<Go>> {
         let extract = |delete: bool| {
             Go::Jobs(names::distinct_archives(files).into_iter().map(|p| Request::Extract(ExtractRequest::new(p, delete))).collect())
         };
-        if choice_row(ui, "extract-all", body.cut_top(46.0, 7.0), tr("모두 알아서 풀기", "Extract all"), tr("각각 제자리에 풉니다", "Each one where it is")) {
+        if choice_row(ui, id("extract-all"), body.cut_top(46.0, 7.0), tr("모두 알아서 풀기", "Extract all"), tr("각각 제자리에 풉니다", "Each one where it is")) {
             result = Some(Some(extract(false)));
         }
-        if choice_row(ui, "extract-all-delete", body.cut_top(46.0, 7.0), tr("모두 풀고 삭제", "Extract all and delete"), tr("다 풀린 압축파일은 지웁니다", "Only if all went well")) {
+        if choice_row(ui, id("extract-all-delete"), body.cut_top(46.0, 7.0), tr("모두 풀고 삭제", "Extract all and delete"), tr("다 풀린 압축파일은 지웁니다", "Only if all went well")) {
             result = Some(Some(extract(true)));
         }
-        if choice_row(ui, "compress-all", body.cut_top(46.0, 0.0), tr("하나로 압축하기", "Compress into one"), "") {
+        if choice_row(ui, id("compress-all"), body.cut_top(46.0, 0.0), tr("하나로 압축하기", "Compress into one"), "") {
             result = Some(Some(Go::Compress(files.to_vec())));
         }
         if close_button(ui, card) {
@@ -204,7 +221,7 @@ impl ExtractForm {
                 for i in 0..self.places.len() {
                     let (glyph, label, path) = &self.places[i];
                     let row = body.cut_top(PLACE, 5.0);
-                    let (clicked, double) = place_row(ui, ("target", i), row, *glyph, label, &path.to_string_lossy(), self.at == i);
+                    let (clicked, double) = place_row(ui, id(("target", i)), row, *glyph, label, &path.to_string_lossy(), self.at == i);
                     if clicked {
                         self.at = i;
                     }
@@ -212,7 +229,7 @@ impl ExtractForm {
                         result = Some(Some(self.start()));
                     }
                 }
-                let (pick, _) = place_row(ui, "other-target", body.cut_top(PLACE, 12.0), icon::MORE, tr("다른 폴더 고르기…", "Choose another folder…"), "", false);
+                let (pick, _) = place_row(ui, id("other-target"), body.cut_top(PLACE, 12.0), icon::MORE, tr("다른 폴더 고르기…", "Choose another folder…"), "", false);
                 if pick {
                     let (picked, folder) = (self.picked.clone(), self.places[self.at].2.clone());
                     ui.later(move |hwnd| *picked.borrow_mut() = shell::pick_folder(hwnd, tr("어디에 풀까요?", "Where should it be extracted?"), Some(&folder)));
@@ -251,20 +268,19 @@ impl ExtractForm {
 }
 
 /// One of several places to choose from. Returns (clicked, clicked twice).
-fn place_row(ui: &mut Ui, key: impl std::hash::Hash, row: Rect, glyph: char, label: &str, detail: &str, on: bool) -> (bool, bool) {
-    let id = id(key);
-    let (c, t) = (ui.c, ui.t);
+fn place_row(ui: &mut Ui, id: Id, row: Rect, glyph: char, label: &str, detail: &str, on: bool) -> (bool, bool) {
+    let (c, t, style) = (ui.c, ui.t, ui.style);
     let touch = ui.touch(id, row);
-    let (_, by_key) = ui.focusable(id, row, 9.0);
+    let (_, by_key) = ui.focusable(id, row, style.control);
     let hover = ui.glide(id, touch.hovered as u8 as f32, 0.14);
     let lit = ui.glide(id ^ 1, on as u8 as f32, 0.16);
     if touch.hovered {
         ui.s.cursor = Cursor::Hand;
     }
-    c.fill(row, 9.0, t.raised.fade(1.0 - lit));
-    c.fill(row, 9.0, t.tint.fade(lit));
-    c.fill(row, 9.0, t.hover.fade(hover));
-    c.border(row, 9.0, t.raised_line.mix(t.accent, lit), 1.0 + 0.5 * lit);
+    c.fill(row, style.control, t.raised.fade(1.0 - lit));
+    c.fill(row, style.control, t.tint.fade(lit));
+    c.fill(row, style.control, t.hover.fade(hover));
+    c.border(row, style.control, t.raised_line.mix(t.accent, lit), style.edge(c) + 0.5 * lit);
     let mut inner = row.inset_xy(13.0, 0.0);
     c.icon(inner.cut_left(16.0, 11.0), glyph, 15.0, t.dim.mix(t.accent, lit));
     let width = c.text(inner, label, STRONG, Align::Left, t.text);

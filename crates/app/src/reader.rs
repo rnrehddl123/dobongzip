@@ -1373,11 +1373,11 @@ impl Reader {
         let card = c.snapped(card);
         ui.touch(id("note-card"), card);
         let shown = ui.glide_from(id("note"), 0.0, 1.0, 0.13);
-        c.shadow(card.moved(0.0, 5.0), 13.0, 18.0, if t.dark { 0.5 } else { 0.22 } * shown);
+        ui.style.shadow(c, card.moved(0.0, 5.0), ui.style.panel, 18.0, if t.dark { 0.5 } else { 0.22 } * shown);
         let mut goes = false;
         c.layer(card.inset(-1.0), 0.0, shown, || {
-            c.fill(card, 13.0, t.popup);
-            c.border(card, 13.0, t.popup_line, 1.0);
+            c.fill(card, ui.style.panel, t.popup);
+            c.border(card, ui.style.panel, t.popup_line, ui.style.edge(c));
             let text = Rect::new(card.x + 20.0, card.y + 16.0, width - 40.0, height);
             c.clip(text.inset_xy(-8.0, 0.0), || setting.draw(c, (text.x, text.y), t.text));
             setting.draw_above(c, (text.x, text.y), t.text, 0..most as u32);
@@ -1409,11 +1409,11 @@ impl Reader {
         let blocked = ui.is_blocked();
         ui.block(blocked || !self.dressing);
         ui.touch(id("dressing-card"), card);
-        c.shadow(card.moved(0.0, 5.0), 14.0, 20.0, if t.dark { 0.5 } else { 0.2 } * shown);
+        ui.style.shadow(c, card.moved(0.0, 5.0), ui.style.dialog, 20.0, if t.dark { 0.5 } else { 0.2 } * shown);
         let mut new = self.config.clone();
         c.layer(card.inset(-1.0), 0.0, shown, || {
-            c.fill(card, 14.0, t.popup);
-            c.border(card, 14.0, t.popup_line, 1.0);
+            c.fill(card, ui.style.dialog, t.popup);
+            c.border(card, ui.style.dialog, t.popup_line, ui.style.edge(c));
             let mut rows = card.inset_xy(18.0, 10.0);
             let mut next = |label: &str| {
                 let mut row = rows.cut_top(ROW, 0.0);
@@ -1613,8 +1613,8 @@ impl Reader {
             place = place.moved(0.0, -52.0 * foot);
         }
         let t = ui.t;
-        ui.c.shadow(place.moved(0.0, 2.0), 9.0, 8.0, if t.dark { 0.4 } else { 0.14 });
-        ui.c.fill(place, 9.0, t.popup);
+        ui.style.shadow(ui.c, place.moved(0.0, 2.0), ui.style.control, 8.0, if t.dark { 0.4 } else { 0.14 });
+        ui.c.fill(place, ui.style.control, t.popup);
         if ui.button("way-back", place, Some(icon::RETURN), &label, Look::Normal) {
             self.go_back(ui);
         }
@@ -1642,7 +1642,7 @@ fn choose<T: Copy + PartialEq>(ui: &mut Ui, key: &str, area: Rect, choices: &[(&
 
 /// A number between a button that makes it smaller and one that makes it larger.
 fn stepper(ui: &mut Ui, key: &str, area: Rect, text: &str, value: u32, step: u32, (least, most): (u32, u32)) -> u32 {
-    ui.c.fill(area, 9.0, ui.t.text.fade(0.055));
+    ui.c.fill(area, ui.style.control, ui.t.text.fade(0.055));
     let mut inner = area.inset(2.0);
     let (left, right) = (inner.cut_left(44.0, 0.0), inner.cut_right(44.0, 0.0));
     ui.c.text(inner, text, STRONG.tabular(), Align::Center, ui.t.text);

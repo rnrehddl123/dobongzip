@@ -176,7 +176,7 @@ impl SetupForm {
             let look = if self.step == Step::Remove { Look::Danger } else { Look::Primary };
             let ok = row.cut_right(ui.button_width(label, false).max(92.0), 8.0);
             if working {
-                c.fill(ok, 9.0, t.raised);
+                c.fill(ok, ui.style.control, t.raised);
                 c.text(ok, label, BODY, Align::Center, t.dim);
                 ui.spinner((ok.x - 18.0, ok.cy()), 7.5);
                 return;

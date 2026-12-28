@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 use crate::gfx::{icon_pixels, shape, Align, Canvas, Color, Font, Image, Pixels, Rect};
 use crate::theme::{icon, Theme};
 use crate::tree::{kind_of, Kind};
+use crate::ui::Ui;
 use crate::window::Waker;
 
 // ---- archives ----
@@ -329,12 +330,13 @@ fn trim(pixels: Pixels) -> Pixels {
 }
 
 /// Small rounded label such as "ZIP". Returns its width.
-pub fn chip(c: &Canvas, x: f32, cy: f32, label: &str, glyph: Option<char>, text: Color, back: Color) -> f32 {
+pub fn chip(ui: &Ui, x: f32, cy: f32, label: &str, glyph: Option<char>, text: Color, back: Color) -> f32 {
     const FONT: Font = Font::new(11.0, 700);
+    let c = ui.c;
     let glyph_space = if glyph.is_some() { 15.0 } else { 0.0 };
     let width = c.text_width(label, FONT) + 14.0 + glyph_space;
     let rect = Rect::new(x, cy - 9.5, width, 19.0);
-    c.fill(rect, 6.0, back);
+    c.fill(rect, ui.style.chip, back);
     if let Some(glyph) = glyph {
         c.icon(Rect::new(x + 6.0, rect.y, 12.0, rect.h), glyph, 10.5, text);
     }

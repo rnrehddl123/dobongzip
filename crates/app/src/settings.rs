@@ -17,7 +17,7 @@ use crate::forms::Dialog;
 use crate::gfx::{Align, Rect};
 use crate::licenses::Licenses;
 use crate::options::{
-    self, End,
+    self, End, Field,
     For::{All, Experts},
     Page, Picked,
 };
@@ -172,6 +172,7 @@ impl Settings {
         if common.config != before {
             common.config.save(&before);
             window::set_theme(common.config.theme);
+            window::set_design(common.config.design);
             if common.config.language != before.language {
                 common.config.language.apply();
                 // Explorer shows some of it, too.
@@ -198,7 +199,7 @@ impl Settings {
             let rect = row.cut_left(c.text_width(tab.name(), STRONG) + 24.0, 2.0);
             let id = id(("settings-tab", tab as u8));
             let touch = ui.touch(id, rect);
-            let (_, by_key) = ui.focusable(id, rect, 8.0);
+            let (_, by_key) = ui.focusable(id, rect, ui.style.tool);
             let hover = ui.glide(id, touch.hovered as u8 as f32, 0.14);
             if touch.clicked || by_key {
                 chosen = tab;
@@ -206,7 +207,7 @@ impl Settings {
             if touch.hovered && !on {
                 ui.s.cursor = Cursor::Hand;
             }
-            c.fill(rect, 8.0, t.hover.fade(hover));
+            c.fill(rect, ui.style.tool, t.hover.fade(hover));
             c.text(rect, tab.name(), if on { STRONG } else { BODY }, Align::Center, if on { t.text } else { t.dim.mix(t.text, hover) });
             if on {
                 mark = rect.inset_xy(12.0, 0.0);
@@ -270,12 +271,19 @@ impl Settings {
         page.heading(tr("모양", "Appearance"));
         let themes = [(tr("알아서", "Automatic"), ThemeChoice::System), (tr("밝게", "Light"), ThemeChoice::Light), (tr("어둡게", "Dark"), ThemeChoice::Dark)];
         page.choice(All, tr("색", "Colors"), tr("알아서: Windows 설정을 따라갑니다", "Automatic: follows Windows"), &themes, |c| &mut c.theme);
+        let designs = [(tr("기본", "Default"), Design::Default), (tr("고전", "Classic"), Design::Classic)];
+        page.choice(All, tr("디자인", "Design"), tr("고전: 납작하고 촘촘하며, 움직이는 효과가 없습니다", "Classic: flat and compact, without motion"), &designs, |c| &mut c.design);
         let languages = [(tr("알아서", "Automatic"), Language::System), ("한국어", Language::Korean), ("English", Language::English)];
         let detail = tr("알아서: Windows의 언어를 따라갑니다", "Automatic: follows Windows");
         // Whoever cannot read the rest of this finds it in both of them.
         page.choice(All, tr("언어 (Language)", "Language (언어)"), detail, &languages, |c| &mut c.language);
         let views = [(tr("알아서", "Automatic"), ViewMode::Auto), (tr("목록", "List"), ViewMode::List), (tr("사진", "Pictures"), ViewMode::Gallery)];
-        page.choice(All, tr("폴더 보기", "Folder view"), tr("알아서: 사진이 많으면 사진으로", "Automatic: pictures if there are many"), &views, |c| &mut c.view);
+        let view_detail = if page.config.design == Design::Classic {
+            tr("알아서: 고전 디자인에서는 목록으로", "Automatic: list in the classic design")
+        } else {
+            tr("알아서: 사진이 많으면 사진으로", "Automatic: pictures if there are many")
+        };
+        page.choice(All, tr("폴더 보기", "Folder view"), view_detail, &views, |c| &mut c.view);
         let tile = |n| match n {
             104 => tr("작게", "Small").to_string(),
             148 => tr("보통", "Normal").to_string(),
@@ -414,7 +422,9 @@ fn viewer(page: &mut Page, picked: &Picked) {
     let detail = tr("마우스를 움직일 때, 또는 위아래 끝에 가까이 갈 때", "On mouse movement or near edges");
     page.choice_of(tr("도구가 나타날 때", "Show tools"), detail, &named(&CONTROLS)[..2], &named(&CONTROLS), |c| &mut c.controls);
     page.number(Experts, tr("도구가 숨기까지", "Hide tools after"), tr("마우스가 멈춘 다음부터", "Counted from when the mouse stops"), &[10, 17, 30, 50, 100], tenths, |c| &mut c.controls_time);
-    page.switch(All, tr("아래쪽 작은 사진들", "Small pictures at the bottom"), tr("보고 싶은 사진으로 바로 건너뛸 수 있습니다", "Jump straight to the picture you want"), |c| &mut c.film);
+    // Whoever changes this wants to see it in the design there is.
+    let film: Field<bool> = if page.config.design == Design::Classic { |c| &mut c.classic_film } else { |c| &mut c.film };
+    page.switch(All, tr("아래쪽 작은 사진들", "Small pictures at the bottom"), tr("보고 싶은 사진으로 바로 건너뛸 수 있습니다", "Jump straight to the picture you want"), film);
     page.choice(Experts, tr("작은 사진들의 크기", "Size of the small pictures"), "", &named(&AMOUNTS), |c| &mut c.film_size);
     page.choice(Experts, tr("쪽 번호", "Page number"), tr("도구가 숨어 있는 동안", "While the tools are hidden"), &named(&COUNTERS), |c| &mut c.counter);
     let backgrounds = [(tr("검정", "Black"), Background::Black), (tr("회색", "Gray"), Background::Gray), (tr("흰색", "White"), Background::White)];

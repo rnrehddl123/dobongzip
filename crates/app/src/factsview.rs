@@ -327,8 +327,8 @@ impl Rows<'_, '_> {
         }
         let lit = self.ui.glide(own, (touch.hovered || on_button.hovered) as u8 as f32, 0.12);
         let near = self.ui.glide(other, on_button.hovered as u8 as f32, 0.12);
-        c.fill(area, 7.0, t.hover.fade(lit));
-        c.fill(button, 7.0, t.hover.fade(near));
+        c.fill(area, self.ui.style.item, t.hover.fade(lit));
+        c.fill(button, self.ui.style.item, t.hover.fade(near));
         // There is one in every row, so they keep quiet until somebody comes.
         c.icon(button, icon::COPY, 13.0, t.text.fade(0.42 + 0.38 * lit + 0.2 * near));
         self.ui.tip(other, button, on_button.hovered, &trf!("‘{}’ 복사", "Copy “{}”", fact.name));
@@ -356,11 +356,11 @@ impl Rows<'_, '_> {
         if !self.is_visible(frame) {
             return;
         }
-        c.fill(frame, 8.0, t.field);
+        c.fill(frame, self.ui.style.tool, t.field);
         if self.touch(place, frame) {
             self.copy(&fact.name, fact.value.clone());
         }
-        c.border(frame, 8.0, t.card_line, 1.0);
+        c.border(frame, self.ui.style.tool, t.card_line, self.ui.style.edge(c));
         c.paragraph(frame.inset_xy(10.0, 8.0), &text, SMALL, Align::Left, t.text, LINE, 200);
     }
 
@@ -369,7 +369,7 @@ impl Rows<'_, '_> {
         let (ui, id) = (&mut *self.ui, id(("fact", place)));
         let touch = ui.touch(id, area);
         let lit = ui.glide(id, touch.hovered as u8 as f32, 0.12);
-        ui.c.fill(area, 7.0, ui.t.hover.fade(lit));
+        ui.c.fill(area, ui.style.item, ui.t.hover.fade(lit));
         if touch.hovered {
             ui.s.cursor = Cursor::Hand;
         }
@@ -395,8 +395,8 @@ fn draw_brief(ui: &mut Ui, facts: &Facts, shown: f32) {
     let heights: Vec<f32> = facts.brief.iter().map(|line| if line.most > 1 { c.paragraph_height(width - labels, &line.text, SMALL, LINE, line.most) + 2.0 } else { 20.0 }).collect();
     let card = Rect::new(stage.x + 16.0, stage.y + HEAD + 8.0, width + 28.0, 24.0 + heights.iter().sum::<f32>() + 20.0);
     c.layer(card.inset(-1.0), 0.0, shown, || {
-        c.fill(card, 12.0, BAR.alpha(0.84));
-        c.border(card, 12.0, Color::WHITE.alpha(0.09), 1.0);
+        c.fill(card, ui.style.card, BAR.alpha(0.84));
+        c.border(card, ui.style.card, Color::WHITE.alpha(0.09), ui.style.edge(c));
         let mut rows = card.inset_xy(14.0, 10.0);
         c.text(rows.cut_top(22.0, 2.0), &facts.name, STRONG, Align::Left, t.text);
         for (line, height) in facts.brief.iter().zip(&heights) {

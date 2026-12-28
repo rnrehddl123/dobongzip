@@ -8,6 +8,7 @@ mod captions;
 mod chrome;
 mod codec;
 mod comic;
+mod command;
 mod compress;
 mod config;
 mod containers;
@@ -73,10 +74,12 @@ mod start;
 mod store;
 mod stream;
 mod subtitle;
+mod style;
 mod styles;
 mod task;
 mod taskbar;
 mod theme;
+mod toolbar;
 mod tree;
 mod typeface;
 mod typeset;
@@ -114,6 +117,7 @@ fn main() {
     }
     let config = config::Config::load();
     window::set_theme(config.theme);
+    window::set_design(config.design);
     config.language.apply();
     order.run();
     window::run_loop();
@@ -130,7 +134,12 @@ fn draw_samples(arguments: &[std::ffi::OsString]) -> bool {
     // For looking at the other language.
     dz_engine::lang::set_english(std::env::var("DOBONGZIP_LANGUAGE").is_ok_and(|language| language == "en"));
     match words.as_slice() {
-        ["--shots", folder, rest @ ..] => shots::run(folder.as_ref(), rest.first().copied(), rest.get(1).copied()),
+        ["--shots", folder, rest @ ..] => {
+            if let Err(error) = shots::Order::parse(rest).map(|order| order.run(folder.as_ref())) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        }
         ["--leaf", folder, books @ ..] => books.iter().for_each(|book| shots::leaf(book.as_ref(), folder.as_ref())),
         ["--icons", folder] => icons::write_all(folder.as_ref()).unwrap(),
         ["--try-update", version] => {

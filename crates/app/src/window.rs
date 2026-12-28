@@ -20,7 +20,7 @@ use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::WindowSize;
+use crate::config::{self, Design, WindowSize};
 use crate::crash;
 use crate::dragdrop;
 use crate::gfx::{forget_device, Canvas, Color, Rect, Shown};
@@ -117,13 +117,18 @@ struct Window {
     /// Maximized only for what is shown at the moment.
     lent: Cell<bool>,
     dark: Cell<Option<bool>>,
+    /// What its frame was made for.
+    design: Cell<Option<Design>>,
     /// Windows has destroyed it.
     gone: Cell<bool>,
 }
 
 thread_local! {
-    static WINDOWS: Cell<usize> = const { Cell::new(0) };
+    static WINDOWS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static THEME: Cell<ThemeChoice> = const { Cell::new(ThemeChoice::System) };
+    static DESIGN: Cell<Design> = const { Cell::new(Design::Default) };
+    /// Somebody is only trying out the design, so it is not the one that is written down.
+    static IS_TRIED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -136,6 +141,37 @@ pub enum ThemeChoice {
 /// Applies to every window from the next frame on.
 pub fn set_theme(choice: ThemeChoice) {
     THEME.set(choice);
+}
+
+/// Applies to every window of this process, and those that are open change at once.
+pub fn set_design(design: Design) {
+    IS_TRIED.set(false);
+    show_design(design);
+}
+
+/// The same for as long as nobody has decided. [`set_design`] ends it.
+pub fn try_design(design: Design) {
+    IS_TRIED.set(true);
+    show_design(design);
+}
+
+pub fn design() -> Design {
+    DESIGN.get()
+}
+
+fn show_design(design: Design) {
+    if DESIGN.replace(design) != design {
+        for window in WINDOWS.with_borrow(Vec::clone) {
+            Window::invalidate_at(HWND(window as *mut c_void));
+        }
+    }
+}
+
+/// Every window may have a process of its own, so that the others only hear about it when somebody comes back to them.
+fn look_up_design() {
+    if let Some(design) = config::saved_design().filter(|_| !IS_TRIED.get()) {
+        show_design(design);
+    }
 }
 
 pub fn is_dark() -> bool {
@@ -246,12 +282,15 @@ pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Resu
             before_fullscreen: Cell::new(None),
             lent: Cell::new(false),
             dark: Cell::new(None),
+            design: Cell::new(None),
             gone: Cell::new(false),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(window) as isize);
-        WINDOWS.set(WINDOWS.get() + 1);
+        WINDOWS.with_borrow_mut(|windows| windows.push(hwnd.0 as isize));
 
-        apply_backdrop(hwnd);
+        if let Some(window) = window_of(hwnd) {
+            window.apply_frame();
+        }
         // Recalculate the frame now that the window procedure knows the window.
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
         dragdrop::register(hwnd);
@@ -297,16 +336,22 @@ pub fn set_size(hwnd: HWND, width: f32, height: f32) {
     }
 }
 
-fn apply_backdrop(hwnd: HWND) {
-    unsafe {
-        let set = |attribute: DWMWINDOWATTRIBUTE, value: i32| {
-            let _ = DwmSetWindowAttribute(hwnd, attribute, &value as *const i32 as _, 4);
-        };
-        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW.0);
-        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
-    }
+/// Shift+F10 is the same as the menu key. F10 alone is for the menu of the window, and so would this be if Windows got it.
+fn opens_menu(key: Key) -> bool {
+    key.code == VK_F10.0 && key.shift && !key.ctrl && !key.alt
+}
+
+/// What Windows adds to a window: the material behind it, its corners and the thin line around it. Neither of the last two
+/// belongs on a full screen.
+fn frame_for(design: Design, is_full: bool) -> (DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, u32) {
+    let material = if design == Design::Default { DWMSBT_MAINWINDOW } else { DWMSBT_NONE };
+    let (corners, line) = if is_full { (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE) } else { (DWMWCP_ROUND, DWMWA_COLOR_DEFAULT) };
+    (material, corners, line)
+}
+
+/// What everything is drawn on, unless the content has a color of its own.
+fn ground(design: Design, has_mica: bool, theme: &Theme) -> Color {
+    if design == Design::Default && has_mica { Color::CLEAR } else { theme.base }
 }
 
 // Known since the settings of Windows have changed the last time.
@@ -399,7 +444,7 @@ pub fn run_loop() {
     unsafe {
         let mut message = MSG::default();
         // An error is reported as -1.
-        while WINDOWS.get() > 0 && GetMessageW(&mut message, None, 0, 0).0 > 0 {
+        while WINDOWS.with_borrow(|windows| !windows.is_empty()) && GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -439,7 +484,11 @@ pub fn drag_event(hwnd: HWND, screen: Option<POINT>, files: Option<Vec<PathBuf>>
 
 impl Window {
     fn invalidate(&self) {
-        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        Window::invalidate_at(self.hwnd);
+    }
+
+    fn invalidate_at(hwnd: HWND) {
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
 
     fn scale(&self) -> f32 {
@@ -584,6 +633,11 @@ impl Window {
 
         core.state.fullscreen = self.before_fullscreen.get().is_some();
         core.state.monitor = self.monitor_size();
+        let design = design();
+        if self.design.get() != Some(design) {
+            self.apply_frame();
+        }
+        core.state.style = design.style();
         let own = core.view.backdrop();
         let theme = own.map_or(if is_dark() { DARK } else { LIGHT }, |(_, theme)| theme);
         if self.dark.replace(Some(theme.dark)) != Some(theme.dark) {
@@ -592,7 +646,7 @@ impl Window {
         }
         let canvas = core.canvas.as_ref().unwrap();
         let draw_start = Instant::now();
-        canvas.begin(own.map_or(if has_mica() { Color::CLEAR } else { theme.base }, |(color, _)| color));
+        canvas.begin(own.map_or_else(|| ground(design, has_mica(), &theme), |(color, _)| color));
         let mut ui = Ui::begin(canvas, theme, &mut core.state);
         core.view.frame(&mut ui);
         ui.end();
@@ -647,7 +701,7 @@ impl Window {
                 let _ = GetWindowPlacement(self.hwnd, &mut placement);
                 let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
                 self.before_fullscreen.set(Some((style, placement)));
-                self.set_edge(false);
+                self.apply_frame();
                 // Windows adds WS_CAPTION by itself, and draws a thin line around everything that has it.
                 let frame = (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_MAXIMIZE).0 as isize;
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style & !frame | WS_POPUP.0 as isize);
@@ -657,7 +711,7 @@ impl Window {
             } else if !on {
                 let Some((style, placement)) = self.before_fullscreen.take() else { return };
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
-                self.set_edge(true);
+                self.apply_frame();
                 let _ = SetWindowPlacement(self.hwnd, &placement);
                 let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER;
                 let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, flags);
@@ -688,10 +742,15 @@ impl Window {
         }
     }
 
-    /// Round corners and the thin line around the window. Neither belongs on a full screen.
-    fn set_edge(&self, on: bool) {
-        let (corners, line) = if on { (DWMWCP_ROUND, DWMWA_COLOR_DEFAULT) } else { (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE) };
+    /// Tells Windows about [`frame_for`] this window as it is now.
+    fn apply_frame(&self) {
+        let design = design();
+        self.design.set(Some(design));
+        let (material, corners, line) = frame_for(design, self.before_fullscreen.get().is_some());
+        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
         unsafe {
+            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &material.0 as *const i32 as _, 4);
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners.0 as *const i32 as _, 4);
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_BORDER_COLOR, &line as *const u32 as _, 4);
         }
@@ -983,8 +1042,12 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             Some(0)
         }
         WM_ACTIVATE => {
+            let is_active = wparam.0 & 0xFFFF != WA_INACTIVE as usize;
             if let Ok(mut core) = window.core.try_borrow_mut() {
-                core.state.active_window = wparam.0 & 0xFFFF != WA_INACTIVE as usize;
+                core.state.active_window = is_active;
+            }
+            if is_active {
+                look_up_design();
             }
             window.invalidate();
             None
@@ -992,7 +1055,7 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
         WM_SETTINGCHANGE => {
             // Somebody may have turned off transparency.
             MICA.set(None);
-            apply_backdrop(hwnd);
+            window.apply_frame();
             window.invalidate();
             None
         }
@@ -1079,8 +1142,10 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             let key = Key { code: wparam.0 as u16, ctrl, shift, alt, again };
             window.send(Event::Key(key));
             // Alt+F4, F10 and friends belong to the system.
-            if message == WM_KEYDOWN { Some(0) } else { None }
+            if message == WM_KEYDOWN || opens_menu(key) { Some(0) } else { None }
         }
+        // Windows would look for a menu with this letter and beep because there is none. Alt+Space opens that of the window.
+        WM_SYSCHAR if wparam.0 != b' ' as usize => Some(0),
         WM_CHAR => {
             let unit = wparam.0 as u16;
             if (0xD800..0xDC00).contains(&unit) {
@@ -1137,8 +1202,11 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             dragdrop::unregister(hwnd);
             drop(Rc::from_raw(SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const Window));
             window.gone.set(true);
-            WINDOWS.set(WINDOWS.get() - 1);
-            if WINDOWS.get() == 0 {
+            let is_last = WINDOWS.with_borrow_mut(|windows| {
+                windows.retain(|window| *window != hwnd.0 as isize);
+                windows.is_empty()
+            });
+            if is_last {
                 PostQuitMessage(0);
             }
             None
@@ -1153,6 +1221,42 @@ mod tests {
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn the_frame_goes_with_the_design() {
+        assert_eq!(frame_for(Design::Default, false), (DWMSBT_MAINWINDOW, DWMWCP_ROUND, DWMWA_COLOR_DEFAULT));
+        assert_eq!(frame_for(Design::Classic, false), (DWMSBT_NONE, DWMWCP_ROUND, DWMWA_COLOR_DEFAULT));
+        for design in [Design::Default, Design::Classic] {
+            let (_, corners, line) = frame_for(design, true);
+            assert_eq!((corners, line), (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE));
+        }
+        // Without the material there would be nothing behind the window.
+        let grounds = [(Design::Default, true), (Design::Default, false), (Design::Classic, true)].map(|(design, mica)| ground(design, mica, &LIGHT));
+        assert_eq!(grounds, [Color::CLEAR, LIGHT.base, LIGHT.base]);
+    }
+
+    #[test]
+    fn only_f10_with_shift_is_kept_from_windows() {
+        let key = Key { code: VK_F10.0, ctrl: false, shift: true, alt: false, again: false };
+        assert!(opens_menu(key));
+        for other in [Key { shift: false, ..key }, Key { alt: true, ..key }, Key { ctrl: true, ..key }, Key { code: VK_F4.0, ..key }] {
+            assert!(!opens_menu(other), "{other:?}");
+        }
+    }
+
+    /// The question about the design shows it on the window behind.
+    #[test]
+    fn a_design_can_be_tried_out() {
+        assert_eq!(design(), Design::Default);
+        try_design(Design::Classic);
+        assert_eq!((design(), IS_TRIED.get()), (Design::Classic, true));
+        set_design(Design::Classic);
+        assert_eq!((design(), IS_TRIED.get()), (Design::Classic, false));
+        // Tests have nothing saved, so coming back to a window changes nothing.
+        look_up_design();
+        assert_eq!(design(), Design::Classic);
+        set_design(Design::Default);
     }
 
     #[test]

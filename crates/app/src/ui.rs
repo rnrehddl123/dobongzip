@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::edit::Edit;
 use crate::gfx::{Align, Canvas, Color, Font, Rect};
+use crate::style::UiStyle;
 use crate::theme::{icon, Theme, BODY, SMALL, STRONG};
 
 pub type Id = u64;
@@ -89,6 +90,12 @@ impl Input {
         self.mouse = OUTSIDE;
     }
 
+    /// Whether there is anything that [`Input::finish`] is going to forget.
+    fn is_event(&self) -> bool {
+        let clicked = self.pressed || self.released || self.right || self.middle || self.back || self.forward;
+        clicked || self.wheel != 0.0 || !self.keys.is_empty() || !self.text.is_empty()
+    }
+
     /// Forgets one-time events after a frame has handled them.
     pub fn finish(&mut self) {
         self.pressed = false;
@@ -149,6 +156,7 @@ type Later = Box<dyn FnOnce(HWND)>;
 #[derive(Default)]
 pub struct State {
     pub input: Input,
+    pub style: &'static UiStyle,
     pub time: f64,
     pub dt: f32,
     pub active_window: bool,
@@ -185,6 +193,9 @@ pub struct State {
     pub frame: Frame,
     pub later: Vec<Later>,
     pub animating: bool,
+    /// Somebody has done something in this frame that may only be seen in the next one. Usually the motion that follows takes
+    /// care of that, but in a static design there is none.
+    stirred: bool,
     /// Time of the next frame that is needed without any input.
     pub wake_at: Option<f64>,
     hover: Option<(Id, f64)>,
@@ -228,6 +239,7 @@ fn topmost(areas: &[(Id, Rect)], at: (f32, f32)) -> Option<Id> {
 pub struct Ui<'a> {
     pub c: &'a Canvas,
     pub t: Theme,
+    pub style: &'static UiStyle,
     pub s: &'a mut State,
 }
 
@@ -247,13 +259,14 @@ impl<'a> Ui<'a> {
         s.caret = None;
         s.wants_ime = false;
         s.frames += 1;
+        s.stirred = s.style.static_mode && s.input.is_event();
         if s.input.pressed || s.input.wheel != 0.0 || !s.input.keys.is_empty() {
             s.tip_hidden = true;
         }
         if s.input.pressed {
             s.focus_ring = false;
         }
-        Ui { c, t, s }
+        Ui { c, t, style: s.style, s }
     }
 
     /// Finishes the frame: keyboard focus, tooltips and clean-up.
@@ -290,6 +303,8 @@ impl<'a> Ui<'a> {
         if topmost(&self.s.areas, self.s.input.mouse) != self.s.top {
             self.s.animating = true;
         }
+        // Only once, because the input is gone by then.
+        self.s.animating |= self.s.stirred;
         self.s.input.finish();
         self.s.resized = false;
         if self.s.frames.is_multiple_of(512) {
@@ -335,6 +350,11 @@ impl<'a> Ui<'a> {
         let frames = self.s.frames;
         let anim = self.s.anims.entry(id).or_insert(Anim { value: first, speed: 0.0, used: frames });
         anim.used = frames;
+        if self.style.static_mode {
+            // Kept up to date for whoever changes the design meanwhile.
+            (anim.value, anim.speed) = (target, 0.0);
+            return target;
+        }
         let rest = target - anim.value;
         if rest.abs() < 0.001 * target.abs().max(1.0) {
             anim.value = target;
@@ -350,6 +370,10 @@ impl<'a> Ui<'a> {
         let frames = self.s.frames;
         let anim = self.s.anims.entry(id).or_insert(Anim { value: first, speed: 0.0, used: frames });
         anim.used = frames;
+        if self.style.static_mode {
+            (anim.value, anim.speed) = (target, 0.0);
+            return target;
+        }
         // Small steps keep the spring stable when a frame takes long.
         let mut left = self.s.dt.min(0.1);
         while left > 0.0 {
@@ -480,14 +504,21 @@ impl<'a> Ui<'a> {
     }
 
     // ---- basic widgets ----
+    //
+    // Whatever can be used as a key makes a function of its own, so those only turn it into a number.
 
     pub fn button(&mut self, key: impl Hash, rect: Rect, glyph: Option<char>, label: &str, look: Look) -> bool {
-        self.button_colored(key, rect, glyph, label, look, None)
+        self.button_at(id(key), rect, glyph, label, look, None)
     }
 
     pub fn button_colored(&mut self, key: impl Hash, rect: Rect, glyph: Option<char>, label: &str, look: Look, tone: Option<Color>) -> bool {
-        let id = id(key);
-        let radius = 9.0;
+        self.button_at(id(key), rect, glyph, label, look, tone)
+    }
+
+    #[inline(never)]
+    fn button_at(&mut self, id: Id, rect: Rect, glyph: Option<char>, label: &str, look: Look, tone: Option<Color>) -> bool {
+        let style = self.style;
+        let radius = style.control;
         let touch = self.touch(id, rect);
         let (_, by_key) = self.focusable(id, rect, radius);
         let hover = self.glide(id, touch.hovered as u8 as f32, 0.16);
@@ -496,30 +527,27 @@ impl<'a> Ui<'a> {
             self.s.cursor = Cursor::Hand;
         }
         let t = self.t;
-        let body = rect.inset_xy(held * 1.2, held * 0.7);
+        let body = rect.inset_xy(style.grow(held * 1.2), style.grow(held * 0.7));
         let color = match look {
             Look::Primary => {
-                self.c.shadow(body.moved(0.0, 2.0), radius, 9.0, 0.16 + 0.12 * hover - 0.1 * held);
-                let stops = [
-                    (0.0, t.glow1.mix(Color::WHITE, 0.10 * hover)),
-                    (1.0, t.glow2.mix(Color::WHITE, 0.10 * hover)),
-                ];
-                self.c.gradient(body, radius, (body.x, body.y), (body.right(), body.bottom()), &stops);
+                style.shadow(self.c, body.moved(0.0, 2.0), radius, 9.0, 0.16 + 0.12 * hover - 0.1 * held);
+                let [from, to, flat] = [t.glow1, t.glow2, t.accent].map(|color| color.mix(Color::WHITE, 0.10 * hover));
+                style.blend(self.c, body, radius, (body.x, body.y), (body.right(), body.bottom()), [from, to], flat);
                 // A fine highlight along the top edge gives the button some depth.
-                self.c.border(body, radius, Color::WHITE.alpha(if t.dark { 0.22 } else { 0.16 }), 1.0);
+                self.c.border(body, radius, Color::WHITE.alpha(if t.dark { 0.22 } else { 0.16 }), style.edge(self.c));
                 t.on_accent
             }
             Look::Danger => {
                 let red = Color::hex(0xD5402F);
-                self.c.shadow(body.moved(0.0, 2.0), radius, 9.0, 0.14 + 0.12 * hover - 0.1 * held);
+                style.shadow(self.c, body.moved(0.0, 2.0), radius, 9.0, 0.14 + 0.12 * hover - 0.1 * held);
                 self.c.fill(body, radius, red.mix(Color::WHITE, 0.10 * hover));
-                self.c.border(body, radius, Color::WHITE.alpha(0.18), 1.0);
+                self.c.border(body, radius, Color::WHITE.alpha(0.18), style.edge(self.c));
                 Color::WHITE
             }
             Look::Normal => {
                 self.c.fill(body, radius, t.raised);
                 self.c.fill(body, radius, t.hover.fade(hover).mix(t.press, held));
-                self.c.border(body, radius, t.raised_line, 1.0);
+                self.c.border(body, radius, t.raised_line, style.edge(self.c));
                 t.text
             }
             Look::Quiet => {
@@ -549,24 +577,28 @@ impl<'a> Ui<'a> {
 
     /// Square button that only shows a symbol.
     pub fn icon_button(&mut self, key: impl Hash, rect: Rect, glyph: char, tip: &str, enabled: bool) -> bool {
-        self.toggle_button(key, rect, glyph, tip, enabled, false)
+        self.toggle_at(id(key), rect, glyph, tip, enabled, false)
     }
 
     pub fn toggle_button(&mut self, key: impl Hash, rect: Rect, glyph: char, tip: &str, enabled: bool, on: bool) -> bool {
-        let id = id(key);
-        let t = self.t;
+        self.toggle_at(id(key), rect, glyph, tip, enabled, on)
+    }
+
+    #[inline(never)]
+    fn toggle_at(&mut self, id: Id, rect: Rect, glyph: char, tip: &str, enabled: bool, on: bool) -> bool {
+        let (t, style) = (self.t, self.style);
         if !enabled {
             self.c.icon(rect, glyph, 15.0, t.faint.fade(0.7));
             return false;
         }
         let touch = self.touch(id, rect);
-        let (_, by_key) = self.focusable(id, rect, 8.0);
+        let (_, by_key) = self.focusable(id, rect, style.tool);
         let hover = self.glide(id, touch.hovered as u8 as f32, 0.16);
         let held = self.glide(id ^ 1, (touch.held && touch.hovered) as u8 as f32, 0.10);
         let lit = self.glide(id ^ 2, on as u8 as f32, 0.2);
-        self.c.fill(rect, 8.0, t.tint.fade(lit));
-        self.c.fill(rect, 8.0, t.hover.fade(hover).mix(t.press, held));
-        self.c.icon(rect, glyph, 15.0 - held, t.text.fade(0.75 + 0.25 * hover).mix(t.accent, lit));
+        self.c.fill(rect, style.tool, t.tint.fade(lit));
+        self.c.fill(rect, style.tool, t.hover.fade(hover).mix(t.press, held));
+        self.c.icon(rect, glyph, 15.0 - style.grow(held), t.text.fade(0.75 + 0.25 * hover).mix(t.accent, lit));
         self.tip(id, rect, touch.hovered, tip);
         touch.clicked || by_key
     }
@@ -589,8 +621,12 @@ impl<'a> Ui<'a> {
 
     /// On/off switch with a label on its left. The whole row reacts.
     pub fn switch(&mut self, key: impl Hash, rect: Rect, label: &str, detail: &str, on: &mut bool) -> bool {
-        let id = id(key);
-        let t = self.t;
+        self.switch_at(id(key), rect, label, detail, on)
+    }
+
+    #[inline(never)]
+    fn switch_at(&mut self, id: Id, rect: Rect, label: &str, detail: &str, on: &mut bool) -> bool {
+        let (t, style) = (self.t, self.style);
         let touch = self.touch(id, rect);
         let knob_area = Rect::new(rect.right() - 42.0, rect.cy() - 11.0, 42.0, 22.0);
         let (_, by_key) = self.focusable(id, knob_area, 11.0);
@@ -605,11 +641,10 @@ impl<'a> Ui<'a> {
         let hover = self.glide(id ^ 1, touch.hovered as u8 as f32, 0.16);
         self.labels(Rect { w: rect.w - 56.0, ..rect }, label, detail);
         self.c.fill(knob_area, 11.0, t.text.fade(0.10 + 0.05 * hover));
-        let stops = [(0.0, t.glow1.fade(lit)), (1.0, t.glow2.fade(lit))];
-        self.c.gradient(knob_area, 11.0, (knob_area.x, 0.0), (knob_area.right(), 0.0), &stops);
-        self.c.border(knob_area, 11.0, t.text.fade(0.28 * (1.0 - lit)), 1.0);
+        style.blend(self.c, knob_area, 11.0, (knob_area.x, 0.0), (knob_area.right(), 0.0), [t.glow1.fade(lit), t.glow2.fade(lit)], t.accent.fade(lit));
+        self.c.border(knob_area, 11.0, t.text.fade(0.28 * (1.0 - lit)), style.edge(self.c));
         let x = knob_area.x + 11.0 + 20.0 * lit;
-        self.c.circle((x, knob_area.cy()), 6.5 + 1.0 * lit + 0.8 * hover, t.dim.mix(t.on_accent, lit));
+        self.c.circle((x, knob_area.cy()), 6.5 + 1.0 * lit + style.grow(0.8 * hover), t.dim.mix(t.on_accent, lit));
         changed
     }
 
@@ -625,11 +660,16 @@ impl<'a> Ui<'a> {
     }
 
     pub fn checkbox(&mut self, key: impl Hash, rect: Rect, label: &str, on: &mut bool) -> bool {
-        let id = id(key);
-        let t = self.t;
+        self.checkbox_at(id(key), rect, label, on)
+    }
+
+    #[inline(never)]
+    fn checkbox_at(&mut self, id: Id, rect: Rect, label: &str, on: &mut bool) -> bool {
+        let (t, style) = (self.t, self.style);
+        let radius = style.mark;
         let touch = self.touch(id, rect);
         let square = Rect::new(rect.x, rect.cy() - 9.0, 18.0, 18.0);
-        let (_, by_key) = self.focusable(id, square, 5.0);
+        let (_, by_key) = self.focusable(id, square, radius);
         let changed = touch.clicked || by_key;
         if changed {
             *on = !*on;
@@ -639,9 +679,9 @@ impl<'a> Ui<'a> {
         }
         let lit = self.glide(id, *on as u8 as f32, 0.16);
         let hover = self.glide(id ^ 1, touch.hovered as u8 as f32, 0.16);
-        self.c.fill(square, 5.0, t.field.mix(t.hover, hover * 0.5));
-        self.c.border(square, 5.0, t.text.fade(0.3 + 0.2 * hover), 1.0);
-        self.c.gradient(square, 5.0, (square.x, square.y), (square.right(), square.bottom()), &[(0.0, t.glow1.fade(lit)), (1.0, t.glow2.fade(lit))]);
+        self.c.fill(square, radius, t.field.mix(t.hover, hover * 0.5));
+        self.c.border(square, radius, t.text.fade(0.3 + 0.2 * hover), style.edge(self.c));
+        style.blend(self.c, square, radius, (square.x, square.y), (square.right(), square.bottom()), [t.glow1.fade(lit), t.glow2.fade(lit)], t.accent.fade(lit));
         self.c.icon(square, icon::CHECK, 11.0, t.on_accent.fade(lit));
         self.c.text(Rect { x: rect.x + 27.0, w: rect.w - 27.0, ..rect }, label, BODY, Align::Left, t.text);
         changed
@@ -649,21 +689,25 @@ impl<'a> Ui<'a> {
 
     /// Row of choices with a sliding highlight.
     pub fn segments(&mut self, key: impl Hash, rect: Rect, labels: &[&str], selected: &mut usize) -> bool {
-        let id = id(key);
-        let t = self.t;
-        self.c.fill(rect, 9.0, t.text.fade(0.055));
+        self.segments_at(id(key), rect, labels, selected)
+    }
+
+    #[inline(never)]
+    fn segments_at(&mut self, id: Id, rect: Rect, labels: &[&str], selected: &mut usize) -> bool {
+        let (t, style) = (self.t, self.style);
+        self.c.fill(rect, style.control, t.text.fade(0.055));
         let inner = rect.inset(3.0);
         let width = inner.w / labels.len() as f32;
         let at = self.glide(id, *selected as f32, 0.22);
         let thumb = Rect::new(inner.x + width * at, inner.y, width, inner.h);
-        self.c.shadow(thumb.moved(0.0, 1.0), 7.0, 4.0, 0.10);
-        self.c.fill(thumb, 7.0, if t.dark { Color::hex(0x3B4441) } else { Color::WHITE });
+        style.shadow(self.c, thumb.moved(0.0, 1.0), style.item, 4.0, 0.10);
+        self.c.fill(thumb, style.item, if t.dark { Color::hex(0x3B4441) } else { Color::WHITE });
         let mut changed = false;
         for (i, label) in labels.iter().enumerate() {
             let cell = Rect::new(inner.x + width * i as f32, inner.y, width, inner.h);
             let cell_id = id ^ (i as u64 + 10);
             let touch = self.touch(cell_id, cell);
-            let (_, by_key) = self.focusable(cell_id, cell, 7.0);
+            let (_, by_key) = self.focusable(cell_id, cell, style.item);
             if (touch.clicked || by_key) && *selected != i {
                 *selected = i;
                 changed = true;
@@ -681,18 +725,22 @@ impl<'a> Ui<'a> {
 
     /// Button that shows one of many alternatives and opens a list of all of them.
     pub fn picker(&mut self, key: impl Hash, rect: Rect, labels: &[&str], selected: &mut usize) -> bool {
-        let id = id(key);
-        let t = self.t;
+        self.picker_at(id(key), rect, labels, selected)
+    }
+
+    #[inline(never)]
+    fn picker_at(&mut self, id: Id, rect: Rect, labels: &[&str], selected: &mut usize) -> bool {
+        let (t, style) = (self.t, self.style);
         let touch = self.touch(id, rect);
-        let (_, by_key) = self.focusable(id, rect, 9.0);
+        let (_, by_key) = self.focusable(id, rect, style.control);
         let is_open = self.s.picker.as_ref().is_some_and(|(open, _)| *open == id);
         let hover = self.glide(id, (touch.hovered || is_open) as u8 as f32, 0.16);
         if touch.hovered {
             self.s.cursor = Cursor::Hand;
         }
-        self.c.fill(rect, 9.0, t.raised);
-        self.c.fill(rect, 9.0, t.hover.fade(hover));
-        self.c.border(rect, 9.0, t.raised_line.mix(t.accent, if is_open { 0.8 } else { 0.0 }), 1.0);
+        self.c.fill(rect, style.control, t.raised);
+        self.c.fill(rect, style.control, t.hover.fade(hover));
+        self.c.border(rect, style.control, t.raised_line.mix(t.accent, if is_open { 0.8 } else { 0.0 }), style.edge(self.c));
         let mut inner = rect.inset_xy(12.0, 0.0);
         self.c.icon(inner.cut_right(11.0, 8.0), icon::SORT_DOWN, 10.0, t.dim.mix(t.text, hover));
         self.c.text(inner, labels.get(*selected).copied().unwrap_or_default(), BODY, Align::Left, t.text);
@@ -710,12 +758,16 @@ impl<'a> Ui<'a> {
     /// Text field. Returns (changed, Enter pressed).
     #[allow(clippy::too_many_arguments)]
     pub fn field(&mut self, key: impl Hash, rect: Rect, edit: &mut Edit, glyph: Option<char>, hint: &str, secret: bool) -> (bool, bool) {
-        let id = id(key);
-        let t = self.t;
+        self.field_at(id(key), rect, edit, glyph, hint, secret)
+    }
+
+    #[inline(never)]
+    fn field_at(&mut self, id: Id, rect: Rect, edit: &mut Edit, glyph: Option<char>, hint: &str, secret: bool) -> (bool, bool) {
+        let (t, style) = (self.t, self.style);
         let idle = edit.quiet && edit.is_empty() && self.s.input.composing.is_empty();
         let lit = self.glide(id, (self.is_focused(id) && !idle) as u8 as f32, 0.16);
-        self.c.fill(rect, 9.0, t.field);
-        self.c.border(rect, 9.0, t.text.fade(0.13).mix(t.accent, lit), 1.0 + 0.5 * lit);
+        self.c.fill(rect, style.control, t.field);
+        self.c.border(rect, style.control, t.text.fade(0.13).mix(t.accent, lit), style.edge(self.c) + 0.5 * lit);
         let mut inner = rect.inset_xy(11.0, 0.0);
         if let Some(glyph) = glyph {
             self.c.icon(inner.cut_left(15.0, 9.0), glyph, 13.5, t.dim);
@@ -757,12 +809,16 @@ impl<'a> Ui<'a> {
 
     /// Handles the wheel and returns how far the content is scrolled.
     pub fn scroll(&mut self, key: impl Hash, view: Rect, content: f32) -> f32 {
-        let id = id(key);
+        self.scroll_at(id(key), view, content)
+    }
+
+    #[inline(never)]
+    fn scroll_at(&mut self, id: Id, view: Rect, content: f32) -> f32 {
         // Only what is drawn from here to the scroll bar belongs to this list.
         self.s.focus_place = None;
         let max = (content - view.h).max(0.0);
         let wheel = if self.is_over(view) { std::mem::take(&mut self.s.input.wheel) } else { 0.0 };
-        let (time, dt) = (self.s.time, self.s.dt);
+        let (time, dt, is_static) = (self.s.time, self.s.dt, self.style.static_mode);
         let scroll = self.s.scrolls.entry(id).or_default();
         if wheel != 0.0 && max > 0.0 {
             scroll.target = (scroll.target + wheel * 92.0).clamp(0.0, max);
@@ -770,7 +826,7 @@ impl<'a> Ui<'a> {
         }
         scroll.target = scroll.target.clamp(0.0, max);
         let rest = scroll.target - scroll.value;
-        if rest.abs() < 0.3 {
+        if rest.abs() < 0.3 || is_static {
             scroll.value = scroll.target;
         } else {
             scroll.value += rest * (1.0 - (-dt * 22.0).exp());
@@ -806,14 +862,18 @@ impl<'a> Ui<'a> {
         self.s.scrolls.get(&id(key)).map_or(0.0, |s| s.target)
     }
 
-    /// Thin scroll bar at the right edge that gets wider under the mouse.
+    /// Thin scroll bar at the right edge that gets wider under the mouse, unless the design is static.
     pub fn scroll_bar(&mut self, key: impl Hash, view: Rect, content: f32) {
+        self.scroll_bar_at(id(key), view, content);
+    }
+
+    #[inline(never)]
+    fn scroll_bar_at(&mut self, id: Id, view: Rect, content: f32) {
         let track = Rect::new(view.right() - 14.0, view.y + 4.0, 14.0, view.h - 8.0);
         if content <= view.h + 0.5 || track.h < 1.0 {
             return;
         }
-        let id = id(key);
-        let t = self.t;
+        let (t, is_static) = (self.t, self.style.static_mode);
         let max = content - view.h;
         // However low the window is, the thumb needs some room to move in.
         let length = (track.h * view.h / content).max(32.0_f32.min(track.h / 2.0));
@@ -842,13 +902,13 @@ impl<'a> Ui<'a> {
             scroll.moved = time;
         }
         let grabbed = scroll.grab.is_some();
-        let recent = time - scroll.moved < 1.2 && scroll.moved > 0.0;
+        let recent = !is_static && time - scroll.moved < 1.2 && scroll.moved > 0.0;
         if recent {
             self.wake_in(0.3);
         }
         let wide = self.glide(id ^ 0x5D, (touch.hovered || grabbed) as u8 as f32, 0.2);
-        let shown = self.glide(id ^ 0x5E, if self.is_over(view) || grabbed || recent { 1.0 } else { 0.55 }, 0.4);
-        let width = 3.0 + 4.0 * wide;
+        let shown = self.glide(id ^ 0x5E, if is_static || self.is_over(view) || grabbed || recent { 1.0 } else { 0.55 }, 0.4);
+        let width = if is_static { 6.0 } else { 3.0 + 4.0 * wide };
         let thumb = Rect::new(view.right() - 4.0 - width, top, width, length);
         self.c.fill(thumb, width / 2.0, t.text.fade((0.26 + 0.2 * wide) * shown));
     }
@@ -856,12 +916,18 @@ impl<'a> Ui<'a> {
     /// Rows that can be scrolled when there is not enough room for all of them. `draw` returns where they end. Their
     /// height comes back, because it is needed for the next frame.
     pub fn scroll_area(&mut self, key: impl Hash, view: Rect, height: f32, draw: impl FnOnce(&mut Ui, Rect) -> f32) -> f32 {
-        let id = id(key);
-        let offset = self.scroll(id, view, height);
+        // The number is a key itself.
+        let id = id(id(key));
+        let offset = self.scroll_at(id, view, height);
         self.push_clip(view);
         let end = draw(self, Rect { y: view.y - offset, h: 1e4, ..view });
         self.pop_clip();
-        let before = height;
+        self.end_area(id, view, height, offset, end)
+    }
+
+    /// Everything about [`Ui::scroll_area`] that comes after its rows.
+    #[inline(never)]
+    fn end_area(&mut self, id: Id, view: Rect, before: f32, offset: f32, end: f32) -> f32 {
         let height = end - view.y + offset;
         self.s.animating |= (height - before).abs() > 0.5;
         // Something is hidden above or below.
@@ -870,7 +936,7 @@ impl<'a> Ui<'a> {
                 self.c.fill(Rect::new(view.x, y, view.w, 1.0 / self.c.scale), 0.0, self.t.line);
             }
         }
-        self.scroll_bar(id, view, height);
+        self.scroll_bar_at(id, view, height);
         height
     }
 
@@ -905,7 +971,7 @@ impl<'a> Ui<'a> {
     }
 
     fn draw_tip(&mut self, around: Rect, text: &str) {
-        let t = self.t;
+        let (t, style) = (self.t, self.style);
         let window = self.window();
         let widest = text.lines().map(|l| self.c.text_width(l, SMALL)).fold(0.0, f32::max);
         let lines = text.lines().count() as f32;
@@ -914,9 +980,9 @@ impl<'a> Ui<'a> {
         let below = around.bottom() + 7.0;
         let y = if below + h < window.h - 4.0 { below } else { around.y - h - 7.0 };
         let rect = Rect::new(x, y, w, h);
-        self.c.shadow(rect.moved(0.0, 2.0), 7.0, 8.0, 0.22);
-        self.c.fill(rect, 7.0, t.popup);
-        self.c.border(rect, 7.0, t.popup_line, 1.0);
+        style.shadow(self.c, rect.moved(0.0, 2.0), style.item, 8.0, 0.22);
+        self.c.fill(rect, style.item, t.popup);
+        self.c.border(rect, style.item, t.popup_line, style.edge(self.c));
         for (i, line) in text.lines().enumerate() {
             self.c.text(Rect::new(x + 10.0, y + 6.0 + 18.0 * i as f32, w - 10.0, 18.0), line, SMALL, Align::Left, t.text);
         }
@@ -929,7 +995,17 @@ impl<'a> Ui<'a> {
 
     /// The card is `shake` to the right of its place for a moment.
     pub fn shaken_dialog(&mut self, key: impl Hash, width: f32, height: f32, shake: f32, content: impl FnOnce(&mut Ui, Rect)) {
-        let id = id(("dialog", key));
+        let mut content = Some(content);
+        self.dialog_at(id(("dialog", key)), width, height, shake, &mut |ui, card| {
+            if let Some(content) = content.take() {
+                content(ui, card);
+            }
+        });
+    }
+
+    /// Calls `content` once.
+    #[inline(never)]
+    fn dialog_at(&mut self, id: Id, width: f32, height: f32, shake: f32, content: &mut dyn FnMut(&mut Ui, Rect)) {
         // The same question as a while ago pops in again.
         if self.s.anims.get(&id).is_some_and(|a| a.used + 1 < self.s.frames) {
             self.reset_motion(id);
@@ -942,12 +1018,12 @@ impl<'a> Ui<'a> {
         let card = window.center(width.min(window.w - 24.0), height.min(window.h - 24.0));
         let card = Rect::new(self.c.snap(card.x), self.c.snap(card.y), card.w, card.h);
         self.s.frame.solid.push(window);
-        let (c, t) = (self.c, self.t);
+        let (c, t, style) = (self.c, self.t, self.style);
         c.transformed(pop, (card.cx(), card.cy()), (shake, 0.0), || {
-            c.shadow(card.moved(0.0, 8.0), 14.0, 26.0, 0.34 * shown);
+            style.shadow(c, card.moved(0.0, 8.0), style.dialog, 26.0, 0.34 * shown);
             c.layer(card.inset(-1.0), 0.0, shown, || {
-                c.fill(card, 14.0, t.popup);
-                c.border(card, 14.0, t.popup_line, 1.0);
+                c.fill(card, style.dialog, t.popup);
+                c.border(card, style.dialog, t.popup_line, style.edge(c));
                 content(self, card);
             });
         });
@@ -1052,6 +1128,8 @@ pub struct Menu {
     least: f32,
     key: Id,
     fresh: bool,
+    /// Where the mouse was in the last frame. As long as it lies still, the keyboard decides.
+    last_mouse: (f32, f32),
 }
 
 pub enum MenuResult {
@@ -1069,18 +1147,18 @@ impl Menu {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let key = id(("menu", COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let gap = if anchor.h > 0.0 { 5.0 } else { 0.0 };
-        Menu { at: (anchor.x, anchor.bottom() + gap), above: anchor.y - gap, items, current: None, least: 150.0, key, fresh: true }
+        Menu { at: (anchor.x, anchor.bottom() + gap), above: anchor.y - gap, items, current: None, least: 150.0, key, fresh: true, last_mouse: OUTSIDE }
     }
 
     pub fn frame(&mut self, ui: &mut Ui) -> MenuResult {
         const LINE: f32 = 9.0;
-        let t = ui.t;
+        let (t, style) = (ui.t, ui.style);
         let window = ui.window();
         ui.no_drag(window);
         // All of it has to fit into a low window.
         let lines = self.items.iter().filter(|i| i.id == u32::MAX).count();
         let room = (window.h - 22.0 - lines as f32 * LINE) / (self.items.len() - lines).max(1) as f32;
-        let row_height = room.clamp(18.0, 34.0);
+        let row_height = room.clamp(18.0, style.menu_row);
         let height_of = |item: &MenuItem| if item.id == u32::MAX { LINE } else { row_height };
         let with_icons = self.items.iter().any(|i| i.glyph.is_some() || i.checked);
         let label_x = if with_icons { 40.0 } else { 14.0 };
@@ -1096,6 +1174,7 @@ impl Menu {
         let card = Rect::new(ui.c.snap(x), ui.c.snap(y), w, h);
 
         if std::mem::take(&mut self.fresh) {
+            self.last_mouse = ui.s.input.mouse;
             // The click that opened the menu must neither close it again nor choose what happens to lie under the mouse.
             ui.s.input.pressed = false;
             ui.s.input.right = false;
@@ -1104,6 +1183,7 @@ impl Menu {
                 ui.s.captured = None;
             }
         }
+        let has_moved = std::mem::replace(&mut self.last_mouse, ui.s.input.mouse) != ui.s.input.mouse;
         let mut result = MenuResult::Open;
         if ui.key(VK_ESCAPE) || (ui.s.input.pressed || ui.s.input.right) && !card.contains(ui.s.input.mouse) {
             result = MenuResult::Closed;
@@ -1127,10 +1207,10 @@ impl Menu {
         let (c, items) = (ui.c, &self.items);
         let mut current = self.current;
         c.transformed(1.0, (0.0, 0.0), (0.0, slide), || {
-            c.shadow(card.moved(0.0, 5.0), 11.0, 18.0, 0.26 * shown);
+            style.shadow(c, card.moved(0.0, 5.0), style.menu, 18.0, 0.26 * shown);
             c.layer(card.inset(-1.0), 0.0, shown, || {
-                c.fill(card, 11.0, t.popup);
-                c.border(card, 11.0, t.popup_line, 1.0);
+                c.fill(card, style.menu, t.popup);
+                c.border(card, style.menu, t.popup_line, style.edge(c));
                 let mut rows = card.inset(5.0);
                 for (i, item) in items.iter().enumerate() {
                     let row = rows.cut_top(height_of(item), 0.0);
@@ -1139,14 +1219,14 @@ impl Menu {
                         continue;
                     }
                     let touch = ui.touch(id((self.key, i)), row);
-                    if touch.hovered && item.enabled {
+                    if touch.hovered && has_moved && item.enabled {
                         current = Some(i);
                     }
                     if item.enabled && (touch.clicked || row.contains(ui.s.input.mouse) && ui.s.input.released) {
                         result = MenuResult::Chosen(item.id);
                     }
                     if current == Some(i) {
-                        c.fill(row, 7.0, t.hover);
+                        c.fill(row, style.item, t.hover);
                     }
                     let color = if item.enabled { t.text } else { t.faint };
                     let glyph = if item.checked { Some(icon::CHECK) } else { item.glyph };
@@ -1170,6 +1250,77 @@ impl Menu {
 mod tests {
     use super::*;
     use crate::theme::DARK;
+
+    /// The same values again and again, until there is nothing left to draw. Returns them after every frame.
+    fn run(c: &Canvas, state: &mut State, most: usize) -> Vec<[f32; 3]> {
+        let (view, mut seen) = (Rect::new(0.0, 0.0, 100.0, 100.0), Vec::new());
+        while seen.len() < most {
+            (state.time, state.dt) = (state.time + 1.0 / 60.0, 1.0 / 60.0);
+            let mut ui = Ui::begin(c, DARK, state);
+            let values = [ui.glide_from(1, 0.0, 1.0, 0.2), ui.spring_from(2, 0.0, 1.0), ui.scroll("list", view, 1000.0)];
+            ui.scroll_bar("list", view, 1000.0);
+            ui.end();
+            seen.push(values);
+            if !state.animating {
+                break;
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn nothing_moves_in_a_static_design() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let mut state = State { style: &UiStyle::CLASSIC, ..State::default() };
+        assert_eq!(run(&c, &mut state, 9), [[1.0, 1.0, 0.0]]);
+        assert!(state.wake_at.is_none());
+
+        // The wheel takes the list to its place at once. One more frame shows whatever else has come of that.
+        (state.input.mouse, state.input.wheel) = ((50.0, 50.0), 1.0);
+        let seen = run(&c, &mut state, 9);
+        assert_eq!(seen, [[1.0, 1.0, 92.0]; 2]);
+        assert!(state.wake_at.is_none());
+
+        // Everything is where it belongs already when the design changes, so nothing starts to move because of it.
+        state.style = &UiStyle::DEFAULT;
+        let seen = run(&c, &mut state, 200);
+        assert!(seen.iter().all(|values| *values == [1.0, 1.0, 92.0]), "{seen:?}");
+        // From the other design something may still be on its way.
+        let mut state = State::default();
+        assert!(run(&c, &mut state, 2)[1][0] < 1.0);
+        state.style = &UiStyle::CLASSIC;
+        assert_eq!(run(&c, &mut state, 9), [[1.0, 1.0, 0.0]]);
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    /// What follows from a click may be drawn before it, and no motion brings another frame.
+    #[test]
+    fn whatever_somebody_does_is_followed_by_one_more_frame() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let key = Key { code: VK_F2.0, ctrl: false, shift: false, alt: false, again: false };
+        let events: [fn(&mut Input, Key); 6] = [
+            |input, _| input.pressed = true,
+            |input, _| input.released = true,
+            |input, _| input.right = true,
+            |input, _| input.wheel = 1.0,
+            |input, key| input.keys.push(key),
+            |input, _| input.text.push('가'),
+        ];
+        for (style, more) in [(&UiStyle::CLASSIC, true), (&UiStyle::DEFAULT, false)] {
+            for event in events {
+                let mut state = State { style, ..State::default() };
+                event(&mut state.input, key);
+                let mut frame = || {
+                    Ui::begin(&c, DARK, &mut state).end();
+                    state.animating
+                };
+                assert_eq!([frame(), frame()], [more, false]);
+            }
+        }
+        drop(c);
+        crate::gfx::shutdown();
+    }
 
     /// In a corner of the window the menu has to move until it lies under the mouse that opened it.
     #[test]
@@ -1201,6 +1352,43 @@ mod tests {
         // The next click counts.
         assert_eq!(frame(true, false).0, None);
         assert!(matches!(frame(false, true), (Some(0..=3), true)));
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    /// It may lie on something dangerous while somebody uses the arrow keys.
+    #[test]
+    fn a_mouse_that_lies_still_does_not_choose() {
+        let c = Canvas::offscreen(400.0, 300.0, 1.0).unwrap();
+        let row = UiStyle::DEFAULT.menu_row;
+        let over = |i: usize| (60.0, 5.0 + 10.0 + row * (i as f32 + 0.5));
+        // The mouse may have been there before the menu, or have come to the last item afterwards.
+        for (comes_later, keys, expected) in [(false, &[VK_DOWN][..], 0), (false, &[VK_UP, VK_UP], 1), (true, &[VK_UP], 1), (true, &[VK_DOWN], 0), (true, &[], 2)] {
+            let mut state = State::default();
+            let mut menu = Menu::at((10.0, 10.0), (0..3).map(|i| MenuItem::new(i, None, "항목")).collect());
+            let mut frame = |mouse, key: Option<VIRTUAL_KEY>, pressed, released| {
+                (state.input.mouse, state.input.pressed, state.input.released) = (mouse, pressed, released);
+                state.input.keys.extend(key.map(|key| Key { code: key.0, ctrl: false, shift: false, alt: false, again: false }));
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                let result = menu.frame(&mut ui);
+                ui.end();
+                if let MenuResult::Chosen(item) = result { Some(item) } else { None }
+            };
+            let still = over(2);
+            for mouse in [if comes_later { over(0) } else { still }, still, still] {
+                assert_eq!(frame(mouse, None, false, false), None);
+            }
+            for key in keys {
+                assert_eq!(frame(still, Some(*key), false, false), None);
+                assert_eq!(frame(still, None, false, false), None);
+            }
+            assert_eq!(frame(still, Some(VK_RETURN), false, false), Some(expected), "{keys:?}");
+            // A click means what lies under it, wherever the keyboard is.
+            assert_eq!((frame(still, None, true, false), frame(still, None, false, true)), (None, Some(2)));
+            // As soon as it moves, the mouse decides again.
+            frame((over(1).0 + 5.0, over(1).1), None, false, false);
+            assert_eq!(frame(over(1), Some(VK_RETURN), false, false), Some(1));
+        }
         drop(c);
         crate::gfx::shutdown();
     }

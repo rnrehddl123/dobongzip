@@ -552,7 +552,7 @@ pub fn open(sources: Vec<PathBuf>) {
 impl View for CompressWindow {
     fn frame(&mut self, ui: &mut Ui) {
         let window = ui.window();
-        ui.c.fill(window, 0.0, ui.t.popup.alpha(if ui.t.dark { 0.9 } else { 0.8 }));
+        ui.c.fill(window, 0.0, ui.t.popup.alpha(if ui.style.static_mode { 1.0 } else if ui.t.dark { 0.9 } else { 0.8 }));
         ui.drag_area(Rect { h: 40.0, ..window });
         ui.caption_buttons(40.0, true, false);
         if let Some(requests) = self.form.body(ui, Rect { y: TOP, h: window.h - TOP, ..window }) {

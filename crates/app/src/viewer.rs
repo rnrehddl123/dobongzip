@@ -17,7 +17,7 @@ use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watc
 use crate::codec::{self, Missing};
 use crate::comic::{self, Keys, Volumes};
 use crate::config::{
-    self, Amount, AtEnd, Background, Book, Config, Controls, Counter, DoubleClick, MiddleClick, NextVolume, Order, PageMode, PhotoSize, SmallPhotos, Wheel,
+    self, Amount, AtEnd, Background, Book, Config, Controls, Counter, Design, DoubleClick, MiddleClick, NextVolume, Order, PageMode, PhotoSize, SmallPhotos, Wheel,
 };
 use crate::deck::Deck;
 use crate::facts::{self, Facts};
@@ -786,6 +786,10 @@ impl Show {
         ui.s.animating = true;
     }
 
+    pub fn follow_design(&mut self, design: Design) {
+        self.config.design = design;
+    }
+
     /// Keeps the place in the book for next time.
     pub fn remember(&mut self) {
         if let Some(book) = self.bookmark() {
@@ -1187,9 +1191,14 @@ impl Show {
         Detail::Thumb((self.thumb() * 1.12 * c.scale).ceil() as u32)
     }
 
+    /// Whether there are small pictures along the lower edge. In the classic design, photos have a setting of their own.
+    fn has_film(&self) -> bool {
+        if self.config.design == Design::Classic && !self.is_book() { self.config.classic_film } else { self.config.film }
+    }
+
     /// Height of the controls at the lower edge.
     fn foot(&self) -> f32 {
-        if self.config.film { FOOT + self.thumb() } else { FOOT }
+        if self.has_film() { FOOT + self.thumb() } else { FOOT }
     }
 
     /// Where the pages are. Controls that never go away do not cover them.
@@ -1744,7 +1753,7 @@ impl Show {
         }
         let settled = (camera.scale / camera.target).ln().abs() < 0.002;
         // Resizing the window and turning pages happen without a zoom effect.
-        if camera.scale == 0.0 || settled || (camera.fit || camera.fresh) && ui.s.resized {
+        if camera.scale == 0.0 || settled || ui.style.static_mode || (camera.fit || camera.fresh) && ui.s.resized {
             camera.scale = camera.target;
         } else {
             let part = 1.0 - (-ui.s.dt * 18.0).exp();
@@ -1789,7 +1798,7 @@ impl Show {
             None => {}
         }
         if self.rest != 0.0 {
-            let part = if self.rest.abs() < 0.5 { self.rest } else { self.rest * (1.0 - (-ui.s.dt * 16.0).exp()) };
+            let part = if self.rest.abs() < 0.5 || ui.style.static_mode { self.rest } else { self.rest * (1.0 - (-ui.s.dt * 16.0).exp()) };
             self.rest -= part;
             camera.hold(center, placed, dips);
             camera.screen.1 -= part;
@@ -2074,7 +2083,7 @@ impl Show {
             }
         }
         if self.strip.rest.abs() > 0.4 {
-            let part = self.strip.rest * (1.0 - (-ui.s.dt * 15.0).exp());
+            let part = if ui.style.static_mode { self.strip.rest } else { self.strip.rest * (1.0 - (-ui.s.dt * 15.0).exp()) };
             self.strip.offset += part;
             self.strip.rest -= part;
             ui.s.animating = true;
@@ -2813,8 +2822,11 @@ impl Show {
         let position = self.counter();
         let since = time - self.changed_at;
         let is_new = since < 1.0 && self.changed_at > opened && self.mode != PageMode::Strip;
+        // It fades out in the end, or is simply gone.
+        let fade = if ui.style.static_mode { 0.0 } else { 0.2 };
         let said = match if self.is_book() { self.config.comic_counter } else { self.config.counter } {
             Counter::Always => 1.0,
+            Counter::Briefly if is_new && !out.foot && fade == 0.0 => 1.0,
             Counter::Briefly if is_new && !out.foot => ((1.0 - since) as f32 * 5.0).min(1.0),
             _ => 0.0,
         };
@@ -2822,7 +2834,7 @@ impl Show {
             pill(ui, view.bottom() - 40.0, &position, chrome::ON_PICTURES, said * (1.0 - foot) * flight);
         }
         if is_new {
-            ui.wake_in((0.8 - since).max(1.0 / 60.0));
+            ui.wake_in((1.0 - fade - since).max(1.0 / 60.0));
         }
         if self.mode == PageMode::Comic || self.mode == PageMode::Single && self.config.click_sides {
             // The shape of the mouse has to do when nothing is to lie on the page.
@@ -2831,7 +2843,7 @@ impl Show {
             self.side_hints(ui, view, shown);
         }
 
-        self.film_shown = foot >= 0.01 && self.config.film;
+        self.film_shown = foot >= 0.01 && self.has_film();
         // Neither of them is clickable while it fades out.
         let blocked = ui.is_blocked();
         if head >= 0.01 {
@@ -2922,12 +2934,12 @@ impl Show {
         self.shade(ui, shade, false, shown);
         c.layer(Rect { h: area.h + 20.0, ..area }, 0.0, shown, || {
             let mut rows = area;
-            if self.config.film {
+            if self.has_film() {
                 self.film(ui, Rect::new(area.x, area.bottom() - thumb - 14.0, area.w, thumb));
             }
-            rows.cut_bottom(if self.config.film { thumb + 24.0 } else { 22.0 }, 0.0);
+            rows.cut_bottom(if self.has_film() { thumb + 24.0 } else { 22.0 }, 0.0);
             self.tools(ui, rows.cut_bottom(44.0, 0.0), position);
-            if !self.config.film && self.album.entries.len() > 1 {
+            if !self.has_film() && self.album.entries.len() > 1 {
                 // Its number may lie on top of the tools.
                 self.seek_bar(ui, Rect::new(area.x + 12.0, area.bottom() - 17.0, area.w - 24.0, 14.0));
             }
@@ -2995,7 +3007,7 @@ impl Show {
         let reset = row.cut_left(percent, 0.0);
         let touch = ui.touch(id("percent"), reset);
         ui.tip(id("percent"), reset, touch.hovered && !strip, if self.camera.fit { tr("실제 크기로 (1)", "Actual size (1)") } else { tr("창에 맞추기 (0)", "Fit window (0)") });
-        c.fill(reset.inset_xy(2.0, 5.0), 7.0, if touch.hovered && !strip { t.hover } else { Color::CLEAR });
+        c.fill(reset.inset_xy(2.0, 5.0), ui.style.item, if touch.hovered && !strip { t.hover } else { Color::CLEAR });
         c.text(reset, &label, SMALL.tabular(), Align::Center, t.text);
         let zoom_in = ui.icon_button("zoom-in", row.cut_left(S, 0.0), icon::ZOOM_IN, tr("확대 (+)", "Zoom in (+)"), true);
         if strip && (zoom_in || zoom_out) {
@@ -3074,25 +3086,25 @@ impl Show {
             let position = slot(at);
             let current = shown.contains(&position);
             let near = ui.glide(id(("film", position)), current as u8 as f32, 0.2);
-            let cell = Rect::new(left + at as f32 * step, area.y, side, side).inset(-3.0 * near);
+            let cell = Rect::new(left + at as f32 * step, area.y, side, side).inset(-ui.style.grow(3.0 * near));
             let touch = ui.touch(id(("film", position)), cell);
             if touch.hovered {
                 ui.s.cursor = Cursor::Hand;
             }
             let lit = if touch.hovered { 1.0 } else { 0.62 + 0.38 * near };
-            c.fill(cell, 7.0, Color::WHITE.alpha(0.07));
+            c.fill(cell, ui.style.item, Color::WHITE.alpha(0.07));
             let entry = self.id(position);
             if let Ok(Some(picture)) = self.thumbs.get((entry, detail)) {
                 let size = (picture.width as f32, picture.height as f32);
                 if let Some(image) = picture.image() {
-                    c.image_cover(image, cell, 7.0, 1.0, lit);
+                    c.image_cover(image, cell, ui.style.item, 1.0, lit);
                 }
                 if !self.sizes.contains_key(&entry) {
                     self.learn_size(entry, size);
                 }
             }
             if near > 0.01 {
-                c.border(cell.inset(-1.5), 8.5, t.accent.fade(near), 2.0);
+                c.border(cell.inset(-1.5), ui.style.item + 1.5, t.accent.fade(near), 2.0);
             }
             if touch.clicked {
                 self.go(ui, position);
@@ -3580,6 +3592,27 @@ mod tests {
         assert!(book.leads_on(true) && !book.leads_on(false));
         book.config.next_volume = NextVolume::Never;
         assert!(!book.leads_on(true));
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn photos_have_a_setting_of_their_own_for_the_small_pictures_in_the_classic_design() {
+        for (film, classic_film) in [(true, false), (false, true)] {
+            for (design, of_photos) in [(Design::Default, film), (Design::Classic, classic_film)] {
+                let config = Config { design, film, classic_film, ..Config::default() };
+                let mut photo = photos(&config);
+                assert!(!photo.is_book());
+                assert_eq!((photo.has_film(), photo.foot() > FOOT), (of_photos, of_photos), "{design:?}");
+                // Comics are the same in both of them.
+                let mut book = comic();
+                (book.is_comic, book.config) = (true, config);
+                assert!(book.is_book());
+                assert_eq!((book.has_film(), book.foot() > FOOT), (film, film), "{design:?}");
+                // Another design is chosen while the picture is open.
+                photo.follow_design(Design::Default);
+                assert_eq!(photo.has_film(), film);
+            }
+        }
         crate::gfx::shutdown();
     }
 

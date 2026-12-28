@@ -1,4 +1,4 @@
-//! The progress window: a climb up Dobongsan.
+//! The progress window: a climb up Dobongsan, or a plain bar in the classic design.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -14,7 +14,7 @@ use dz_engine::util::{format_count, format_size};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONEXCLAMATION};
 
-use crate::config::{After, Config, WindowSize};
+use crate::config::{After, Config, Design, WindowSize};
 use crate::edit::set_clipboard;
 use crate::gfx::{Align, Font, Rect};
 use crate::job::{Answer, Finished, Job, Notify, Original, Phase, Purpose, Question, Report, Request, State, Warning};
@@ -29,6 +29,8 @@ use crate::{app, shell};
 const SIZE: (f32, f32) = (500.0, 330.0);
 const BIG: Font = Font::new(46.0, 800).tabular();
 const NAME: Font = Font::new(15.0, 650);
+/// Between the edge of the window and what is in it.
+const SIDE: f32 = 24.0;
 
 /// Something that somebody has to know after the work is done.
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +146,83 @@ impl Speed {
     }
 }
 
+/// How far a job has got, in numbers.
+#[derive(Clone, Copy, Default)]
+struct Count {
+    done: u64,
+    total: u64,
+    files: u64,
+    all_files: u64,
+}
+
+/// The same in words. What nobody knows yet is not there.
+#[derive(Debug, Default, PartialEq)]
+struct Numbers {
+    size: String,
+    speed: Option<String>,
+    left: Option<String>,
+    files: Option<String>,
+    /// More important than how fast it goes.
+    notice: Option<&'static str>,
+}
+
+impl Numbers {
+    fn new(phase: Phase, is_last: bool, is_cancelling: bool, count: Count, speed: Option<f64>) -> Numbers {
+        let Count { done, total, files, all_files } = count;
+        let mut numbers = Numbers::default();
+        if total > 0 && !matches!(phase, Phase::Opening | Phase::Waiting | Phase::Deleting) {
+            numbers.size = format!("{} / {}", format_size(done.min(total)), format_size(total));
+        }
+        if let Some(speed) = speed.filter(|s| *s > 1024.0 && total > 0) {
+            // Until the end of the whole queue only the current archive is known, so say what is certain.
+            numbers.speed = Some(trf!("초당 {}", "{}/s", format_size(speed as u64)));
+            numbers.left = (is_last && total > done).then(|| time_left((total - done) as f64 / speed));
+        }
+        if all_files > 1 && total > 0 {
+            numbers.files = Some(trf!("파일 {} / {}", "File {} of {}", format_count(files), format_count(all_files)));
+        }
+        if phase == Phase::Deleting {
+            // What is deleted does not come back half way.
+            numbers.notice = Some(match (is_cancelling, is_last) {
+                (true, _) => tr("이 원본까지만 지우고 멈춥니다", "Finishes deleting this original, then stops"),
+                (false, false) => tr("취소하면 이 원본 다음부터 멈춥니다", "If you cancel, it stops after this original"),
+                (false, true) => tr("지우기 시작하면 취소할 수 없습니다", "Deleting cannot be cancelled once it has begun"),
+            });
+        }
+        numbers
+    }
+
+    /// The most important of it in a single line.
+    fn line(self) -> String {
+        if let Some(notice) = self.notice {
+            return notice.into();
+        }
+        let speed: Vec<_> = self.speed.into_iter().chain(self.left).collect();
+        if speed.is_empty() { self.files.unwrap_or_default() } else { speed.join("  ·  ") }
+    }
+}
+
+/// What pictures and tests show instead of a job that is really at work.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)]
+pub struct Pretended {
+    pub phase: Phase,
+    pub fraction: f32,
+    pub done: u64,
+    pub total: u64,
+    pub files: (u64, u64),
+    /// Which archive of how many, counted from zero.
+    pub number: usize,
+    pub count: usize,
+}
+
+#[cfg(debug_assertions)]
+impl Default for Pretended {
+    fn default() -> Self {
+        Pretended { phase: Phase::Extracting, fraction: 0.63, done: 182 << 20, total: 2890 << 20, files: (412, 655), number: 0, count: 1 }
+    }
+}
+
 pub struct JobView {
     job: Arc<Job>,
     purpose: Purpose,
@@ -151,6 +230,8 @@ pub struct JobView {
     climb: Climb,
     shown: f32,
     speed: Speed,
+    /// The last time at which the bar was on its way, for as long as nobody knows how far it is.
+    moved_at: f64,
     password: Option<PasswordBox>,
     /// What somebody has to know after the work is done. Nothing is added to it any more by then.
     troubles: Rc<[Trouble]>,
@@ -161,9 +242,11 @@ pub struct JobView {
     /// Where the mouse was when the work ended. Moving it over the window keeps the window open.
     mouse: (f32, f32),
     taskbar: Rc<RefCell<Taskbar>>,
-    /// Shows these numbers instead of the real ones: fraction, bytes done, bytes in total.
     #[cfg(debug_assertions)]
-    pretended: Option<(f32, u64, u64)>,
+    pretended: Option<Pretended>,
+    /// Says that what is in the first folder is in the second one.
+    #[cfg(debug_assertions)]
+    pretended_folder: Option<(String, String)>,
 }
 
 /// Opens a progress window and starts working.
@@ -206,6 +289,7 @@ impl JobView {
             climb: Climb::default(),
             shown: 0.0,
             speed: Speed::default(),
+            moved_at: 0.0,
             password: None,
             troubles: Rc::default(),
             copied: None,
@@ -215,15 +299,33 @@ impl JobView {
             taskbar: Rc::default(),
             #[cfg(debug_assertions)]
             pretended: None,
+            #[cfg(debug_assertions)]
+            pretended_folder: None,
         }
     }
 
     #[cfg(debug_assertions)]
-    pub fn pretend(&mut self, numbers: Option<(f32, u64, u64)>) {
-        self.pretended = numbers;
+    pub fn pretend_folder(&mut self, folder: &Path, shown: &str) {
+        self.pretended_folder = Some((folder.to_string_lossy().into(), shown.into()));
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn pretend(&mut self, pretended: Option<Pretended>) {
+        self.pretended = pretended;
         self.finished_at = None;
         self.closes_at = None;
         self.shown = 0.0;
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn pause(&self) {
+        self.job.control().set_paused(true);
+    }
+
+    /// Nothing changes until somebody does something or the job says so by itself. Tidying up goes on in any case.
+    fn stands_still(&self, asking: bool) -> bool {
+        let control = self.job.control();
+        (control.is_paused() || asking) && !control.is_cancel_wanted()
     }
 
     fn title(&self, state: &State) -> &'static str {
@@ -251,8 +353,27 @@ impl JobView {
         state.reports.iter().filter_map(|r| r.result.as_ref().ok()).map(|f| f.output.as_path()).collect()
     }
 
-    fn running_panel(&mut self, ui: &mut Ui, state: &State, mut panel: Rect) {
-        let t = ui.t;
+    /// To be called once for every frame, because the speed comes from what was there before.
+    fn numbers(&mut self, ui: &Ui, state: &State) -> Numbers {
+        let progress = &self.job.progress;
+        #[allow(unused_mut)]
+        let mut count = Count {
+            done: progress.done.load(Relaxed),
+            total: progress.total.load(Relaxed),
+            files: progress.files_done.load(Relaxed),
+            all_files: progress.files_total.load(Relaxed),
+        };
+        #[cfg(debug_assertions)]
+        if let Some(Pretended { done, total, files, .. }) = self.pretended {
+            count = Count { done: done + (ui.s.time * 48e6) as u64, total, files: files.0, all_files: files.1 };
+        }
+        let control = self.job.control();
+        let speed = if control.is_paused() { None } else { self.speed.update(ui.s.time, count.done) };
+        Numbers::new(state.phase, state.number + 1 == state.count, control.is_cancel_wanted(), count, speed)
+    }
+
+    /// Stops the work for a while or for good. Returns what is left of the panel.
+    fn buttons(&mut self, ui: &mut Ui, state: &State, mut panel: Rect) -> Rect {
         let control = self.job.control().clone();
         let cancelling = control.is_cancel_wanted();
         let cancel = panel.cut_right(76.0, 8.0);
@@ -265,43 +386,15 @@ impl JobView {
         if ui.icon_button("pause", pause, glyph, tip, !cancelling && !matches!(state.phase, Phase::Deleting | Phase::Opening)) {
             control.set_paused(!paused);
         }
+        panel
+    }
 
-        let progress = &self.job.progress;
-        #[allow(unused_mut)]
-        let (mut done, mut total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
-        #[cfg(debug_assertions)]
-        if let Some((_, some, all)) = self.pretended {
-            (done, total) = (some + (ui.s.time * 48e6) as u64, all);
-        }
-        let (files, all) = (progress.files_done.load(Relaxed), progress.files_total.load(Relaxed));
-        let speed = if paused { None } else { self.speed.update(ui.s.time, done) };
+    fn running_panel(&mut self, ui: &mut Ui, state: &State, panel: Rect) {
+        let numbers = self.numbers(ui, state);
+        let panel = self.buttons(ui, state, panel);
         let mut rows = panel.center(panel.w, 42.0);
-        let first = if total == 0 || matches!(state.phase, Phase::Opening | Phase::Waiting | Phase::Deleting) {
-            String::new()
-        } else {
-            format!("{} / {}", format_size(done.min(total)), format_size(total))
-        };
-        ui.c.text(rows.cut_top(22.0, 0.0), &first, BODY.tabular(), Align::Left, t.text);
-        let mut parts = Vec::new();
-        if let Some(speed) = speed.filter(|s| *s > 1024.0 && total > 0) {
-            // Until the end of the whole queue only the current archive is known, so say what is certain.
-            parts.push(trf!("초당 {}", "{}/s", format_size(speed as u64)));
-            if state.number + 1 == state.count && total > done {
-                parts.push(time_left((total - done) as f64 / speed));
-            }
-        }
-        if state.phase == Phase::Deleting {
-            // What is deleted does not come back half way.
-            parts = vec![match (cancelling, state.number + 1 < state.count) {
-                (true, _) => tr("이 원본까지만 지우고 멈춥니다", "Finishes deleting this original, then stops").into(),
-                (false, true) => tr("취소하면 이 원본 다음부터 멈춥니다", "If you cancel, it stops after this original").into(),
-                (false, false) => tr("지우기 시작하면 취소할 수 없습니다", "Deleting cannot be cancelled once it has begun").into(),
-            }];
-        }
-        if parts.is_empty() && all > 1 && total > 0 {
-            parts.push(trf!("파일 {} / {}", "File {} of {}", format_count(files), format_count(all)));
-        }
-        ui.c.text(rows, &parts.join("  ·  "), SMALL.tabular(), Align::Left, t.dim);
+        ui.c.text(rows.cut_top(22.0, 0.0), &numbers.size, BODY.tabular(), Align::Left, ui.t.text);
+        ui.c.text(rows, &numbers.line(), SMALL.tabular(), Align::Left, ui.t.dim);
     }
 
     fn finished_panel(&mut self, ui: &mut Ui, state: &State, mut panel: Rect, good: bool) {
@@ -340,7 +433,6 @@ impl JobView {
         if state.reports.len() > 1 {
             summary = trf!("압축파일 {}개", state.reports.len(); "{}", many(state.reports.len() as u64, "archive")) + if summary.is_empty() { "" } else { " · " } + &summary;
         }
-        ui.c.text(rows.cut_top(22.0, 0.0), &summary, BODY.tabular(), Align::Left, t.text);
         let originals = if self.purpose == Purpose::Create { tr("원본", "Originals") } else { tr("압축파일", "Archives") };
         let fate = match results.last().map(|r| &r.original) {
             Some(Original::Recycled) if good => trf!("{originals}은 휴지통으로 보냈습니다", "{originals} moved to the Recycle Bin"),
@@ -348,6 +440,9 @@ impl JobView {
             _ if state.seconds >= 1.0 && good => trf!("{}초 걸림", "Took {} s", state.seconds.round()),
             _ => String::new(),
         };
+        // Below the mountain, it has always been where the first of two lines is.
+        let place = if fate.is_empty() && window::design() == Design::Classic { panel } else { rows.cut_top(22.0, 0.0) };
+        ui.c.text(place, &summary, BODY.tabular(), Align::Left, t.text);
         // "압축파일은", "원본은": the particle fits both words.
         ui.c.text(rows, &fate, SMALL, Align::Left, t.dim);
 
@@ -373,6 +468,10 @@ impl JobView {
         self.finished_at = Some(ui.s.time);
         self.mouse = ui.s.input.mouse;
         self.troubles = troubles(&state.reports).into();
+        #[cfg(debug_assertions)]
+        if let Some((folder, shown)) = &self.pretended_folder {
+            self.troubles = self.troubles.iter().map(|t| Trouble { folder: t.folder.replace(folder, shown), ..t.clone() }).collect();
+        }
         // Only the user stops before the end of the queue. What went wrong until then is still worth reading.
         let stopped = state.reports.len() < state.count || matches!(state.reports.last().map(|r| &r.result), None | Some(Err(Error::Cancelled)));
         if stopped && self.troubles.is_empty() {
@@ -445,12 +544,10 @@ impl View for JobView {
         #[allow(unused_mut)]
         let mut state = self.job.state();
         #[cfg(debug_assertions)]
-        if self.pretended.is_some() {
+        if let Some(Pretended { phase, number, count, .. }) = self.pretended {
             state.finished = false;
-            state.phase = Phase::Extracting;
+            (state.phase, state.number, state.count) = (phase, number, count);
         }
-        let (c, t) = (ui.c, ui.t);
-        let window = ui.window();
         let good = state.finished && !state.reports.is_empty() && state.reports.iter().all(Report::is_good);
         if state.finished && self.finished_at.is_none() {
             self.on_finished(ui, &state, good);
@@ -464,73 +561,30 @@ impl View for JobView {
         #[allow(unused_mut)]
         let mut fraction = if good { 1.0 } else { self.job.fraction() as f32 };
         #[cfg(debug_assertions)]
-        if let Some((pretended, ..)) = self.pretended {
-            fraction = pretended;
+        if let Some(pretended) = &self.pretended {
+            fraction = pretended.fraction;
         }
         self.shown = self.shown.max(fraction.min(1.0));
         let done = ui.glide_from(id("done"), 0.0, self.shown, if state.finished { 0.35 } else { 0.55 });
         let finish = if good && done > 0.985 { ui.spring_from(id("finish"), 0.0, 1.0) } else { 0.0 };
         let trouble = ui.glide(id("trouble"), !problems.is_empty() as u8 as f32, 0.4);
 
-        // Landscape first; everything else lies on top of the sky.
-        let land = Rect::new(0.0, 88.0, window.w, 160.0);
-        let time = ui.s.time;
-        self.climb.draw(c, &t, land, done, finish, trouble, time);
-        let panel = Rect::new(0.0, land.bottom(), window.w, window.h - land.bottom());
-        c.fill(panel, 0.0, if t.dark { t.popup } else { t.popup.alpha(0.96) });
-        c.fill(Rect { h: 1.0 / c.scale, ..panel }, 0.0, t.line);
-
-        let title = Rect::new(0.0, 0.0, window.w, 44.0);
-        ui.drag_area(title);
-        emblem(c, Rect::new(16.0, 13.0, 18.0, 18.0));
-        let heading = self.title(&state);
-        c.text(Rect::new(43.0, 0.0, 300.0, 44.0), heading, STRONG, Align::Left, t.text);
-        if state.count > 1 && !state.finished {
-            let x = 43.0 + c.text_width(heading, STRONG) + 9.0;
-            crate::icons::chip(c, x, 22.0, &format!("{} / {}", state.number + 1, state.count), None, t.accent, t.tint);
-        }
-        ui.block(false);
-        ui.caption_buttons(44.0, true, false);
-        ui.block(asking);
-
-        let x = 24.0;
-        let width = window.w - 2.0 * x;
-        if problems.is_empty() {
-            c.text(Rect::new(x, 50.0, width, 22.0), &state.name, NAME, Align::Left, t.text);
-            let current = self.job.progress.current.lock().map(|s| s.clone()).unwrap_or_default();
-            let below = if state.finished { String::new() } else { current };
-            let below = below.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
-            c.text(Rect::new(x, 72.0, width, 18.0), &below, SMALL, Align::Left, t.dim);
-            let percent = format!("{}", (done * 100.0).floor() as u32);
-            let y = 92.0;
-            if finish > 0.0 {
-                let label = if self.purpose == Purpose::Test { tr("정상", "OK") } else { tr("완료", "Done") };
-                let pop = finish.min(1.15);
-                c.transformed(0.8 + 0.2 * pop, (x, y + 28.0), (0.0, 0.0), || {
-                    c.text(Rect::new(x, y, 200.0, 56.0), label, BIG, Align::Left, t.accent.fade(pop.min(1.0)));
-                });
-            } else {
-                let w = c.text(Rect::new(x, y, 200.0, 56.0), &percent, BIG, Align::Left, t.text);
-                c.text(Rect::new(x + w + 3.0, y + 17.0, 40.0, 34.0), "%", Font::new(22.0, 700), Align::Left, t.dim);
-            }
+        if window::design() == Design::Classic {
+            self.classic(ui, &state, &problems, good, asking);
         } else {
-            self.trouble(ui, &problems, Rect::new(x, 50.0, width, land.bottom() - 58.0));
-        }
-
-        let inner = panel.inset_xy(x, 0.0);
-        let inner = inner.center(inner.w, 38.0);
-        if state.finished {
-            self.finished_panel(ui, &state, inner, good);
-        } else {
-            self.running_panel(ui, &state, inner);
+            self.climbing(ui, &state, &problems, [done, finish, trouble], good, asking);
         }
         ui.block(blocked);
         if !state.finished {
             self.questions(ui, &state);
-            // Smooth enough for the climb without redrawing at the full refresh rate for minutes.
-            ui.wake_in(1.0 / 60.0);
+            // Smooth enough for the climb without redrawing at the full refresh rate for minutes. Numbers alone need less, and
+            // none at all while they stay what they are.
+            if !ui.style.static_mode {
+                ui.wake_in(1.0 / 60.0);
+            } else if !self.stands_still(asking) {
+                ui.wake_in(0.1);
+            }
         }
-
         let bar = if state.finished {
             if good { Bar::None } else { Bar::Failed }
         } else if self.job.control().is_paused() || question.is_some() {
@@ -555,6 +609,156 @@ impl View for JobView {
 }
 
 impl JobView {
+    /// `done`, `finish` and `trouble` say how far the climb is.
+    fn climbing(&mut self, ui: &mut Ui, state: &State, problems: &[Trouble], [done, finish, trouble]: [f32; 3], good: bool, asking: bool) {
+        let (c, t) = (ui.c, ui.t);
+        let window = ui.window();
+        // Landscape first; everything else lies on top of the sky.
+        let land = Rect::new(0.0, 88.0, window.w, 160.0);
+        // Without a pulse and without wind in the flag.
+        let time = if ui.style.static_mode { 0.0 } else { ui.s.time };
+        self.climb.draw(c, &t, land, done, finish, trouble, time);
+        let panel = self.panel(ui, land.bottom());
+        self.title_bar(ui, state, 44.0, asking);
+
+        let width = window.w - 2.0 * SIDE;
+        if problems.is_empty() {
+            self.names(ui, state, 50.0);
+            let percent = format!("{}", (done * 100.0).floor() as u32);
+            let (x, y) = (SIDE, 92.0);
+            if finish > 0.0 {
+                let pop = finish.min(1.15);
+                c.transformed(0.8 + 0.2 * pop, (x, y + 28.0), (0.0, 0.0), || {
+                    c.text(Rect::new(x, y, 200.0, 56.0), self.verdict(), BIG, Align::Left, t.accent.fade(pop.min(1.0)));
+                });
+            } else {
+                let w = c.text(Rect::new(x, y, 200.0, 56.0), &percent, BIG, Align::Left, t.text);
+                c.text(Rect::new(x + w + 3.0, y + 17.0, 40.0, 34.0), "%", Font::new(22.0, 700), Align::Left, t.dim);
+            }
+        } else {
+            self.trouble(ui, problems, Rect::new(SIDE, 50.0, width, land.bottom() - 58.0));
+        }
+        if state.finished {
+            self.finished_panel(ui, state, panel, good);
+        } else {
+            self.running_panel(ui, state, panel);
+        }
+    }
+
+    /// Flat, with a bar instead of the mountain and all the numbers there are.
+    fn classic(&mut self, ui: &mut Ui, state: &State, problems: &[Trouble], good: bool, asking: bool) {
+        let (c, t) = (ui.c, ui.t);
+        let window = ui.window();
+        let floor = window.h - 58.0;
+        let panel = self.panel(ui, floor);
+        self.title_bar(ui, state, app::SLIM, asking);
+
+        let width = window.w - 2.0 * SIDE;
+        let row = |y: f32, h: f32| Rect::new(SIDE, y, width, h);
+        if problems.is_empty() {
+            self.names(ui, state, 48.0);
+            let numbers = if state.finished { Numbers::default() } else { self.numbers(ui, state) };
+            let is_known = self.shown > 0.0;
+            c.text(row(102.0, 22.0), &numbers.size, BODY.tabular(), Align::Left, t.text);
+            if good {
+                c.text(row(102.0, 22.0), self.verdict(), STRONG, Align::Right, t.accent);
+            } else if is_known {
+                c.text(row(102.0, 22.0), &format!("{}%", (self.shown * 100.0).floor() as u32), STRONG.tabular(), Align::Right, t.text);
+            }
+            self.bar(ui, row(130.0, 8.0), is_known || state.finished, !state.finished && self.stands_still(asking));
+            if let Some(notice) = numbers.notice {
+                c.text(row(148.0, 20.0), notice, SMALL, Align::Left, t.dim);
+            } else {
+                // The speed comes and goes, so it is the last one, and leaves no gap.
+                for (i, text) in numbers.files.into_iter().chain(numbers.speed).enumerate() {
+                    c.text(row(148.0 + 20.0 * i as f32, 20.0), &text, SMALL.tabular(), Align::Left, t.dim);
+                }
+                c.text(row(148.0, 20.0), &numbers.left.unwrap_or_default(), SMALL.tabular(), Align::Right, t.dim);
+            }
+        } else {
+            self.trouble(ui, problems, row(48.0, floor - 58.0));
+        }
+        if state.finished {
+            self.finished_panel(ui, state, panel, good);
+        } else {
+            self.buttons(ui, state, panel);
+        }
+    }
+
+    /// As long as nobody knows how far it is, a piece of it goes from one end to the other, in steps.
+    fn bar(&mut self, ui: &mut Ui, rect: Rect, is_known: bool, stands_still: bool) {
+        const STEPS: u64 = 20;
+        let (c, t, radius) = (ui.c, ui.t, ui.style.pill);
+        let rect = Rect { y: c.snap(rect.y), ..rect };
+        let color = if stands_still { t.dim } else { t.accent };
+        c.fill(rect, radius, t.raised_line);
+        if is_known {
+            // Never narrower than its round ends.
+            c.fill(Rect { w: (rect.w * self.shown).max(rect.h), ..rect }, radius, color);
+            return;
+        }
+        if !stands_still {
+            self.moved_at = ui.s.time;
+        }
+        let way = ((self.moved_at * 10.0) as u64 % STEPS + 1) as f32 / (STEPS + 1) as f32;
+        let width = rect.w * 0.25;
+        let end = rect.x + (rect.w + width) * way;
+        let begin = (end - width).max(rect.x);
+        c.fill(Rect { x: begin, w: end.min(rect.right()) - begin, ..rect }, radius, color);
+    }
+
+    /// The ground of the lower edge from `top` on. Returns the place for what is on it.
+    fn panel(&self, ui: &Ui, top: f32) -> Rect {
+        let (c, t, window) = (ui.c, ui.t, ui.window());
+        let panel = Rect::new(0.0, top, window.w, window.h - top);
+        c.fill(panel, 0.0, if t.dark { t.popup } else { t.popup.alpha(0.96) });
+        c.fill(Rect { h: 1.0 / c.scale, ..panel }, 0.0, t.line);
+        let inner = panel.inset_xy(SIDE, 0.0);
+        inner.center(inner.w, 38.0)
+    }
+
+    /// Its buttons work even while something is being asked.
+    fn title_bar(&self, ui: &mut Ui, state: &State, height: f32, asking: bool) {
+        let (c, t) = (ui.c, ui.t);
+        ui.drag_area(Rect::new(0.0, 0.0, ui.window().w, height));
+        // In the classic design, everything is where the title bars of the other windows have it.
+        let (left, size, gap, font, color) = if height == app::SLIM {
+            (9.0, 16.0, 8.0, BODY, if ui.s.active_window { t.text } else { t.dim })
+        } else {
+            (16.0, 18.0, 9.0, STRONG, t.text)
+        };
+        emblem(c, Rect::new(left, (height - size) / 2.0, size, size));
+        let heading = self.title(state);
+        let x = left + size + gap;
+        c.text(Rect::new(x, 0.0, 300.0, height), heading, font, Align::Left, color);
+        if state.count > 1 && !state.finished {
+            let x = x + c.text_width(heading, font) + 9.0;
+            crate::icons::chip(ui, x, height / 2.0, &format!("{} / {}", state.number + 1, state.count), None, t.accent, t.tint);
+        }
+        ui.block(false);
+        ui.caption_buttons(height, true, false);
+        ui.block(asking);
+    }
+
+    /// The archive, and below it the file that is being worked on.
+    fn names(&self, ui: &Ui, state: &State, y: f32) {
+        let (c, t) = (ui.c, ui.t);
+        let width = ui.window().w - 2.0 * SIDE;
+        c.text(Rect::new(SIDE, y, width, 22.0), &state.name, NAME, Align::Left, t.text);
+        #[allow(unused_mut)]
+        let mut current = if state.finished { String::new() } else { self.job.progress.current.lock().map(|s| s.clone()).unwrap_or_default() };
+        #[cfg(debug_assertions)]
+        if self.pretended.is_some_and(|p| p.phase == Phase::Opening) {
+            current.clear();
+        }
+        let below = current.rsplit(['/', '\\']).next().unwrap_or_default();
+        c.text(Rect::new(SIDE, y + 22.0, width, 18.0), below, SMALL, Align::Left, t.dim);
+    }
+
+    fn verdict(&self) -> &'static str {
+        if self.purpose == Purpose::Test { tr("정상", "OK") } else { tr("완료", "Done") }
+    }
+
     /// One message in plain text, or a list when there are several.
     fn trouble(&mut self, ui: &mut Ui, problems: &[Trouble], mut area: Rect) {
         let (c, t) = (ui.c, ui.t);
@@ -570,8 +774,8 @@ impl JobView {
         }
         c.text(area.cut_top(22.0, 6.0), &count_troubles(problems), NAME, Align::Left, t.text);
         const ROW: f32 = 40.0;
-        c.fill(area, 9.0, t.popup);
-        c.border(area, 9.0, t.popup_line, 1.0);
+        c.fill(area, ui.style.control, t.popup);
+        c.border(area, ui.style.control, t.popup_line, ui.style.edge(c));
         let content = problems.len() as f32 * ROW + 8.0;
         let offset = ui.scroll("problems", area, content);
         ui.push_clip(area.inset(1.0));
@@ -610,6 +814,9 @@ mod tests {
     use std::path::PathBuf;
 
     use dz_engine::extract::Problem;
+
+    #[cfg(debug_assertions)]
+    use crate::{gfx::Canvas, theme::LIGHT, ui::State};
 
     fn report(archive: &str, problems: &[(&str, &str)], original: Original) -> Report {
         let problems = problems.iter().map(|(path, reason)| Problem { path: path.to_string(), reason: reason.to_string() }).collect();
@@ -659,6 +866,105 @@ mod tests {
         let failed = |error| [Report { result: Err(error), ..report("a.zip", &[], Original::Untouched) }];
         assert_eq!((finished_title(Purpose::Create, &failed(Error::OutOfMemory)), finished_title(Purpose::Create, &failed(Error::Cancelled))), ("압축하지 못했습니다", "취소했습니다"));
         assert_eq!((title(Purpose::Test, &[], None), title(Purpose::Test, &problem, None)), ("이상 없습니다", "문제가 있습니다"));
+    }
+
+    #[test]
+    fn numbers_only_tell_what_is_known() {
+        let count = Count { done: 100 << 20, total: 400 << 20, files: 3, all_files: 12 };
+        let speed = Some((10 << 20) as f64);
+        let extracting = |is_last, count, speed| Numbers::new(Phase::Extracting, is_last, false, count, speed);
+
+        let all = extracting(true, count, speed);
+        assert_eq!(all.size, format!("{} / {}", format_size(100 << 20), format_size(400 << 20)));
+        assert_eq!((all.left.as_deref(), all.files.as_deref(), all.notice), (Some("약 30초 남음"), Some("파일 3 / 12"), None));
+        assert_eq!(all.line(), format!("초당 {}  ·  약 30초 남음", format_size(10 << 20)));
+        // What comes after this archive may take much longer.
+        let more = extracting(false, count, speed);
+        assert_eq!((more.speed.is_some(), more.left), (true, None));
+        // A pause, or the very beginning. Then there is room for the files.
+        let paused = extracting(true, count, None);
+        assert_eq!((&paused.speed, &paused.left), (&None, &None));
+        assert_eq!(paused.line(), "파일 3 / 12");
+        // A little more may have been read than was expected, but nobody needs to see that, and no time is left.
+        let over = extracting(true, Count { done: 500 << 20, ..count }, speed);
+        assert_eq!((over.size, over.left), (format!("{0} / {0}", format_size(400 << 20)), None));
+
+        // Nobody knows how much it is.
+        assert_eq!(extracting(true, Count { total: 0, ..count }, speed), Numbers::default());
+        for phase in [Phase::Opening, Phase::Waiting] {
+            assert_eq!(Numbers::new(phase, true, false, Count::default(), None), Numbers::default());
+        }
+        // One file is what the name says already.
+        assert_eq!(extracting(true, Count { all_files: 1, ..count }, None).files, None);
+    }
+
+    #[test]
+    fn whoever_deletes_is_told_what_can_still_be_stopped() {
+        let count = Count { done: 9, total: 9, files: 3, all_files: 3 };
+        let deleting = |is_last, is_cancelling| {
+            let numbers = Numbers::new(Phase::Deleting, is_last, is_cancelling, count, Some(1e6));
+            assert!(numbers.size.is_empty());
+            // It comes before everything else.
+            let notice = numbers.notice.unwrap();
+            assert_eq!(numbers.line(), notice);
+            notice
+        };
+        assert_eq!(deleting(true, false), "지우기 시작하면 취소할 수 없습니다");
+        assert_eq!(deleting(false, false), "취소하면 이 원본 다음부터 멈춥니다");
+        assert_eq!((deleting(true, true), deleting(false, true)), ("이 원본까지만 지우고 멈춥니다", "이 원본까지만 지우고 멈춥니다"));
+    }
+
+    /// A window that has been left paused over night must not keep the processor busy.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_a_classic_job_that_moves_asks_for_another_frame() {
+        let c = Canvas::offscreen(SIZE.0, SIZE.1, 1.0).unwrap();
+        let start = |design: Design, pretended: Pretended| {
+            window::set_design(design);
+            let mut view = JobView::new(vec![Request::Test(r"Q:\nowhere\a.zip".into())], Config::default(), Waker::none(), None);
+            view.pretend(Some(pretended));
+            let mut state = State::default();
+            state.style = design.style();
+            (view, state)
+        };
+        // After how long the next frame comes by itself.
+        let wait = |view: &mut JobView, state: &mut State| {
+            state.time += 1.0;
+            let mut ui = Ui::begin(&c, LIGHT, state);
+            view.frame(&mut ui);
+            ui.end();
+            assert!(!state.animating || !state.style.static_mode);
+            state.wake_at.map(|at| ((at - state.time) * 1000.0).round())
+        };
+        let opening = Pretended { phase: Phase::Opening, fraction: 0.0, done: 0, total: 0, files: (0, 0), ..Pretended::default() };
+
+        for pretended in [Pretended::default(), opening] {
+            let (mut view, mut state) = start(Design::Classic, pretended);
+            assert_eq!(wait(&mut view, &mut state), Some(100.0));
+            view.pause();
+            assert_eq!(wait(&mut view, &mut state), None);
+            let place = view.moved_at;
+            assert_eq!(wait(&mut view, &mut state), None);
+            assert_eq!(view.moved_at, place);
+            view.job.control().set_paused(false);
+            assert_eq!(wait(&mut view, &mut state), Some(100.0));
+            // Tidying up is worth watching, even if it was paused before.
+            view.pause();
+            view.job.cancel();
+            assert_eq!(wait(&mut view, &mut state), Some(100.0));
+        }
+
+        // Only the caret of the question blinks.
+        let (mut view, mut state) = start(Design::Classic, opening);
+        view.password = Some(PasswordBox::new(false));
+        assert!(wait(&mut view, &mut state).is_none_or(|wait| wait > 300.0));
+
+        // Somebody climbs a mountain there.
+        let (mut view, mut state) = start(Design::Default, Pretended::default());
+        assert_eq!(wait(&mut view, &mut state), Some(17.0));
+        view.pause();
+        assert_eq!(wait(&mut view, &mut state), Some(17.0));
+        window::set_design(Design::Default);
     }
 
     #[test]
