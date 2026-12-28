@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -164,6 +164,15 @@ impl Store {
     /// If that is where the pictures come from.
     pub fn pdf(&self) -> Option<&Pdf> {
         if let Inner::Pages(pdf) = &*self.0 { Some(pdf) } else { None }
+    }
+
+    /// When a picture was written, in the ticks of Windows.
+    pub fn modified(&self, picture: u32) -> Option<u64> {
+        match &*self.0 {
+            Inner::Files(files, _) => Some(files.get(picture as usize)?.metadata().ok()?.last_write_time()),
+            Inner::Archive(shelf) => shelf.info.items.iter().find(|item| item.index == picture)?.modified,
+            Inner::Pages(_) => None,
+        }
     }
 
     /// Closes files that are open but not in use.

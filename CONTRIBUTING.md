@@ -26,6 +26,7 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
   - 사진과 만화책: `viewer.rs`, `comic.rs`, `pairs.rs`, `flip.rs`, `loader.rs`, `decode.rs`
   - 전자책: `epub.rs`, `markup.rs`, `styles.rs`가 읽고, `typeset.rs`, `pages.rs`, `printer.rs`가 조판하고, `reader.rs`가 보여 줍니다. TXT는 `novel.rs`, PDF는 `pdf.rs`입니다.
   - 동영상: `player.rs`(화면), `playback.rs`(재생 방법 고르기), `media.rs`(Media Foundation), `ffmpeg.rs`, `subtitle.rs`
+  - 사진과 동영상의 정보(Tab): `facts.rs`가 모으고 `factsview.rs`가 보여 줍니다. 사진은 `imageinfo.rs`, `exif.rs`, `recipe.rs`(AI로 만든 그림의 설정)가, 동영상은 `filminfo.rs`가 읽습니다.
   - 작업, 설정, 설치: `job.rs`, `config.rs`, `settings.rs`, `setup.rs`, `update.rs`
 
 ## 지킬 것

@@ -2,7 +2,9 @@
 //! sound, is turned into something else by ffmpeg, if that is on this computer. If it is not, somebody has to be asked. What
 //! all of this looks like is not decided here.
 
+use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,9 +13,11 @@ use dz_engine::{names, ArchiveInfo, Result};
 
 use crate::containers::{self, Tracks};
 use crate::ffmpeg::{self, About, Bridge, Input, Inquiry};
+use crate::filminfo::{self, Movie};
 use crate::gfx::{Canvas, Pixels, Rect};
 use crate::loopback::Server;
 use crate::media::{self, Event, Film};
+use crate::shell;
 use crate::stream::{MediaStream, Source};
 use crate::task::Task;
 use crate::window::Waker;
@@ -188,6 +192,33 @@ struct Question {
     progress: (u64, Instant),
 }
 
+/// Whoever knows more about a film than its file says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Teller {
+    Nobody,
+    Windows,
+    Ffmpeg,
+}
+
+/// What is known about the film as a file.
+#[derive(Default)]
+struct Study {
+    /// Somebody looks into it. True if all of it was there then.
+    reading: Option<(Task<Movie>, bool)>,
+    own: Option<(Movie, bool)>,
+    /// Together with what others say about it.
+    known: Option<(Rc<Movie>, Teller)>,
+}
+
+/// Looks into the file as far as `reach`.
+fn look_into(origin: &Origin, source: &dyn Source, reach: u64) -> Movie {
+    let ticks = match origin {
+        Origin::File(path) => path.metadata().ok().map(|about| about.last_write_time()),
+        Origin::Item { info, index, .. } => info.items.iter().find(|item| item.index == *index).and_then(|item| item.modified),
+    };
+    Movie { modified: ticks.map(shell::format_time).unwrap_or_default(), ..Movie::read(source, reach).unwrap_or_default() }
+}
+
 pub struct Playback {
     // These read from the stream, and go first.
     /// What can be seen.
@@ -206,6 +237,7 @@ pub struct Playback {
     is_judged: bool,
     asking: Option<Question>,
     answer: Option<Answer>,
+    study: Study,
     need: Need,
     way: Way,
     /// It has worked in this way.
@@ -244,6 +276,7 @@ impl Playback {
             is_judged: false,
             asking: None,
             answer: None,
+            study: Study::default(),
             need: Need::Everything,
             way: Way::Copy,
             has_worked: false,
@@ -376,6 +409,56 @@ impl Playback {
             Some(Answer::Yes(helper)) => Some(helper),
             _ => None,
         }
+    }
+
+    /// What there is to be said about the film, as far as that is known by now. It stays the same until there is something new.
+    /// Nobody looks into the file before somebody asks for it.
+    pub fn study(&mut self) -> Option<Rc<Movie>> {
+        let stream = self.stream.clone()?;
+        let is_there = stream.is_complete();
+        if let Some((movie, was_there)) = self.study.reading.as_ref().and_then(|(task, was_there)| Some((task.poll()?, *was_there))) {
+            self.study = Study { own: Some((movie.unwrap_or_default(), was_there)), ..Default::default() };
+        }
+        let is_wanted = match &self.study.own {
+            // As soon as somebody else has found out what this is, its header has come out of the archive.
+            None => is_there || self.now.is_some() || self.declared.is_some(),
+            // Some things stand at the end.
+            Some((_, was_there)) => is_there && !was_there,
+        };
+        if is_wanted && self.study.reading.is_none() {
+            let (origin, reach) = (self.origin.clone(), if is_there { u64::MAX } else { stream.available() });
+            self.study.reading = Some((Task::start(self.waker, move || look_into(&origin, &*stream, reach)), is_there));
+        }
+
+        let (own, _) = self.study.own.as_ref()?;
+        let film = self.now.as_ref().filter(|now| now.bridge.is_none() && now.loaded.is_some()).and_then(|now| now.film.as_ref());
+        let teller = match (self.helper(), film) {
+            (Some(_), _) => Teller::Ffmpeg,
+            (None, Some(_)) => Teller::Windows,
+            (None, None) => Teller::Nobody,
+        };
+        if self.study.known.as_ref().is_none_or(|(_, last)| *last != teller) {
+            let mut movie = own.clone();
+            if movie.is_poor() {
+                match (self.helper(), film) {
+                    (Some(Helper { about, .. }), _) => movie.complete(Movie { duration: about.duration, tracks: filminfo::from_ffmpeg(&about.tracks), ..Default::default() }),
+                    (None, Some(film)) => {
+                        let mut tracks = film.tracks();
+                        // If nothing is said there, Windows takes 30 pictures per second for granted.
+                        tracks.iter_mut().filter(|_| movie.format == "Windows Media").for_each(|track| track.rate = None);
+                        movie.complete(Movie { duration: film.duration(), tracks, ..Default::default() });
+                    }
+                    (None, None) => {}
+                }
+            }
+            self.study.known = Some((Rc::new(movie), teller));
+        }
+        self.study.known.as_ref().map(|(movie, _)| movie.clone())
+    }
+
+    /// Nothing more is to be found out about it.
+    pub fn is_studied(&self) -> bool {
+        self.study.own.as_ref().is_some_and(|(_, was_there)| *was_there) || matches!(self.stage, Stage::Failed(_)) && self.stream.is_none()
     }
 
     /// Whether ffmpeg is at work, or about to be.
@@ -1082,6 +1165,62 @@ mod tests {
             show.until(|p| p.time() > 0.2 && is_playing(p));
             assert!(show.playback.time() < 1.5);
             assert_eq!(show.news, [News::Ended]);
+        }
+        end();
+    }
+
+    /// How a track is packed, its size, and how fast it is.
+    type Said = (String, Option<(u32, u32)>, Option<u32>);
+
+    fn said(show: &mut Show) -> Vec<Said> {
+        let (began, mut known) = (Instant::now(), None);
+        while !show.playback.is_studied() || known.is_none() {
+            assert!(began.elapsed() < Duration::from_secs(30), "somebody should have looked into it by now");
+            show.frame();
+            known = show.playback.study();
+        }
+        let track = |track: &filminfo::Track| (track.codec.clone(), track.size, track.rate.map(|rate| rate.round() as u32).or(track.samples));
+        known.unwrap().tracks.iter().map(track).collect()
+    }
+
+    #[test]
+    fn films_say_what_is_in_them_when_somebody_asks() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("studied");
+        let pictures = |codec: &str| (codec.to_string(), Some((96, 64)), Some(10));
+        let sound = |codec: &str| (codec.to_string(), None, Some(48000));
+        for origin in [packed(&dir, "하나.mp4", TINY, Level::Fast), Origin::File(dir.write("tiny.mp4", TINY))] {
+            let mut show = Show::new(origin, None, false);
+            show.until(is_playing);
+            // Nobody has looked into it for nothing.
+            assert!(show.playback.study.reading.is_none() && !show.playback.is_studied());
+            let first = said(&mut show);
+            assert!(first == [pictures("H.264"), ("AAC".to_string(), None, Some(16000))], "{first:?}");
+            let known = show.playback.study().unwrap();
+            assert!(known.format == "MP4" && known.modified.starts_with("20") && Rc::ptr_eq(&known, &show.playback.study().unwrap()), "{known:?}");
+        }
+        // Of these files only the kind is known here. Windows knows some of them, and ffmpeg all.
+        if let Some(tool) = ffmpeg::find(None) {
+            let tiny = dir.write("tiny.mp4", TINY);
+            let make = |name: &str, video: &str, audio: &str| made_with(&tool, &tiny, &["-c:v", video, "-c:a", audio, "-ar", "48000"], &dir.0.join(name)).expect(name);
+            for (name, format, is_helped) in [("one.ts", "MPEG-TS", false), ("two.ts", "MPEG-TS", true), ("box.flv", "Flash Video", true)] {
+                let mut show = Show::new(Origin::File(make(name, "copy", "aac")), Some(tool.clone()), false);
+                show.until(is_playing);
+                if is_helped {
+                    show.playback.let_help(true);
+                    show.until(|p| p.helper().is_some() && is_playing(p));
+                }
+                let own = said(&mut show);
+                assert!(own.len() == 2 && own.contains(&pictures("H.264")) && own.contains(&sound("AAC")), "{name} {is_helped}: {own:?}");
+                assert_eq!((show.playback.study().unwrap().format.as_str(), show.playback.study.known.as_ref().unwrap().1), (format, if is_helped { Teller::Ffmpeg } else { Teller::Windows }));
+            }
+            // This one does not say how fast it is, and what Windows says about that is wrong.
+            let mut show = Show::new(Origin::File(make("old.wmv", "wmv2", "wmav2")), None, false);
+            show.until(is_playing);
+            let own = said(&mut show);
+            assert_eq!(own, [("WMV 8".to_string(), Some((96, 64)), None), sound("WMA")]);
         }
         end();
     }

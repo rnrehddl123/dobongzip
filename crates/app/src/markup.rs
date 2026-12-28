@@ -19,6 +19,8 @@ pub enum Event<'a> {
 pub struct Tag<'a> {
     /// In small letters and without the prefix of its namespace.
     pub name: String,
+    /// The same with both.
+    pub whole_name: &'a str,
     /// Nothing is inside, and no end follows.
     pub is_empty: bool,
     attributes: &'a str,
@@ -36,7 +38,7 @@ impl<'a> Tag<'a> {
     }
 
     /// Names and values as they are written.
-    fn attributes(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+    pub fn attributes(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
         let mut rest = self.attributes;
         std::iter::from_fn(move || {
             rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
@@ -147,9 +149,10 @@ impl<'a> Iterator for Markup<'a> {
             }
             if self.rest.starts_with("<!") {
                 // The type of the document may come with declarations in brackets.
-                let bracket = self.rest.find('[').filter(|at| self.rest.find('>').is_none_or(|end| *at < end));
-                self.skip_past(if bracket.is_some() { "]" } else { ">" });
-                if bracket.is_some() {
+                let end = self.rest.find('>').unwrap_or(self.rest.len());
+                let has_more = self.rest[..end].contains('[');
+                self.skip_past(if has_more { "]" } else { ">" });
+                if has_more {
                     self.skip_past(">");
                 }
                 continue;
@@ -179,7 +182,7 @@ impl<'a> Iterator for Markup<'a> {
             }
             // The sign at the end does not belong to the last value, even if that has no quotes.
             let attributes = &inner[name_end..];
-            return Some(Event::Open(Tag { name, is_empty, attributes: attributes.strip_suffix('/').unwrap_or(attributes) }));
+            return Some(Event::Open(Tag { name, whole_name: &inner[..name_end], is_empty, attributes: attributes.strip_suffix('/').unwrap_or(attributes) }));
         }
     }
 }
@@ -418,7 +421,7 @@ const WINDOWS_LETTERS: [char; 32] = [
 ];
 
 /// Puts letters in the places of "&amp;" and "&#44032;".
-fn unescape(text: &str) -> Cow<'_, str> {
+pub fn unescape(text: &str) -> Cow<'_, str> {
     let Some(first) = text.find('&') else { return Cow::Borrowed(text) };
     let mut result = String::with_capacity(text.len());
     result.push_str(&text[..first]);
@@ -549,6 +552,9 @@ mod tests {
         assert_eq!(events(Markup::html("<script>while (a < b)")), "+script “while (a < b)”");
         assert_eq!(events(Markup::html("<script>a</scripture>b</SCRIPT >c")), "+script “a</scripture>b” -script “c”");
         assert_eq!(events(Markup::html("<style>a</styles></style/>b<style>c</style")), "+style “a</styles>” -style “b” +style “c” -style");
+        // Nobody looks through all of the rest for each of them.
+        assert_eq!(events(Markup::html(&("<!a>".repeat(300_000) + "<!b [ <c> ] ><p>"))), "+p");
+        assert_eq!(events(Markup::html("<!a [ never ends > <p>")), "");
         assert_eq!(events(Markup::html("<")), "“<”");
         assert_eq!(events(Markup::html("</>")), "“</>”");
     }

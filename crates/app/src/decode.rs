@@ -1,6 +1,7 @@
 //! Turning image files into pixels with the Windows Imaging Component.
 
 use std::alloc::{alloc_zeroed, Layout};
+use std::marker::PhantomData;
 use std::sync::Mutex;
 
 use dz_engine::streams::lock;
@@ -278,6 +279,57 @@ unsafe fn copy(source: &IWICBitmapSource, turn: u32) -> Result<Pixels> {
     }
     let (width, height) = if is_sideways(turn) { (height, width) } else { (width, height) };
     Ok(Pixels { width, height, data })
+}
+
+/// The lowest bits of the pixels, one column after the other. Nobody can see them, so some programs hide something there.
+pub struct LowestBits<'a> {
+    frame: IWICBitmapFrameDecode,
+    size: (usize, usize),
+    /// Only the transparency counts if there is any, and all three colors otherwise.
+    pub is_transparent: bool,
+    _data: PhantomData<&'a [u8]>,
+}
+
+impl LowestBits<'_> {
+    #[allow(non_upper_case_globals)]
+    pub fn of(data: &[u8]) -> Result<LowestBits<'_>> {
+        unsafe {
+            let wic = wic()?;
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromMemory(data)?;
+            let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height)?;
+            let is_transparent = match frame.GetPixelFormat()? {
+                GUID_WICPixelFormat32bppBGRA => true,
+                GUID_WICPixelFormat24bppBGR => false,
+                // Whatever has to be converted first may not be the same any more.
+                _ => return Err(E_FAIL.into()),
+            };
+            Ok(LowestBits { frame, size: (width as usize, height as usize), is_transparent, _data: PhantomData })
+        }
+    }
+
+    /// So many bytes of them. `None` if there are not that many.
+    pub fn read(&self, count: usize) -> Option<Vec<u8>> {
+        let ((width, height), (bytes, each)) = (self.size, if self.is_transparent { (4, 1) } else { (3, 3) });
+        let pixels = count.checked_mul(8)?.div_ceil(each);
+        let (columns, rows) = (pixels.div_ceil(height.max(1)), pixels.min(height));
+        if columns > width {
+            return None;
+        }
+        let row = columns * bytes;
+        let mut data = zeroed(row * rows)?;
+        let area = WICRect { X: 0, Y: 0, Width: columns as i32, Height: rows as i32 };
+        unsafe { self.frame.CopyPixels(&area, row as u32, &mut data) }.ok()?;
+        let bit = |at: usize| {
+            let (pixel, color) = (at / each, at % each);
+            // Red is the first one, but lies behind the others.
+            let place = if self.is_transparent { 3 } else { 2 - color };
+            data[pixel % height * row + pixel / height * bytes + place] & 1
+        };
+        Some((0..count).map(|at| (0..8).fold(0, |byte, i| byte << 1 | bit(at * 8 + i))).collect())
+    }
 }
 
 /// Like `vec![0; size]`, which would end the program if there is not enough memory.

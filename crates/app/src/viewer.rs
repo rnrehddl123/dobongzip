@@ -20,6 +20,8 @@ use crate::config::{
     self, Amount, AtEnd, Background, Book, Config, Controls, Counter, DoubleClick, MiddleClick, NextVolume, Order, PageMode, PhotoSize, SmallPhotos, Wheel,
 };
 use crate::deck::Deck;
+use crate::facts::{self, Facts};
+use crate::factsview::{self, FactsView};
 use crate::flip::{self, Flip, Scene};
 use crate::gfx::{Align, Canvas, Color, Image, Pixels, Rect};
 use crate::loader::{Detail, Loader, Picture, Preview};
@@ -561,6 +563,12 @@ pub struct Show {
     deleting: Option<u32>,
     /// Files were deleted, so listings are out of date.
     pub changed: bool,
+    /// What is known about the pictures, and how much of that is shown.
+    info: FactsView,
+    reader: facts::Reader,
+    facts: Option<(Seen, Facts)>,
+    /// The picture that is looked at, and since when.
+    looked_at: (u32, f64),
     /// Tells in the end how it went.
     task: Option<Task<Result<String, String>>>,
     /// The same for a picture on its way to the recycle bin, with its number. Others may be shown in the meantime.
@@ -568,6 +576,9 @@ pub struct Show {
     leave: Option<Leave>,
     waker: Waker,
 }
+
+/// A picture, whether somebody has looked into its file, and its size as far as that is known.
+type Seen = (u32, bool, Option<(u32, u32)>);
 
 mod command {
     pub const SAVE: u32 = 1;
@@ -590,6 +601,7 @@ mod command {
     pub const SHUFFLE: u32 = 18;
     pub const CLEAR: u32 = 19;
     pub const COVER: u32 = 20;
+    pub const FACTS: u32 = 21;
 }
 
 impl Show {
@@ -613,6 +625,7 @@ impl Show {
         let pages = album.store.pdf().map_or(&[][..], Pdf::sizes);
         let sizes = pages.iter().enumerate().map(|(n, (w, h))| (n as u32, (*w as f32, *h as f32))).collect();
         let is_handy = album.entries.len() <= 3000 && album.entries.iter().map(|e| e.size).fold(0, u64::saturating_add) < 1536 << 20;
+        let reader = facts::Reader::new(album.store.clone(), waker);
         let mut show = Show {
             keys: plan.keys,
             print: plan.print,
@@ -682,6 +695,10 @@ impl Show {
             menu: None,
             deleting: None,
             changed: false,
+            info: FactsView::new(),
+            reader,
+            facts: None,
+            looked_at: (NOTHING, 0.0),
             task: None,
             recycling: None,
             leave: None,
@@ -707,7 +724,7 @@ impl Show {
 
     #[cfg(debug_assertions)]
     pub fn is_loading(&self) -> bool {
-        self.pictures.is_loading() || self.thumbs.is_loading() || self.pairs && self.measure.is_some() || self.finding.is_some() || self.flip.is_some()
+        self.pictures.is_loading() || self.thumbs.is_loading() || self.pairs && self.measure.is_some() || self.finding.is_some() || self.flip.is_some() || self.reader.is_reading()
     }
 
     /// A small version of the first picture, until it is there.
@@ -1122,8 +1139,9 @@ impl Show {
 
         let blocked = ui.is_blocked();
         ui.block(blocked || self.menu.is_some() || self.deleting.is_some() || !flight.is_over());
-        let view = ui.window();
-        ui.c.fill(view, 0.0, self.backdrop().fade(flight.shown));
+        ui.c.fill(ui.window(), 0.0, self.backdrop().fade(flight.shown));
+        self.info.begin(ui, flight.shown);
+        let view = ui.stage();
         self.prepare_board(ui.c);
         self.book_keys(ui);
         self.run_slides(ui);
@@ -1139,6 +1157,7 @@ impl Show {
         }
         ui.t = DARK;
         self.want_thumbs(ui, view);
+        self.show_facts(ui, flight.shown);
         self.common_keys(ui);
         self.chrome(ui, view, flight.shown, below);
         ui.block(blocked);
@@ -1175,7 +1194,7 @@ impl Show {
 
     /// Where the pages are. Controls that never go away do not cover them.
     fn page_area(&self, ui: &Ui) -> Rect {
-        let mut area = ui.window();
+        let mut area = ui.stage();
         if self.controls() == Controls::Always && area.h > 320.0 {
             area.cut_top(HEAD, 0.0);
             area.cut_bottom(self.foot() - 18.0, 0.0);
@@ -1204,7 +1223,7 @@ impl Show {
 
     fn draw_board(&self, ui: &Ui, area: Rect) {
         let Some(board) = self.board.as_ref().filter(|_| self.config.checkerboard) else { return };
-        let (c, view) = (ui.c, ui.window());
+        let (c, view) = (ui.c, ui.stage());
         let (w, h) = (board.width / c.scale, board.height / c.scale);
         c.push_clip(area.intersect(view));
         // The squares lie still while the picture moves over them.
@@ -1699,7 +1718,7 @@ impl Show {
             Amount::Large => (1.5, 1.6),
         };
         let mouse = ui.s.input.mouse;
-        let sides = [false, true].map(|right| self.config.click_sides && !is_comic && self.side(ui.window(), right).contains(mouse));
+        let sides = [false, true].map(|right| self.config.click_sides && !is_comic && self.side(ui.stage(), right).contains(mouse));
         self.fitted = fit_scale;
         let camera = &mut self.camera;
         if let Some(entry) = self.entry.take() {
@@ -2295,6 +2314,11 @@ impl Show {
         if ui.key_once(VK_F5) {
             self.toggle_slides(ui);
         }
+        if factsview::is_wanted(ui) {
+            if let Some(hint) = self.info.next(ui, self.config.tab_key) {
+                self.say(ui, hint);
+            }
+        }
         if ui.key_once(VK_H) {
             self.command(ui, command::NEAR);
         }
@@ -2389,6 +2413,7 @@ impl Show {
                 items.push(MenuItem::new(command::DESKTOP, Some(icon::DESKTOP), tr("배경화면으로 쓰기", "Set as wallpaper")));
             }
         }
+        items.push(self.info.entry(command::FACTS, self.config.tab_key));
         if !pdf.is_some_and(Pdf::is_inside) {
             let label = if in_folder || pdf.is_some() { tr("파일 위치 열기", "Show file in Explorer") } else { tr("압축파일 위치 열기", "Show archive in Explorer") };
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
@@ -2559,6 +2584,7 @@ impl Show {
                 Config::update(|c| c.shuffle = self.config.shuffle);
                 self.say(ui, if self.config.shuffle { tr("슬라이드쇼를 섞어서 보여 줍니다", "The slideshow is shuffled") } else { tr("슬라이드쇼를 차례대로 보여 줍니다", "The slideshow runs in order") });
             }
+            command::FACTS => self.info.toggle(ui),
             command::SETTINGS => self.leave = Some(Leave::Settings),
             command::NEXT_VOLUME | command::LAST_VOLUME => self.open_volume(ui, command == command::NEXT_VOLUME),
             _ => {}
@@ -2645,6 +2671,73 @@ impl Show {
         }
     }
 
+    // ---- what is known about it ----
+
+    /// What everybody can see without looking into the file.
+    fn outlines(&self, position: usize) -> facts::Picture {
+        let (entry, path) = (&self.album.entries[position], self.album.origin.path());
+        match self.album.store.pdf() {
+            // Its pages are no files, but all of them together are one.
+            Some(pdf) => {
+                let is_there = !pdf.is_inside();
+                facts::Picture {
+                    name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    place: path.parent().filter(|_| is_there).unwrap_or(Path::new("")).to_path_buf(),
+                    bytes: path.metadata().map_or(0, |about| about.len()),
+                    ..Default::default()
+                }
+            }
+            None => {
+                let in_archive = matches!(self.album.origin, Origin::Archive(_));
+                facts::Picture { name: entry.name.clone(), place: path.to_path_buf(), in_archive, bytes: entry.size, pixels: self.pixels(entry.id) }
+            }
+        }
+    }
+
+    fn pixels(&self, id: u32) -> Option<(u32, u32)> {
+        // Something else stands in the place of those that cannot be shown.
+        self.sizes.get(&id).filter(|_| !self.pictures.is_broken(id)).map(|(w, h)| (*w as u32, *h as u32))
+    }
+
+    fn show_facts(&mut self, ui: &mut Ui, flight: f32) {
+        let (id, now) = (self.current(), ui.s.time);
+        if !self.info.is_needed() || id == NOTHING {
+            // Whoever wants to know something again may have gone on to another picture by then.
+            self.facts = None;
+            return;
+        }
+        if self.looked_at.0 != id {
+            self.looked_at = (id, now);
+        }
+        let waited = now - self.looked_at.1;
+        let is_file = self.album.store.pdf().is_none();
+        // Whoever runs past many pictures does not want to know anything about most of them.
+        const PASSING: f64 = 0.06;
+        if !is_file {
+        } else if waited >= PASSING || self.facts.is_none() {
+            let near = [self.at, self.at + 1, self.at.wrapping_sub(1)].into_iter().filter(|p| *p < self.album.entries.len());
+            let wishes: Vec<_> = near.map(|p| facts::Wish { id: self.id(p), bytes: self.album.entries[p].size, path: self.path(p) }).collect();
+            self.reader.want(&wishes);
+        } else {
+            ui.wake_in(PASSING - waited);
+        }
+        let known = self.reader.get(id);
+        let seen = (id, known.is_some(), self.pixels(id));
+        if self.facts.as_ref().is_none_or(|(own, _)| *own != seen) {
+            // What was said about the last picture stays for a moment, as that picture itself does.
+            if is_file && known.is_none() && waited < 0.4 && self.facts.is_some() {
+                ui.wake_in(0.05);
+            } else {
+                self.facts = Some((seen, Facts::of_picture(&self.outlines(self.at), known)));
+            }
+        }
+        let Some((_, facts)) = &self.facts else { return };
+        if let Some(copied) = self.info.frame(ui, facts, flight) {
+            let text = copied.take();
+            self.say(ui, &text);
+        }
+    }
+
     // ---- on top of everything ----
 
     fn overlays(&mut self, ui: &mut Ui) {
@@ -2671,6 +2764,7 @@ impl Show {
                 }
             }
         }
+        self.info.take_back(ui, &mut self.toast);
         self.toast.frame(ui, chrome::ON_PICTURES);
     }
 
@@ -2766,15 +2860,15 @@ impl Show {
 
     /// The way back, the name of the picture and the buttons of the window.
     fn head(&mut self, ui: &mut Ui, view: Rect, shown: f32, below: bool) {
-        let (c, t) = (ui.c, ui.t);
+        let (c, t, window) = (ui.c, ui.t, ui.window());
         let depth = match self.config.background {
             _ if self.controls() == Controls::Always => HEAD,
             Background::White => 96.0,
             _ => 76.0,
         };
         self.shade(ui, Rect { h: depth, ..view }, true, shown);
-        ui.drag_area(Rect { h: HEAD, ..view });
-        c.layer(Rect { h: HEAD, ..view }, 0.0, shown, || {
+        ui.drag_area(Rect { h: HEAD, ..window });
+        c.layer(Rect { h: HEAD, ..window }, 0.0, shown, || {
             // Exactly where the listing has its arrow.
             let back = Rect::new(10.0, 6.0, 34.0, 34.0);
             ui.no_drag(back);
@@ -2783,7 +2877,7 @@ impl Show {
                 self.leave = Some(if below { Leave::Back } else { Leave::Overview });
             }
             let taken = if ui.s.fullscreen {
-                let exit = Rect::new(view.right() - 92.0, 0.0, 46.0, HEAD);
+                let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, HEAD);
                 let tip = if self.came_full { tr("전체 화면 끝내기 (F)", "Exit full screen (F)") } else { tr("전체 화면 끝내기 (Esc)", "Exit full screen (Esc)") };
                 if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, tip, true) {
                     self.toggle_fullscreen(ui);
@@ -2812,7 +2906,8 @@ impl Show {
                 details.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
             }
             let title = if is_book { self.album.origin.title() } else { entry.name.clone() };
-            let room = view.w - taken - 72.0;
+            // They may lie above a column at the side.
+            let room = view.w - (taken - ui.s.aside).max(0.0) - 72.0;
             let width = c.text(Rect::new(54.0, 0.0, room, HEAD), &title, STRONG, Align::Left, t.text);
             c.text(Rect::new(66.0 + width, 0.0, room - width - 12.0, HEAD), &details.join("  ·  "), SMALL, Align::Left, t.dim);
         });
@@ -2890,7 +2985,7 @@ impl Show {
         chrome::tool_gap(ui, row.cut_left(gap, 0.0));
 
         let strip = self.mode == PageMode::Strip;
-        let view = ui.window();
+        let view = ui.stage();
         let zoom_out = ui.icon_button("zoom-out", row.cut_left(S, 0.0), icon::ZOOM_OUT, tr("축소 (−)", "Zoom out (−)"), true);
         let label = if strip {
             format!("{}%", (self.strip_width.min(view.w) / view.w * 100.0).round())
@@ -3714,6 +3809,66 @@ mod tests {
         show.at = 5;
         with_ui(|ui| show.push_on(ui, 3.0, true));
         assert_eq!((show.at, show.held.as_slice()), (5, &[4][..]));
+    }
+
+    /// The keys, the column at the side, and what is read in the background.
+    #[test]
+    fn tab_shows_what_is_known_about_a_picture() {
+        let _imaging = crate::decode::ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-facts");
+        let picture = |width: u32, height: u32| crate::gfx::png(&Pixels { width, height, data: vec![0x80; (width * height * 4) as usize] }).unwrap();
+        let files = vec![folder.write("1.png", picture(40, 30)), folder.write("2.png", picture(600, 200)), folder.write("3.png", b"no picture at all")];
+        folder.write("1.txt", crate::recipe::tests::WEBUI);
+        let entries = files.iter().enumerate().map(|(i, path)| Entry { id: i as u32, name: format!("{}.png", i + 1), size: path.metadata().unwrap().len() }).collect();
+        let album = Album { store: Arc::new(Store::files(files)), entries, origin: Origin::Folder(folder.0.clone()), whole: true, is_book: false, right_to_left: false };
+        let mut show = Show::new(album, Begin::First, None, &Config::default(), Waker::none());
+        let c = Canvas::offscreen(1200.0, 800.0, 1.0).unwrap();
+        let mut state = crate::ui::State::default();
+        // Until nothing moves any more. Returns the width of the column.
+        let mut press = |show: &mut Show, code: Option<VIRTUAL_KEY>, wheel: f32| {
+            state.input.keys = code.map(|code| crate::ui::Key { code: code.0, ctrl: false, shift: false, alt: false, again: false }).into_iter().collect();
+            (state.input.mouse, state.input.wheel) = ((1000.0, 400.0), wheel);
+            for _ in 0..500 {
+                (state.time, state.dt) = (state.time + 0.03, 0.03);
+                c.begin(Color::BLACK);
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                show.frame(&mut ui, Flight { shown: 1.0, cell: None }, false);
+                ui.end();
+                c.end(false).unwrap();
+                state.input.wheel = 0.0;
+                // Nobody is told to press Tab once more for what is there already.
+                assert!(show.info.level == factsview::Level::Brief || show.toast.says(state.time) != Some(factsview::MORE.get()));
+                let is_there = show.held == [show.at] && (!show.info.is_needed() || show.reader.get(show.current()).is_some());
+                if is_there && !show.reader.is_reading() && !state.animating && state.time - show.changed_at > 0.5 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            state.aside
+        };
+        let said = |show: &Show| {
+            let (_, facts) = show.facts.as_ref().unwrap();
+            (facts.name.clone(), facts.brief[0].text.clone(), facts.sections[0].title.clone())
+        };
+        // Nobody looks into the files before somebody wants to know.
+        assert_eq!((press(&mut show, None, 0.0), show.facts.is_none(), show.reader.get(0).is_none()), (0.0, true, true));
+        assert_eq!((press(&mut show, Some(VK_TAB), 0.0), show.info.level), (0.0, factsview::Level::Brief));
+        let bytes = |i: usize| dz_engine::util::format_size(show.album.entries[i].size);
+        let lines = [format!("PNG  ·  40 × 30  ·  {}", bytes(0)), format!("PNG  ·  600 × 200 (0.1 MP)  ·  {}", bytes(1)), format!("PNG  ·  {}", bytes(2))];
+        assert_eq!(said(&show), ("1.png".into(), lines[0].clone(), "생성 정보".into()));
+        // The wheel turns the pages, until there is something else below the mouse.
+        assert_eq!((press(&mut show, None, 1.0), show.at, said(&show)), (0.0, 1, ("2.png".into(), lines[1].clone(), "파일".into())));
+        assert_eq!((press(&mut show, Some(VK_TAB), 0.0), show.info.level), (400.0, factsview::Level::Full));
+        assert_eq!((press(&mut show, None, 1.0), show.at), (400.0, 1));
+        // Of one that cannot be shown, at least the file is known.
+        assert_eq!((press(&mut show, Some(VK_RIGHT), 0.0), show.at, said(&show)), (400.0, 2, ("3.png".into(), lines[2].clone(), "파일".into())));
+        // Nothing is left of that for a picture that somebody looks at later.
+        assert_eq!((press(&mut show, Some(VK_TAB), 0.0), show.info.level, show.facts.is_none()), (0.0, factsview::Level::Off, true));
+        // The way from the menu.
+        show.open_menu(Rect::new(0.0, 0.0, 1.0, 1.0));
+        assert!(show.menu.take().is_some());
+        with_ui(|ui| show.command(ui, command::FACTS));
+        assert_eq!((press(&mut show, None, 0.0), show.info.level), (400.0, factsview::Level::Full));
     }
 
     /// Hands over a frame, in which nothing is drawn.

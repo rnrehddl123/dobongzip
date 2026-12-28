@@ -186,6 +186,8 @@ pub struct About {
     /// The best track for sound.
     pub audio: Option<Audio>,
     pub subtitles: Vec<Embedded>,
+    /// Everything that is said about each of its tracks, and their titles.
+    pub tracks: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -274,13 +276,14 @@ fn read_about(text: &str) -> About {
     /// Letters can be read out of these, but not out of pictures.
     const LETTERS: [&str; 8] = ["subrip", "ass", "ssa", "mov_text", "webvtt", "text", "srt", "sami"];
     let mut about = About::default();
-    let (mut subtitles, mut in_subtitle, mut has_default_audio) = (0, false, false);
+    let (mut subtitles, mut in_track, mut in_subtitle, mut has_default_audio) = (0, false, false, false);
     // How far the track is indented that was named last. Whatever belongs to it is further in.
     let mut indent = 0;
     for line in text.lines() {
         let own_indent = line.len() - line.trim_start().len();
         let line = line.trim();
-        in_subtitle &= line.is_empty() || own_indent > indent;
+        in_track &= line.is_empty() || own_indent > indent;
+        in_subtitle &= in_track;
         if line.starts_with("Output #") {
             // What follows is not about the film any more.
             break;
@@ -302,6 +305,8 @@ fn read_about(text: &str) -> About {
             let digits = place.len() - place.trim_start_matches(|c: char| c.is_ascii_digit()).len();
             let Ok(index) = place[..digits].parse::<u32>() else { continue };
             let is_default = what.contains("(default)");
+            about.tracks.push((rest.to_string(), String::new()));
+            (in_track, in_subtitle) = (true, false);
             if let Some(video) = what.strip_prefix("Video: ") {
                 // The cover of an album is a track with one picture.
                 if about.video.is_none() && !video.contains("(attached pic)") {
@@ -322,9 +327,12 @@ fn read_about(text: &str) -> About {
                 }
                 subtitles += 1;
             }
-        } else if let (true, Some((name, value))) = (in_subtitle, line.split_once(':')) {
-            if name.trim() == "title" {
-                about.subtitles.last_mut().unwrap().title = value.trim().to_string();
+        } else if let Some(("title", value)) = line.split_once(':').filter(|_| in_track).map(|(name, value)| (name.trim(), value.trim())) {
+            if let Some((_, title)) = about.tracks.last_mut() {
+                *title = value.to_string();
+            }
+            if let Some(subtitle) = about.subtitles.last_mut().filter(|_| in_subtitle) {
+                subtitle.title = value.to_string();
             }
         }
     }
@@ -359,7 +367,7 @@ fn read_video(index: u32, text: &str) -> Video {
 }
 
 /// "dts (DCA) (DTS-HD MA), 48000 Hz, 5.1(side), s32p (24 bit)"
-fn channels(text: &str) -> u32 {
+pub fn channels(text: &str) -> u32 {
     let layout = text.split(", ").skip_while(|part| !part.ends_with(" Hz")).nth(1).unwrap_or_default();
     match layout.split('(').next().unwrap_or_default() {
         "mono" => 1,
@@ -839,8 +847,25 @@ pub mod tests {
     /// `None` if this ffmpeg does not know how.
     pub fn made_with(tool: &Path, from: &Path, how: &[&str], to: &Path) -> Option<PathBuf> {
         let mut command = command(tool, &Input::File(from.to_path_buf()), 0.0);
-        let status = command.args(how).arg(to).status().unwrap();
-        status.success().then(|| to.to_path_buf())
+        // It stops in the middle if nobody reads what it says.
+        let output = command.args(how).arg(to).output().unwrap();
+        output.status.success().then(|| to.to_path_buf())
+    }
+
+    /// What it says about each of these films. It only has to be started once for that.
+    pub fn look_into_all(tool: &Path, films: &[PathBuf]) -> Vec<About> {
+        let mut command = std::process::Command::new(tool);
+        command.arg("-hide_banner");
+        for film in films {
+            command.arg("-i").arg(film);
+        }
+        let said = String::from_utf8_lossy(&command.output().unwrap().stderr).into_owned();
+        let about = |number: usize| {
+            let (_, own) = said.split_once(&format!("Input #{number}, ")).unwrap_or_else(|| panic!("{said}"));
+            let own = own.split("\nInput #").next().unwrap();
+            read_about(&format!("Input #0, {own}").replace(&format!("Stream #{number}:"), "Stream #0:"))
+        };
+        (0..films.len()).map(about).collect()
     }
 
     #[test]
@@ -918,6 +943,10 @@ At least one output file must be specified
         assert!(!video.may_be_copied());
         let subtitle = |number, language: &str, title: &str, is_default| Embedded { number, language: language.into(), title: title.into(), is_default };
         assert_eq!(about.subtitles, [subtitle(1, "kor", "한국어: 완전판", true), subtitle(2, "", "", false)]);
+        // All of them, also those that nobody can read.
+        let titles: Vec<&str> = about.tracks.iter().map(|(_, title)| title.as_str()).collect();
+        assert_eq!(titles, ["", "Main, Feature", "", "", "", "한국어: 완전판", ""]);
+        assert_eq!(about.tracks[3].0, "3(kor): Audio: ac3, 48000 Hz, stereo, fltp, 192 kb/s (default)");
 
         // With numbers in brackets, a clock that does not begin at zero, and sizes in all their shapes.
         let stream = "Input #0, mpegts, from 'http://127.0.0.1:5/a/film.ts':\r\n  Duration: N/A, start: 1.445333, bitrate: N/A\r\n    Stream #0:0[0x100]: Video: h264 (High) ([27][0][0][0] / 0x001B), yuv420p(progressive), 1280x720 [SAR 1:1 DAR 16:9], 30 fps, 90k tbn, start 1.466667\r\n    Stream #0:1[0x101](und): Audio: aac (LC) ([15][0][0][0] / 0x000F), 48000 Hz, mono, fltp\r\n";

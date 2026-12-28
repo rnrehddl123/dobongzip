@@ -123,14 +123,21 @@ impl Writer {
 
 /// The text of a file, and the code page that it is written in if it is an old one.
 pub fn text_of(data: &[u8]) -> (String, Option<u32>) {
+    let is_marked = matches!(data, [0xEF, 0xBB, 0xBF, ..] | [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]);
+    match byte_order(data).filter(|_| !is_marked) {
+        Some(number) => (markup::wide(data, number), None),
+        None => note_of(data),
+    }
+}
+
+/// The same for a few words somewhere in another file. An empty byte says nothing about the others there: if each letter has two
+/// bytes, that has to be said at the beginning.
+pub fn note_of(data: &[u8]) -> (String, Option<u32>) {
     match data {
         [0xEF, 0xBB, 0xBF, rest @ ..] => return (String::from_utf8_lossy(rest).into_owned(), None),
         [0xFF, 0xFE, rest @ ..] => return (markup::wide(rest, u16::from_le_bytes), None),
         [0xFE, 0xFF, rest @ ..] => return (markup::wide(rest, u16::from_be_bytes), None),
         _ => {}
-    }
-    if let Some(number) = byte_order(data) {
-        return (markup::wide(data, number), None);
     }
     if is_utf8(data) {
         return (String::from_utf8_lossy(data).into_owned(), None);
@@ -145,10 +152,10 @@ pub fn text_of(data: &[u8]) -> (String, Option<u32>) {
 }
 
 /// How to read a text of two bytes for each letter that does not say so. In that of spaces and line breaks, one of them is
-/// empty, and nowhere else is there anything like it.
+/// empty, and nowhere else is there anything like it. "가" has an empty one as well, but nothing simple in the other.
 fn byte_order(data: &[u8]) -> Option<fn([u8; 2]) -> u16> {
     let pairs = data[..data.len().min(16 << 10)].as_chunks::<2>().0;
-    let empty = |i: usize| pairs.iter().filter(|pair| pair[i] == 0).count();
+    let empty = |i: usize| pairs.iter().filter(|pair| pair[i] == 0 && pair[1 - i].is_ascii()).count();
     let (first, second) = (empty(0), empty(1));
     let is = |some: usize, others: usize| some * 20 > pairs.len() && others * 10 < some;
     if is(second, first) {
@@ -864,6 +871,11 @@ pub mod tests {
         .enumerate()
         {
             assert_eq!(text_of(data).0, korean, "{i}");
+        }
+        // Some Korean letters have an empty byte as well, and one line may be full of them.
+        let line = "그가 저 대관령 너머로 가 버렸다.";
+        for order in [u16::to_le_bytes, u16::to_be_bytes] {
+            assert_eq!(text_of(&line.encode_utf16().flat_map(order).collect::<Vec<u8>>()).0, line);
         }
         for (page, text, language) in [
             (932, "第一章　始まり\n\n山に登る道は思ったより遠かった。\n「行こう」と彼は言った。\n", "ja"),

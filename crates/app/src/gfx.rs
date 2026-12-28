@@ -284,12 +284,24 @@ impl Fonts {
             }
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             if matches!(lines, Lines::Wrap(..)) {
-                let width = |t: &str| self.layout(t, font, f32::INFINITY, Lines::One).map_or(0.0, |l| l.width);
-                wide = between_words(text, max_width, &width).encode_utf16().collect();
+                wide = between_words(text, max_width, &|text| self.measure(text, font)).encode_utf16().collect();
             }
-            let layout = self.factory.CreateTextLayout(&wide, &format, max_width.min(1e6), max_height.min(1e6))?;
-            if font.tabular {
-                layout.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 })?;
+            let create = |wide: &[u16]| -> Result<IDWriteTextLayout> {
+                let layout = self.factory.CreateTextLayout(wide, &format, max_width.min(1e6), max_height.min(1e6))?;
+                if font.tabular {
+                    layout.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 })?;
+                }
+                Ok(layout)
+            };
+            let mut layout = create(&wide)?;
+            if let Lines::Wrap(_, most, _) = lines {
+                // Only a line that goes on ends with "…", so the last one takes along what has no room below it.
+                let all = lines_of(&layout)?;
+                if let Some((last, before)) = all.get(..most as usize).filter(|shown| shown.len() < all.len()).and_then(<[_]>::split_last) {
+                    let end = before.iter().map(|line| line.length).sum::<u32>() + last.length - last.newlineLength;
+                    wide[end as usize..].iter_mut().filter(|unit| [10, 13].contains(*unit)).for_each(|unit| *unit = 32);
+                    layout = create(&wide)?;
+                }
             }
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
@@ -301,6 +313,35 @@ impl Fonts {
             })
         }
     }
+
+    /// Where every UTF-16 unit of a text begins that only has the line breaks somebody has written, where the last one ends, and how
+    /// wide all of it is.
+    fn measure(&self, text: &str, font: Font) -> (Vec<f64>, f32) {
+        let Ok(text) = self.layout(text, font, f32::INFINITY, Lines::One) else { return Default::default() };
+        let mut count = 0;
+        // Says that there is not enough room, and how much it takes.
+        let _ = unsafe { text.layout.GetClusterMetrics(None, &mut count) };
+        let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); count as usize];
+        if unsafe { text.layout.GetClusterMetrics(Some(&mut clusters), &mut count) }.is_err() {
+            return Default::default();
+        }
+        let (mut edges, mut x) = (Vec::with_capacity(clusters.len() + 1), 0.0);
+        for cluster in &clusters {
+            edges.extend((0..cluster.length).map(|_| x));
+            x += cluster.width as f64;
+        }
+        edges.push(x);
+        (edges, text.width)
+    }
+}
+
+fn lines_of(layout: &IDWriteTextLayout) -> Result<Vec<DWRITE_LINE_METRICS>> {
+    let mut count = 0;
+    // Says that there is not enough room, and how much it takes.
+    let _ = unsafe { layout.GetLineMetrics(None, &mut count) };
+    let mut lines = vec![DWRITE_LINE_METRICS::default(); count as usize];
+    unsafe { layout.GetLineMetrics(Some(&mut lines), &mut count)? };
+    Ok(lines)
 }
 
 pub fn has_family(collection: &IDWriteFontCollection, name: PCWSTR) -> bool {
@@ -406,26 +447,44 @@ pub fn with_fonts<T>(work: impl FnOnce(&Fonts) -> Result<T>) -> Result<T> {
     with_shared(|shared| work(shared.fonts()?))
 }
 
+/// DirectWrite begins a new line after each of these.
+const BREAKS: [char; 7] = ['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+
 /// Puts line breaks where a word does not fit any more. DirectWrite itself would also break Korean words apart, and
-/// still does that with words that are longer than a line.
-fn between_words(text: &str, max: f32, width: &dyn Fn(&str) -> f32) -> String {
+/// still does that with words that are longer than a line. `measure` is [`Fonts::measure`].
+fn between_words(text: &str, max: f32, measure: &dyn Fn(&str) -> (Vec<f64>, f32)) -> String {
+    if !text.contains(' ') {
+        return text.to_string();
+    }
+    // Everything is measured at once. Doing so again with every word takes long.
+    let edges = measure(text).0;
+    let x = |unit: usize| edges.get(unit).or(edges.last()).copied().unwrap_or(0.0);
+    let is_too_long = |line: &str, first: usize, end: usize| {
+        let rest = max as f64 - (x(end) - x(first));
+        // The sum may be a little more or less than what DirectWrite gets for this line alone, and tabs depend on where it begins.
+        if rest.abs() < 0.1 || line.contains('\t') { measure(line).1 > max } else { rest < 0.0 }
+    };
     let mut result = String::with_capacity(text.len() + 8);
-    for (i, paragraph) in text.split('\n').enumerate() {
-        if i > 0 {
-            result.push('\n');
-        }
-        let mut line = String::new();
+    // Where the next word begins, in bytes and in units.
+    let (mut at, mut unit) = (0, 0);
+    for paragraph in text.split_inclusive(BREAKS) {
+        let (mut line, mut first) = (at..at, unit);
         for word in paragraph.split(' ') {
-            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && width(&longer) > max {
-                result.push_str(&line);
+            let (end, next) = (at + word.len(), unit + word.encode_utf16().count());
+            if line.is_empty() {
+                (line, first) = (at..end, unit);
+            } else if is_too_long(&text[line.start..end], first, next) {
+                result.push_str(&text[line]);
                 result.push('\n');
-                line = word.to_string();
+                (line, first) = (at..end, unit);
             } else {
-                line = longer;
+                line.end = end;
             }
+            (at, unit) = (end + 1, next + 1);
         }
-        result.push_str(&line);
+        result.push_str(&text[line]);
+        // Nothing comes after the last word.
+        (at, unit) = (at - 1, unit - 1);
     }
     result
 }
@@ -435,6 +494,20 @@ enum Lines {
     One,
     /// Line height, maximum number of lines, alignment.
     Wrap(f32, u32, Align),
+}
+
+impl Lines {
+    /// What a text is remembered by.
+    fn key(self, text: &str, font: Font, max_width: f32) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        (font.size.to_bits(), font.weight, font.tabular, font.icon, max_width.to_bits()).hash(&mut hasher);
+        if let Lines::Wrap(height, count, align) = self {
+            (height.to_bits(), count, align as u8).hash(&mut hasher);
+        }
+        FACES.load(Ordering::Relaxed).hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 // ---- device ----
@@ -1311,23 +1384,18 @@ impl Canvas {
     // ---- text ----
 
     fn cached(&self, text: &str, font: Font, max_width: f32, lines: Lines) -> Option<Rc<CachedText>> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hasher);
-        (font.size.to_bits(), font.weight, font.tabular, font.icon, max_width.to_bits()).hash(&mut hasher);
-        if let Lines::Wrap(height, count, align) = lines {
-            (height.to_bits(), count, align as u8).hash(&mut hasher);
-        }
-        FACES.load(Ordering::Relaxed).hash(&mut hasher);
-        let key = hasher.finish();
-        let found = self.texts.borrow().get(&key).cloned();
-        let entry = match found {
-            Some(entry) => entry,
-            None => {
-                let entry = Rc::new(with_shared(|s| s.fonts()?.layout(text, font, max_width, lines)).ok()?);
-                self.texts.borrow_mut().insert(key, entry.clone());
-                entry
-            }
-        };
+        let key = lines.key(text, font, max_width);
+        self.known(key).or_else(|| {
+            let entry = Rc::new(with_shared(|s| s.fonts()?.layout(text, font, max_width, lines)).ok()?);
+            entry.used.set(self.frame.get());
+            self.texts.borrow_mut().insert(key, entry.clone());
+            Some(entry)
+        })
+    }
+
+    /// One that somebody has asked for a short time ago.
+    fn known(&self, key: u64) -> Option<Rc<CachedText>> {
+        let entry = self.texts.borrow().get(&key).cloned()?;
         entry.used.set(self.frame.get());
         Some(entry)
     }
@@ -1369,6 +1437,11 @@ impl Canvas {
 
     pub fn paragraph_height(&self, width: f32, text: &str, font: Font, line: f32, max_lines: u32) -> f32 {
         self.paragraph(Rect::new(0.0, 0.0, width, 0.0), text, font, Align::Left, Color::CLEAR, line, max_lines)
+    }
+
+    /// What [`Canvas::paragraph_height`] can say at once, because it has been asked before.
+    pub fn known_height(&self, width: f32, text: &str, font: Font, line: f32, max_lines: u32) -> Option<f32> {
+        self.known(Lines::Wrap(line, max_lines, Align::Left).key(text, font, width.max(1.0).floor())).map(|entry| entry.height)
     }
 
     pub fn icon(&self, rect: Rect, glyph: char, size: f32, color: Color) {
@@ -1828,13 +1901,67 @@ pub mod tests {
         assert_eq!(pieces(0, 200, 300), []);
     }
 
+    /// Nobody would know that there is more otherwise.
+    #[test]
+    fn paragraphs_that_are_cut_off_say_so() {
+        let ends = |text: &str, most: u32| {
+            with_fonts(|fonts| {
+                let text = fonts.layout(text, crate::theme::SMALL, 120.0, Lines::Wrap(18.0, most, Align::Left))?;
+                let lines = lines_of(&text.layout)?;
+                Ok((lines.iter().map(|line| line.isTrimmed.as_bool()).collect::<Vec<_>>(), text.height))
+            })
+            .unwrap()
+        };
+        let words = "도봉산 자락에서 찍은 사진을 모두 모아 둔 곳입니다 ".repeat(4);
+        let (lines, height) = ends(&words, 3);
+        assert!(lines.len() >= 3 && lines[2] && !lines[0] && !lines[1], "{lines:?}");
+        assert!((54.0..=54.5).contains(&height), "{height}");
+        // Also where somebody has begun a new line, and after a word that is longer than one.
+        assert!(ends(&format!("하나\n둘\n셋\n{words}"), 3).0[2]);
+        assert!(ends(&format!("{}\n둘\n셋\n{words}", "가".repeat(20)), 3).0[2]);
+        // Whatever has room stays as it is.
+        assert_eq!(ends("하나\n둘\n셋", 3), (vec![false; 3], 54.0));
+        assert_eq!(ends("하나\n둘\n셋\n넷", 3).0, [false; 3]);
+        assert_eq!(ends("하나", 1), (vec![false], 18.0));
+        shutdown();
+    }
+
     #[test]
     fn lines_break_between_words() {
-        // Every letter is one unit wide.
-        let wrap = |text: &str, width: f32| between_words(text, width, &|t| t.chars().count() as f32);
+        // Every letter is as wide as another.
+        let measure = |text: &str| {
+            let count = text.encode_utf16().count();
+            ((0..=count).map(|unit| unit as f64).collect(), count as f32)
+        };
+        let wrap = |text: &str, width: f32| between_words(text, width, &measure);
         assert_eq!(wrap("압축파일을 기본 앱으로 정해 주세요", 11.0), "압축파일을 기본\n앱으로 정해 주세요");
         assert_eq!(wrap("하나\n둘 셋", 3.0), "하나\n둘 셋");
         assert_eq!(wrap("아주긴한낱말입니다 끝", 4.0), "아주긴한낱말입니다\n끝");
         assert_eq!(wrap("", 4.0), "");
+        assert_eq!(wrap("😀😀 하나 둘\r\n셋 넷 다섯", 7.0), "😀😀 하나\n둘\r\n셋 넷 다섯");
+    }
+
+    /// Every line is as long as it can be, though all of them are measured together.
+    #[test]
+    fn lines_take_as_many_words_as_there_is_room_for() {
+        let font = crate::theme::SMALL;
+        let words = "도봉산 자락에서 masterpiece, best quality, (red_eyes:1.2) 찍은 사진을 AVAST\tTo a I 모아 둔 곳입니다 <lora:add_detail:0.8>, 日本語 😀 ";
+        let text = [words.repeat(3), words.repeat(20), "마지막".into()].join("\n");
+        with_fonts(|fonts| {
+            for max in [40.0, 97.0, 180.0, 364.0, 900.0] {
+                let wrapped = between_words(&text, max, &|text| fonts.measure(text, font));
+                assert_eq!(wrapped.replace('\n', " "), text.replace('\n', " "), "{max}");
+                let lines: Vec<&str> = wrapped.split('\n').collect();
+                for two in lines.windows(2) {
+                    let (line, longer) = (two[0], format!("{} {}", two[0], two[1].split(' ').next().unwrap()));
+                    assert!(!line.contains(' ') || fonts.measure(line, font).1 <= max, "{max}: {line}");
+                    // Unless somebody has begun a new line there.
+                    assert!(fonts.measure(&longer, font).1 > max || text.contains(&format!("{line}\n")), "{max}: {longer}");
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        shutdown();
     }
 }

@@ -4,6 +4,7 @@
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -20,6 +21,9 @@ use crate::captions::{Captions, Which};
 use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watch, BAR, FOOT};
 use crate::config::{self, Config, Controls, MiddleClick};
 use crate::decode::ImagingThread;
+use crate::facts::{self, Facts};
+use crate::factsview::{self, FactsView};
+use crate::filminfo::Movie;
 use crate::gfx::{self, Align, Color, Rect};
 use crate::place::Place;
 use crate::playback::{Finder, Need, News, Origin, Playback, Status};
@@ -63,6 +67,7 @@ mod command {
     pub const SOONER: u32 = 10;
     pub const IN_TIME: u32 = 11;
     pub const OPEN: u32 = 12;
+    pub const FACTS: u32 = 13;
     /// From here on they are counted.
     pub const SPEED: u32 = 100;
     pub const TRACK: u32 = 1000;
@@ -179,7 +184,7 @@ fn write_down(change: impl FnOnce(&mut Config)) {
 }
 
 /// "1:02:03" if the `whole` film takes hours, otherwise "2:03".
-fn clock(seconds: f64, whole: f64) -> String {
+pub fn clock(seconds: f64, whole: f64) -> String {
     let seconds = seconds.max(0.0) as u64;
     let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 || whole >= 3600.0 { format!("{hours}:{minutes:02}:{rest:02}") } else { format!("{minutes}:{rest:02}") }
@@ -349,6 +354,10 @@ pub struct Player {
     menu: Option<Menu>,
     /// The subtitles in the menu as it was opened. More of them may have been found since then.
     listed: Vec<Which>,
+    /// Shows what is known about the film.
+    info: FactsView,
+    /// That, and what it was made from.
+    facts: Option<(facts::Film, Option<Rc<Movie>>, Facts)>,
     leave: Option<Leave>,
 }
 
@@ -400,6 +409,8 @@ impl Player {
             toast: Toast::default(),
             menu: None,
             listed: Vec::new(),
+            info: FactsView::new(),
+            facts: None,
             leave: None,
         };
         player.arrive();
@@ -443,7 +454,8 @@ impl Player {
 
     #[cfg(debug_assertions)]
     pub fn is_loading(&self) -> bool {
-        !matches!(self.playback.status(), Status::NeedsTool(_) | Status::Failed(_)) && self.playback.is_waiting()
+        let is_learning = self.info.is_needed() && !self.playback.is_studied();
+        is_learning || !matches!(self.playback.status(), Status::NeedsTool(_) | Status::Failed(_)) && self.playback.is_waiting()
     }
 
     /// The film lies behind the window, so nothing may cover it by itself.
@@ -506,7 +518,7 @@ impl Player {
         (self.pulled, self.waits_since, self.note, self.ending) = (None, None, None, None);
         // Whatever was asked for the last one and only comes now has nothing to do with this one.
         (self.is_told, self.looking, self.opening, self.picked, self.coming) = (false, None, None, channel(), None);
-        self.menu = None;
+        (self.menu, self.facts) = (None, None);
         self.listed.clear();
         self.arrive();
         let name = shorten(&self.entry().name, 40);
@@ -854,13 +866,14 @@ impl Player {
         self.update(ui);
         let blocked = ui.is_blocked();
         ui.block(blocked || self.menu.is_some() || flight < 1.0);
-        let (c, view, area) = (ui.c, ui.window(), self.film_area(ui));
+        self.info.begin(ui, flight);
+        let (c, view, area) = (ui.c, ui.stage(), self.film_area(ui));
         // It is behind the window, and can be seen where nothing is drawn.
         if flight >= 1.0 && self.playback.show(c, area) {
             c.fill(Rect { h: area.y - view.y, ..view }, 0.0, Color::BLACK);
             c.fill(Rect { y: area.bottom(), h: view.bottom() - area.bottom(), ..view }, 0.0, Color::BLACK);
         } else {
-            c.fill(view, 0.0, Color::BLACK.fade(flight));
+            c.fill(ui.window(), 0.0, Color::BLACK.fade(flight));
         }
         self.mouse(ui, view);
         self.keys(ui);
@@ -877,6 +890,7 @@ impl Player {
             self.middle(ui, area, if when == Controls::Near { out.foot } else { !shown.at_rest });
         }
         self.draw_note(ui, view);
+        self.show_facts(ui, flight);
         // Neither of them is clickable while it fades out.
         let is_blocked = ui.is_blocked();
         if head >= 0.01 {
@@ -925,12 +939,62 @@ impl Player {
 
     /// Where the film is. Controls that never go away do not cover it.
     fn film_area(&self, ui: &Ui) -> Rect {
-        let mut area = ui.window();
+        let mut area = ui.stage();
         if self.config.video_controls == Controls::Always && area.h > 320.0 {
             area.cut_top(HEAD, 0.0);
             area.cut_bottom(FOOT - 18.0, 0.0);
         }
         ui.c.snapped(area)
+    }
+
+    // ---- what is known about it ----
+
+    /// What everybody can see without looking into the file.
+    fn outlines(&self) -> facts::Film {
+        let entry = self.entry();
+        let (place, in_archive) = match (&entry.origin, &self.films.archive) {
+            (Origin::File(path), _) => (path.parent().unwrap_or(Path::new("")).to_path_buf(), false),
+            // One that lies in another archive has only been put somewhere for a moment.
+            (_, Some(archive)) if self.films.is_inside => (archive.file_name().unwrap_or_default().into(), true),
+            (_, archive) => (archive.clone().unwrap_or_default(), true),
+        };
+        let player = match self.playback.status() {
+            Status::Running if self.playback.is_helped() => "FFmpeg",
+            Status::Running => "Windows",
+            _ => "",
+        };
+        let choices = self.captions.choices().into_iter();
+        facts::Film {
+            name: entry.name.clone(),
+            place,
+            in_archive,
+            bytes: entry.size,
+            pixels: self.playback.picture_size(),
+            duration: self.playback.duration(),
+            player,
+            beside: choices.filter(|choice| matches!(choice.which, Which::File(_))).map(|choice| (choice.label, choice.detail)).collect(),
+        }
+    }
+
+    fn show_facts(&mut self, ui: &mut Ui, flight: f32) {
+        if !self.info.is_needed() {
+            return;
+        }
+        let (film, movie) = (self.outlines(), self.playback.study());
+        if !self.playback.is_studied() {
+            // More of it may come out of the archive while nothing else happens.
+            ui.wake_in(0.3);
+        }
+        let is_same = |own: &Option<Rc<Movie>>| own.as_ref().map(Rc::as_ptr) == movie.as_ref().map(Rc::as_ptr);
+        if !self.facts.as_ref().is_some_and(|(own, known, _)| *own == film && is_same(known)) {
+            let facts = Facts::of_film(&film, movie.as_deref());
+            self.facts = Some((film, movie, facts));
+        }
+        let Some((_, _, facts)) = &self.facts else { return };
+        if let Some(copied) = self.info.frame(ui, facts, flight) {
+            let text = copied.take();
+            self.say(ui, &text);
+        }
     }
 
     fn toggle_fullscreen(&mut self, ui: &mut Ui) {
@@ -996,6 +1060,12 @@ impl Player {
         for (key, by) in [(VK_UP, LOUDER), (VK_DOWN, -LOUDER)] {
             if ui.key(key) {
                 self.change_volume(ui, by);
+            }
+        }
+        // The keyboard needs it to get to the buttons of a question.
+        if self.card().is_none() && factsview::is_wanted(ui) {
+            if let Some(hint) = self.info.next(ui, self.config.tab_key) {
+                self.say(ui, hint);
             }
         }
         if ui.key_once(VK_M) {
@@ -1065,6 +1135,7 @@ impl Player {
             let label = if self.films.archive.is_some() { tr("압축파일 위치 열기", "Show archive in Explorer") } else { tr("파일 위치 열기", "Show file in Explorer") };
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
         }
+        items.push(self.info.entry(command::FACTS, self.config.tab_key));
         items.push(MenuItem::separator());
         items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
         items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
@@ -1116,6 +1187,7 @@ impl Player {
             }
             command::ELSEWHERE => self.open_elsewhere(false),
             command::KEEP => self.keep(ui),
+            command::FACTS => self.info.toggle(ui),
             command::REVEAL => {
                 if let Some(path) = self.path().or(self.films.archive.as_deref()) {
                     shell::show_in_explorer(path);
@@ -1300,6 +1372,7 @@ impl Player {
                 }
             }
         }
+        self.info.take_back(ui, &mut self.toast);
         // Subtitles are where they would be otherwise.
         self.toast.frame_at(ui, ui.window().y + HEAD + 74.0, chrome::ON_PICTURES);
     }
@@ -1319,11 +1392,11 @@ impl Player {
 
     /// The way back, the name of the film and the buttons of the window.
     fn head(&mut self, ui: &mut Ui, view: Rect, shown: f32, below: bool) {
-        let (c, t) = (ui.c, ui.t);
+        let (c, t, window) = (ui.c, ui.t, ui.window());
         let depth = if self.config.video_controls == Controls::Always { HEAD } else { 76.0 };
         self.shade(ui, Rect { h: depth, ..view }, true, shown);
-        ui.drag_area(Rect { h: HEAD, ..view });
-        c.layer(Rect { h: HEAD, ..view }, 0.0, shown, || {
+        ui.drag_area(Rect { h: HEAD, ..window });
+        c.layer(Rect { h: HEAD, ..window }, 0.0, shown, || {
             // Exactly where the listing has its arrow.
             let back = Rect::new(10.0, 6.0, 34.0, 34.0);
             ui.no_drag(back);
@@ -1332,7 +1405,7 @@ impl Player {
                 self.leave = Some(if below { Leave::Back } else { Leave::Overview });
             }
             let taken = if ui.s.fullscreen {
-                let exit = Rect::new(view.right() - 92.0, 0.0, 46.0, HEAD);
+                let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, HEAD);
                 let tip = if self.came_full { tr("전체 화면 끝내기 (F)", "Exit full screen (F)") } else { tr("전체 화면 끝내기 (Esc)", "Exit full screen (Esc)") };
                 if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, tip, true) {
                     self.toggle_fullscreen(ui);
@@ -1355,7 +1428,8 @@ impl Player {
             if let Some(archive) = &self.films.archive {
                 details.push(archive.file_name().unwrap_or_default().to_string_lossy().into_owned());
             }
-            let room = view.w - taken - 72.0;
+            // They may lie above a column at the side.
+            let room = view.w - (taken - ui.s.aside).max(0.0) - 72.0;
             let width = c.text(Rect::new(54.0, 0.0, room, HEAD), &self.entry().name, STRONG, Align::Left, t.text);
             let mut rest = Rect::new(66.0 + width, 0.0, room - width - 12.0, HEAD);
             let width = c.text(rest, &details.join("  ·  "), SMALL, Align::Left, t.dim);
@@ -1755,6 +1829,51 @@ mod tests {
         stage.state.fullscreen = false;
         stage.press(VK_ESCAPE);
         assert_eq!(stage.left, Some(Leave::Back));
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn tab_shows_what_is_known_about_a_film() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("film-facts");
+        dir.write("모음/1화.mp4", TINY);
+        dir.write("모음/2화.mkv", b"This is not a film at all. ".repeat(500));
+        dir.write("모음/1화.ko.srt", "1\n00:00:00,000 --> 00:00:03,000\n안녕하세요\n");
+        let mut stage = Stage::new(packed(&dir, "모음"), 0, &quiet(), no_tools());
+        stage.until(|p| is_playing(p) && !p.captions.choices().is_empty());
+        assert!(stage.player.facts.is_none());
+        let is_told = |stage: &Stage| stage.player.toast.says(stage.state.time) == Some(factsview::MORE.get());
+        stage.press(VK_TAB);
+        assert!(is_told(&stage));
+        stage.until(|p| p.playback.is_studied() && p.facts.as_ref().is_some_and(|(_, known, _)| known.is_some()));
+        let lines = |stage: &Stage| stage.player.facts.as_ref().unwrap().2.brief.iter().map(|line| (line.label, line.text.clone())).collect::<Vec<_>>();
+        let said = lines(&stage);
+        assert!(said[0].1.starts_with("MP4  ·  0:03") && said[1].1.starts_with("H.264") && said[1].1.contains("96 × 64  ·  10 fps"), "{said:?}");
+        assert!(said[2].0 == "음성" && said[2].1.contains("AAC LC  ·  모노  ·  16 kHz") && said[3] == ("자막", "한국어 (SRT)".to_string()), "{said:?}");
+        // The film makes room for everything else that is known, and clicks over there are not meant for it.
+        let settle = |stage: &mut Stage| (0..40).for_each(|_| stage.frame());
+        stage.press(VK_TAB);
+        assert!(!is_told(&stage));
+        settle(&mut stage);
+        assert_eq!(stage.state.aside, 300.0);
+        let volume = stage.player.volume;
+        for (x, has_menu) in [(600.0, false), (100.0, true)] {
+            stage.state.input.mouse = (x, 200.0);
+            (stage.state.input.right, stage.state.input.wheel) = (true, -1.0);
+            stage.frame();
+            assert_eq!((stage.player.menu.is_some(), stage.player.volume > volume), (has_menu, has_menu), "{x}");
+        }
+        stage.press(VK_ESCAPE);
+        assert!(stage.player.menu.is_none() && stage.left.is_none());
+        // It is still there for the next film, which nobody knows. There, the keyboard goes to the buttons of the question.
+        stage.press(VK_NEXT);
+        stage.until(|p| p.card().is_some() && p.playback.is_studied());
+        assert_eq!(lines(&stage).iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), ["MKV  ·  13.2 KB"]);
+        stage.press(VK_TAB);
+        assert_eq!((stage.player.info.level, stage.state.focus.is_some()), (factsview::Level::Full, true));
         drop(stage);
         end();
     }

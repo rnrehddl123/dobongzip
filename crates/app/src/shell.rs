@@ -311,6 +311,11 @@ const CF_HDROP: u32 = 15;
 
 /// Replaces the contents of the clipboard. `owner` is a window of this program.
 pub fn set_clipboard(owner: Option<isize>, contents: Vec<(u32, Memory)>) -> windows::core::Result<()> {
+    // Whoever has sample images drawn may have copied something for another program.
+    #[cfg(debug_assertions)]
+    if crate::config::is_sample() {
+        return Ok(());
+    }
     unsafe {
         OpenClipboard(owner.map(|o| HWND(o as _)))?;
         let _ = EmptyClipboard();

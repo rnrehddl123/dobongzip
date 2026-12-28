@@ -186,6 +186,14 @@ alternatives! {
 
     MiddleClick { Nothing, FullScreen, Actual, Close }
 
+    /// How much Tab shows about a picture or a film.
+    TabKey {
+        /// A few lines, and everything if it is pressed once more.
+        Both,
+        Full,
+        Brief,
+    }
+
     /// When the tools of the viewer come out.
     Controls {
         /// While the mouse is moving.
@@ -339,6 +347,8 @@ settings! {
     middle_click: MiddleClick = MiddleClick::Nothing, "MiddleClick";
     /// A click at the side of a photo turns to the next one, like in a book.
     click_sides: bool = false, "ClickSides";
+    /// Counts for films as well.
+    tab_key: TabKey = TabKey::Both, "TabKey";
     controls: Controls = Controls::Moving, "Controls";
     /// Tenths of a second until they hide.
     controls_time: u32 = 17, "ControlsTime", 5..=100;
@@ -486,6 +496,11 @@ static SAMPLE_PROGRESS: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, u8>>> 
 #[cfg(debug_assertions)]
 pub fn use_sample(config: Config) {
     *dz_engine::streams::lock(&SAMPLE) = Some(config);
+}
+
+#[cfg(debug_assertions)]
+pub fn is_sample() -> bool {
+    dz_engine::streams::lock(&SAMPLE).is_some()
 }
 
 #[cfg(debug_assertions)]
@@ -852,7 +867,7 @@ fn renew_reading(list: &mut Vec<String>, own: u64, print: Option<u64>, renew: im
 /// books that have the same one.
 pub fn progress() -> HashMap<u64, u8> {
     #[cfg(debug_assertions)]
-    if dz_engine::streams::lock(&SAMPLE).is_some() {
+    if is_sample() {
         return dz_engine::streams::lock(&SAMPLE_PROGRESS).clone();
     }
     progress_in(&registry::read_strings(KEY, "Books"), &registry::read_strings(KEY, "Reading"))
@@ -977,6 +992,7 @@ mod tests {
             double_click: DoubleClick::Nothing,
             middle_click: MiddleClick::Close,
             click_sides: true,
+            tab_key: TabKey::Brief,
             controls: Controls::Always,
             controls_time: 50,
             film: false,

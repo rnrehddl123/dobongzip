@@ -158,6 +158,14 @@ fn comic_page(number: usize, volume: usize, wide: bool) -> Pixels {
     c.read_pixels().unwrap()
 }
 
+/// A folder of its own for whatever a sample is made from, which is gone afterwards. Someone else may be making the same at the same
+/// time, or have files there that are none of our business.
+fn workshop(root: &Path) -> PathBuf {
+    let folder = root.join(format!("source-{}", dz_engine::util::unique_id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
 /// Two volumes, made once. The first one has a drawing across two pages.
 fn comics(folder: &Path) -> PathBuf {
     let root = folder.join("demo").join("만화");
@@ -167,8 +175,7 @@ fn comics(folder: &Path) -> PathBuf {
         if archive.is_file() {
             continue;
         }
-        let source = root.join(format!("source-{volume}"));
-        std::fs::create_dir_all(&source).unwrap();
+        let source = workshop(&root);
         for number in 0..pages {
             gfx::encode_png(&comic_page(number, volume, volume == 1 && number == 7), &source.join(format!("{number:03}.png"))).unwrap();
         }
@@ -201,8 +208,7 @@ fn old_comic(folder: &Path) -> PathBuf {
     let root = folder.join("demo").join("헌책");
     let archive = root.join("옛날 산행일기 01권.cbz");
     if !archive.is_file() {
-        let source = root.join("source");
-        std::fs::create_dir_all(&source).unwrap();
+        let source = workshop(&root);
         for number in 0..7 {
             gfx::encode_png(&faded(comic_page(number, 1, false), number), &source.join(format!("{number:03}.png"))).unwrap();
         }
@@ -283,8 +289,7 @@ fn books(folder: &Path) -> PathBuf {
         chapters[0].1 = page("표지", &chapters[0].1);
         chapters
     };
-    // Someone else may be doing the same at the same time, so everything is made in a folder of its own.
-    let own = root.join(format!("source-{}", std::process::id()));
+    let own = workshop(&root);
     let pack = |name: &str, files: Vec<(String, Vec<u8>)>| {
         let source = own.join("files");
         for (path, data) in files {
@@ -301,7 +306,6 @@ fn books(folder: &Path) -> PathBuf {
     };
     let png = |pixels: Pixels| {
         let path = own.join("picture.png");
-        std::fs::create_dir_all(&own).unwrap();
         gfx::encode_png(&pixels, &path).unwrap();
         std::fs::read(path).unwrap()
     };
@@ -435,6 +439,75 @@ fn packed_films(folder: &Path) -> PathBuf {
     archive
 }
 
+/// Puts more parts into a PNG file, right at its beginning.
+fn with_parts(png: &[u8], parts: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let sum = |data: &[u8]| {
+        !data.iter().fold(!0u32, |sum, byte| (0..8).fold(sum ^ *byte as u32, |sum, _| if sum & 1 == 1 { sum >> 1 ^ 0xEDB8_8320 } else { sum >> 1 }))
+    };
+    let part = |(kind, body): &(&[u8; 4], Vec<u8>)| {
+        let named = [&kind[..], body].concat();
+        [&(body.len() as u32).to_be_bytes()[..], &named, &sum(&named).to_be_bytes()].concat()
+    };
+    let (head, rest) = png.split_at(33);
+    [head.to_vec(), parts.iter().flat_map(part).collect(), rest.to_vec()].concat()
+}
+
+/// One picture that a program has painted, one with the notes of a camera, and one without anything. Made once.
+fn telling(folder: &Path) -> PathBuf {
+    use crate::exif::sample::{ascii, write};
+    let root = folder.join("demo").join("정보");
+    let names = ["00012-2718281828.png", "IMG_4821.png", "그냥 그림.png"].map(|name| root.join(name));
+    if names.iter().all(|path| path.is_file()) {
+        return names[0].clone();
+    }
+    let source = workshop(&root);
+    paint(&source, 5);
+    let mut painted: Vec<PathBuf> = std::fs::read_dir(&source).unwrap().map(|e| e.unwrap().path()).collect();
+    painted.sort();
+    let words = "masterpiece, best quality, dobong mountain in autumn, granite peak above a sea of clouds, winding stone path, red and gold maple leaves, \
+                 morning light through mist, distant city skyline, (highly detailed:1.2), painterly, wide view <lora:mountain_style_v2:0.7>\n\
+                 Negative prompt: lowres, bad anatomy, text, watermark, signature, jpeg artifacts, blurry\n\
+                 Steps: 28, Sampler: DPM++ 2M, Schedule type: Karras, CFG scale: 6.5, Seed: 2718281828, Size: 832x1216, Model hash: 67ab2fd8ec, \
+                 Model: ponyDiffusionV6XL_v6StartWithThisOne, VAE: sdxl_vae.safetensors, Denoising strength: 0.35, Clip skip: 2, Hires upscale: 1.5, \
+                 Hires steps: 12, Hires upscaler: 4x-UltraSharp, Lora hashes: \"mountain_style_v2: 8c1f3a90d2b7\", Version: v1.10.1";
+    let workflow = format!("{{\"last_node_id\": 9, \"nodes\": [{}]}}", vec!["{\"id\": 3, \"type\": \"KSampler\", \"pos\": [863, 186]}"; 40].join(", "));
+    let ratio = |above: u32, below: u32| [above.to_le_bytes(), below.to_le_bytes()].concat();
+    let ratios = |all: [(u32, u32); 3]| all.iter().flat_map(|(above, below)| ratio(*above, *below)).collect::<Vec<u8>>();
+    let notes = write(
+        true,
+        [
+            vec![ascii(0x010F, "Canon"), ascii(0x0110, "Canon EOS R5"), ascii(0x0131, "Adobe Lightroom 8.1"), ascii(0x010E, "신선대에서 바라본 아침"), ascii(0x013B, "도봉이")],
+            vec![
+                (0x829A, 5, 1, ratio(1, 320)),
+                (0x829D, 5, 1, ratio(28, 10)),
+                (0x8822, 3, 1, vec![3, 0]),
+                (0x8827, 3, 1, vec![200, 0]),
+                ascii(0x9003, "2026:10:24 07:42:18"),
+                ascii(0x9011, "+09:00"),
+                (0x9204, 10, 1, ratio(1, 3)),
+                (0x9207, 3, 1, vec![5, 0]),
+                (0x9209, 3, 1, vec![16, 0]),
+                (0x920A, 5, 1, ratio(35, 1)),
+                (0xA403, 3, 1, vec![0, 0]),
+                ascii(0xA434, "RF24-70mm F2.8 L IS USM"),
+            ],
+            vec![ascii(1, "N"), (2, 5, 3, ratios([(37, 1), (41, 1), (5534, 100)])), ascii(3, "E"), (4, 5, 3, ratios([(127, 1), (0, 1), (5210, 100)])), (6, 5, 1, ratio(7260, 10))],
+        ],
+    );
+    let text = |name: &str, text: &str| (b"iTXt", [name.as_bytes(), &[0; 5], text.as_bytes()].concat());
+    let parts = [vec![text("parameters", words), text("workflow", &workflow)], vec![(b"eXIf", notes)], Vec::new()];
+    for ((name, parts), picture) in names.iter().zip(parts).zip([&painted[3], &painted[0], &painted[1]]) {
+        // Nobody gets to see half of one, and those that are there already stay.
+        let whole = source.join("whole.png");
+        std::fs::write(&whole, with_parts(&std::fs::read(picture).unwrap(), &parts)).unwrap();
+        if !name.is_file() {
+            let _ = std::fs::rename(whole, name);
+        }
+    }
+    std::fs::remove_dir_all(&source).unwrap();
+    names[0].clone()
+}
+
 /// `only` limits it to names that start like this, `theme` to "light" or "dark". "none" only makes the samples.
 pub fn run(folder: &Path, only: Option<&str>, theme: Option<&str>) {
     crate::registry::FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -479,6 +552,10 @@ pub fn run(folder: &Path, only: Option<&str>, theme: Option<&str>) {
         }
         if wanted("player") && dark {
             player(&films(folder), &file);
+        }
+        if wanted("facts") && dark {
+            facts(&telling(folder), &file);
+            facts_of_films(&films(folder), &file);
         }
         if wanted("comic") && dark {
             comic(&comics(folder), &file);
@@ -806,6 +883,67 @@ fn viewer(archive: &Path, file: &dyn Fn(&str) -> PathBuf) {
     stage.run(1.0);
     stage.settle();
     stage.save(file("viewer-strip"));
+}
+
+/// What is known about pictures.
+fn facts(first: &Path, file: &dyn Fn(&str) -> PathBuf) {
+    let mut stage = Stage::new(Start::Path(first.to_path_buf()), (1100.0, 720.0), true);
+    stage.settle();
+    stage.key(VK_TAB);
+    stage.run(0.6);
+    stage.save(file("facts-hint"));
+    // Until the tools have gone away.
+    stage.run(4.0);
+    stage.save(file("facts-brief"));
+    stage.key(VK_TAB);
+    stage.run(0.8);
+    stage.screen.mouse(900.0, 330.0);
+    stage.run(0.3);
+    stage.save(file("facts-full"));
+    stage.click(900.0, 330.0);
+    stage.screen.state.input.wheel = 6.0;
+    stage.run(0.6);
+    stage.save(file("facts-more"));
+    stage.key(VK_RIGHT);
+    stage.screen.mouse(400.0, 640.0);
+    stage.settle();
+    stage.save(file("facts-photo"));
+    for _ in 0..2 {
+        stage.key(VK_TAB);
+    }
+    stage.screen.mouse(-1e4, -1e4);
+    stage.run(4.0);
+    stage.save(file("facts-photo-brief"));
+    stage.key(VK_RIGHT);
+    stage.settle();
+    stage.key(VK_TAB);
+    stage.settle();
+    stage.save(file("facts-nothing"));
+}
+
+/// The same for films.
+fn facts_of_films(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
+    config::use_sample(Config { video_volume: 0, video_loop: true, ..Config::default() });
+    let mut stage = Stage::new(Start::Path(film.to_path_buf()), (1100.0, 720.0), true);
+    stage.settle();
+    stage.key(VK_SPACE);
+    // Everything can be seen from before.
+    stage.settle();
+    stage.screen.mouse(900.0, 200.0);
+    stage.run(0.5);
+    stage.save(file("facts-film"));
+    stage.screen.state.input.wheel = 6.0;
+    stage.run(0.6);
+    stage.save(file("facts-film-more"));
+    stage.key(VK_TAB);
+    stage.key(VK_TAB);
+    stage.screen.mouse(-1e4, -1e4);
+    stage.run(4.0);
+    stage.save(file("facts-film-brief"));
+    stage.key(VK_NEXT);
+    stage.settle();
+    stage.save(file("facts-film-card"));
+    config::use_sample(Config::default());
 }
 
 fn player(film: &Path, file: &dyn Fn(&str) -> PathBuf) {

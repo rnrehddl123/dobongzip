@@ -27,7 +27,7 @@ pub fn tracks(source: &dyn Source) -> Option<Tracks> {
     }
 }
 
-fn bytes<const N: usize>(source: &dyn Source, at: u64) -> Option<[u8; N]> {
+pub fn bytes<const N: usize>(source: &dyn Source, at: u64) -> Option<[u8; N]> {
     let mut data = [0; N];
     (source.read_at(&mut data, at, &PATIENT).ok()? == N).then_some(data)
 }
@@ -39,7 +39,7 @@ const MOST_PARTS: usize = 20_000;
 
 /// Looks at the boxes between two positions, one after the other: their kinds, and where their contents begin and end. Stops
 /// when `each` says so by returning false.
-fn boxes(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut([u8; 4], u64, u64) -> bool) {
+pub fn boxes(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut([u8; 4], u64, u64) -> bool) {
     for _ in 0..MOST_PARTS {
         let Some(header) = bytes::<8>(source, at).filter(|_| at + 8 <= end) else { return };
         let kind = [header[4], header[5], header[6], header[7]];
@@ -52,7 +52,7 @@ fn boxes(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut([u8; 4
             },
             length => (length as u64, at + 8),
         };
-        let Some(next) = at.checked_add(length).filter(|next| *next >= contents) else { return };
+        let Some(next) = at.checked_add(length).filter(|next| *next >= contents && end >= contents) else { return };
         if !each(kind, contents, next.min(end)) || next >= end {
             return;
         }
@@ -117,7 +117,8 @@ fn variable(source: &dyn Source, at: u64, keep: bool) -> Option<(u64, u64)> {
     Some((if is_open && !keep { u64::MAX } else { number }, length))
 }
 
-fn elements(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut(u64, u64, u64) -> bool) {
+/// The same for elements of these files: their kinds, and where their contents begin and end.
+pub fn elements(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut(u64, u64, u64) -> bool) {
     for _ in 0..MOST_PARTS {
         if at >= end {
             return;
@@ -204,7 +205,7 @@ fn in_avi(source: &dyn Source) -> Option<Tracks> {
 }
 
 /// Hands over the first four letters in each chunk as well. For lists they are part of the header.
-fn chunks(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut([u8; 4], [u8; 4], u64, u64) -> bool) {
+pub fn chunks(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut([u8; 4], [u8; 4], u64, u64) -> bool) {
     for _ in 0..MOST_PARTS {
         let Some(h) = bytes::<12>(source, at).filter(|_| at + 12 <= end) else { return };
         let length = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as u64;
@@ -299,7 +300,7 @@ impl Part {
 }
 
 /// Headers in memory can be read like files.
-struct Data<'a>(&'a [u8]);
+pub struct Data<'a>(pub &'a [u8]);
 
 impl Source for Data<'_> {
     fn size(&self) -> Option<u64> {
@@ -639,6 +640,21 @@ pub mod tests {
         let mut odd = mp4(&[b"vide"]);
         odd[16..20].copy_from_slice(&3u32.to_be_bytes());
         assert_eq!(tracks(&odd), None);
+    }
+
+    #[test]
+    fn a_box_has_no_more_than_the_one_around_it() {
+        let within = |data: &[u8], end: u64| {
+            let mut found = Vec::new();
+            boxes(&Data(data), 0, end, |_, from, to| {
+                found.push((from, to));
+                true
+            });
+            found
+        };
+        // The second one gives its length behind its name, because that is a long number.
+        let data = [atom(b"free", &[&[0; 4]]), vec![0, 0, 0, 1], b"free".to_vec(), 500u64.to_be_bytes().to_vec(), vec![0; 30]].concat();
+        assert_eq!([12, 19, 27, 28, 40].map(|end| within(&data, end)), [vec![(8, 12)], vec![(8, 12)], vec![(8, 12)], vec![(8, 12), (28, 28)], vec![(8, 12), (28, 40)]]);
     }
 
     fn head() -> Vec<u8> {

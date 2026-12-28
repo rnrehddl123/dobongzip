@@ -390,6 +390,12 @@ fn seconds(n: u32) -> String {
     if n >= 60 && n.is_multiple_of(60) { trf!("{}분", "{} min", n / 60) } else { trf!("{n}초", "{n} s") }
 }
 
+/// Pictures and films have this one together.
+fn tab_key(page: &mut Page) {
+    let ways = [(tr("두 번: 간단히 → 자세히", "Twice: brief, then all"), TabKey::Both), (tr("한 번: 바로 자세히", "Once: all details"), TabKey::Full), (tr("한 번: 간단히만", "Once: brief only"), TabKey::Brief)];
+    page.choice(Experts, tr("Tab을 누르면", "Tab key"), tr("사진과 동영상의 정보를 보여 줍니다", "Shows information about pictures and videos"), &ways, |c| &mut c.tab_key);
+}
+
 fn viewer(page: &mut Page, picked: &Picked) {
     page.heading(tr("사진을 열 때", "Opening pictures"));
     page.choice(All, tr("창 크기", "Window size"), tr("그대로: 지난번에 쓰던 크기", "As before: the size it had last time"), &named(&WINDOWS), |c| &mut c.photo_window);
@@ -427,6 +433,7 @@ fn viewer(page: &mut Page, picked: &Picked) {
     let middle = [(tr("안 함", "Nothing"), MiddleClick::Nothing), (tr("전체 화면", "Full screen"), MiddleClick::FullScreen), (tr("실제 크기", "Actual size"), MiddleClick::Actual), (tr("닫기", "Close"), MiddleClick::Close)];
     page.choice(Experts, tr("휠 누르기", "Wheel click"), tr("마우스의 가운데 단추", "The middle button of the mouse"), &middle, |c| &mut c.middle_click);
     page.switch(Experts, tr("양옆을 눌러 넘기기", "Click the sides to turn"), tr("사진의 왼쪽이나 오른쪽 끝을 누르면 넘어갑니다", "A click at the left or right edge of a picture moves on"), |c| &mut c.click_sides);
+    tab_key(page);
     page.choice(Experts, tr("확대하는 폭", "Zoom step"), tr("한 번에 얼마나 커지고 작아질지", "How much it changes each time"), &named(&AMOUNTS), |c| &mut c.zoom_step);
     let ends = [(tr("멈추기", "Stop"), AtEnd::Stop), (tr("처음으로", "Start over"), AtEnd::Again), (tr("다음 폴더", "Next folder"), AtEnd::NextFolder)];
     page.choice(All, tr("마지막 사진 다음", "After the last picture"), tr("더 넘기려고 할 때", "When you try to go on"), &ends, |c| &mut c.at_end);
@@ -534,6 +541,7 @@ fn videos(page: &mut Page, picked: &Picked) {
     page.heading(tr("화면", "Screen"));
     let detail = tr("가까이 가면: 위아래 끝에 가기 전에는 숨어 있습니다", "Near edges: only at top or bottom");
     page.choice_of(tr("도구가 나타날 때", "Show tools"), detail, &named(&CONTROLS)[..2], &named(&CONTROLS), |c| &mut c.video_controls);
+    tab_key(page);
 
     page.heading(tr("자막", "Subtitles"));
     page.switch(All, tr("자막 보기", "Show subtitles"), tr("이름이 비슷한 자막 파일을 알아서 찾습니다 · 보다가 C를 눌러도 바뀝니다", "Finds subtitle files with similar names · C switches them while watching"), |c| &mut c.video_subtitles);

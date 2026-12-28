@@ -330,10 +330,11 @@ fn clipboard_text() -> Option<String> {
     }
 }
 
-pub fn set_clipboard(units: &[u16]) {
+/// False if there is not enough memory, or another program does not let go of the clipboard.
+pub fn set_clipboard(units: &[u16]) -> bool {
     let text: Vec<u8> = units.iter().chain(&[0]).flat_map(|u| u.to_le_bytes()).collect();
     let memory = Memory::new(text.len(), |all| all.copy_from_slice(&text));
-    let _ = memory.and_then(|m| shell::set_clipboard(None, vec![(CF_UNICODETEXT, m)]));
+    memory.and_then(|m| shell::set_clipboard(None, vec![(CF_UNICODETEXT, m)])).is_ok()
 }
 
 #[cfg(test)]

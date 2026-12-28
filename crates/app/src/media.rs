@@ -12,7 +12,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dz_engine::streams::lock;
-use windows::core::{implement, s, w, IUnknown, Interface, Ref, Result, BOOL, BSTR, HRESULT};
+use windows::core::{implement, s, w, IUnknown, Interface, Ref, Result, BOOL, BSTR, GUID, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, E_ABORT, E_FAIL, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HANDLE, HMODULE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
@@ -24,7 +24,9 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::System::Variant::VT_CLSID;
 
+use crate::filminfo::{self, Kind, Track};
 use crate::gfx::{self, Canvas, Color, Image, Pixels, Rect};
 use crate::stream::{stopped, Source};
 use crate::window::Waker;
@@ -581,6 +583,48 @@ impl Film {
 
     pub fn has_pictures(&self) -> bool {
         self.is_loaded.get() && unsafe { self.engine.HasVideo() }.as_bool()
+    }
+
+    /// What Windows says about its tracks. Their files know more than that, but there are many kinds of those.
+    pub fn tracks(&self) -> Vec<Track> {
+        const MOST: u32 = 64;
+        let count = if self.is_loaded.get() { unsafe { self.engine.GetNumberOfStreams() }.unwrap_or(0) } else { 0 };
+        (0..count.min(MOST)).filter_map(|number| self.track(number)).collect()
+    }
+
+    fn track(&self, number: u32) -> Option<Track> {
+        let get = |name: &GUID| unsafe { self.engine.GetStreamAttribute(number, name) }.ok();
+        let whole = |name: &GUID| u32::try_from(&get(name)?).ok().filter(|n| *n > 0);
+        // Two numbers in one.
+        let pair = |name: &GUID| {
+            let both = u64::try_from(&get(name)?).ok()?;
+            Some(((both >> 32) as u32, both as u32)).filter(|(a, b)| *a > 0 && *b > 0)
+        };
+        let id = |name: &GUID| {
+            // Only then there is a place where it leads to.
+            let value = get(name).filter(|value| value.vt() == VT_CLSID)?;
+            unsafe { value.Anonymous.Anonymous.Anonymous.puuid.as_ref() }.map(GUID::to_u128)
+        };
+        let kind = match id(&MF_MT_MAJOR_TYPE)? {
+            major if major == MFMediaType_Video.to_u128() => Kind::Video,
+            major if major == MFMediaType_Audio.to_u128() => Kind::Sound,
+            _ => return None,
+        };
+        let size = pair(&MF_MT_FRAME_SIZE);
+        let language = get(&MF_SD_LANGUAGE).and_then(|value| BSTR::try_from(&value).ok());
+        Some(Track {
+            kind,
+            codec: id(&MF_MT_SUBTYPE).map(|id| filminfo::by_windows(kind, id)).unwrap_or_default(),
+            size,
+            shown: size.zip(pair(&MF_MT_PIXEL_ASPECT_RATIO)).and_then(|(size, (across, down))| filminfo::stretched(size, across as u64, down as u64)),
+            rate: pair(&MF_MT_FRAME_RATE).map(|(count, time)| count as f64 / time as f64),
+            channels: whole(&MF_MT_AUDIO_NUM_CHANNELS),
+            samples: whole(&MF_MT_AUDIO_SAMPLES_PER_SECOND),
+            bitrate: whole(&MF_MT_AVG_BITRATE).map(u64::from).or_else(|| Some(whole(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)? as u64 * 8)),
+            language: language.map(|text| text.display().to_string()).unwrap_or_default(),
+            is_default: true,
+            ..Default::default()
+        })
     }
 
     /// How large the pictures are meant to be. Those of some films are stored narrower than that.

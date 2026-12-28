@@ -162,6 +162,8 @@ pub struct State {
     pub monitor: (u32, u32),
     /// The window has a new size since the last frame.
     pub resized: bool,
+    /// Width of a column at the right that everything else makes room for.
+    pub aside: f32,
     anims: HashMap<Id, Anim>,
     scrolls: HashMap<Id, Scroll>,
     pub focus: Option<Id>,
@@ -233,6 +235,7 @@ impl<'a> Ui<'a> {
     pub fn begin(c: &'a Canvas, t: Theme, s: &'a mut State) -> Ui<'a> {
         s.animating = false;
         s.wake_at = None;
+        s.aside = 0.0;
         s.cursor = Cursor::Arrow;
         s.frame = Frame::default();
         s.focus_order.clear();
@@ -312,6 +315,12 @@ impl<'a> Ui<'a> {
 
     pub fn window(&self) -> Rect {
         Rect::new(0.0, 0.0, self.c.size.0, self.c.size.1)
+    }
+
+    /// What a column at the side has left of it.
+    pub fn stage(&self) -> Rect {
+        let window = self.window();
+        Rect { w: (window.w - self.s.aside).max(0.0), ..window }
     }
 
     // ---- motion ----

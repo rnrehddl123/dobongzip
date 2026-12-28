@@ -83,7 +83,7 @@ impl Watch {
     pub fn follow(&mut self, ui: &mut Ui, when: Controls, seconds: f64, foot: f32, has_menu: bool) -> Shown {
         // They wait this long for a mouse that comes back.
         const LINGER: f64 = 0.4;
-        let (view, time, mouse) = (ui.window(), ui.s.time, ui.s.input.mouse);
+        let (view, time, mouse) = (ui.stage(), ui.s.time, ui.s.input.mouse);
         let on_bar = ui.s.input.on_bar || ui.s.input.caption.is_some();
         let inside = view.contains(mouse) || on_bar;
         if mouse != self.mouse && inside {
@@ -161,7 +161,7 @@ pub const ON_LETTERS: f32 = 1.0;
 /// A few words in the middle of the window.
 pub fn pill(ui: &Ui, cy: f32, text: &str, dense: f32, shown: f32) {
     let width = ui.c.text_width(text, STRONG) + 32.0;
-    let rect = Rect::new(ui.window().cx() - width / 2.0, cy - 17.0, width, 34.0);
+    let rect = Rect::new(ui.stage().cx() - width / 2.0, cy - 17.0, width, 34.0);
     ui.c.fill(rect, 17.0, ground(&ui.t).alpha(dense * shown));
     ui.c.border(rect, 17.0, ui.t.popup_line.fade(shown), 1.0);
     ui.c.text(rect, text, STRONG, Align::Center, ui.t.text.fade(shown));
@@ -181,8 +181,22 @@ impl Toast {
         ui.s.animating = true;
     }
 
+    /// Takes a message back before its time, if it is still the one that can be seen.
+    pub fn end(&mut self, ui: &mut Ui, text: &str) {
+        if let Some((_, until)) = self.0.as_mut().filter(|(said, until)| said == text && *until > ui.s.time) {
+            *until = ui.s.time;
+            ui.s.animating = true;
+        }
+    }
+
+    /// What there is to read at that time.
+    #[cfg(test)]
+    pub fn says(&self, time: f64) -> Option<&str> {
+        self.0.as_ref().filter(|(_, until)| *until > time).map(|(text, _)| text.as_str())
+    }
+
     pub fn frame(&mut self, ui: &mut Ui, dense: f32) {
-        let view = ui.window();
+        let view = ui.stage();
         self.frame_at(ui, view.cy() + view.h * 0.22, dense);
     }
 
@@ -281,7 +295,7 @@ impl Ending {
     /// Draws a card above `bottom`, which hides what is behind it as much as `dense` says. In the end it says whether
     /// the offer was taken.
     pub fn frame(&mut self, ui: &mut Ui, bottom: f32, dense: f32, offer: &Offer) -> Option<bool> {
-        let (c, t, view) = (ui.c, ui.t, ui.window());
+        let (c, t, view) = (ui.c, ui.t, ui.stage());
         let card = Rect::new(0.0, bottom - 100.0, (view.w - 32.0).min(520.0), 88.0);
         let card = Rect { x: c.snap(view.cx() - card.w / 2.0), ..card };
         let mut left = self.until - ui.s.time;
