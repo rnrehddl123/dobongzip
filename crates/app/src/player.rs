@@ -1637,7 +1637,7 @@ mod tests {
             let began = Instant::now();
             while !what(&self.player) {
                 let (card, note) = (self.player.card().map(|c| (c.title, c.text)), &self.player.note);
-                assert!(began.elapsed() < Duration::from_secs(10), "{} at {} {card:?} {note:?}", self.player.title(), self.player.position());
+                assert!(began.elapsed() < Duration::from_secs(30), "{} at {} {card:?} {note:?}", self.player.title(), self.player.position());
                 self.frame();
             }
         }

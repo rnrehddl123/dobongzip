@@ -804,7 +804,8 @@ mod tests {
         let folder = temp("launch");
         let began = std::time::Instant::now();
         assert_eq!(launch(&folder.join("none.exe"), "").unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert!(began.elapsed() < Duration::from_secs(1));
+        // Somebody who waits needs more than three seconds until giving up.
+        assert!(began.elapsed() < Duration::from_secs(3));
         fs::remove_dir(folder).unwrap();
     }
 

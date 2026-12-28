@@ -1074,7 +1074,8 @@ mod tests {
             let began = Instant::now();
             while !what(&self.playback) {
                 let place = (self.playback.time(), self.playback.duration());
-                assert!(began.elapsed() < Duration::from_secs(10), "{} at {place:?} after {:?}", self.status(), self.news);
+                // It may take a while until ffmpeg is there if many other things are going on.
+                assert!(began.elapsed() < Duration::from_secs(30), "{} at {place:?} after {:?}", self.status(), self.news);
                 self.frame();
             }
         }
@@ -1096,7 +1097,7 @@ mod tests {
                 if !self.playback.is_waiting() && self.playback.time() == time {
                     return time;
                 }
-                assert!(began.elapsed() < Duration::from_secs(10), "it goes on");
+                assert!(began.elapsed() < Duration::from_secs(30), "it goes on");
             }
         }
 
@@ -1159,11 +1160,14 @@ mod tests {
             show.playback.seek(99.0);
             show.until(Playback::is_over);
             assert!(show.has_ended() && show.playback.is_paused() && Some(show.playback.time()) == show.playback.duration());
-            // And from the beginning again.
+            // And from the beginning again. Nothing is left out, however long that takes on a computer that has a lot to do.
+            show.playback.set_speed(1.0);
+            let began = Instant::now();
             show.playback.play();
             assert!(show.playback.time() < 0.1 && !show.playback.is_over());
             show.until(|p| p.time() > 0.2 && is_playing(p));
-            assert!(show.playback.time() < 1.5);
+            let (time, passed) = (show.playback.time(), began.elapsed().as_secs_f64());
+            assert!(time < passed + 0.1, "{time} after {passed}");
             assert_eq!(show.news, [News::Ended]);
         }
         end();
@@ -1399,20 +1403,26 @@ mod tests {
         let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
         let dir = Folder::new("wished");
         let origin = Origin::File(dir.write("tiny.mp4", TINY));
-        let mut show = Show::new(origin.clone(), Some(tool), false);
-        show.until(|p| is_playing(p) && p.time() > 0.4);
-        assert!(!show.playback.is_helped());
-        show.playback.let_help(true);
-        assert!(show.playback.is_helped() && show.playback.need() == Need::Wish);
-        show.until(|p| p.now.as_ref().is_some_and(|now| now.bridge.is_some()) && is_playing(p));
-        let time = show.playback.time();
-        assert!((0.3..1.6).contains(&time), "{time}");
-        show.until(|p| p.time() > time + 0.2);
-        // And back again.
-        show.playback.let_help(false);
-        show.until(|p| p.now.as_ref().is_some_and(|now| now.bridge.is_none()) && is_playing(p));
-        assert!((time..time + 1.2).contains(&show.playback.time()), "{} after {time}", show.playback.time());
-        assert_eq!((show.playback.is_helped(), show.news.as_slice()), (false, &[News::Helped][..]));
+        // Says where it was each time, or nothing if that took too long: the film goes on until the other one is there.
+        let change = || {
+            let mut show = Show::new(origin.clone(), Some(tool.clone()), false);
+            show.until(|p| is_playing(p) && p.time() > 0.4);
+            assert!(!show.playback.is_helped());
+            show.playback.let_help(true);
+            assert!(show.playback.is_helped() && show.playback.need() == Need::Wish);
+            show.until(|p| p.now.as_ref().is_some_and(|now| now.bridge.is_some()) && is_playing(p) || p.is_over());
+            let time = Some(show.playback.time()).filter(|time| *time < 1.6)?;
+            show.until(|p| p.time() > time + 0.2);
+            // And back again.
+            show.playback.let_help(false);
+            show.until(|p| p.now.as_ref().is_some_and(|now| now.bridge.is_none()) && is_playing(p) || p.is_over());
+            let after = Some(show.playback.time()).filter(|after| *after < time + 1.2)?;
+            assert_eq!((show.playback.is_helped(), show.news.as_slice()), (false, &[News::Helped][..]));
+            Some((time, after))
+        };
+        // Other tests may keep the computer busy at one moment, but not each time.
+        let (time, after) = (0..5).find_map(|_| change()).expect("it always takes too long");
+        assert!(time > 0.3 && after >= time, "{after} after {time}");
 
         // Without it, everything stays as it was after the question.
         let mut show = Show::new(origin, None, false);

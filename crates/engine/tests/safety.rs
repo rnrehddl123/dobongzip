@@ -670,7 +670,9 @@ fn what_stays_after_cancelling_is_told() {
     let watcher = std::thread::spawn({
         let old = old.clone();
         move || {
-            while fs::read(&old).is_ok_and(|text| text == b"old") {
+            // It may never get there, and that has to end as well.
+            let since = std::time::Instant::now();
+            while fs::read(&old).is_ok_and(|text| text == b"old") && since.elapsed().as_secs() < 20 {
                 std::hint::spin_loop();
             }
             watch.control.cancel();
