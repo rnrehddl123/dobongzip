@@ -1087,6 +1087,11 @@ pub mod tests {
         let show = |c: &Canvas| {
             let (began, before) = (Instant::now(), film.fetched.borrow().time);
             while film.fetched.borrow().time == before {
+                // It is so short that it may be over by now on a computer that has a lot to do.
+                if film.duration().is_some_and(|end| film.time() >= end) {
+                    film.seek(0.0);
+                    film.play();
+                }
                 c.begin(Color::CLEAR);
                 film.show(c, c.whole());
                 c.end(false).unwrap();

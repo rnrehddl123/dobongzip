@@ -1471,6 +1471,9 @@ mod tests {
         show.until(|p| is_playing(p) && p.time() > 0.2);
         show.playback.pause();
         show.rests_at();
+        // It may even be over by now on a computer that has a lot to do, and nothing comes after that.
+        show.playback.seek(1.0);
+        show.rests_at();
         let before = show.playback.picture_size();
         assert_eq!(before, Some((96, 64)));
         std::fs::rename(other, &movie).unwrap();
