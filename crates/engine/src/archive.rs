@@ -903,7 +903,7 @@ fn check_room(folder: &Path, needed: u64) -> Result<()> {
 
 impl Target for SpillWriter {
     fn write(&self, data: &[u8]) -> Result<()> {
-        let temp = std::env::temp_dir();
+        let temp = util::temp_dir();
         let fail = |e: io::Error| Error::io(tr("임시 파일을 쓰지", "write a temporary file"), &temp, &e);
         let mut disk = lock(&self.disk);
         if disk.is_none() {
@@ -915,6 +915,7 @@ impl Target for SpillWriter {
             // All of that is written at once.
             check_room(&temp, self.reserve.saturating_add((memory.size() + data.len()) as u64))?;
             let path = temp.join(format!("DobongZip-{}.tar", util::unique_id()));
+            std::fs::create_dir_all(&temp).map_err(fail)?;
             let mut file = platform::file::create_temporary(&path).map_err(fail)?;
             memory.write_to(&mut file).map_err(fail)?;
             *disk = Some(SpillFile { file, size: memory.size() as u64, checked: 0 });

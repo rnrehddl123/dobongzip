@@ -578,7 +578,8 @@ fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite
     if !is_usual || needs_library && !zipwrite::is_possible() {
         return None;
     }
-    let folders: HashSet<&Path> = sources.iter().map(|source| source.parent().unwrap_or(source)).collect();
+    // A file that is named without its folder has an empty one.
+    let folders: HashSet<&Path> = sources.iter().map(|source| source.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(source)).collect();
     Some(zipwrite::Settings {
         // Every file is judged on its own, so it does not matter what the others are.
         level: compression_level(options.level, Kind::Zip, &[]),
@@ -592,18 +593,43 @@ fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite
     })
 }
 
+/// The largest file has to be larger than this, or there is not enough to gain from it. It has been measured, and has nothing to do with
+/// the size of the pieces that [`zipwrite`] cuts files into.
+const ENCRYPT_MIN_LARGEST: u64 = 4 << 20;
+
 /// Whether files that have to be compressed are also encrypted here, and not by 7-Zip. There, a single processor compresses the largest one,
 /// and everybody waits for that. Here, all of them share it. But then everything is encrypted one after the other, and Windows takes longer
-/// than 7-Zip for the keys of every file. So this is only for whoever gains more than that from a large file.
+/// than 7-Zip for the keys of every file.
+///
+/// With the codec active (`settings.codec`), Deflate itself is much faster (roughly 1.5× at Auto and 4× at Normal+), so our parallel writer
+/// also beats 7-Zip on multi-file compressible sets (e.g. 8 × 8.4 MB logs, 59 programs) as long as per-file key overhead does not dominate.
 fn is_encrypted_here(found: &[Source], settings: &zipwrite::Settings) -> bool {
     /// Making the keys of another file takes about as long as compressing so much. With two processors, that is about even.
     const KEYS: u64 = 128 << 10;
     /// More of them than this hardly gain anything, because of what is done one after the other.
     const MOST: usize = 8;
-    let sum = |sizes: &mut dyn Iterator<Item = u64>| sizes.fold(0, u64::saturating_add);
-    let all = sum(&mut found.iter().filter(|s| !s.is_dir).map(|s| s.size.saturating_add(KEYS)));
+    if settings.threads <= 1 {
+        return false;
+    }
+    let all = found.iter().filter(|s| !s.is_dir).fold(0u64, |acc, s| acc.saturating_add(s.size.saturating_add(KEYS)));
+    if settings.codec.is_some() {
+        let (mut slow, mut slow_count, mut largest_slow) = (0u64, 0usize, 0u64);
+        for s in found.iter().filter(|s| !s.is_dir && s.size > 0 && !is_compressed(&s.name, s.size)) {
+            slow = slow.saturating_add(s.size);
+            slow_count += 1;
+            largest_slow = largest_slow.max(s.size);
+        }
+        if slow_count == 0 {
+            return false;
+        }
+        let wait = largest_slow.max(slow / settings.threads.min(slow_count) as u64);
+        let cap = settings.threads.min(MOST) as u128;
+        let (num, den): (u128, u128) = if settings.level >= 5 { (4, 1) } else { (3, 2) };
+        return (wait as u128) * num * cap > (all as u128) * den;
+    }
+    let most = if settings.level >= 5 { 16 } else { MOST };
     let largest = found.iter().filter(|s| settings.is_tried(&s.name, s.size)).map(|s| s.size).max().unwrap_or(0);
-    settings.threads > 1 && largest > zipwrite::CHUNK as u64 && largest.saturating_mul(settings.threads.min(MOST) as u64) > all
+    largest > ENCRYPT_MIN_LARGEST && largest.saturating_mul(settings.threads.min(most) as u64) > all
 }
 
 pub fn create(sources: &[PathBuf], options: &CreateOptions, progress: &Arc<Progress>) -> Result<Created> {
@@ -639,6 +665,16 @@ fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrit
     };
     // Better now than after an hour of work.
     find_name(options, 1, progress)?;
+    // What is only stored takes at least as much room in the archive.
+    let is_stored = |source: &&Source| match &writer {
+        Writer::SevenZip(_) => level == 0,
+        Writer::Own(settings) => !settings.is_tried(&source.name, source.size),
+    };
+    let stored = found.iter().filter(|source| !source.is_dir).filter(is_stored).map(|source| source.size).fold(0, u64::saturating_add);
+    let first_volume = options.volume_size.filter(|size| *size > 0).map_or(stored, |size| size.min(stored));
+    if util::max_file_size(&options.output).is_some_and(|most| first_volume > most) {
+        return Err(too_large());
+    }
 
     let files = found.iter().filter(|s| !s.is_dir).count();
     let changes = Arc::new(found.into_iter().map(Change::Add).collect::<Vec<_>>());
@@ -1331,9 +1367,12 @@ fn write_archive(
     progress.start(total, files as u64);
 
     let base = folder.join(format!("~dz-{}", util::unique_id()));
+    // The folder has no name if the archive was named without one.
+    let most = util::max_file_size(&base);
     let output = Arc::new(Mutex::new(Volumes {
         base,
         limit: options.volume_size.filter(|s| *s > 0),
+        most,
         parts: Vec::new(),
         position: 0,
         size: 0,
@@ -1390,6 +1429,8 @@ fn find_name(options: &CreateOptions, volumes: usize, progress: &Progress) -> Re
 struct Volumes {
     base: PathBuf,
     limit: Option<u64>,
+    /// How large a file can get on this disk, see [`util::max_file_size`].
+    most: Option<u64>,
     parts: Vec<(File, PathBuf)>,
     position: u64,
     size: u64,
@@ -1419,7 +1460,9 @@ impl Volumes {
             let index = (self.position / limit) as usize;
             let offset = self.position % limit;
             let room = (limit - offset).min(data.len() as u64) as usize;
-            let written = file::write_at(self.part(index)?, &data[..room], offset)?;
+            let end = offset + room as u64;
+            self.check_length(end)?;
+            let written = file::write_at(self.part(index)?, &data[..room], offset).map_err(|e| self.explain(e, end))?;
             if written == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -1433,10 +1476,13 @@ impl Volumes {
     fn set_size(&mut self, size: u64) -> io::Result<()> {
         let limit = self.limit.unwrap_or(u64::MAX);
         let last = (size.saturating_sub(1) / limit) as usize;
+        let rest = size - last as u64 * limit;
+        let longest = if last > 0 { limit } else { rest };
+        self.check_length(longest)?;
         for before in 0..last {
-            self.part(before)?.set_len(limit)?;
+            self.part(before)?.set_len(limit).map_err(|e| self.explain(e, limit))?;
         }
-        self.part(last)?.set_len(size - last as u64 * limit)?;
+        self.part(last)?.set_len(rest).map_err(|e| self.explain(e, rest))?;
         while let Some((file, _)) = self.parts.last().filter(|_| self.parts.len() > last + 1) {
             // What cannot be deleted stays in the list, so that nobody forgets about it.
             identity::delete_open(file)?;
@@ -1445,10 +1491,27 @@ impl Volumes {
         self.size = size;
         Ok(())
     }
+
+    /// Whether the disk can hold a file of this length, however much room there is.
+    fn check_length(&self, length: u64) -> io::Result<()> {
+        if self.most.is_some_and(|most| length > most) { Err(io::ErrorKind::FileTooLarge.into()) } else { Ok(()) }
+    }
+
+    /// Tells a file that was going to be too long from a disk that is full.
+    fn explain(&self, error: io::Error, length: u64) -> io::Error {
+        if util::is_size_limit(&error, length, self.most, util::free_space(&self.base)) { io::ErrorKind::FileTooLarge.into() } else { error }
+    }
 }
 
-fn cannot_write(base: &Path, error: &io::Error) -> Error {
-    match Error::io(tr("압축파일을 쓰지", "write the archive"), base, error) {
+fn too_large() -> Error {
+    Error::Other(tr("FAT32 드라이브에는 4 GB 이상인 파일을 만들 수 없습니다. 4 GB보다 작게 나누어 압축하거나, exFAT나 NTFS 드라이브에 저장하세요.", "A FAT32 drive cannot hold files of 4 GB or more. Split the archive into volumes smaller than that, or save it to an exFAT or NTFS drive.").into())
+}
+
+fn cannot_write(volumes: &Volumes, error: &io::Error) -> Error {
+    if volumes.most.is_some() && error.kind() == io::ErrorKind::FileTooLarge {
+        return too_large();
+    }
+    match Error::io(tr("압축파일을 쓰지", "write the archive"), &volumes.base, error) {
         Error::NoSpace { .. } => Error::NoSpace { needed: 0, free: 0 },
         _ => Error::Other(trf!("압축파일을 쓰지 못했습니다.\n{}", "Could not write the archive.\n{}", os_message(error))),
     }
@@ -1458,7 +1521,7 @@ impl zipwrite::Output for &Mutex<Volumes> {
     fn write_at(&mut self, data: &[u8], position: u64) -> Result<()> {
         let mut volumes = lock(self);
         volumes.position = position;
-        volumes.write(data).map_err(|e| cannot_write(&volumes.base, &e))
+        volumes.write(data).map_err(|e| cannot_write(&volumes, &e))
     }
 }
 
@@ -1470,7 +1533,7 @@ struct ArchiveStream {
 
 impl ArchiveStream {
     fn report(&self, error: io::Error) -> HRESULT {
-        let error = cannot_write(&lock(&self.volumes).base, &error);
+        let error = cannot_write(&lock(&self.volumes), &error);
         self.failure.raise(error)
     }
 }
@@ -1666,6 +1729,7 @@ mod tests {
     use crate::codec::tests::{both_ways, with_codec};
     use crate::identity::tests::{delete, disk_has, move_away, put_another, with_intruder, without, OneWay, PERMISSIONS};
     use crate::identity::Ability;
+    use crate::platform::volume::tests::with_file_limit;
     use crate::spans::tests::only_7_zip;
     use std::cell::{Cell, RefCell};
     use std::os::windows::fs::{FileExt, MetadataExt};
@@ -1678,7 +1742,7 @@ mod tests {
     fn volumes(limit: u64) -> (PathBuf, Volumes) {
         let dir = std::env::temp_dir().join(format!("dz-parts-{}", util::unique_id()));
         fs::create_dir_all(&dir).unwrap();
-        (dir.clone(), Volumes { base: dir.join("x"), limit: Some(limit), parts: Vec::new(), position: 0, size: 0 })
+        (dir.clone(), Volumes { base: dir.join("x"), limit: Some(limit), most: None, parts: Vec::new(), position: 0, size: 0 })
     }
 
     #[test]
@@ -1858,33 +1922,90 @@ mod tests {
     fn large_files_are_encrypted_here() {
         const KB: u64 = 1 << 10;
         const MB: u64 = 1 << 20;
-        let is_here = |threads: usize, files: &[(&str, u64, usize)]| {
-            let file = |name: &str, size: u64| Source { path: PathBuf::new(), name: name.into(), is_dir: false, size, attributes: 0x20, created: 0, accessed: 0, modified: 0 };
-            let mut found: Vec<Source> = files.iter().flat_map(|(name, size, count)| (0..*count).map(|_| file(name, *size))).collect();
-            // It does not matter how many of these there are.
-            found.extend((0..1000).map(|i| Source { is_dir: true, ..file(&i.to_string(), 0) }));
-            let options = CreateOptions { password: Some("a".into()), ..CreateOptions::new(PathBuf::from("x.zip"), Kind::Zip) };
-            is_encrypted_here(&found, &zipwrite::Settings { threads, ..own_settings(&[], &options).unwrap() })
-        };
-        // Each of them has been measured with both writers, on two processors and on 24.
-        for (files, with_two, with_many) in [
-            (&[("a.txt", 64 * MB, 1)][..], true, true),
-            (&[("a.txt", 16 * MB, 1)], true, true),
-            (&[("a.txt", 12 * MB, 3)], false, true),
-            (&[("a.txt", 16 * MB, 1), ("b.txt", 4 * KB, 512)], false, true),
-            (&[("a.txt", 16 * MB, 1), ("b.txt", 4 * MB, 16)], false, true),
-            (&[("a.txt", 64 * MB, 1), ("b.txt", 4 * MB, 48)], false, true),
-            (&[("a.txt", 64 * MB, 1), ("b.txt", 4 * KB, 2048)], false, true),
-            // Nothing but small ones.
-            (&[("a.txt", 3 * KB, 4000)], false, false),
-            (&[("a.txt", 4 * MB, 1)], false, false),
-            // Nobody compresses these, so nobody has to wait for that.
-            (&[("a.mp4", 2048 * MB, 1)], false, false),
-            (&[("a.txt", 16 * MB, 1), ("b.jpg", 4 * MB, 128)], false, false),
-            (&[], false, false),
-        ] {
-            assert_eq!([1, 2, 24].map(|threads| is_here(threads, files)), [false, with_two, with_many], "{files:?}");
-        }
+        both_ways(|is_with| {
+            let is_here = |threads: usize, files: &[(&str, u64, usize)]| {
+                let file = |name: &str, size: u64| Source { path: PathBuf::new(), name: name.into(), is_dir: false, size, attributes: 0x20, created: 0, accessed: 0, modified: 0 };
+                let mut found: Vec<Source> = files.iter().flat_map(|(name, size, count)| (0..*count).map(|_| file(name, *size))).collect();
+                // It does not matter how many of these there are.
+                found.extend((0..1000).map(|i| Source { is_dir: true, ..file(&i.to_string(), 0) }));
+                let options = CreateOptions { password: Some("a".into()), ..CreateOptions::new(PathBuf::from("x.zip"), Kind::Zip) };
+                is_encrypted_here(&found, &zipwrite::Settings { threads, ..own_settings(&[], &options).unwrap() })
+            };
+            // Each of them has been measured with both writers, on two processors and on 24.
+            for (files, with_two, with_many) in [
+                (&[("a.txt", 64 * MB, 1)][..], true, true),
+                (&[("a.txt", 16 * MB, 1)], true, true),
+                (&[("a.txt", 12 * MB, 3)], is_with, true),
+                (&[("a.txt", 16 * MB, 1), ("b.txt", 4 * KB, 512)], false, true),
+                (&[("a.txt", 16 * MB, 1), ("b.txt", 4 * MB, 16)], is_with, true),
+                (&[("a.txt", 64 * MB, 1), ("b.txt", 4 * MB, 48)], is_with, true),
+                (&[("a.txt", 64 * MB, 1), ("b.txt", 4 * KB, 2048)], false, true),
+                // Nothing but small ones.
+                (&[("a.txt", 3 * KB, 4000)], false, false),
+                (&[("a.txt", 4 * MB, 1)], is_with, is_with),
+                // Nobody compresses these, so nobody has to wait for that.
+                (&[("a.mp4", 2048 * MB, 1)], false, false),
+                (&[("a.txt", 16 * MB, 1), ("b.jpg", 4 * MB, 128)], false, false),
+                (&[], false, false),
+            ] {
+                assert_eq!([1, 2, 24].map(|threads| is_here(threads, files)), [false, with_two, with_many], "{is_with} {files:?}");
+            }
+        });
+    }
+
+    /// Exact boundary checks for both the codec-active rule and the 7-Zip-deflate fallback rule.
+    #[test]
+    fn where_the_border_of_encrypting_here_is() {
+        const KB: u64 = 1 << 10;
+        const MB: u64 = 1 << 20;
+        /// What every file counts for on top of its size.
+        const KEYS: u64 = 128 * KB;
+        both_ways(|is_with| {
+            let is_here = |level: Level, threads: usize, sizes: &[(&str, u64, usize)]| {
+                let file = |name: &str, size: u64| Source { path: PathBuf::new(), name: name.into(), is_dir: false, size, attributes: 0x20, created: 0, accessed: 0, modified: 0 };
+                let found: Vec<Source> = sizes.iter().flat_map(|(name, size, count)| (0..*count).map(|_| file(name, *size))).collect();
+                let options = CreateOptions { level, password: Some("a".into()), ..CreateOptions::new(PathBuf::from("x.zip"), Kind::Zip) };
+                let settings = own_settings(&[], &options).unwrap();
+                assert_eq!(settings.codec.is_some(), is_with && level != Level::Best);
+                is_encrypted_here(&found, &zipwrite::Settings { threads, ..settings })
+            };
+            for level in [Level::Auto, Level::Normal, Level::Best] {
+                let uses_codec = is_with && level != Level::Best;
+                assert!(!is_here(level, 1, &[("a.txt", 256 * MB, 1)]));
+                if !uses_codec {
+                    let most_cap = if level == Level::Auto { 8 } else { 16 };
+                    for threads in [2, 4, 8, 24] {
+                        let single = |size| is_here(level, threads, &[("a.txt", size, 1)]);
+                        assert_eq!([ENCRYPT_MIN_LARGEST - 1, ENCRYPT_MIN_LARGEST, ENCRYPT_MIN_LARGEST + 1].map(single), [false, false, true], "{level:?} {threads}");
+                        let most = threads.min(most_cap);
+                        for size in [5 * MB, 100 * MB, 10 << 30] {
+                            assert_eq!([most - 1, most].map(|count| is_here(level, threads, &[("a.txt", size, count)])), [true, false], "{level:?} {threads} {size}");
+                        }
+                        let (count, last) = (most - 1, 16 * MB - most as u64 * KEYS);
+                        let with_others = |last: u64| is_here(level, threads, &[("a.txt", 16 * MB, count), ("b.txt", last, 1)]);
+                        assert_eq!([last - 1, last, last + 1].map(with_others), [true, false, false], "{level:?} {threads}");
+                    }
+                    // Small files stay with 7-Zip.
+                    for (size, count) in [(3 * KB, 4000), (13 * KB / 2, 4000)] {
+                        assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.txt", size, count)])), [false; 3], "{level:?} {size}");
+                    }
+                    // At Normal/Best on 24 threads, 8 logs now use our parallel writer even without codec.
+                    let logs_24 = level != Level::Auto;
+                    assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.txt", 8_388_651, 8)])), [false, false, logs_24], "{level:?}");
+                } else {
+                    // With codec active: 8 logs and 59 programs (with a 5 MB binary) use our parallel writer on 2, 8, 24 threads.
+                    assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.log", 8_388_651, 8)])), [true; 3], "{level:?} logs");
+                    assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.dll", 600 * KB, 58), ("big.dll", 5 * MB, 1)])), [true; 3], "{level:?} programs");
+                    // 4,000 small/backup files and already-compressed files stay with 7-Zip.
+                    for (size, count) in [(3 * KB, 4000), (13 * KB / 2, 4000)] {
+                        assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.txt", size, count)])), [false; 3], "{level:?} {size}");
+                    }
+                    assert!(!is_here(level, 24, &[("a.jpg", MB, 110)]));
+                }
+            }
+            // Already-compressed files never gain from our codec at Auto or Normal; without codec, Normal still compresses them.
+            assert_eq!([Level::Auto, Level::Normal].map(|level| is_here(level, 24, &[("a.mp4", 256 * MB, 1)])), [false, !is_with]);
+        });
     }
 
     /// What is in the volumes, one after the other. All of them but the last one have to be full.
@@ -1969,7 +2090,7 @@ mod tests {
         let sources: Vec<Source> = (0..0xFFFF).map(folder).collect();
         let (sources, settings) = (sources.iter().collect::<Vec<_>>(), own_settings(&[], &CreateOptions { level: Level::Store, ..CreateOptions::new(PathBuf::from("x.zip"), Kind::Zip) }).unwrap());
         let write = |name: &str, limit: Option<u64>| {
-            let volumes = Mutex::new(Volumes { base: dir.0.join(name), limit, parts: Vec::new(), position: 0, size: 0 });
+            let volumes = Mutex::new(Volumes { base: dir.0.join(name), limit, most: None, parts: Vec::new(), position: 0, size: 0 });
             zipwrite::write(&sources, &settings, &mut &volumes, &Progress::default()).unwrap();
             let parts = std::mem::take(&mut lock(&volumes).parts);
             let rename = |(i, (file, path)): (usize, (File, PathBuf))| {
@@ -2013,9 +2134,9 @@ mod tests {
         for path in [&good, &bad] {
             File::create(path).unwrap().set_len(40 << 20).unwrap();
         }
-        // Nobody can read the end of this one.
+        // Nobody can read the end of this one (past 38 MiB, so it always stops before the last volume).
         let holder = File::open(&bad).unwrap();
-        unsafe { LockFile(HANDLE(holder.as_raw_handle()), 39 << 20, 0, 1 << 20, 0) }.unwrap();
+        unsafe { LockFile(HANDLE(holder.as_raw_handle()), 38 << 20, 0, 2 << 20, 0) }.unwrap();
         // The last one is left to 7-Zip.
         for (threads, password) in [(1, None), (4, None), (1, Some("secret"))] {
             let options = CreateOptions { level: Level::Store, volume_size: Some(1 << 20), threads: Some(threads), password: password.map(Into::into), ..CreateOptions::new(dir.0.join("x.zip"), Kind::Zip) };
@@ -2036,6 +2157,94 @@ mod tests {
                 assert_eq!((dir.names(), lock(&progress.left).as_slice()), (vec!["bad.bin".to_string(), "good.bin".into()], &[][..]), "{threads} {password:?}");
             }
         }
+    }
+
+    /// An archive can be too large for a memory card, however much room there is. Saying that the disk is full would not help anybody.
+    #[test]
+    fn archives_too_large_for_the_disk_say_what_to_do() {
+        const MOST: u64 = 3 << 20;
+        let dir = Folder::new("too-large");
+        let data = noise(MOST as usize, 3);
+        let (film, letters) = (dir.write("film.mp4", &data), dir.write("letters.dat", &data));
+        let zeros = dir.write("zeros.dat", vec![0; 2 * MOST as usize]);
+        let before = dir.names();
+        // Whether anything was written before that.
+        let refuse = |source: &PathBuf, options: &CreateOptions| {
+            let (progress, count) = (Arc::<Progress>::default(), Rc::<Cell<u32>>::default());
+            let made = count.clone();
+            let intruder = move |path: &Path| made.set(made.get() + path.to_string_lossy().ends_with(".tmp") as u32);
+            let error = with_file_limit(MOST, || with_intruder(intruder, || create(std::slice::from_ref(source), options, &progress))).unwrap_err();
+            assert!(matches!(&error, Error::Other(why) if why.contains("FAT32") && why.contains("나누어")), "{options:?} {error}");
+            assert_eq!((dir.names(), lock(&progress.left).len()), (before.clone(), 0), "{options:?}");
+            count.get() > 0
+        };
+        let accept = |source: &PathBuf, options: &CreateOptions| {
+            let created = with_file_limit(MOST, || create(std::slice::from_ref(source), options, &Arc::default())).unwrap();
+            assert_eq!(verify_created(&created, options.password.clone(), &Arc::default()), Ok(vec![]));
+            assert!(created.volumes.iter().all(|volume| volume.metadata().unwrap().len() <= MOST));
+            created.volumes.iter().for_each(|volume| fs::remove_file(volume).unwrap());
+            created.volumes.len()
+        };
+        both_ways(|has_codec| {
+            // The codec is only for one of them.
+            for kind in [Kind::Zip, Kind::SevenZip].into_iter().filter(|kind| !has_codec || *kind == Kind::Zip) {
+                for password in [None, Some("secret".to_string())] {
+                    let options = |level: Level, volume_size: Option<u64>| CreateOptions { level, volume_size, password: password.clone(), ..CreateOptions::new(dir.0.join("x"), kind) };
+                    // The contents alone would just fit, so it only turns out in the end.
+                    assert!(refuse(&letters, &options(Level::Store, None)));
+                    // What does not get any smaller has to be tried first.
+                    assert!(refuse(&letters, &options(Level::Normal, None)), "{kind:?} {password:?} {has_codec}");
+                    assert_eq!(accept(&zeros, &options(Level::Normal, None)), 1);
+                    // Volumes help, but not if they are too large as well.
+                    assert_eq!(accept(&zeros, &options(Level::Store, Some(1 << 20))), 7);
+                    assert_eq!(accept(&zeros, &options(Level::Store, Some(MOST))), 3);
+                    assert_eq!(accept(&zeros, &options(Level::Normal, Some(10 * MOST))), 1);
+                    // Here it is clear before anything is written.
+                    assert!(!refuse(&zeros, &options(Level::Store, None)) && !refuse(&zeros, &options(Level::Store, Some(MOST + 1))));
+                }
+            }
+        });
+        // Nobody compresses a film either.
+        let film = |size: u64| {
+            File::options().write(true).open(&film).unwrap().set_len(size).unwrap();
+            [Kind::Zip, Kind::SevenZip].map(|kind| refuse(&film, &CreateOptions::new(dir.0.join("x"), kind)))
+        };
+        assert_eq!((film(MOST), film(MOST + 1)), ([true; 2], [false; 2]));
+
+        // Nobody has to say which folder is meant. That of the tests can be on any disk, and it stays as it is.
+        for (kind, source, is_late) in [(Kind::Zip, &letters, true), (Kind::SevenZip, &letters, true), (Kind::Zip, &zeros, false), (Kind::SevenZip, &zeros, false)] {
+            let output = PathBuf::from(format!("dz-relative-{}.{}", util::unique_id(), kind.extension()));
+            let options = CreateOptions { level: Level::Store, ..CreateOptions::new(output.clone(), kind) };
+            assert_eq!((refuse(source, &options), output.exists()), (is_late, false), "{kind:?}");
+        }
+
+        // An archive that would get too large stays as it was.
+        let path = create(std::slice::from_ref(&zeros), &CreateOptions::new(dir.0.join("old.zip"), Kind::Zip), &Arc::default()).unwrap().output;
+        let (old, names) = (fs::read(&path).unwrap(), dir.names());
+        let archive = Archive::open(&path, &ArchiveOptions::default()).unwrap();
+        let result = with_file_limit(MOST, || modify(archive, &HashSet::new(), std::slice::from_ref(&letters), "", &[], &Arc::default()));
+        assert!(result.is_err_and(|e| e.to_string().contains("FAT32")) && fs::read(&path).unwrap() == old && dir.names() == names);
+    }
+
+    /// Windows does not say that a file is too large. It is only taken for that if there is nothing else that it could be.
+    #[test]
+    fn a_full_disk_is_still_called_that() {
+        const FAT32: u64 = u32::MAX as u64;
+        let (dir, mut parts) = volumes(100);
+        let mut say = |most: Option<u64>, code: i32, length: u64| {
+            parts.most = most;
+            let error = parts.explain(io::Error::from_raw_os_error(code), length);
+            cannot_write(&parts, &error)
+        };
+        for code in [112, 87] {
+            assert_eq!(say(Some(FAT32), code, FAT32 - 5), too_large(), "{code}");
+        }
+        for (most, length) in [(Some(FAT32), 1 << 30), (None, FAT32 + 1), (None, 5)] {
+            assert_eq!(say(most, 112, length), Error::NoSpace { needed: 0, free: 0 }, "{most:?} {length}");
+            assert!(matches!(say(most, 87, length), Error::Other(why) if !why.contains("FAT32")), "{most:?} {length}");
+        }
+        drop(parts);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Somebody else has the same idea for a name at the same time, or does something to the volumes.

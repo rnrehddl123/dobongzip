@@ -26,3 +26,4 @@ pub use archive::{Archive, ArchiveInfo, Item, OpenOptions};
 pub use error::{Error, Result};
 pub use sevenzip::use_library;
 pub use streams::Control;
+pub use util::{set_bundle_dir, set_cache_dir};

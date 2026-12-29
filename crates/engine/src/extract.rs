@@ -690,6 +690,18 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
     Ok(plan)
 }
 
+impl Plan {
+    /// Takes out what the disk could not hold even if it was empty. Everything else can still be extracted.
+    fn take_too_large(&mut self, most: Option<u64>) -> Vec<Entry> {
+        let Some(most) = most else { return Vec::new() };
+        let too_large: Vec<Entry> = self.entries.extract_if(|_, entry| entry.size.is_some_and(|size| size > most)).map(|(_, entry)| entry).collect();
+        if !too_large.is_empty() {
+            self.bytes = self.entries.values().filter_map(|entry| entry.size).fold(0, u64::saturating_add);
+        }
+        too_large
+    }
+}
+
 /// Whether an existing file is older than the one in the archive, which is from `modified`. Some formats only count every other second.
 fn is_older(path: &Path, modified: u64) -> bool {
     const TWO_SECONDS: u64 = 20_000_000;
@@ -778,6 +790,8 @@ struct Shared {
     /// Large files have their real name from the beginning. Not every server lets anybody rename them, and nobody would want to lose all of
     /// them because of that.
     names_first: bool,
+    /// How large a file can get where all of them go, see [`util::max_file_size`].
+    most: Option<u64>,
     /// The first file that could not be written, and why.
     write_failure: Mutex<Option<Error>>,
     /// Something could not be read.
@@ -813,6 +827,7 @@ impl Shared {
             starts: HashMap::new(),
             protected: Protected::default(),
             names_first: false,
+            most: None,
             write_failure: Mutex::default(),
             misread: AtomicBool::new(false),
             salvaged: AtomicU64::new(0),
@@ -849,6 +864,13 @@ impl Shared {
     fn fail(&self, entry: &Entry, reason: &str) {
         let path = entry.path.to_string_lossy().into_owned();
         lock(&self.failures).entry(entry.index).or_insert_with(|| Problem { path, reason: reason.to_string() });
+    }
+
+    /// The disk has room, but not for a file of this size. All others can still be extracted.
+    fn too_large(&self, entry: &Entry) {
+        let error = || Error::Other(trf!("FAT32 드라이브에는 4 GB 이상인 파일을 저장할 수 없습니다. exFAT나 NTFS 드라이브에 푸세요.\n{}", "A FAT32 drive cannot hold files of 4 GB or more. Extract to an exFAT or NTFS drive instead.\n{}", entry.path.display()));
+        lock(&self.write_failure).get_or_insert_with(error);
+        self.fail(entry, tr("FAT32 드라이브에는 4 GB 이상인 파일을 저장할 수 없음 (exFAT나 NTFS 드라이브에는 풀 수 있음)", "A FAT32 drive cannot hold files of 4 GB or more (an exFAT or NTFS drive can)"));
     }
 
     /// A full disk ends the job; anything else only affects this file.
@@ -1299,11 +1321,18 @@ struct LargeFile {
     /// Comes after everything that was written or handed over.
     pending: Vec<u8>,
     pipe: Option<Pipe>,
+    /// How much there is of it so far, together with what is pending.
+    length: u64,
 }
 
 impl LargeFile {
     /// False if the job was given up in the meantime. After that or an error, the file has to be discarded.
     fn write(&mut self, shared: &Arc<Shared>, size: Option<u64>, mut data: &[u8]) -> io::Result<bool> {
+        self.length += data.len() as u64;
+        // Not every archive tells the right size, or any at all.
+        if shared.most.is_some_and(|most| self.length > most) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         if self.pending.len() + data.len() < WRITE_CHUNK {
             self.pending.extend_from_slice(data);
             return Ok(true);
@@ -1394,7 +1423,7 @@ impl FileTarget {
                 if let Some(size) = entry.size.filter(|s| *s > start.len() as u64) {
                     let _ = file::preallocate(&file, size);
                 }
-                Output::Large(LargeFile { file, path, pending: start, pipe: None })
+                Output::Large(LargeFile { file, path, length: start.len() as u64, pending: start, pipe: None })
             }
             Err(e) => {
                 self.shared.write_error(entry, &e);
@@ -1405,11 +1434,15 @@ impl FileTarget {
 
     /// Removes a file that will not be finished, because of what `result` says or for another reason.
     fn give_up(&self, large: LargeFile, result: io::Result<bool>) {
+        // As soon as the file is gone, there is room again.
+        let (length, most) = (large.length, self.shared.most);
+        let free = most.and_then(|_| util::free_space(&self.entry().path));
         let closed = large.discard(&self.shared);
         match result.and_then(|is_all| Ok(is_all && closed?)) {
             Ok(true) => {}
             // Usually everybody knows already, but somebody may have cancelled just now.
             Ok(false) => self.shared.stop(Error::Cancelled),
+            Err(e) if util::is_size_limit(&e, length, most, free) => self.shared.too_large(self.entry()),
             Err(e) => self.shared.write_error(self.entry(), &e),
         }
     }
@@ -1712,6 +1745,8 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
     let info = &archive.info;
     let mark = if options.temporary || options.marks == Marks::None { None } else { read_download_mark(&info.path) };
     let mut plan = make_plan(info, options, mark.is_some(), Some(&progress.control))?;
+    let most = util::max_file_size(&options.destination);
+    let too_large = plan.take_too_large(most);
 
     if let Some(free) = util::free_space(&options.destination).filter(|free| *free < plan.bytes) {
         return Err(Error::NoSpace { needed: plan.bytes, free });
@@ -1731,8 +1766,10 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
         starts: plan.doubtful.iter().map(|index| (*index, Arc::default())).collect(),
         protected: std::mem::take(&mut plan.protected),
         names_first: util::is_remote(&options.destination),
+        most,
         ..Shared::new(std::mem::take(&mut plan.entries), progress.clone())
     });
+    too_large.iter().for_each(|entry| shared.too_large(entry));
     let encrypted: Arc<HashSet<u32>> = Arc::new(info.items.iter().filter(|i| i.encrypted).map(|i| i.index).collect());
 
     let next = AtomicU64::new(0);
@@ -1818,7 +1855,7 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
 
     let mut failures: Vec<Problem> = std::mem::take(&mut *lock(&shared.failures)).into_values().collect();
     let accounted = written + failures.len() as u64;
-    let expected = shared.entries.len() as u64;
+    let expected = (shared.entries.len() + too_large.len()) as u64;
     if accounted < expected {
         failures.push(Problem {
             path: info.file_name(),
@@ -2095,6 +2132,8 @@ mod tests {
         delete, disk_has, has_lasting_numbers, move_away, put_another, with_intruder, without, OneWay, FREE_NAMES, HARD_LINKS, PERMISSIONS, STREAMS,
     };
     use crate::identity::Ability;
+    use crate::platform::volume::tests::with_file_limit;
+    use crate::spans::tests::only_7_zip;
     use std::cell::{Cell, RefCell};
     use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom};
@@ -3156,6 +3195,151 @@ mod tests {
                 }
                 assert_eq!((names_in(&dir), fs::read(dir.join("a.mp4")).unwrap()), (vec!["a.mp4".to_string()], b"old".to_vec()));
                 assert!(lock(&sink.shared.succeeded).is_empty());
+                util::remove_tree(&dir).unwrap();
+            }
+        }
+    }
+
+    /// On a memory card, a film can be too large although there is room for it. That is no reason to delete everything else again.
+    #[test]
+    fn files_too_large_for_the_disk_do_not_take_the_others_with_them() {
+        let dir = std::env::temp_dir().join(format!("dz-too-large-{}", util::unique_id()));
+        let (input, out) = (dir.join("in"), dir.join("out"));
+        fs::create_dir_all(&input).unwrap();
+        const MOST: usize = 5 * MB;
+        // One of them is as large as it can get.
+        let files = [("a.txt", 10), ("b film.txt", MOST + 1), ("c.txt", MOST), ("d.txt", 2 * MB), ("e film.txt", 2 * MOST), ("f.txt", 20)];
+        let files: Vec<_> = (0..).zip(files).map(|(seed, (name, len))| (name, numbers(len, seed))).collect();
+        files.iter().for_each(|(name, data)| fs::write(input.join(name), data).unwrap());
+        let small: Vec<String> = files.iter().filter(|(_, data)| data.len() <= MOST).map(|(name, _)| name.to_string()).collect();
+        for (kind, level) in [(Kind::Zip, Level::Store), (Kind::Zip, Level::Fast), (Kind::SevenZip, Level::Fast)] {
+            let path = dir.join(format!("{level:?}.{}", kind.extension()));
+            let sources: Vec<PathBuf> = files.iter().map(|(name, _)| input.join(name)).collect();
+            create(&sources, &CreateOptions { level, ..CreateOptions::new(path.clone(), kind) }, &Arc::default()).unwrap();
+            let check = || {
+                let archive = Archive::open(&path, &Default::default()).unwrap();
+                for conflict in [Conflict::KeepBoth, Conflict::Overwrite] {
+                    let (options, progress) = (ExtractOptions { layout: Layout::Flat, conflict, ..ExtractOptions::smart(&out) }, Arc::<Progress>::default());
+                    if conflict == Conflict::Overwrite {
+                        // What is there already stays if there is nothing to replace it with.
+                        fs::write(out.join("b film.txt"), "old").unwrap();
+                    }
+                    let outcome = with_file_limit(MOST as u64, || extract(&archive, &options, &progress)).unwrap();
+                    let failed: Vec<_> = outcome.failures.iter().map(|problem| (Path::new(&problem.path).file_name().unwrap().to_str().unwrap(), problem.reason.contains("FAT32"))).collect();
+                    assert_eq!((outcome.files, failed), (4, vec![("b film.txt", true), ("e film.txt", true)]), "{path:?} {conflict:?}");
+                    assert!(!outcome.is_complete() && outcome.placed.len() == 4 && outcome.hold().is_ok() && lock(&progress.left).is_empty());
+                    assert_eq!(progress.files_done.load(Ordering::Relaxed), progress.files_total.load(Ordering::Relaxed));
+                    for (name, data) in files.iter().filter(|(_, data)| data.len() <= MOST) {
+                        assert!(fs::read(out.join(name)).unwrap() == *data, "{path:?} {name}");
+                    }
+                    if conflict == Conflict::Overwrite {
+                        assert_eq!(fs::read(out.join("b film.txt")).unwrap(), b"old");
+                        fs::remove_file(out.join("b film.txt")).unwrap();
+                    }
+                    assert_eq!(names_in(&out), small, "{path:?} {conflict:?}");
+                }
+                util::remove_tree(&out).unwrap();
+            };
+            both_ways(|_| check());
+            only_7_zip(check);
+
+            // Where there is nothing else, it says why, and nothing is left.
+            let archive = Archive::open(&path, &Default::default()).unwrap();
+            let film = archive.info.items.iter().find(|item| item.path == "b film.txt").unwrap().index;
+            let options = ExtractOptions { selection: Some(Selection { indices: [film].into(), base: String::new() }), ..ExtractOptions::smart(&out) };
+            let error = with_file_limit(MOST as u64, || extract(&archive, &options, &Arc::default())).unwrap_err();
+            assert!(matches!(&error, Error::Other(why) if why.contains("FAT32") && why.contains("b film.txt")) && !out.exists(), "{error}");
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Some formats do not tell how large a file is, or not the whole truth. Then it turns out while it is written.
+    #[test]
+    fn a_file_that_gets_too_large_is_the_only_one_that_fails() {
+        const MOST: usize = 5 * MB;
+        let data = numbers(2 * MOST, 1);
+        for (size, has_room) in [(None, true), (None, false), (Some(2 * MB as u64), true), (Some(100), false)] {
+            let dir = std::env::temp_dir().join(format!("dz-gets-too-large-{}", util::unique_id()));
+            fs::create_dir_all(&dir).unwrap();
+            let entries = (0..4).map(|i| (i, Entry { size: size.filter(|_| i == 1), ..plain_entry(i, dir.join(format!("{i}.txt")), false) })).collect();
+            let mut shared = Shared { most: Some(MOST as u64), ..Shared::new(entries, Arc::default()) };
+            if !has_room {
+                shared.queue_limit = 1;
+                shared.no_writers = AtomicBool::new(true);
+            }
+            let sink = sink_of(shared);
+            for (index, len) in [(0, 100), (1, 2 * MOST), (2, MOST), (3, 100)] {
+                let target = sink.begin(index).unwrap().unwrap();
+                data[..len].chunks(65_536).for_each(|piece| target.write(piece).unwrap());
+                sink.end(index, op_result::OK).unwrap();
+            }
+            write_rest(&sink.shared);
+            assert_eq!((names_in(&dir), sink.shared.stopped()), (["0.txt", "2.txt", "3.txt"].map(String::from).to_vec(), None), "{size:?} {has_room}");
+            assert!(fs::read(dir.join("2.txt")).unwrap() == data[..MOST]);
+            let failures = lock(&sink.shared.failures);
+            assert!(failures.len() == 1 && failures[&1].reason.contains("FAT32"), "{failures:?}");
+            assert!(sink.shared.clear_away().is_empty());
+            util::remove_tree(&dir).unwrap();
+        }
+
+        // From a real archive that says nothing about it.
+        let dir = std::env::temp_dir().join(format!("dz-unknown-size-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("film.bin"), &data).unwrap();
+        let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("tar.exe");
+        assert!(std::process::Command::new(tar).current_dir(&dir).args(["--bzip2", "-cf", "x.tar.bz2", "film.bin"]).status().unwrap().success());
+        let archive = Archive::open(&dir.join("x.tar.bz2"), &Default::default()).unwrap();
+        let known = archive.info.items.iter().map(|item| item.size).collect::<Vec<_>>();
+        let out = dir.join("out");
+        let result = with_file_limit(MOST as u64, || extract(&archive, &ExtractOptions::smart(&out), &Arc::default()));
+        assert!(matches!(&result, Err(Error::Other(why)) if why.contains("FAT32")) && !out.exists(), "{known:?} {result:?}");
+        assert!(extract(&archive, &ExtractOptions::smart(&out), &Arc::default()).unwrap().is_complete());
+        drop(archive);
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Windows calls it a full disk. That is only believed if the file is not about as large as it can get, or if there really is no room.
+    #[test]
+    fn what_windows_says_about_a_file_that_is_too_large_ends_nothing_else() {
+        let data = numbers(6 * MB, 1);
+        for has_room in [true, false] {
+            for (most, is_limit) in [(Some(8 << 20), true), (Some(u32::MAX as u64), false), (None, false)] {
+                let dir = std::env::temp_dir().join(format!("dz-says-full-{}", util::unique_id()));
+                fs::create_dir_all(&dir).unwrap();
+                let entries = (0..3).map(|i| (i, plain_entry(i, dir.join(format!("{i}.txt")), false))).collect();
+                // Whoever has no room for a pipe has nobody else who writes here, so the small files must not wait for that either.
+                let shared = Shared { most, no_writers: AtomicBool::new(!has_room), ..Shared::new(entries, Arc::default()) };
+                let sink = sink_of(shared);
+                let write = |index: u32, data: &[u8], meddle: &dyn Fn()| {
+                    let target = sink.begin(index)?.unwrap();
+                    data.chunks(65_536).enumerate().try_for_each(|(at, piece)| {
+                        if at == 32 {
+                            meddle();
+                        }
+                        target.write(piece)
+                    })?;
+                    sink.end(index, op_result::OK)
+                };
+                write(0, b"small", &|| ()).unwrap();
+                // No disk has room for all that would come before this.
+                let far_away = || {
+                    let current = lock(&sink.current).clone().unwrap();
+                    let mut output = lock(&current.output);
+                    let Output::Large(large) = &mut *output else { panic!("not a large file") };
+                    large.file.seek(SeekFrom::Start(1 << 43)).unwrap();
+                };
+                let result = write(1, &data, &far_away);
+                if is_limit {
+                    assert_eq!((result, write(2, b"small", &|| ())), (Ok(()), Ok(())));
+                    write_rest(&sink.shared);
+                    let failures = lock(&sink.shared.failures);
+                    assert!(failures.len() == 1 && failures[&1].reason.contains("FAT32"), "{failures:?}");
+                    assert_eq!((names_in(&dir), sink.shared.stopped()), (["0.txt", "2.txt"].map(String::from).to_vec(), None));
+                } else {
+                    assert!(matches!(result, Err(Error::NoSpace { .. })), "{most:?} {has_room} {result:?}");
+                    write_rest(&sink.shared);
+                    assert!(matches!(sink.shared.stopped(), Some(Error::NoSpace { .. })) && !names_in(&dir).contains(&"1.txt".to_string()));
+                }
                 util::remove_tree(&dir).unwrap();
             }
         }

@@ -16,6 +16,16 @@ pub fn unique_id() -> String {
     format!("{:x}-{:x}-{:x}", std::process::id(), nanos, COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Whether [`unique_id`] may have made this. Whoever deletes leftovers asks that first, because a file with nearly the same name may be
+/// somebody's own.
+pub fn is_unique_id(text: &str) -> bool {
+    let is_number = |part: &str, most: usize| (1..=most).contains(&part.len()) && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let mut parts = text.split('-');
+    let (Some(process), Some(nanos), Some(count), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+    // From 2006 until 2554, the time has all of its 16 digits.
+    is_number(process, 8) && nanos.len() == 16 && is_number(nanos, 16) && is_number(count, 16)
+}
+
 /// Human-readable size with three significant digits, as Explorer shows it.
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["", "KB", "MB", "GB", "TB", "PB"];
@@ -80,6 +90,15 @@ pub fn for_each_parallel<T: Sync>(items: &[T], threads: usize, work: impl Fn(&T)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_names_are_told_from_all_others() {
+        assert!((0..100).all(|_| is_unique_id(&unique_id())));
+        assert!(is_unique_id("1a2c-18a5d3f0c4b21e00-0"));
+        for other in ["", "1", "1-2-3", "mine", "1a2c-18a5d3f0c4b21e00", "1a2c-18a5d3f0c4b21e00-", "-18a5d3f0c4b21e00-0", "1A2C-18a5d3f0c4b21e00-0", "1a2c-18a5d3f0c4b21e0-0", "1a2c-18a5d3f0c4b21e00-0-1", "1a2c-18a5d3f0c4b21e00-g", "123456789-18a5d3f0c4b21e00-0", " 1a2c-18a5d3f0c4b21e00-0", "2024-01-05"] {
+            assert!(!is_unique_id(other), "{other}");
+        }
+    }
 
     #[test]
     fn sizes() {

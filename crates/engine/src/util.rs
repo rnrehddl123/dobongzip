@@ -1,19 +1,54 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::{fs, io};
 
-pub use dz_common::util::{cpu_count, fnv1a, for_each_parallel, format_count, format_size, unique_id};
+pub use dz_common::util::{cpu_count, fnv1a, for_each_parallel, format_count, format_size, is_unique_id, unique_id};
 
 pub use crate::platform::file::rename_new;
 pub use crate::platform::path::{wide, wide_str};
 pub use crate::platform::system::{memory, Exclusive};
-pub use crate::platform::volume::{disk_info, is_remote, DiskInfo};
+pub use crate::platform::volume::{disk_info, is_remote, max_file_size, DiskInfo};
 use crate::platform::{system, volume};
 
 /// %LOCALAPPDATA%\DobongZip
 pub fn app_data_dir() -> PathBuf {
     let named = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute());
     named.or_else(system::local_app_data).unwrap_or_else(std::env::temp_dir).join("DobongZip")
+}
+
+/// Where these go if somebody does not want them in the folders of Windows.
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// Where the library may lie already.
+static BUNDLE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keeps the library of 7-Zip in this folder instead of one below [`app_data_dir`]. Has to be called before anything else.
+pub fn set_cache_dir(dir: PathBuf) {
+    let _ = CACHE_DIR.set(dir);
+}
+
+pub(crate) fn cache_dir() -> PathBuf {
+    CACHE_DIR.get().cloned().unwrap_or_else(|| app_data_dir().join("engine"))
+}
+
+/// Takes the library of 7-Zip from this folder if it is there as `7z.dll`, and if it is exactly the one that belongs to this version.
+/// Then nothing has to be written, which not every drive allows. Has to be called before anything else.
+pub fn set_bundle_dir(dir: PathBuf) {
+    let _ = BUNDLE_DIR.set(dir);
+}
+
+pub(crate) fn bundle_dir() -> Option<&'static Path> {
+    BUNDLE_DIR.get().map(PathBuf::as_path)
+}
+
+/// Puts temporary files into this folder instead of that of Windows. It is made when it is needed for the first time, and
+/// whoever has set it removes it. Has to be called before anything else.
+pub fn set_temp_dir(dir: PathBuf) {
+    let _ = TEMP_DIR.set(dir);
+}
+
+pub(crate) fn temp_dir() -> PathBuf {
+    TEMP_DIR.get().cloned().unwrap_or_else(std::env::temp_dir)
 }
 
 /// Pictures of windows are compared with older ones, so they always show this many free bytes. 0 stands for the real number.
@@ -80,6 +115,27 @@ pub(crate) fn is_in_use(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(SHARING_VIOLATION | ACCESS_DENIED))
 }
 
+/// Whether a file could not be written because the disk cannot hold one that is any larger. Old file systems have no error of their own for
+/// that: they say that the disk is full, or that something is wrong with the call. `length` is how long the file was going to be by then,
+/// `most` comes from [`max_file_size`], and `free` is what the disk still had room for.
+pub(crate) fn is_size_limit(error: &io::Error, length: u64, most: Option<u64>, free: Option<u64>) -> bool {
+    const INVALID_PARAMETER: i32 = 87;
+    const HANDLE_DISK_FULL: i32 = 39;
+    const DISK_FULL: i32 = 112;
+    /// Some of it may still have been on its way.
+    const NEAR: u64 = 16 << 20;
+    let Some(most) = most else { return false };
+    let is_near = length.saturating_add(NEAR) >= most;
+    match error.raw_os_error() {
+        // That is what is said here before Windows is even asked.
+        None => error.kind() == io::ErrorKind::FileTooLarge,
+        Some(INVALID_PARAMETER) => is_near,
+        // The disk may also be full just then.
+        Some(DISK_FULL | HANDLE_DISK_FULL) => is_near && free.is_some_and(|free| free > NEAR),
+        Some(_) => false,
+    }
+}
+
 /// Deletes a file even if it is write-protected.
 pub fn remove_file(path: &Path) -> io::Result<()> {
     delete_protected(path, |p| fs::remove_file(p))
@@ -132,6 +188,23 @@ mod tests {
         assert!(memory_room(u64::MAX) < memory().0);
         assert_eq!((try_vec(0), try_vec(3)), (Some(vec![]), Some(vec![0; 3])));
         assert_eq!(try_vec(isize::MAX as usize), None);
+    }
+
+    #[test]
+    fn a_full_disk_is_not_mistaken_for_a_file_that_is_too_large() {
+        const MOST: u64 = u32::MAX as u64;
+        const GB: u64 = 1 << 30;
+        let is_limit = |code: i32, length: u64, most: Option<u64>, free: Option<u64>| is_size_limit(&io::Error::from_raw_os_error(code), length, most, free);
+        for code in [112, 39, 87] {
+            assert!(is_limit(code, MOST + 1, Some(MOST), Some(GB)) && is_limit(code, MOST - 1000, Some(MOST), Some(GB)), "{code}");
+            // Far away from the limit, or where there is none, it is what it says.
+            assert!(!is_limit(code, 3 * GB, Some(MOST), Some(GB)) && !is_limit(code, MOST + 1, None, Some(GB)), "{code}");
+            // There is hardly any room left, or nobody knows.
+            assert!([Some(0), Some(1 << 20), None].into_iter().all(|free| is_limit(code, MOST, Some(MOST), free) == (code == 87)), "{code}");
+        }
+        assert!(!is_limit(5, MOST, Some(MOST), Some(GB)));
+        let own = io::Error::from(io::ErrorKind::FileTooLarge);
+        assert!(is_size_limit(&own, 0, Some(MOST), None) && !is_size_limit(&own, 0, None, None));
     }
 
     #[test]

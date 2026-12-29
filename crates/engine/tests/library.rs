@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use common::{bsdtar, read, TempDir};
@@ -16,7 +17,11 @@ include!("common/codec.rs");
 #[test]
 fn nobody_loads_the_library_for_nothing() {
     let dir = TempDir::new("no-library");
-    dz_engine::use_library(dir.path("missing.dll"));
+    // Nobody can delete it while it is loaded, so in the end it stays there until the next time.
+    let library = Path::new(env!("CARGO_TARGET_TMPDIR")).join("late-7z.dll");
+    let _ = fs::remove_file(&library);
+    assert!(!library.exists());
+    dz_engine::use_library(library.clone());
     let words = "안녕하세요, 도봉집입니다.\r\n".repeat(20_000);
     dir.write("in/읽어보기.txt", &words);
     dir.write("in/sub/empty.txt", "");
@@ -55,4 +60,8 @@ fn nobody_loads_the_library_for_nothing() {
     }
     needs_it(Level::Best, None);
     needs_it(Level::Normal, Some(Method::Lzma));
+
+    // As soon as it is there, it is used, however often it could not be loaded before.
+    fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("7z.dll"), &library).unwrap();
+    does_without(Level::Best, None);
 }

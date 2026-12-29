@@ -9,12 +9,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{SysAllocStringLen, HMODULE};
+use windows::Win32::Foundation::{FreeLibrary, SysAllocStringLen, HMODULE};
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_FLAGS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_core::{interface, s, IUnknown, BSTR, GUID};
 /// What everybody needs who talks to 7-Zip, or whom it calls back.
@@ -433,25 +434,37 @@ pub fn use_library(path: PathBuf) {
 }
 
 impl Library {
-    /// The engine is loaded once per process and never unloaded.
+    /// The engine is loaded once per process and never unloaded. If that has not worked, whoever asks next tries it again.
     pub fn get() -> Result<&'static Library, String> {
-        static LIBRARY: OnceLock<Result<Library, String>> = OnceLock::new();
-        LIBRARY.get_or_init(Library::load).as_ref().map_err(Clone::clone)
+        static LIBRARY: Kept<Library> = Kept::new();
+        LIBRARY.get_or_try(Library::load)
     }
 
     fn load() -> Result<Library, String> {
         let (path, _unchanged, folders) = match OTHER.get() {
             Some(path) => (path.clone(), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32),
             None => {
-                let (path, file) = write_dll(&util::app_data_dir().join("engine")).map_err(|e| trf!("압축 엔진(7z.dll)을 준비하지 못했습니다: {e}", "Could not prepare the compression engine (7z.dll): {e}"))?;
+                let (path, file) = find_dll(util::bundle_dir(), &util::cache_dir())?;
                 // It needs nothing from its own folder, where other programs can leave files as well.
                 (path, Some(file), LOAD_LIBRARY_SEARCH_SYSTEM32)
             }
         };
+        Library::open(&path, folders)
+    }
+
+    /// One that turns out to be something else is let go of again. Otherwise nobody could put the right one in its place, and every
+    /// attempt would load it once more.
+    fn open(path: &Path, folders: LOAD_LIBRARY_FLAGS) -> Result<Library, String> {
+        let module = load_module(path, folders)
+            .map_err(|e| trf!("압축 엔진(7z.dll)을 불러오지 못했습니다: {}", "Could not load the compression engine (7z.dll): {}", e.message()))?;
+        let library = Library::of(&module)?;
+        std::mem::forget(module);
+        Ok(library)
+    }
+
+    /// Only good for as long as the module is loaded.
+    fn of(&Module(module): &Module) -> Result<Library, String> {
         unsafe {
-            let wide = util::wide(path.as_os_str());
-            let module = LoadLibraryExW(windows_core::PCWSTR(wide.as_ptr()), None, folders)
-                .map_err(|e| trf!("압축 엔진(7z.dll)을 불러오지 못했습니다: {}", "Could not load the compression engine (7z.dll): {}", e.message()))?;
             let missing = || tr("압축 엔진(7z.dll)의 형식이 올바르지 않습니다.", "The compression engine (7z.dll) is not valid.").to_string();
             let create: CreateObjectFn =
                 std::mem::transmute(GetProcAddress(module, s!("CreateObject")).ok_or_else(missing)?);
@@ -587,24 +600,99 @@ unsafe fn read_format(property: PropertyFn, index: u32) -> Option<Format> {
     })
 }
 
+/// Something that is made when somebody asks for it first, and only kept if that has worked.
+struct Kept<T> {
+    value: OnceLock<T>,
+    /// Why it has not worked the last time. Only one at a time tries it.
+    turn: Mutex<String>,
+    /// How often it has not worked.
+    failures: AtomicU32,
+    /// How many have asked for it so far without finding it.
+    #[cfg(test)]
+    arrived: AtomicU32,
+}
+
+impl<T> Kept<T> {
+    const fn new() -> Kept<T> {
+        Kept {
+            value: OnceLock::new(),
+            turn: Mutex::new(String::new()),
+            failures: AtomicU32::new(0),
+            #[cfg(test)]
+            arrived: AtomicU32::new(0),
+        }
+    }
+
+    fn get_or_try(&self, make: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let failures = self.failures.load(Ordering::Acquire);
+        #[cfg(test)]
+        self.arrived.fetch_add(1, Ordering::Release);
+        let mut reason = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        // Somebody has just tried in vain while this one was waiting. If everybody did that again, the last one would wait for all of them.
+        if self.failures.load(Ordering::Acquire) != failures {
+            return Err(reason.clone());
+        }
+        match make() {
+            Ok(value) => Ok(self.value.get_or_init(|| value)),
+            Err(e) => {
+                reason.clone_from(&e);
+                self.failures.fetch_add(1, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Tries again for about three seconds after errors that may pass. Virus scanners look at new libraries right after they were written, and
+/// block them for a moment.
+fn patiently<T, E>(may_pass: impl Fn(&E) -> bool, mut work: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    for wait in [50, 100, 200, 400, 800, 1500] {
+        match work() {
+            Err(e) if may_pass(&e) => std::thread::sleep(Duration::from_millis(wait)),
+            result => return result,
+        }
+    }
+    work()
+}
+
+/// A library that is loaded, for as long as this is there.
+struct Module(HMODULE);
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
+fn load_module(path: &Path, folders: LOAD_LIBRARY_FLAGS) -> windows_core::Result<Module> {
+    let wide = util::wide(path.as_os_str());
+    let is_blocked = |e: &windows_core::Error| util::is_in_use(&io::Error::from_raw_os_error(e.code().0 & 0xFFFF));
+    patiently(is_blocked, || unsafe { LoadLibraryExW(windows_core::PCWSTR(wide.as_ptr()), None, folders) }).map(Module)
+}
+
 /// Writes the embedded DLL to the per-user cache and returns its path. The cached copy is compared
 /// byte for byte on every start, so a damaged or replaced file is never loaded. Nobody can change it
 /// before the returned file is closed.
 fn write_dll(dir: &Path) -> io::Result<(PathBuf, File)> {
-    fs::create_dir_all(dir)?;
+    patiently(util::is_in_use, || fs::create_dir_all(dir))?;
     let path = dir.join(format!("7z-{DLL_VERSION}-{:08x}.dll", util::fnv1a(DLL) as u32));
-    let mut failure = None;
-    // Other instances may be doing the same right now, and get in the way for a moment.
-    for attempt in 0..5 {
+    // Whoever is in the way may also have taken the new file away, or put something else there.
+    let may_pass = |e: &io::Error| util::is_in_use(e) || matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData);
+    let file = patiently(may_pass, || {
         if let Ok(file) = open_intact(&path) {
-            return Ok((path, file));
+            return Ok(file);
         }
-        std::thread::sleep(Duration::from_millis(attempt * 30));
         let temp = dir.join(format!("{}.tmp", util::unique_id()));
-        fs::write(&temp, DLL)?;
-        failure = fs::rename(&temp, &path).inspect_err(|_| drop(fs::remove_file(&temp))).err();
-    }
-    let file = open_intact(&path).map_err(|e| failure.unwrap_or(e))?;
+        let placed = fs::write(&temp, DLL).and_then(|_| fs::rename(&temp, &path)).inspect_err(|_| drop(fs::remove_file(&temp)));
+        // Other instances may be doing the same right now. Then it is there, although this one could not put it there.
+        open_intact(&path).map_err(|e| placed.err().unwrap_or(e))
+    })?;
     Ok((path, file))
 }
 
@@ -623,9 +711,31 @@ fn open_intact(path: &Path) -> io::Result<File> {
     }
 }
 
+/// What the library is called in the folder of a portable copy.
+const BUNDLED: &str = "7z.dll";
+
+/// The library as a file that can be loaded, and that nobody can change before the returned one is closed. Whatever else may lie next to
+/// a portable copy is as good as nothing. There, the cache is in the same folder, and no other place is ever tried.
+fn find_dll(bundle: Option<&Path>, cache: &Path) -> Result<(PathBuf, File), String> {
+    let bundled = bundle.map(|dir| dir.join(BUNDLED));
+    if let Some(path) = bundled.as_ref() {
+        if let Ok(file) = patiently(util::is_in_use, || open_intact(path)) {
+            return Ok((path.clone(), file));
+        }
+    }
+    write_dll(cache).map_err(|e| {
+        let reason = trf!("압축 엔진(7z.dll)을 준비하지 못했습니다: {e}", "Could not prepare the compression engine (7z.dll): {e}");
+        let Some(path) = bundled else { return reason };
+        let advice = trf!("쓰기가 금지된 드라이브에서는 이 버전의 포터블 패키지에 들어 있는 파일이 그대로 있어야 합니다.\n{}", "On a write-protected drive, the file from the portable package of this version has to be there.\n{}", path.display());
+        format!("{reason}\n{advice}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::Instant;
 
     #[test]
     fn only_libraries_on_a_drive_replace_the_engine() {
@@ -659,6 +769,170 @@ mod tests {
         fs::write(&path, "something else").unwrap();
         assert!(open_intact(&path).is_err());
         assert!(open_intact(&write_dll(&dir).unwrap().0).is_ok());
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Somebody may open a portable copy for the first time on a drive that cannot be written to.
+    #[test]
+    fn the_library_next_to_a_portable_copy_is_as_good_as_the_cache() {
+        let dir = std::env::temp_dir().join(format!("dz-bundle-{}", util::unique_id()));
+        let (bundle, cache) = (dir.join("components"), dir.join("data").join("cache"));
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join(BUNDLED), DLL).unwrap();
+        let (path, file) = find_dll(Some(&bundle), &cache).unwrap();
+        assert_eq!((path, dir.join("data").exists()), (bundle.join(BUNDLED), false));
+        // Nobody can exchange it before it is loaded.
+        assert!(fs::write(bundle.join(BUNDLED), "x").is_err());
+        drop(file);
+
+        // One byte is different, one is missing, one is too much, it is a folder, and there is none.
+        let mut other = DLL.to_vec();
+        *other.last_mut().unwrap() ^= 1;
+        let long = [DLL, b"x"].concat();
+        fs::write(dir.join("file"), "").unwrap();
+        for wrong in [Some(other.as_slice()), Some(&DLL[1..]), Some(&long), None] {
+            let _ = fs::remove_file(bundle.join(BUNDLED));
+            match wrong {
+                Some(data) => fs::write(bundle.join(BUNDLED), data).unwrap(),
+                None => fs::create_dir(bundle.join(BUNDLED)).unwrap(),
+            }
+            let (path, _) = find_dll(Some(&bundle), &cache).unwrap();
+            assert!(path.starts_with(&cache));
+            // Nothing can be written there either.
+            let nowhere = dir.join("file").join("cache");
+            let reason = find_dll(Some(&bundle), &nowhere).unwrap_err();
+            assert!(reason.contains("포터블") && reason.contains("components"), "{reason}");
+            assert!(!find_dll(None, &nowhere).unwrap_err().contains("포터블"));
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// It is loaded without trouble, but there is nothing of 7-Zip in it.
+    #[test]
+    fn a_library_that_is_something_else_is_let_go_of() {
+        let dir = std::env::temp_dir().join(format!("dz-wrong-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("7z.dll");
+        fs::copy(Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll"), &path).unwrap();
+        for _ in 0..2 {
+            let reason = Library::open(&path, LOAD_LIBRARY_SEARCH_SYSTEM32).err().unwrap();
+            assert!(reason.contains("올바르지"), "{reason}");
+        }
+        // As long as it is loaded, that is not possible.
+        let module = load_module(&path, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap();
+        assert!(fs::remove_file(&path).is_err());
+        drop(module);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    /// Until somebody has restarted the program, nothing would work otherwise.
+    #[test]
+    fn only_what_has_worked_is_kept() {
+        let (kept, attempts) = (Kept::<u32>::new(), Cell::new(0));
+        let get = |result: Result<u32, &str>| {
+            kept.get_or_try(|| {
+                attempts.set(attempts.get() + 1);
+                result.map_err(String::from)
+            })
+        };
+        assert_eq!((get(Err("blocked")), get(Err("still blocked"))), (Err("blocked".into()), Err("still blocked".into())));
+        assert_eq!((get(Ok(7)), attempts.get()), (Ok(&7), 3));
+        // From then on, nobody tries it any more.
+        assert_eq!((get(Err("blocked")), get(Ok(8)), attempts.get()), (Ok(&7), Ok(&7), 3));
+    }
+
+    /// Several windows may ask at the same time. None of them has to wait until all of the others have given up.
+    #[test]
+    fn whoever_waits_hears_why_it_has_not_worked() {
+        let (kept, attempts) = (Kept::<u32>::new(), AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            let (began, begin) = std::sync::mpsc::channel();
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let (kept, attempts) = (&kept, &attempts);
+            let first = scope.spawn(move || {
+                kept.get_or_try(|| {
+                    began.send(()).unwrap();
+                    ended.recv().unwrap();
+                    Err("blocked".into())
+                })
+            });
+            begin.recv().unwrap();
+            let others: Vec<_> = (0..4).map(|_| scope.spawn(move || kept.get_or_try(|| Err(attempts.fetch_add(1, Ordering::Relaxed).to_string())))).collect();
+            // Whoever has arrived knows of no failure yet, and hears of the one that is about to come.
+            let since = Instant::now();
+            while kept.arrived.load(Ordering::Acquire) < 5 {
+                assert!(since.elapsed() < Duration::from_secs(60), "some of them never came");
+                std::thread::yield_now();
+            }
+            end.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Err("blocked".into()));
+            assert!(others.into_iter().all(|other| other.join().unwrap() == Err("blocked".into())));
+        });
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        // Whoever comes later tries it again.
+        assert_eq!((kept.get_or_try(|| Err("still blocked".into())), kept.get_or_try(|| Ok(7))), (Err("still blocked".into()), Ok(&7)));
+    }
+
+    #[test]
+    fn only_errors_that_may_pass_are_waited_for() {
+        const SHARING_VIOLATION: i32 = 32;
+        const ACCESS_DENIED: i32 = 5;
+        const DISK_FULL: i32 = 112;
+        // Every attempt takes the next one of these errors, and works once there are none left.
+        let run = |errors: &[i32]| {
+            let mut attempts = 0;
+            let result = patiently(util::is_in_use, || {
+                attempts += 1;
+                errors.get(attempts - 1).map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(*code)))
+            });
+            (result.map_err(|e| e.raw_os_error().unwrap()), attempts)
+        };
+        assert_eq!(run(&[]), (Ok(()), 1));
+        assert_eq!(run(&[SHARING_VIOLATION, ACCESS_DENIED]), (Ok(()), 3));
+        assert_eq!(run(&[DISK_FULL]), (Err(DISK_FULL), 1));
+        assert_eq!(run(&[ACCESS_DENIED, DISK_FULL]), (Err(DISK_FULL), 2));
+        // Somebody who does not let go at all.
+        let since = Instant::now();
+        assert_eq!(run(&[ACCESS_DENIED; 10]), (Err(ACCESS_DENIED), 7));
+        assert!((3..10).contains(&since.elapsed().as_secs()), "{:?}", since.elapsed());
+    }
+
+    /// Like a virus scanner that takes longer than a third of a second.
+    #[test]
+    fn a_library_that_is_blocked_for_a_moment_is_loaded_after_all() {
+        const NOBODY: u32 = 0;
+        const LONG: Duration = Duration::from_millis(900);
+        let dir = std::env::temp_dir().join(format!("dz-blocked-{}", util::unique_id()));
+        let path = write_dll(&dir).unwrap().0;
+        let block = || OpenOptions::new().read(true).share_mode(NOBODY).open(&path).unwrap();
+        std::thread::scope(|scope| {
+            let scanner = block();
+            assert!(open_intact(&path).is_err());
+            scope.spawn(move || {
+                std::thread::sleep(LONG);
+                drop(scanner);
+            });
+            let since = Instant::now();
+            assert_eq!(write_dll(&dir).unwrap().0, path);
+            assert!(since.elapsed() > LONG / 2);
+        });
+        // Nothing is left of the attempts.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        std::thread::scope(|scope| {
+            let scanner = block();
+            scope.spawn(move || {
+                std::thread::sleep(LONG);
+                drop(scanner);
+            });
+            let since = Instant::now();
+            let module = load_module(&path, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap();
+            assert!(since.elapsed() > LONG / 2);
+            drop(module);
+        });
+        // Nobody waits for one that is not there.
+        let since = Instant::now();
+        assert!(load_module(&dir.join("missing.dll"), LOAD_LIBRARY_SEARCH_SYSTEM32).is_err() && since.elapsed().as_secs() < 2);
         util::remove_tree(&dir).unwrap();
     }
 }
