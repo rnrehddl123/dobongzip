@@ -5,7 +5,11 @@
 # brings it from its maker when somebody needs it.
 # The codec (crates\codec) is built first in any case, because the program only loads the one whose size and SHA-256 it was built
 # with. So it is the same program with and without -Full, but only the full package brings the codec along.
-param([switch]$Full)
+# With -Portable also dist\DobongZip-portable-<version>.zip: the same as the full package, and DobongZip.ini, which has the program
+# keep everything in its own folder (see portable.rs). It brings the 7z.dll as well that is in the program already: from a stick that
+# is write-protected, the program cannot unpack it, but takes the one next to it (see sevenzip.rs). ffmpeg stays out of that one for the same reason. It is put next to the
+# program when somebody has it brought there. Both can be made at the same time.
+param([switch]$Full, [switch]$Portable)
 # What goes wrong must not leave an older program in dist that somebody takes for the new one.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot\..
@@ -41,7 +45,7 @@ New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\DobongZip.exe dist\DobongZip.exe
 $exe = Get-Item dist\DobongZip.exe
 "dist\DobongZip.exe: {0:n1} MB, {1}" -f ($exe.Length / 1MB), $exe.VersionInfo.FileVersion
-if (-not $Full) { return }
+if (-not ($Full -or $Portable)) { return }
 
 $ProgressPreference = 'SilentlyContinue'
 $rust = Get-Content crates\app\src\update.rs -Raw
@@ -75,27 +79,43 @@ function Get-Component([string]$Name, [string]$Address, [hashtable]$Expected) {
 }
 
 # What lies in the folder "components", by its name there: either from here or from an address. Whatever is added needs a check
-# in update.rs as well.
+# in update.rs as well. The program only takes a 7z.dll that is the same as its own.
+$seven = Get-Item crates\engine\assets\7z.dll
 $components = @{
+    '7z.dll' = @{ File = $seven.FullName; Expected = @{ Size = $seven.Length; Hash = (Get-FileHash -LiteralPath $seven -Algorithm SHA256).Hash }; OnlyPortable = $true }
     'dz-codec.dll' = @{ File = $codec.FullName; Expected = $known }
     'PretendardVariable.woff2' = @{ Address = "https://$(Get-Constant 'FONT_HOST')$(Get-Constant 'FONT_PATH')"; Expected = Get-Expected 'FONT' }
 }
 # Their licenses, for people who look into the package.
 $licenses = @('crates\app\assets\Pretendard-License.txt', 'crates\app\assets\Zlib-rs-License.txt')
+$portableLicenses = @('crates\engine\assets\7-Zip-License.txt', 'crates\engine\assets\LGPL-2.1.txt')
 
-$name = "DobongZip-full-$($exe.VersionInfo.FileVersion).zip"
+function Add-Component([string]$Part) {
+    $about = $components[$Part]
+    $file = $about.File ?? (Get-Component $Part $about.Address $about.Expected)
+    Copy-Item -LiteralPath $file "$work\full\components\$Part"
+    # What is packed is what was checked, whatever has happened to the file in the meantime.
+    if (-not (Test-Component "$work\full\components\$Part" $about.Expected)) { throw "$Part changed while it was being copied." }
+}
+
+# Packs everything that is in the folder by now.
+function New-Package([string]$Kind) {
+    $name = "DobongZip-$Kind-$($exe.VersionInfo.FileVersion).zip"
+    [IO.Compression.ZipFile]::CreateFromDirectory("$work\full", "$work\$name", [IO.Compression.CompressionLevel]::Optimal, $false)
+    Move-Item "$work\$name" "dist\$name" -Force
+    "dist\${name}: {0:n1} MB, with $((Get-ChildItem "$work\full\components" | Sort-Object Name).Name -join ', ')" -f ((Get-Item "dist\$name").Length / 1MB)
+}
 $work = Join-Path ([IO.Path]::GetTempPath()) "dz-full-$PID"
 New-Item -ItemType Directory $work, "$work\full\components", "$work\full\licenses" | Out-Null
 try {
     Copy-Item $exe "$work\full\DobongZip.exe"
     Copy-Item $licenses "$work\full\licenses"
-    foreach ($part in $components.Keys) {
-        $file = $components[$part].File ?? (Get-Component $part $components[$part].Address $components[$part].Expected)
-        Copy-Item -LiteralPath $file "$work\full\components\$part"
-        # What is packed is what was checked, whatever has happened to the file in the meantime.
-        if (-not (Test-Component "$work\full\components\$part" $components[$part].Expected)) { throw "$part changed while it was being copied." }
+    foreach ($part in $components.Keys) { if (-not $components[$part].OnlyPortable) { Add-Component $part } }
+    if ($Full) { New-Package full }
+    if ($Portable) {
+        foreach ($part in $components.Keys) { if ($components[$part].OnlyPortable) { Add-Component $part } }
+        Copy-Item $portableLicenses "$work\full\licenses"
+        Copy-Item crates\app\assets\DobongZip.ini "$work\full\DobongZip.ini"
+        New-Package portable
     }
-    [IO.Compression.ZipFile]::CreateFromDirectory("$work\full", "$work\$name", [IO.Compression.CompressionLevel]::Optimal, $false)
-    Move-Item "$work\$name" "dist\$name" -Force
 } finally { Remove-Item -Recurse -Force $work -ErrorAction Continue }
-"dist\${name}: {0:n1} MB, with $(($components.Keys | Sort-Object) -join ', ')" -f ((Get-Item "dist\$name").Length / 1MB)

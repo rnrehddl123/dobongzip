@@ -1,0 +1,58 @@
+# Looks at everything that is pushed, as far as that works without a screen: where the engine asks Windows, what clippy says, and the
+# tests of the codec, the engine, the common parts and the translation. The tests of the program itself need an ordinary computer, see
+# scripts\check.ps1. Nothing is released from here.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Only the newest one of a pull request matters.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Every file stays as it was committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The engine asks Windows only where it may
+        run: |
+          $crossed = @(./scripts/boundary.ps1)
+          if ($crossed) { $crossed; exit 1 }
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/codec -> ../../target/dz-codec
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Before those of the engine, which build the codec in the same folder and without a network.
+      - name: Tests of the codec
+        run: cargo test --manifest-path crates/codec/Cargo.toml --locked --target-dir target/dz-codec
+      - name: Tests of the engine, the common parts and the translation
+        run: cargo test -p dz-common -p dz-engine --locked

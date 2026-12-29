@@ -1,8 +1,10 @@
 # 도봉집 (DobongZip)
 
-압축파일을 풀고, 안에 든 사진·만화·동영상을 풀지 않고 바로 보고, 전자책과 PDF도 읽는 Windows 프로그램입니다. Rust로 만들었고 exe 하나로 동작합니다.
+압축파일을 풀고, 안에 든 사진·만화·동영상을 풀지 않고 바로 보고, 전자책과 PDF도 읽는 Windows 프로그램입니다. Rust로 만들었고 exe 하나로도 동작합니다.
 
-*DobongZip is an archiver for Windows that also shows the pictures, comics and videos inside archives without unpacking them, and reads EPUB, TXT and PDF files. It is written in Rust, comes as a single exe, and speaks Korean and English.*
+*DobongZip is an archiver for Windows 11 that also shows the pictures, comics and videos inside archives without unpacking them, and reads EPUB, TXT and PDF files. It is written in Rust, runs from a single exe or from a USB stick, and speaks Korean and English.*
+
+**[내려받기](https://github.com/rnrehddl123/dobongzip/releases/latest)**: 보통은 파일 하나인 **Lite**로 충분합니다. ZIP을 [더 빠르게](#속도) 다루고 싶으면 **Full**을 받으세요.
 
 ![첫 화면](docs/images/home.png)
 
@@ -17,14 +19,39 @@
 - **전자책과 PDF**: EPUB과 TXT를 직접 조판해 보여 줍니다. 목차, 책갈피, 찾기, 루비를 지원합니다. PDF는 쪽을 넘겨 보는 것만 됩니다.
 - **동영상**: 압축파일 안의 동영상을 자막(SRT, VTT, SMI, ASS)과 함께 재생합니다. Windows가 재생하지 못하는 형식에는 FFmpeg를 씁니다. 없으면 받을지 물어봅니다.
 - **사진과 동영상의 정보**: Tab 키를 누르면 촬영 정보(EXIF), AI로 만든 그림의 프롬프트와 시드, 동영상의 코덱과 비트레이트를 보여 줍니다. 항목마다 따로, 또는 한꺼번에 복사할 수 있습니다.
+- **탐색기 메뉴**: 파일을 오른쪽 클릭하면 "도봉집" 메뉴 하나에 풀기, "다른 곳에 풀기…", 압축하기가 모여 있습니다.
+- **두 가지 디자인**: 익숙한 압축 프로그램처럼 쓰고 싶으면 설정의 **일반 > 디자인**에서 "고전"을 고릅니다. 도구 모음이 있고, 목록이 촘촘하고 자세하며, 움직이는 효과가 없습니다.
 - **자동 업데이트**: 만든 사람의 키로 서명된 새 버전만 설치합니다.
+
+<a href="docs/images/classic.png"><img src="docs/images/classic.png" width="800" alt="고전 디자인으로 연 압축파일"></a>
+
+## 속도
+
+공개 시험 자료인 Silesia(파일 12개, 211.9MB)를 '보통' 단계로 압축하고 푼 시간입니다. **만든 사람의 개인 컴퓨터 한 대에서 잰 값이라, 컴퓨터와 파일에 따라 달라집니다.** 크기는 원본을 100%로 본 것입니다.
+
+| 프로그램 | ZIP 압축 | ZIP 크기 | ZIP 풀기 | 7z 압축 |
+| --- | ---: | ---: | ---: | ---: |
+| 도봉집 Full | 0.19초 | 32.5% | 0.10초 | 15.9초 |
+| 도봉집 Lite | 0.93초 | 31.1% | 0.20초 | 15.9초 |
+| B | 0.20초 | 32.7% | 0.17초 | 11.9초 |
+| N | 3.75초 | 31.0% | 0.74초 | 16.0초 |
+| 7-Zip 26.06 | 3.61초 | 31.0% | 0.76초 | 15.9초 |
+
+B(상용)와 N(오픈소스)은 다른 두 압축 프로그램입니다. 7z 압축은 B가 더 빠릅니다. 도봉집의 기본 단계인 '알아서'로 ZIP을 만들면 Full은 0.18초, Lite는 0.27초 걸립니다.
+
+- 2026년 12월에 Windows 11(i7-13700KF, 32GB, SATA SSD, 백신 켜짐)에서 여러 번 잰 가운데 값입니다.
+- 모든 프로그램을 창 없이 명령줄(CLI)로 쟀습니다. 도봉집은 배포하는 명령줄 프로그램이 없어서, 앱과 같은 압축 엔진을 시험용 명령줄 도구로 쟀습니다. 창을 여는 시간은 어느 쪽에도 들어 있지 않습니다.
+- 도봉집은 잴 때마다 0.04초까지 더 걸릴 수 있습니다. Full과 B의 ZIP 압축처럼 그 안의 차이는 비슷한 것으로 봅니다.
 
 ## 설치
 
 [Releases](https://github.com/rnrehddl123/dobongzip/releases/latest)에서 하나를 받습니다. Windows 11(64비트)용이고, 관리자 권한은 필요 없습니다.
 
-- **Lite** (`DobongZip-버전.exe`): 이 파일 하나로 모든 기능을 씁니다. 받아서 실행합니다.
+- **Lite** (`DobongZip-버전.exe`): 파일 하나입니다. 받아서 실행합니다.
 - **Full** (`DobongZip-full-버전.zip`): ZIP을 더 빠르게 다루는 부품과 Pretendard 글꼴이 함께 들어 있습니다. 압축을 모두 풀고 안의 `DobongZip.exe`를 실행합니다.
+- **포터블** (`DobongZip-portable-버전.zip`): 설치하지 않고 쓰는 Full입니다. 압축을 모두 풀어 USB 같은 곳에 두면, 설정과 기록, 임시 파일을 모두 그 폴더 안에만 두고 레지스트리에는 아무것도 쓰지 않습니다. 설치와 탐색기 메뉴, 기본 앱, 자동 업데이트는 쓸 수 없습니다. FFmpeg는 들어 있지 않고, 받겠다고 하면 같은 폴더의 `tools\ffmpeg`에 놓입니다.
+
+`dz-codec.dll`과 `latest.txt`는 프로그램이 알아서 받는 파일이라 따로 받지 않아도 됩니다.
 
 Lite를 쓰다가도 업데이트할 때나 설정의 **일반 > 정보**에서 Full로 바꿀 수 있습니다. 부품은 이 저장소의 Releases에서, 글꼴은 만든 사람이 안내하는 곳에서 받고, 원래 파일과 똑같을 때만 씁니다.
 

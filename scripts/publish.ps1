@@ -2,9 +2,11 @@
 # First raise the version in Cargo.toml, commit and push. Then: scripts\publish.ps1 -Notes 'what is new', 'something else'
 # Without the GitHub CLI (gh), it stops with the files in dist\release. Upload them by hand, then: scripts\publish.ps1 -Check
 # The key is in %USERPROFILE%\.dobongzip\update-key.pem. Without it nobody can ever send an update again, so keep a copy.
+# Programs may know a second key as well (see backup-key.ps1). If the first one is lost, -KeyPath says where that one is.
 # -Skip leaves out a single test, see CONTRIBUTING.md for the one that virus scanners do not like.
 # -Full also releases the full package (see release.ps1), which is the case as well if dist already has one of this version.
-# Installed programs do not care about it: latest.txt only knows the program itself, which is the same in both.
+# -Portable does the same for the portable package.
+# Installed programs do not care about them: latest.txt only knows the program itself, which is the same in all of them.
 # The codec is always released next to the program. Whoever has the program alone and wants the full version gets it from there.
 # It stops if something from others has a newer version, or if that cannot be found out (see updates.ps1). -KeepOld goes on.
 # It also stops if the codec is another one than that of the version before. -NewCodec goes on.
@@ -13,13 +15,18 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Make')][string[]]$Notes,
     [Parameter(ParameterSetName = 'Make')][string]$Skip = '',
     [Parameter(ParameterSetName = 'Make')][switch]$Full,
+    [Parameter(ParameterSetName = 'Make')][switch]$Portable,
     [Parameter(ParameterSetName = 'Make')][switch]$KeepOld,
     [Parameter(ParameterSetName = 'Make')][switch]$NewCodec,
+    [Parameter(ParameterSetName = 'Make')][string]$KeyPath = "$env:USERPROFILE\.dobongzip\update-key.pem",
     [Parameter(Mandatory, ParameterSetName = 'Check')][switch]$Check
 )
 $ErrorActionPreference = 'Stop'
+# As seen from where this was called.
+$KeyPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($KeyPath)
 Set-Location $PSScriptRoot\..
 . "$PSScriptRoot\published.ps1"
+. "$PSScriptRoot\signing.ps1"
 $address = 'https://github.com/rnrehddl123/dobongzip/releases'
 $out = "$PWD\dist\release"
 function Test-Exit([string]$What) { if ($LASTEXITCODE) { throw "$What failed ($LASTEXITCODE)." } }
@@ -28,11 +35,17 @@ if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') 
 $version = $Matches[1]
 $name = "DobongZip-$version.exe"
 $package = "DobongZip-full-$version.zip"
+$portablePackage = "DobongZip-portable-$version.zip"
 # Programs look for it under this name (CODEC_FILE in update.rs).
 $library = 'dz-codec.dll'
 
-# The program in the full package has to be the one that is released on its own.
+# The program in a package has to be the one that is released on its own.
 function Assert-Package([string]$File, [string]$Hash) {
+    $parts = 'components/PretendardVariable.woff2', 'components/dz-codec.dll', 'licenses/Pretendard-License.txt', 'licenses/Zlib-rs-License.txt'
+    # With this next to it, the program keeps everything in its own folder.
+    $mark = 'DobongZip.ini'
+    $isPortable = (Split-Path $File -Leaf) -eq $portablePackage
+    if ($isPortable) { $parts += $mark, 'components/7z.dll', 'licenses/7-Zip-License.txt', 'licenses/LGPL-2.1.txt' }
     $zip = [IO.Compression.ZipFile]::OpenRead($File)
     try {
         $programs = @($zip.Entries | Where-Object { $_.FullName -like '*.exe' })
@@ -40,9 +53,10 @@ function Assert-Package([string]$File, [string]$Hash) {
         $stream = $programs[0].Open()
         try { $there = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) } finally { $stream.Dispose() }
         if ($there -ne $Hash) { throw "The program in $File is not $name." }
-        foreach ($part in 'components/PretendardVariable.woff2', 'components/dz-codec.dll', 'licenses/Pretendard-License.txt', 'licenses/Zlib-rs-License.txt') {
+        foreach ($part in $parts) {
             if ($zip.Entries.FullName -cnotcontains $part) { throw "$File has no $part." }
         }
+        if (-not $isPortable -and $zip.Entries.FullName -contains $mark) { throw "$File has $mark, which only belongs in the portable package." }
     } finally { $zip.Dispose() }
 }
 
@@ -66,9 +80,9 @@ function Assert-SameCodec([string]$Before, [string]$Codec) {
 function Test-Release {
     $hash = (Get-FileHash "$out\$name" -Algorithm SHA256).Hash.ToLower()
     $files = @($name, $library)
-    if (Test-Path "$out\$package") {
-        Assert-Package "$out\$package" $hash
-        $files += $package
+    foreach ($zip in $package, $portablePackage | Where-Object { Test-Path "$out\$_" }) {
+        Assert-Package "$out\$zip" $hash
+        $files += $zip
     }
     $download = [IO.Path]::GetTempFileName()
     try {
@@ -115,11 +129,9 @@ foreach ($manifest in 'Cargo.toml', 'crates\codec\Cargo.toml') {
     Test-Exit "Checking the lock file for $manifest"
 }
 
-# Programs only know this key.
-$key = [Security.Cryptography.ECDsa]::Create()
-$key.ImportFromPem([IO.File]::ReadAllText("$env:USERPROFILE\.dobongzip\update-key.pem"))
-$point = $key.ExportParameters($false).Q
-if (-not (Get-Content crates\app\src\update.rs -Raw).Contains([Convert]::ToHexString($point.X + $point.Y).ToLower())) { throw 'This is not the key that programs know (AUTHOR in update.rs).' }
+# Programs only know this key, and the second one if there is any. Whether it can sign is known before anything is built.
+$key = Read-SigningKey $KeyPath
+if ((Get-Content crates\app\src\update.rs -Raw) -cnotmatch "(?m)^const (BACKUP_)?AUTHOR: &str = `"$(Get-Author $key)`";") { throw 'This is not a key that programs know (AUTHOR and BACKUP_AUTHOR in update.rs).' }
 
 # What has been published stays as it is.
 $now = Invoke-WebRequest "$address/latest/download/latest.txt" -SkipHttpErrorCheck -TimeoutSec 20
@@ -139,12 +151,13 @@ if ($now.StatusCode -eq 200) {
 if ($LASTEXITCODE -and -not $KeepOld) { throw 'Update what is listed above, or release it as it is with -KeepOld.' }
 
 # One that is there already holds an older program, so it is made again.
-$withPackage = $Full -or (Test-Path "dist\$package")
+$withFull = $Full -or (Test-Path "dist\$package")
+$withPortable = $Portable -or (Test-Path "dist\$portablePackage")
 # Both at the same time. The build has a process of its own, because it sets variables that the tests must not see.
 # Its last line says how it went, so that whatever it has said before that arrives here in any case.
-$build = Start-Job -WorkingDirectory "$PWD" -ArgumentList $withPackage {
-    param($full)
-    try { .\scripts\release.ps1 -Full:$full 2>&1 | ForEach-Object { "$_" }; "exit $LASTEXITCODE" } catch { "$_"; 'exit 1' }
+$build = Start-Job -WorkingDirectory "$PWD" -ArgumentList $withFull, $withPortable {
+    param($full, $portable)
+    try { .\scripts\release.ps1 -Full:$full -Portable:$portable 2>&1 | ForEach-Object { "$_" }; "exit $LASTEXITCODE" } catch { "$_"; 'exit 1' }
 }
 try {
     $checks = .\scripts\check.ps1 -Tests all -Skip $Skip -Films
@@ -172,10 +185,11 @@ Copy-Item $exe "$out\$name"
 Copy-Item $codec "$out\$library"
 $hash = (Get-FileHash "$out\$name" -Algorithm SHA256).Hash.ToLower()
 $files = @("$out\$name", "$out\$library", "$out\latest.txt")
-if ($withPackage) {
-    Copy-Item "dist\$package" $out
-    Assert-Package "$out\$package" $hash
-    $files += "$out\$package"
+$packages = @(if ($withFull) { $package }; if ($withPortable) { $portablePackage })
+foreach ($zip in $packages) {
+    Copy-Item "dist\$zip" $out
+    Assert-Package "$out\$zip" $hash
+    $files += "$out\$zip"
 }
 # See `read` in update.rs.
 $signed = [Text.Encoding]::UTF8.GetBytes("dobongzip-update 1`nversion $version`nsize $($exe.Length)`nsha256 $hash`n`n$($Notes -join "`n")`n")
@@ -183,7 +197,12 @@ $signature = [Convert]::ToHexString($key.SignData($signed, [Security.Cryptograph
 [byte[]]$latest = [Text.Encoding]::ASCII.GetBytes("$signature`n") + $signed
 [IO.File]::WriteAllBytes("$out\latest.txt", $latest)
 $sums = $files | Where-Object { $_ -notlike '*.txt' } | ForEach-Object { "SHA-256 ($(Split-Path $_ -Leaf)): ``$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())``" }
-[IO.File]::WriteAllText("$out\notes.md", (@($Notes | ForEach-Object { "- $_" }) + '' + $sums + '') -join "`n")
+# Nobody should have to guess which of the files is meant for them. Installed programs do not show this.
+$choices = @("- **Lite**: ``$name``")
+if ($withFull) { $choices += "- **Full**: ``$package`` (ZIP을 더 빠르게 다루는 부품과 글꼴이 함께 들어 있습니다)" }
+if ($withPortable) { $choices += "- **포터블**: ``$portablePackage`` (설치하지 않고 USB 등에 담아 쓰는 Full입니다)" }
+$guide = @('**하나만 받으면 됩니다.**', '') + $choices + '' + "``$library``과 ``latest.txt``는 프로그램이 알아서 받는 파일이라 따로 받지 않아도 됩니다."
+[IO.File]::WriteAllText("$out\notes.md", (@($Notes | ForEach-Object { "- $_" }) + '' + $guide + '' + $sums + '') -join "`n")
 
 if (-not (Get-Command gh -ErrorAction Ignore)) {
     "Everything is in $out. Upload $(($files | Split-Path -Leaf) -join ', ') as version v${version}: $address/new?tag=v$version"

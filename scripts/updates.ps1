@@ -16,7 +16,7 @@ function Get-Written([string]$File, [string]$Pattern) {
 $parts = @(
     @{ Name = '7-Zip'; Kind = 'github'; Address = 'https://github.com/ip7z/7zip/releases/latest'
         Here = Get-Written 'crates\engine\src\sevenzip.rs' '(?m)^pub const DLL_VERSION: &str = "([\d.]+)";'
-        How = 'replace crates\engine\assets\7z.dll (x64), then DLL_VERSION in sevenzip.rs, README.md and Notes*.txt' }
+        How = 'scripts\sevenzip.ps1 {0}' }
     @{ Name = 'ffmpeg'; Kind = 'text'; Address = 'https://www.gyan.dev/ffmpeg/builds/release-version'
         Here = Get-Written 'crates\app\src\update.rs' '(?m)^const FFMPEG: \(&str, usize, &str\) = \("([\d.]+)"'
         How = 'scripts\ffmpeg.ps1 {0}' }
