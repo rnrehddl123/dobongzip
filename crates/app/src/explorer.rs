@@ -45,12 +45,10 @@ impl Verb {
     }
 }
 
-/// Directly in the menu of archives.
-const DIRECT: [Verb; 2] = [
-    Verb::new("DobongZip.Extract", Text("알아서 풀기", "Extract"), "x"),
-    Verb { delete: true, ..Verb::new("DobongZip.ExtractDelete", Text("풀고 삭제", "Extract and delete"), "x") },
-];
-
+// These come before all others. The letters keep them in order, no matter whether numbers are compared as such.
+const EXTRACT: Verb = Verb::new("DobongZip.0aExtract", Text("알아서 풀기", "Extract"), "x");
+const EXTRACT_TO: Verb = Verb::new("DobongZip.0bExtractTo", Text("다른 곳에 풀기…", "Extract to…"), "xto");
+const EXTRACT_DELETE: Verb = Verb { delete: true, ..Verb::new("DobongZip.0cExtractDelete", Text("풀고 삭제", "Extract and delete"), "x") };
 const OPEN: Verb = Verb::new("DobongZip.1Open", Text("열기", "Open"), "open");
 const READ: Verb = Verb::new("DobongZip.1Open", Text("읽기", "Read"), "open");
 const LOOK: Verb = Verb::new("DobongZip.2Look", Text("사진 보기", "View pictures"), "view");
@@ -62,24 +60,22 @@ const TEST: Verb = Verb::new("DobongZip.5Test", Text("이상 없는지 검사", 
 /// Name of the submenu's entry. It is the same everywhere, so that Explorer shows only the most specific one.
 const SUBMENU: &str = "DobongZip.Menu";
 
-/// The submenu depends on what was clicked.
+/// The submenu depends on what was clicked. Books are there to be read: whoever deletes one after extracting it has lost it.
 const SUBMENUS: [(&str, &[Verb]); 5] = [
-    ("DobongZip.Menu.Archive", &[OPEN, LOOK_INSIDE, COMPRESS, ZIP, TEST]),
+    ("DobongZip.Menu.Archive", &[EXTRACT, EXTRACT_TO, EXTRACT_DELETE, OPEN, LOOK_INSIDE, COMPRESS, ZIP, TEST]),
     ("DobongZip.Menu.Book", &[READ, COMPRESS, ZIP, TEST]),
     ("DobongZip.Menu.Picture", &[LOOK, COMPRESS, ZIP]),
     ("DobongZip.Menu.Folder", &[OPEN, LOOK_INSIDE, COMPRESS, ZIP]),
     ("DobongZip.Menu.File", &[COMPRESS, ZIP]),
 ];
 
+/// These used to be next to the submenu, in the menu of every archive.
+const FORMER: [&str; 3] = ["DobongZip.Extract", "DobongZip.ExtractDelete", "DobongZip.ExtractTo"];
+
 /// Extensions of archives and books that Windows is told about. Programs in Java are archives as well, but nobody wants
 /// to extract them.
 pub fn archive_extensions() -> impl Iterator<Item = (&'static str, &'static Family)> {
     FAMILIES.iter().flat_map(|f| f.extensions.iter().map(move |e| (*e, f))).filter(|(e, _)| *e != "jar")
-}
-
-/// Books are there to be read. Whoever deletes one after extracting it has lost it.
-fn is_extracted(family: &Family) -> bool {
-    family.key != "book"
 }
 
 fn add_verb(lines: &mut Lines, shell: &str, verb: &Verb, exe: &str, com: bool) {
@@ -93,6 +89,19 @@ fn add_verb(lines: &mut Lines, shell: &str, verb: &Verb, exe: &str, com: bool) {
     if com {
         lines.add(&command, "DelegateExecute", CLASS_TEXT);
     }
+}
+
+/// Keys that only older versions have written. Explorer goes on showing these entries until somebody deletes them.
+pub fn former_keys() -> impl Iterator<Item = String> {
+    archive_extensions().flat_map(|(extension, _)| FORMER.map(|name| format!(r"{CLASSES}\SystemFileAssociations\.{extension}\shell\{name}")))
+}
+
+/// The keys of the menu that nobody else has anything in, those of older versions as well.
+pub fn own_keys() -> impl Iterator<Item = String> {
+    let places = ["*", "Directory", r"SystemFileAssociations\image"].map(str::to_string).into_iter();
+    let places = places.chain(archive_extensions().map(|(extension, _)| format!(r"SystemFileAssociations\.{extension}")));
+    let submenus = SUBMENUS.iter().map(|(name, _)| format!(r"{CLASSES}\{name}"));
+    [CLASS_KEY.to_string()].into_iter().chain(submenus).chain(places.map(|place| format!(r"{CLASSES}\{place}\shell\{SUBMENU}"))).chain(former_keys())
 }
 
 /// Everything in the registry that makes up the menu. Without COM, Explorer starts the program once for every file.
@@ -119,13 +128,8 @@ pub fn menu(exe: &str, com: bool) -> Lines {
     hang("Directory", "DobongZip.Menu.Folder");
     hang(r"SystemFileAssociations\image", "DobongZip.Menu.Picture");
     for (extension, family) in archive_extensions() {
-        let submenu = if is_extracted(family) { "DobongZip.Menu.Archive" } else { "DobongZip.Menu.Book" };
+        let submenu = if family.key == "book" { "DobongZip.Menu.Book" } else { "DobongZip.Menu.Archive" };
         hang(&format!(r"SystemFileAssociations\.{extension}"), submenu);
-    }
-    for (extension, _) in archive_extensions().filter(|(_, family)| is_extracted(family)) {
-        for verb in &DIRECT {
-            add_verb(&mut lines, &format!(r"{CLASSES}\SystemFileAssociations\.{extension}\shell"), verb, exe, com);
-        }
     }
     lines
 }
@@ -232,7 +236,7 @@ impl IExecuteCommand_Impl for Command_Impl {
 /// What the entry means for the files that were selected.
 fn wanted() -> Result<Order> {
     let name = NAME.take();
-    let verb = DIRECT.iter().chain(SUBMENUS.iter().flat_map(|(_, verbs)| *verbs)).find(|v| v.name.eq_ignore_ascii_case(&name));
+    let verb = SUBMENUS.iter().flat_map(|(_, verbs)| *verbs).find(|v| v.name.eq_ignore_ascii_case(&name));
     // The list belongs to Explorer and may be gone a moment later.
     let (Some(verb), Some(items)) = (verb, SELECTION.take()) else { return Err(E_FAIL.into()) };
     let count = unsafe { items.GetCount()? };
@@ -268,6 +272,10 @@ pub fn listen() -> Option<Order> {
 
 /// Tells Explorer to read icons and menus again.
 pub fn refresh() {
+    if cfg!(test) {
+        // Tests have a registry of their own, which Explorer knows nothing about.
+        return;
+    }
     use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
@@ -289,7 +297,7 @@ mod tests {
 
     #[test]
     fn entries_lead_to_commands() {
-        for verb in DIRECT.iter().chain(SUBMENUS.iter().flat_map(|(_, verbs)| *verbs)) {
+        for verb in SUBMENUS.iter().flat_map(|(_, verbs)| *verbs) {
             assert!(Order::command(verb.command, vec![PathBuf::from("x")], verb.delete).is_some(), "{}", verb.name);
         }
         // Without COM the command line has to do the same.
@@ -298,15 +306,53 @@ mod tests {
         assert!(!commands.is_empty() && commands.iter().all(|l| l.name.is_empty()));
         let delete = commands.iter().find(|l| l.key.contains("ExtractDelete")).unwrap();
         assert_eq!(delete.value, r#""C:\내 프로그램\DobongZip.exe" x --delete "%1""#);
-        // Nobody loses a book by a click on the wrong line.
-        let of = |extension: &str| lines.0.iter().filter(|l| l.key.contains(&format!(r"\.{extension}\"))).collect::<Vec<_>>();
-        assert!(of("zip").iter().any(|l| l.value == "풀고 삭제") && of("epub").iter().all(|l| l.value != "풀고 삭제"));
-        assert!(of("epub").iter().any(|l| l.value == "DobongZip.Menu.Book"));
+        let elsewhere = commands.iter().find(|l| l.key.contains("ExtractTo")).unwrap();
+        assert_eq!(elsewhere.value, r#""C:\내 프로그램\DobongZip.exe" xto "%1""#);
         // One class is enough for all of them.
         let lines = menu(r"C:\DobongZip.exe", true);
         assert_eq!(format!("{{{CLASS:?}}}").to_uppercase(), CLASS_TEXT);
         assert!(CLASS_KEY.ends_with(CLASS_TEXT));
         assert!(lines.0.iter().filter(|l| l.name == "DelegateExecute").all(|l| l.value == CLASS_TEXT));
+    }
+
+    #[test]
+    fn one_entry_holds_all_others() {
+        let lines = menu(r"C:\DobongZip.exe", true);
+        // What Explorer shows at once for every kind of file, and where it leads.
+        let hung: Vec<_> = lines.0.iter().filter(|l| l.name == "ExtendedSubCommandsKey").collect();
+        let submenu = |place: &str| {
+            let key = format!(r"{CLASSES}\{place}\shell\DobongZip.Menu");
+            let found: Vec<_> = hung.iter().filter(|l| l.key == key).map(|l| l.value.as_str()).collect();
+            assert_eq!(found.len(), 1, "{place}");
+            found[0]
+        };
+        assert_eq!(submenu("*"), "DobongZip.Menu.File");
+        assert_eq!(submenu("Directory"), "DobongZip.Menu.Folder");
+        assert_eq!(submenu(r"SystemFileAssociations\image"), "DobongZip.Menu.Picture");
+        for (extension, family) in archive_extensions() {
+            let expected = if family.key == "book" { "DobongZip.Menu.Book" } else { "DobongZip.Menu.Archive" };
+            assert_eq!(submenu(&format!(r"SystemFileAssociations\.{extension}")), expected);
+        }
+        assert_eq!((submenu(r"SystemFileAssociations\.zip"), submenu(r"SystemFileAssociations\.epub")), ("DobongZip.Menu.Archive", "DobongZip.Menu.Book"));
+        assert_eq!(hung.len(), 3 + archive_extensions().count());
+        // Nothing is next to it, in particular none of what used to be there.
+        let is_inside = |key: &str| SUBMENUS.iter().any(|(name, _)| key.starts_with(&format!(r"{CLASSES}\{name}\shell\")));
+        for line in lines.0.iter().filter(|l| !l.key.starts_with(CLASS_KEY) && !is_inside(&l.key)) {
+            assert!(hung.iter().any(|l| l.key == line.key), "{}", line.key);
+        }
+
+        // Explorer goes by the names, and people by the labels.
+        assert!(SUBMENUS.iter().all(|(_, verbs)| verbs.is_sorted_by(|a, b| a.name < b.name)));
+        let labels = |of: &str| SUBMENUS.iter().find(|(name, _)| *name == of).unwrap().1.iter().map(|v| v.label.0).collect::<Vec<_>>();
+        assert_eq!(
+            labels("DobongZip.Menu.Archive"),
+            ["알아서 풀기", "다른 곳에 풀기…", "풀고 삭제", "열기", "안에 든 사진 보기", "압축하기…", "바로 ZIP으로 압축", "이상 없는지 검사"]
+        );
+        // Nobody loses a book by a click on the wrong line.
+        assert_eq!(labels("DobongZip.Menu.Book"), ["읽기", "압축하기…", "바로 ZIP으로 압축", "이상 없는지 검사"]);
+        for (name, verbs) in SUBMENUS.iter().filter(|(name, _)| *name != "DobongZip.Menu.Archive") {
+            assert!(verbs.iter().all(|v| !v.delete && !["x", "xto"].contains(&v.command)), "{name}");
+        }
     }
 
     /// The program ends right after that, instead of waiting for something that never comes.
@@ -343,6 +389,16 @@ mod tests {
         assert!(unsafe { selecting.GetSelection::<IShellItemArray>() }.is_ok());
         let (good, order, ends) = execute();
         assert!(good && ends && matches!(&order, Some(Order::Compress(paths)) if paths.len() == 1), "{order:?}");
+
+        // All that is selected arrives at once.
+        choose(w!("DobongZip.0bExtractTo"), Some(&items));
+        assert!(matches!(execute(), (true, Some(Order::ExtractTo(paths)), true) if paths == [file.clone()]));
+        // Every entry does the same as its command line.
+        for verb in SUBMENUS.iter().flat_map(|(_, verbs)| *verbs) {
+            let name = windows::core::HSTRING::from(verb.name);
+            choose(PCWSTR(name.as_ptr()), Some(&items));
+            assert_eq!(execute(), (true, Order::command(verb.command, vec![file.clone()], verb.delete), true), "{}", verb.name);
+        }
 
         // Nothing is selected any more, and there is no place to put it either.
         unsafe {

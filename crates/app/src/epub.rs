@@ -14,7 +14,7 @@ use crate::drawing::{self, Drawing};
 use crate::gfx::EmbeddedFont;
 use crate::loader::{Detail, Source};
 use crate::markup::{self, Element, Event, Markup, Tag};
-use crate::store::Bytes;
+use crate::store::{Bytes, Reach};
 use crate::styles::{self, Align, Display, Extent, Extras, Marker, Sheet, Style, Traits};
 use crate::tree::{self, kind_of};
 use crate::typeset::{is_from_right, MIDDLE};
@@ -552,7 +552,7 @@ impl Files {
 }
 
 impl Source for Files {
-    fn load(&self, number: u32, detail: Detail, stop: &Control) -> Option<Decoded> {
+    fn load(&self, number: u32, detail: Detail, _: Reach, stop: &Control) -> Option<Decoded> {
         let data = self.read(number).filter(|_| !stop.is_cancelled())?;
         let mut decoded = match Drawing::read(&data) {
             Some(drawing) => {

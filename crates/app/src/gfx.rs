@@ -8,9 +8,13 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use dz_engine::lang::is_english;
 
 use windows::core::{implement, s, w, IUnknown, Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, GENERIC_WRITE, HANDLE, HMODULE, HWND};
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -27,6 +31,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
 use crate::decode;
+use crate::theme::icon;
 use crate::typeface::{self, Typeface};
 
 // ---- geometry and color ----
@@ -215,7 +220,34 @@ pub struct Fonts {
     pub face: Typeface,
     pub system: IDWriteFontCollection,
     icon_family: PCWSTR,
+    /// Symbols that are drawn, because that font does not have them.
+    drawn: Vec<char>,
     tabular: IDWriteTypography,
+    /// What [`locale_for`] says for a Korean window, and for an English one.
+    locales: [HSTRING; 2],
+}
+
+/// Symbols that not every version of Windows 10 has in its font. Microsoft does not list them for it.
+const RARE: [char; 2] = [icon::ZIP, icon::EYE_OFF];
+
+/// The language that Windows chooses fonts and shapes of letters for. Chinese, Japanese and Korean share many of them, but do not
+/// write them in the same way. Whoever has set none of these, but reads Korean here, wants the Korean ones.
+fn locale_for(user: &str, is_english: bool) -> &str {
+    let is_asian = ["ko", "ja", "zh"].contains(&user.split('-').next().unwrap_or_default().to_lowercase().as_str());
+    match (is_asian, is_english) {
+        (true, _) => user,
+        (false, true) if !user.is_empty() => user,
+        (false, true) => "en-us",
+        (false, false) => "ko-kr",
+    }
+}
+
+fn user_locale() -> String {
+    // LOCALE_NAME_MAX_LENGTH
+    let mut name = [0; 85];
+    let length = unsafe { GetUserDefaultLocaleName(&mut name) };
+    // The end is counted as well, and nothing is 0.
+    String::from_utf16_lossy(&name[..(length.max(1) - 1) as usize])
 }
 
 /// Missing from the bindings.
@@ -248,8 +280,16 @@ impl Fonts {
             let icon_family = if has_family(&system, w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
             let tabular = factory.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
-            Ok(Fonts { factory, face, system, icon_family, tabular })
+            let drawn = RARE.into_iter().filter(|glyph| !has_glyph(&system, icon_family, *glyph)).collect();
+            let user = user_locale();
+            let locales = [false, true].map(|is_english| locale_for(&user, is_english).into());
+            Ok(Fonts { factory, face, system, icon_family, drawn, tabular, locales })
         }
+    }
+
+    /// For everything that does not say itself which language it is in.
+    pub fn locale(&self) -> &HSTRING {
+        &self.locales[is_english() as usize]
     }
 
     fn layout(&self, text: &str, font: Font, max_width: f32, lines: Lines) -> Result<CachedText> {
@@ -262,7 +302,7 @@ impl Fonts {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 font.size,
-                w!("ko-kr"),
+                self.locale(),
             )?;
             format.SetWordWrapping(match lines {
                 Lines::One => DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -347,6 +387,18 @@ fn lines_of(layout: &IDWriteTextLayout) -> Result<Vec<DWRITE_LINE_METRICS>> {
 pub fn has_family(collection: &IDWriteFontCollection, name: PCWSTR) -> bool {
     let (mut index, mut found) = (0, Default::default());
     unsafe { collection.FindFamilyName(name, &mut index, &mut found) }.is_ok() && found.as_bool()
+}
+
+fn has_glyph(collection: &IDWriteFontCollection, family: PCWSTR, glyph: char) -> bool {
+    let (mut index, mut found) = (0, Default::default());
+    unsafe {
+        let mut look = || {
+            collection.FindFamilyName(family, &mut index, &mut found)?;
+            let font = collection.GetFontFamily(index)?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?;
+            font.HasCharacter(glyph as u32)
+        };
+        look().is_ok_and(|has| has.as_bool())
+    }
 }
 
 /// A font that comes with a book, or the one that was brought here for the program. It is the only one in its collection, so nothing on this computer can be mistaken for it.
@@ -746,7 +798,94 @@ struct Layers {
     shown: Cell<u64>,
     place: Cell<(f32, f32)>,
     asked: Cell<bool>,
+    /// Not every graphics card can say how long it takes.
+    stopwatch: Option<Box<Stopwatch>>,
     _target: IDCompositionTarget,
+}
+
+/// How long the graphics card draws. The processor only tells it what to do and does not notice, except that it has to wait
+/// longer for the screen then, and that takes long on a slow screen as well.
+struct Stopwatch {
+    context: ID3D11DeviceContext,
+    /// The answers come a little later, so there are several of them on their way.
+    rounds: [Round; 4],
+    next: Cell<usize>,
+    last: Cell<Duration>,
+}
+
+struct Round {
+    /// How fast the clock runs, and whether it can be trusted.
+    clock: ID3D11Query,
+    start: ID3D11Query,
+    end: ID3D11Query,
+    is_running: Cell<bool>,
+    is_asked: Cell<bool>,
+}
+
+impl Stopwatch {
+    fn new(device: &IDXGIDevice1) -> Result<Stopwatch> {
+        let device: ID3D11Device = device.cast()?;
+        let query = |kind| {
+            let mut query = None;
+            unsafe { device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut query))? };
+            query.ok_or(windows::core::Error::from(E_FAIL))
+        };
+        let round = || -> Result<Round> {
+            let [clock, start, end] = [query(D3D11_QUERY_TIMESTAMP_DISJOINT)?, query(D3D11_QUERY_TIMESTAMP)?, query(D3D11_QUERY_TIMESTAMP)?];
+            Ok(Round { clock, start, end, is_running: Cell::new(false), is_asked: Cell::new(false) })
+        };
+        let rounds = [round()?, round()?, round()?, round()?];
+        Ok(Stopwatch { context: unsafe { device.GetImmediateContext()? }, rounds, next: Cell::new(0), last: Cell::default() })
+    }
+
+    fn start(&self) {
+        self.look();
+        let round = &self.rounds[self.next.get()];
+        // The graphics card is that far behind. This frame is not needed to know that it is slow.
+        if !round.is_asked.get() {
+            unsafe {
+                self.context.Begin(&round.clock);
+                self.context.End(&round.start);
+            }
+            round.is_running.set(true);
+        }
+    }
+
+    fn stop(&self) {
+        let round = &self.rounds[self.next.get()];
+        if round.is_running.replace(false) {
+            unsafe {
+                self.context.End(&round.end);
+                self.context.End(&round.clock);
+            }
+            round.is_asked.set(true);
+            self.next.set((self.next.get() + 1) % self.rounds.len());
+        }
+    }
+
+    /// Takes the answers that are there by now, the oldest first, without waiting for any.
+    fn look(&self) {
+        for step in 0..self.rounds.len() {
+            let round = &self.rounds[(self.next.get() + step) % self.rounds.len()];
+            if !round.is_asked.get() {
+                continue;
+            }
+            let (mut clock, mut start, mut end) = (D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default(), 0u64, 0u64);
+            // Not being there yet is no error, but then nothing is written.
+            let good = unsafe {
+                self.context.GetData(&round.clock, Some(&mut clock as *mut _ as _), size_of_val(&clock) as u32, 0).is_ok()
+                    && self.context.GetData(&round.start, Some(&mut start as *mut _ as _), 8, 0).is_ok()
+                    && self.context.GetData(&round.end, Some(&mut end as *mut _ as _), 8, 0).is_ok()
+            };
+            if good && (clock.Frequency == 0 || start == 0 || end == 0) {
+                return;
+            }
+            round.is_asked.set(false);
+            if good && !clock.Disjoint.as_bool() {
+                self.last.set(Duration::from_secs_f64(end.saturating_sub(start) as f64 / clock.Frequency as f64));
+            }
+        }
+    }
 }
 
 pub struct Canvas {
@@ -764,6 +903,8 @@ pub struct Canvas {
     frame: Cell<u64>,
     /// True when consecutive animated frames are too slow for high-quality cubic scaling (e.g. old integrated GPUs).
     fast_draw: Cell<bool>,
+    /// This frame is one of many, and nobody looks at it for long.
+    moves: Cell<bool>,
 }
 
 fn bitmap_properties(options: D2D1_BITMAP_OPTIONS, scale: f32) -> D2D1_BITMAP_PROPERTIES1 {
@@ -793,7 +934,8 @@ impl Canvas {
             root.AddVisual(&front, true, &film)?;
             target.SetRoot(&root)?;
             gpu.dcomp.Commit()?;
-            let layers = Layers { swap, film, ground, shown: Cell::new(0), place: Cell::default(), asked: Cell::new(false), _target: target };
+            let stopwatch = if gpu.is_software { None } else { Stopwatch::new(&gpu.dxgi_device).ok().map(Box::new) };
+            let layers = Layers { swap, film, ground, shown: Cell::new(0), place: Cell::default(), asked: Cell::new(false), stopwatch, _target: target };
             let canvas = Canvas::new(gpu, Surface::Window(layers), width, height, scale)?;
             canvas.attach()?;
             Ok(canvas)
@@ -848,6 +990,7 @@ impl Canvas {
                 glows: RefCell::default(),
                 frame: Cell::new(1),
                 fast_draw: Cell::new(false),
+                moves: Cell::new(false),
             })
         }
     }
@@ -879,17 +1022,45 @@ impl Canvas {
         self.attach()
     }
 
+    fn stopwatch(&self) -> Option<&Stopwatch> {
+        if let Surface::Window(layers) = &self.surface { layers.stopwatch.as_deref() } else { None }
+    }
+
+    /// How long the graphics card has taken for one of the last frames, not counting any wait for the screen.
+    pub fn drawn_in(&self) -> Duration {
+        self.stopwatch().map_or(Duration::ZERO, |stopwatch| stopwatch.last.get())
+    }
+
     pub fn begin(&self, background: Color) {
         unsafe {
             self.dc.BeginDraw();
             self.dc.Clear(Some(&Color { r: background.r * background.a, g: background.g * background.a, b: background.b * background.a, a: background.a }.d2d()));
         }
+        if let Some(stopwatch) = self.stopwatch() {
+            // The graphics card itself waits until the screen has let go of what is drawn on now. That is over once it is cleared.
+            let _ = unsafe { self.dc.Flush(None, None) };
+            stopwatch.start();
+        }
     }
 
-    /// Finishes the frame and waits for the screen refresh. An error means the device is gone.
+    /// Finishes the frame and shows it. An error means the device is gone.
     pub fn end(&self, wait: bool) -> Result<Shown> {
+        self.finish()?;
+        self.show(wait)
+    }
+
+    /// Everything has been drawn. Nobody has waited for the screen until here.
+    pub fn finish(&self) -> Result<()> {
         unsafe { self.dc.EndDraw(None, None)? };
+        if let Some(stopwatch) = self.stopwatch() {
+            stopwatch.stop();
+        }
         self.forget_old_texts();
+        Ok(())
+    }
+
+    /// Shows what was finished, and may wait until the screen has done so.
+    pub fn show(&self, wait: bool) -> Result<Shown> {
         if let Surface::Window(Layers { swap, film, ground, shown, asked, .. }) = &self.surface {
             if !asked.replace(false) && shown.replace(0) != 0 {
                 unsafe {
@@ -1200,14 +1371,21 @@ impl Canvas {
         self.gpu.is_software || self.fast_draw.get()
     }
 
-    /// Switches to simpler scaling when consecutive frames cannot keep up on a slow GPU.
-    pub fn set_fast_draw(&self, fast: bool) {
+    /// Switches to simpler scaling for frames that move when consecutive ones cannot keep up on a slow GPU.
+    pub fn set_fast_draw(&self, fast: bool, moves: bool) {
         self.fast_draw.set(fast);
+        self.moves.set(moves);
     }
 
-    /// How pictures are scaled on the screen. For the processor, the best way takes about ten times as long.
+    /// Whether this frame does not look as good as it could, because it is only one of many. The last one of them must not stay.
+    pub fn is_rough(&self) -> bool {
+        !self.gpu.is_software && self.fast_draw.get() && self.moves.get()
+    }
+
+    /// How pictures are scaled on the screen. For the processor, the best way takes about ten times as long. A graphics card has
+    /// the time for it as soon as nothing moves, however slow it is.
     fn smooth(&self) -> D2D1_INTERPOLATION_MODE {
-        if self.is_software() { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC }
+        if self.gpu.is_software || self.is_rough() { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC }
     }
 
     /// Longest side of a bitmap that the graphics card can hold.
@@ -1445,8 +1623,11 @@ impl Canvas {
     }
 
     pub fn icon(&self, rect: Rect, glyph: char, size: f32, color: Color) {
-        if glyph == crate::theme::icon::MARK {
+        if glyph == icon::MARK {
             return self.ribbon(rect, size, color);
+        }
+        if RARE.contains(&glyph) && with_shared(|shared| Ok(shared.fonts()?.drawn.contains(&glyph))).unwrap_or(false) {
+            return self.rare_icon(rect, glyph, size, color);
         }
         let mut buffer = [0; 4];
         self.text(rect, glyph.encode_utf8(&mut buffer), Font::icon(size), Align::Center, color);
@@ -1458,6 +1639,29 @@ impl Canvas {
         let (x, y) = (self.snap(rect.cx() - w / 2.0) + line / 2.0, self.snap(rect.cy() - h / 2.0) + line / 2.0);
         let ribbon = shape(|pen| pen.lines(&[(x, y), (x + w, y), (x + w, y + h), (x + w / 2.0, y + h - w * 0.48), (x, y + h)], true));
         self.outline(&ribbon, color, line);
+    }
+
+    /// One of [`RARE`], with lines as thin as those of the font.
+    fn rare_icon(&self, rect: Rect, glyph: char, size: f32, color: Color) {
+        let line = size * 0.066;
+        let (w, h) = (size * 0.92, size * 0.74);
+        let (x, y) = (self.snap(rect.cx() - w / 2.0) + line / 2.0, self.snap(rect.cy() - h / 2.0) + line / 2.0);
+        if glyph == icon::EYE_OFF {
+            // The eye itself is in every version.
+            self.icon(rect, icon::EYE, size, color);
+            return self.line((x + w * 0.14, y - h * 0.08), (x + w * 0.86, y + h * 1.08), color, line * 1.3);
+        }
+        // A folder with a zipper.
+        let top = y + h * 0.18;
+        let folder = shape(|pen| pen.lines(&[(x, y), (x + w * 0.34, y), (x + w * 0.46, top), (x + w, top), (x + w, y + h), (x, y + h)], true));
+        self.outline(&folder, color, line);
+        let (middle, tooth) = (x + w * 0.72, w * 0.09);
+        for i in 0..3 {
+            let (side, down) = (if i % 2 == 0 { -tooth } else { tooth }, top + h * (0.12 + 0.13 * i as f32));
+            self.line((middle, down), (middle + side, down), color, line);
+        }
+        let pull = Rect::new(middle - tooth, top + h * 0.5, tooth * 2.0, h * 0.18);
+        self.outline(&shape(|pen| pen.lines(&[(pull.x, pull.y), (pull.right(), pull.y), (pull.right(), pull.bottom()), (pull.x, pull.bottom())], true)), color, line);
     }
 
     /// A color of its own for parts of a layout.
@@ -1889,6 +2093,74 @@ pub mod tests {
             assert_eq!(c.read_pixels().unwrap().data[(20 * 40 + 20) * 4..][..4], [255; 4]);
         }
         drop((image, c));
+        shutdown();
+    }
+
+    /// Whoever looks at a picture for a while wants to see all of it, however slow the graphics card is.
+    #[test]
+    fn only_what_moves_is_drawn_in_a_simpler_way() {
+        let c = Canvas::offscreen(40.0, 40.0, 1.0).unwrap();
+        for (fast, moves) in [(false, false), (false, true), (true, false), (true, true)] {
+            c.set_fast_draw(fast, moves);
+            let is_simple = c.smooth() == D2D1_INTERPOLATION_MODE_LINEAR;
+            assert_eq!((is_simple, c.is_rough()), if c.gpu.is_software { (true, false) } else { (fast && moves, fast && moves) });
+            // A page that is about to be turned has not moved yet.
+            assert_eq!(c.is_software(), c.gpu.is_software || fast);
+        }
+        drop(c);
+        shutdown();
+    }
+
+    #[test]
+    fn letters_are_those_of_the_reader() {
+        // Whoever has set a language that shares its letters with others gets those of that one.
+        for user in ["ko-KR", "ja-JP", "zh-TW", "zh-Hans-CN", "ko", "JA-jp"] {
+            assert_eq!([false, true].map(|is_english| locale_for(user, is_english)), [user, user]);
+        }
+        assert_eq!(["en-US", "de-DE", "kok-IN", ""].map(|user| locale_for(user, false)), ["ko-kr"; 4]);
+        assert_eq!(["en-US", "de-DE", "kok-IN", ""].map(|user| locale_for(user, true)), ["en-US", "de-DE", "kok-IN", "en-us"]);
+        // What Windows says is a name and nothing else.
+        let user = user_locale();
+        assert!(user.len() >= 2 && user.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)), "{user:?}");
+        with_fonts(|fonts| {
+            assert_eq!(fonts.locale().to_string_lossy(), locale_for(&user, false));
+            Ok(())
+        })
+        .unwrap();
+        shutdown();
+    }
+
+    /// An empty box would stand in their place.
+    #[test]
+    fn symbols_that_the_font_does_not_have_are_drawn() {
+        with_fonts(|fonts| {
+            // The other ones are in every version, but nobody can write symbols with a font for letters.
+            assert!(has_glyph(&fonts.system, w!("Consolas"), 'a') && RARE.iter().all(|glyph| !has_glyph(&fonts.system, w!("Consolas"), *glyph)));
+            assert!(!has_glyph(&fonts.system, w!("There is no such font"), 'a'));
+            assert!(has_glyph(&fonts.system, fonts.icon_family, icon::EYE));
+            // Windows 11 shows its own.
+            assert!(!has_family(&fonts.system, w!("Segoe Fluent Icons")) || fonts.drawn.is_empty(), "{:?}", fonts.drawn);
+            Ok(())
+        })
+        .unwrap();
+        let look = |draw: &dyn Fn(&Canvas, Rect)| {
+            let c = Canvas::offscreen(40.0, 40.0, 2.0).unwrap();
+            c.begin(Color::CLEAR);
+            draw(&c, Rect::new(12.0, 12.0, 16.0, 16.0));
+            c.end(false).unwrap();
+            c.read_pixels().unwrap()
+        };
+        let plain = look(&|c, rect| c.icon(rect, icon::EYE, 16.0, Color::WHITE));
+        for glyph in RARE {
+            let pixels = look(&|c, rect| c.rare_icon(rect, glyph, 16.0, Color::WHITE));
+            let ink = |inside: bool| {
+                let is_inside = |i: usize| (22..58).contains(&(i % 80)) && (22..58).contains(&(i / 80));
+                pixels.data.iter().skip(3).step_by(4).enumerate().filter(|(i, alpha)| **alpha > 60 && is_inside(*i) == inside).count()
+            };
+            // Something can be seen, it is no black box, and it does not stick out.
+            assert!((60..500).contains(&ink(true)) && ink(false) == 0, "{glyph:?} {} {}", ink(true), ink(false));
+            assert!(pixels.data != plain.data);
+        }
         shutdown();
     }
 

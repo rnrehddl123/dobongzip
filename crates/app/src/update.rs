@@ -22,7 +22,7 @@ use dz_engine::error::os_message;
 use dz_engine::lang::{tr, Text};
 use dz_engine::trf;
 use dz_engine::streams::lock;
-use dz_engine::util::{self, format_size, unique_id};
+use dz_engine::util::{format_size, is_unique_id, unique_id};
 use dz_engine::{Archive, Control, OpenOptions};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
@@ -32,6 +32,7 @@ use crate::config::{Config, KEY};
 use crate::ffmpeg;
 use crate::gfx::EmbeddedFont;
 use crate::licenses;
+use crate::portable;
 use crate::registry;
 use crate::session::Session;
 use crate::setup::{is_blocked, is_newer, patiently_if, runs_installed, VERSION};
@@ -58,6 +59,9 @@ const FONT: (&str, usize, &str) = ("1.3.9", 2_057_688, "9599f12fd42fc0bce1cd50b4
 
 /// X and Y of a point on the curve P-256. The other half is only on the computer of the author.
 const AUTHOR: &str = "c222ce8620bc582025b5f6573a92a64b0f7e303d5ac979eaad8a2fe23698776817c266d157aeaa3805abb063c52b6a2bdb8cb24cf634ef70d2b5178a9ec1d2de";
+/// Another key of the author, for the day on which the first one is lost, or nothing as long as there is none. It only helps
+/// whoever has a version that knows it already. `scripts\backup-key.ps1` makes it and says what belongs here.
+const BACKUP_AUTHOR: &str = "";
 
 /// The first line of what is signed, so that a signature can never be mistaken for one of something else.
 const KIND: &str = "dobongzip-update 1";
@@ -112,18 +116,36 @@ fn sha256(data: &[u8]) -> Option<[u8; 32]> {
 }
 
 fn is_by_author(data: &[u8], signature: &[u8; 64]) -> bool {
-    let (Some(point), Some(hash)) = (from_hex::<64>(AUTHOR), sha256(data)) else { return false };
-    let mut blob = Vec::from(BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
-    blob.extend(32u32.to_le_bytes());
-    blob.extend(point);
-    unsafe {
+    verify_with_keys(data, signature, &[AUTHOR, BACKUP_AUTHOR])
+}
+
+/// Whether it was signed with any of these keys. What is no key, such as an empty one, has signed nothing.
+fn verify_with_keys(data: &[u8], signature: &[u8; 64], keys: &[&str]) -> bool {
+    let Some(hash) = sha256(data) else { return false };
+    keys.iter().filter_map(|key| from_hex::<64>(key)).any(|point| is_signed(&hash, signature, &point))
+}
+
+fn is_signed(hash: &[u8; 32], signature: &[u8; 64], point: &[u8; 64]) -> bool {
+    let Some(key) = PublicKey::new(point) else { return false };
+    unsafe { BCryptVerifySignature(key.0, None, hash, signature, BCRYPT_FLAGS(0)) }.is_ok()
+}
+
+struct PublicKey(BCRYPT_KEY_HANDLE);
+
+impl PublicKey {
+    /// `None` if the point does not lie on the curve.
+    fn new(point: &[u8; 64]) -> Option<PublicKey> {
+        let mut blob = Vec::from(BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
+        blob.extend(32u32.to_le_bytes());
+        blob.extend(point);
         let mut key = BCRYPT_KEY_HANDLE::default();
-        if BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &blob, 0).is_err() {
-            return false;
-        }
-        let good = BCryptVerifySignature(key, None, &hash, signature, BCRYPT_FLAGS(0)).is_ok();
-        let _ = BCryptDestroyKey(key);
-        good
+        unsafe { BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &blob, 0) }.is_ok().then_some(PublicKey(key))
+    }
+}
+
+impl Drop for PublicKey {
+    fn drop(&mut self) {
+        let _ = unsafe { BCryptDestroyKey(self.0) };
     }
 }
 
@@ -256,7 +278,7 @@ pub fn look() -> Result<Option<Release>, String> {
 
 /// Where new versions wait to be installed.
 fn folder() -> PathBuf {
-    util::app_data_dir().join("update")
+    portable::data().join("update")
 }
 
 /// Brings the program here and returns where it is.
@@ -271,21 +293,37 @@ pub fn download(release: &Release, progress: &Progress) -> Result<PathBuf, Strin
 
 /// Deletes what was downloaded for earlier updates. The newest may be about to be started by another window.
 pub fn clean_up() {
-    sweep(&folder(), "", UNUSED);
+    sweep(&tools(), is_halfway, UNUSED);
+    sweep(&fonts(), is_halfway, UNUSED);
+    if portable::is_on() {
+        sweep(&codecs(), is_halfway, UNUSED);
+        // It never downloads any updates. A folder with that name next to it belongs to somebody else.
+        return;
+    }
+    sweep(&folder(), is_download, UNUSED);
     // Only when nothing is left in it.
     let _ = fs::remove_dir(folder());
-    sweep(&tools(), HALFWAY, UNUSED);
-    sweep(&fonts(), HALFWAY, UNUSED);
 }
 
 /// By then, whoever has put something there does not need it any more.
 const UNUSED: Duration = Duration::from_secs(600);
 
-/// Deletes the files with this ending that have been there for longer.
-fn sweep(folder: &Path, ending: &str, unused: Duration) {
+/// Whether [`download`] may have given a file this name.
+fn is_download(name: &str) -> bool {
+    let rest = name.strip_prefix("DobongZip-").and_then(|rest| rest.strip_suffix(".exe"));
+    rest.and_then(|rest| rest.split_once('-')).is_some_and(|(version, id)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit() || b == b'.') && is_unique_id(id))
+}
+
+/// Whether this was not given its name yet, see [`HALFWAY`].
+fn is_halfway(name: &str) -> bool {
+    name.strip_suffix(HALFWAY).is_some_and(is_unique_id)
+}
+
+/// Deletes the files that are from here and have been there for longer. Nothing else is touched, whoever has put it there.
+fn sweep(folder: &Path, is_own: fn(&str) -> bool, unused: Duration) {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if age.is_some_and(|a| a > unused) && entry.file_name().to_string_lossy().ends_with(ending) {
+        if age.is_some_and(|a| a > unused) && is_own(&entry.file_name().to_string_lossy()) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -325,8 +363,13 @@ pub fn bring_ffmpeg(progress: &Progress) -> Result<(), String> {
     if !release.is(&data) {
         return Err(DIFFERENT.get().into());
     }
-    sweep(&tools(), HALFWAY, UNUSED);
-    install(data, &tools(), progress)
+    install_ffmpeg(data, progress)
+}
+
+/// Takes it out of its archive and puts it where [`ffmpeg::own_place`] says.
+pub fn install_ffmpeg(packed: Vec<u8>, progress: &Progress) -> Result<(), String> {
+    sweep(&tools(), is_halfway, UNUSED);
+    install(packed, &tools(), progress)
 }
 
 /// What is taken out of the archive, and what it is called from then on. The license goes wherever the program goes. That one
@@ -431,12 +474,15 @@ fn put_font(packed: Vec<u8>, target: &Path) -> Result<(), String> {
 /// In the full package, this folder lies next to the program. The same files are in there that would be loaded otherwise, as
 /// they are: nothing in it is ever run or used where it lies, because anything may lie next to a program that was downloaded.
 /// Whatever is added to it one day needs a [`Release`] of its own and goes through [`read_exactly`] as well.
-const COMPONENTS: &str = "components";
+pub const COMPONENTS: &str = "components";
 const FONT_FILE: &str = "PretendardVariable.woff2";
 const CODEC_FILE: &str = "dz-codec.dll";
 
 /// The folder that the program itself is in.
 fn own_folder() -> Option<PathBuf> {
+    if let Some(own) = portable::current() {
+        return Some(own.root().to_path_buf());
+    }
     Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
 }
 
@@ -476,6 +522,22 @@ pub fn try_install_bundled_font() -> bool {
     static TRIED: Mutex<bool> = Mutex::new(false);
     let target = typeface::own_place();
     from_bundle(&TRIED, &target, |folder| install_font_from(folder, &font_release(), &target))
+}
+
+/// The same font without keeping it.
+pub fn unpack_bundled_font() -> Option<Arc<Vec<u8>>> {
+    let packed = read_exactly(&own_folder()?.join(COMPONENTS).join(FONT_FILE), &font_release())?;
+    EmbeddedFont::unpack(&Arc::new(packed), typeface::LARGEST).ok()
+}
+
+/// Where the codec is loaded from. A portable copy takes the one that came along right from where it lies. Nothing but the
+/// expected one is loaded there either, and nobody can exchange it after it has been checked.
+pub fn codec_place() -> PathBuf {
+    portable::current().map_or_else(tools, |own| own.root().join(COMPONENTS)).join(CODEC_FILE)
+}
+
+fn codecs() -> PathBuf {
+    codec_place().parent().unwrap_or(Path::new(".")).to_path_buf()
 }
 
 /// The one codec that this program loads. `scripts\release.ps1` builds it first and says here which one it is. Trial builds
@@ -529,7 +591,7 @@ fn try_install_bundled_codec(release: &Release, target: &Path) -> bool {
 /// Has the engine use the codec if there is one. Otherwise 7-Zip does everything, and nobody has to know.
 pub fn load_bundled_codec() {
     let Some(release) = codec_release() else { return };
-    let target = tools().join(CODEC_FILE);
+    let target = codec_place();
     let load = || dz_engine::codec::use_verified_codec(&target, release.size, release.sha256).is_ok();
     if !load() && try_install_bundled_codec(&release, &target) {
         load();
@@ -540,7 +602,7 @@ pub fn load_bundled_codec() {
 pub fn install_bundled_components() {
     try_install_bundled_font();
     let Some(release) = codec_release() else { return };
-    try_install_bundled_codec(&release, &tools().join(CODEC_FILE));
+    try_install_bundled_codec(&release, &codec_place());
     // Whoever installs the full package wants the full version, whatever was said before.
     if own_folder().is_some_and(|folder| read_exactly(&folder.join(COMPONENTS).join(CODEC_FILE), &release).is_some()) {
         set_wish(true);
@@ -623,7 +685,7 @@ fn bring_codec(progress: &Progress) -> Result<(), String> {
         return Ok(());
     }
     let data = fetch_exactly(GITHUB, &format!("{RELEASES}download/v{VERSION}/{CODEC_FILE}"), &release, progress, NO_SERVER)?;
-    let folder = tools();
+    let folder = codecs();
     let placed = fs::create_dir_all(&folder).and_then(|()| swap(&folder.join(CODEC_FILE), &data, Some(&progress.stop)));
     // Virus scanners look at a new library first. If it could not be put there, another window may have been faster.
     let loaded = patiently_if(|_| placed.is_ok() && !progress.stop.is_cancelled(), load);
@@ -646,7 +708,7 @@ pub fn edition() -> &'static str {
 /// Whether there is a codec that this program cannot use. Usually it is that of another version. It is only there because somebody
 /// has had the full version.
 fn has_other_codec() -> bool {
-    codec_release().is_some() && !dz_engine::codec::is_loaded() && tools().join(CODEC_FILE).is_file()
+    codec_release().is_some() && !dz_engine::codec::is_loaded() && codec_place().is_file()
 }
 
 const WISH: &str = "FullVersion";
@@ -770,6 +832,81 @@ mod tests {
         for nonsense in ["", "\n", "\n\n", "<html>\n</html>", "é\né"] {
             assert!(refused(nonsense.to_string()));
         }
+    }
+
+    /// A key that only this test knows, and that is gone after it.
+    struct Signer(BCRYPT_KEY_HANDLE);
+
+    impl Signer {
+        fn new() -> Signer {
+            let mut key = BCRYPT_KEY_HANDLE::default();
+            unsafe {
+                BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &mut key, 256, 0).ok().unwrap();
+                BCryptFinalizeKeyPair(key, 0).ok().unwrap();
+            }
+            Signer(key)
+        }
+
+        /// The public half, written like [`AUTHOR`].
+        fn point(&self) -> String {
+            let (mut blob, mut size) = ([0; 72], 0);
+            unsafe { BCryptExportKey(self.0, None, BCRYPT_ECCPUBLIC_BLOB, Some(&mut blob), &mut size, 0) }.ok().unwrap();
+            assert_eq!((size, &blob[..4]), (72, BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes().as_slice()));
+            blob[8..].iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        fn sign(&self, data: &[u8]) -> [u8; 64] {
+            let (mut signature, mut size) = ([0; 64], 0);
+            unsafe { BCryptSignHash(self.0, None, &sha256(data).unwrap(), Some(&mut signature), &mut size, BCRYPT_FLAGS(0)) }.ok().unwrap();
+            assert_eq!(size, 64);
+            signature
+        }
+    }
+
+    impl Drop for Signer {
+        fn drop(&mut self) {
+            let _ = unsafe { BCryptDestroyKey(self.0) };
+        }
+    }
+
+    #[test]
+    fn a_second_key_is_as_good_as_the_first() {
+        let (first, second, stranger) = (Signer::new(), Signer::new(), Signer::new());
+        let (one, two) = (first.point(), second.point());
+        let data = SIGNED.as_bytes();
+        let changed = SIGNED.replace("0.0.1", "9.0.1");
+        for signer in [&first, &second] {
+            let signature = signer.sign(data);
+            assert!(verify_with_keys(data, &signature, &[&one, &two]) && verify_with_keys(data, &signature, &[&two, &one]));
+            assert!(!verify_with_keys(changed.as_bytes(), &signature, &[&one, &two]));
+            let mut other = signature;
+            other[63] ^= 1;
+            assert!(!verify_with_keys(data, &other, &[&one, &two]));
+        }
+        assert!(!verify_with_keys(data, &stranger.sign(data), &[&one, &two]));
+
+        // Without a second key, or with something that is none, only the first one counts, wherever it stands.
+        let nowhere = "1".repeat(128);
+        for none in ["", " ", &two[1..], &nowhere, &"0".repeat(128)] {
+            for keys in [[one.as_str(), none], [none, one.as_str()]] {
+                assert!(verify_with_keys(data, &first.sign(data), &keys), "{none}");
+                assert!(!verify_with_keys(data, &second.sign(data), &keys), "{none}");
+            }
+            assert!(!verify_with_keys(data, &first.sign(data), &[none]) && !verify_with_keys(data, &[0; 64], &[none]), "{none}");
+        }
+        assert!(!verify_with_keys(data, &first.sign(data), &[]));
+    }
+
+    /// Otherwise nobody would notice before the first key is lost, and then it would be too late.
+    #[test]
+    fn the_keys_of_the_author_are_keys() {
+        let keys: Vec<_> = [AUTHOR, BACKUP_AUTHOR].into_iter().filter(|key| !key.is_empty()).collect();
+        for key in &keys {
+            assert!(from_hex(key).is_some_and(|point| PublicKey::new(&point).is_some()), "{key}");
+            // The script that signs looks for it as it is written here.
+            assert_eq!(*key, key.to_lowercase());
+        }
+        assert!(keys[0] == AUTHOR && keys.get(1) != Some(&AUTHOR));
     }
 
     #[test]
@@ -1023,7 +1160,7 @@ mod tests {
         swap(&target, b"new", None).unwrap();
         assert!(begun.elapsed() < Duration::from_secs(2) && fs::read(&target).unwrap() == b"new");
         unsafe { FreeLibrary(library) }.unwrap();
-        sweep(&dir.0, HALFWAY, Duration::ZERO);
+        sweep(&dir.0, is_halfway, Duration::ZERO);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
@@ -1098,13 +1235,18 @@ mod tests {
     #[test]
     fn what_was_left_halfway_is_swept_away() {
         let dir = crate::stream::tests::Folder::new("tool-sweep");
-        let files = ["1a.new", "ffmpeg.exe", "LICENSE.txt"].map(|name| dir.write(name, name));
+        let (halfway, download) = (format!("{}.new", unique_id()), format!("DobongZip-1.9.0-{}.exe", unique_id()));
+        let names = [halfway.as_str(), &download, "ffmpeg.exe", "LICENSE.txt", "mine.new", "1a.new", "DobongZip-1.9.0.exe", "DobongZip-1.9.0-mine.exe", "notes.txt"];
+        let files = names.map(|name| dir.write(name, name));
+        let there = || files.iter().map(|file| file.exists()).collect::<Vec<_>>();
         // Somebody may be about to give it its name.
-        sweep(&dir.0, HALFWAY, UNUSED);
-        assert!(files.iter().all(|file| file.exists()));
+        sweep(&dir.0, is_halfway, UNUSED);
+        assert_eq!(there(), [true; 9]);
         std::thread::sleep(Duration::from_millis(30));
-        sweep(&dir.0, HALFWAY, Duration::from_millis(1));
-        assert_eq!(files.map(|file| file.exists()), [false, true, true]);
+        sweep(&dir.0, is_halfway, Duration::from_millis(1));
+        assert_eq!(there(), [false, true, true, true, true, true, true, true, true]);
+        sweep(&dir.0, is_download, Duration::from_millis(1));
+        assert_eq!(there(), [false, false, true, true, true, true, true, true, true]);
     }
 
     #[test]

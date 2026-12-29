@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THR
 use crate::decode::{decode, decode_still, Decoded, ImagingThread};
 use crate::gfx::{self, Canvas, Color, Image, Rect};
 use crate::polish::{Look, Polisher};
-use crate::store::{Listener, Store};
+use crate::store::{Listener, Reach, Store};
 use crate::window::Waker;
 
 /// Handing pictures over to the graphics card holds up the window, so the rest waits for the next frame after that.
@@ -49,12 +49,17 @@ pub trait Source: Send + Sync {
     /// Has somebody told as soon as another picture is ready.
     fn listen(&self, _: Listener) {}
 
-    /// Blocks until the picture is there. `None` if there is none, or if `stop` was cancelled.
-    fn load(&self, picture: u32, detail: Detail, stop: &Control) -> Option<Decoded>;
+    /// Whether a picture was found to be out of [`Reach::Here`]. That does not mean that anything is wrong with it.
+    fn is_away(&self, _: u32) -> bool {
+        false
+    }
+
+    /// Blocks until the picture is there. `None` if there is none, if it is out of reach, or if `stop` was cancelled.
+    fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded>;
 
     /// The same, but of what moves only the beginning. Also says whether it would move.
-    fn load_still(&self, picture: u32, detail: Detail, stop: &Control) -> Option<(Decoded, bool)> {
-        let mut decoded = self.load(picture, detail, stop)?;
+    fn load_still(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<(Decoded, bool)> {
+        let mut decoded = self.load(picture, detail, reach, stop)?;
         let would_move = decoded.frames.len() > 1;
         decoded.frames.truncate(1);
         Some((decoded, would_move))
@@ -70,10 +75,14 @@ impl Source for Store {
         self.request(picture);
     }
 
-    fn load(&self, picture: u32, detail: Detail, stop: &Control) -> Option<Decoded> {
+    fn is_away(&self, picture: u32) -> bool {
+        self.is_in_cloud(picture)
+    }
+
+    fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded> {
         match self.pdf() {
             Some(pdf) => pdf.draw(picture, detail, stop),
-            None => self.read(picture, stop).and_then(|data| decode(&data, detail).ok()),
+            None => self.read_from(picture, reach, stop).and_then(|data| decode(&data, detail).ok()),
         }
     }
 
@@ -81,11 +90,11 @@ impl Source for Store {
         self.listen(listener);
     }
 
-    fn load_still(&self, picture: u32, detail: Detail, stop: &Control) -> Option<(Decoded, bool)> {
+    fn load_still(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<(Decoded, bool)> {
         if self.pdf().is_some() {
-            return Some((self.load(picture, detail, stop)?, false));
+            return Some((self.load(picture, detail, reach, stop)?, false));
         }
-        let data = self.read(picture, stop)?;
+        let data = self.read_from(picture, reach, stop)?;
         let would_move = moves(&data);
         let decoded = if would_move { decode_still(&data, detail) } else { decode(&data, detail) };
         Some((decoded.ok()?, would_move))
@@ -263,10 +272,18 @@ pub struct Preview {
     pub size: (f32, f32),
 }
 
+/// Something that is missing.
+#[derive(Clone, Copy, PartialEq)]
+struct Wanted {
+    key: Key,
+    may_move: bool,
+    reach: Reach,
+}
+
 #[derive(Default)]
 struct Shelf {
-    /// Most important first, and whether it may move.
-    wanted: Vec<(Key, bool)>,
+    /// Most important first.
+    wanted: Vec<Wanted>,
     /// Being decoded, or waiting to be picked up by the window.
     in_work: HashSet<Key>,
     results: Vec<Done>,
@@ -288,7 +305,7 @@ struct Done {
 
 impl Shelf {
     fn wants(&self, key: &Key) -> bool {
-        self.wanted.iter().any(|(k, _)| k == key)
+        self.wanted.iter().any(|wanted| wanted.key == *key)
     }
 
     /// Whoever has scrolled on or turned the page in the meantime can do without it. That something is broken is worth
@@ -460,7 +477,7 @@ impl Loader {
             let has_no_room = |done: &Done| !shelf.wants(&done.key) && self.bytes + done.bytes > self.budget;
             let (in_vain, mut results): (Vec<Done>, Vec<Done>) =
                 results.into_iter().partition(|done| is_late(done) || shelf.is_in_vain(done) || has_no_room(done));
-            results.sort_by_cached_key(|done| shelf.wanted.iter().position(|(k, _)| *k == done.key).unwrap_or(usize::MAX));
+            results.sort_by_cached_key(|done| shelf.wanted.iter().position(|wanted| wanted.key == done.key).unwrap_or(usize::MAX));
             for done in &in_vain {
                 shelf.in_work.remove(&done.key);
             }
@@ -505,7 +522,7 @@ impl Loader {
             shelf.in_work.remove(key);
         }
         // Otherwise they would be decoded once more before the next list of wishes comes.
-        shelf.wanted.retain(|(key, _)| !finished.contains(key));
+        shelf.wanted.retain(|wanted| !finished.contains(&wanted.key));
         shelf.waiting += rest.iter().map(|done| done.bytes).sum::<usize>();
         rest.append(&mut shelf.results);
         shelf.results = rest;
@@ -680,7 +697,8 @@ impl Loader {
     }
 
     /// The same if some of them are only needed later, for which there may not be room enough. No picture may be in both
-    /// lists. Only those in `moving` move, of all others the beginning will do.
+    /// lists. Only those in `moving` move, of all others the beginning will do. What is needed later is not downloaded, and
+    /// neither is anything for a thumbnail.
     pub fn want_near(&self, urgent: Vec<Key>, ahead: Vec<Key>, moving: Vec<u32>) {
         self.wish(urgent, ahead, Some(moving));
     }
@@ -712,7 +730,9 @@ impl Loader {
             used <= self.budget
         };
         let ahead = wish.ahead.iter().take_while(has_room).filter(|key| !wish.refused.contains(key));
-        let missing: Vec<(Key, bool)> = wish.urgent.iter().chain(ahead).filter(|key| !is_there(key)).map(|key| (*key, may_move(key))).collect();
+        let shown = wish.urgent.iter().map(|key| (key, if matches!(key.1, Detail::Thumb(_)) { Reach::Here } else { Reach::Anywhere }));
+        let all = shown.chain(ahead.map(|key| (key, Reach::Here)));
+        let missing: Vec<Wanted> = all.filter(|(key, _)| !is_there(key)).map(|(key, reach)| Wanted { key: *key, may_move: may_move(key), reach }).collect();
         let mut shelf = lock(&self.shared.shelf);
         if shelf.wanted != missing {
             shelf.wanted = missing;
@@ -735,8 +755,7 @@ impl Drop for Loader {
 
 /// Something to do for a worker.
 struct Order {
-    key: Key,
-    may_move: bool,
+    wanted: Wanted,
     look: Option<Look>,
     look_number: u32,
 }
@@ -757,14 +776,14 @@ impl Shared {
             }
             let Shelf { wanted, in_work, waiting, look, look_number, .. } = &mut *shelf;
             let is_full = *waiting >= self.most_waiting;
-            let open: Vec<(Key, bool)> = wanted.iter().copied().filter(|(k, _)| !is_full && !in_work.contains(k)).take(256).collect();
+            let open: Vec<Wanted> = wanted.iter().copied().filter(|wanted| !is_full && !in_work.contains(&wanted.key)).take(256).collect();
             // In solid archives, take what has come out already before waiting for something else.
-            if let Some((key, may_move)) = open.iter().copied().find(|(k, _)| self.source.is_ready(k.0)) {
-                in_work.insert(key);
-                return Some(Order { key, may_move, look: *look, look_number: *look_number });
+            if let Some(wanted) = open.iter().copied().find(|wanted| self.source.is_ready(wanted.key.0)) {
+                in_work.insert(wanted.key);
+                return Some(Order { wanted, look: *look, look_number: *look_number });
             }
-            shelf = if let Some((key, _)) = open.first() {
-                self.source.request(key.0);
+            shelf = if let Some(wanted) = open.first() {
+                self.source.request(wanted.key.0);
                 // The source tells when there is something. This is only for those that do not.
                 self.wake_workers.wait_timeout(shelf, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0
             } else {
@@ -776,22 +795,32 @@ impl Shared {
     fn work(&self) {
         step_back();
         let _imaging = ImagingThread::new();
-        while let Some(Order { key, may_move, look, look_number }) = self.next() {
-            let load = |id, detail| self.source.load(id, detail, &self.control);
+        while let Some(Order { wanted: Wanted { key, may_move, reach }, look, look_number }) = self.next() {
             let finished = || {
                 // Thumbnails never move.
                 let (mut decoded, is_stopped) = match may_move || matches!(key.1, Detail::Thumb(_)) {
-                    true => (load(key.0, key.1)?, false),
-                    false => self.source.load_still(key.0, key.1, &self.control)?,
+                    true => (self.source.load(key.0, key.1, reach, &self.control)?, false),
+                    false => self.source.load_still(key.0, key.1, reach, &self.control)?,
                 };
                 // It has to look the same when it begins to move.
                 if let Some(look) = look.filter(|_| !is_stopped) {
+                    // Nobody has asked for the other pages.
+                    let load = |id, detail| self.source.load(id, detail, Reach::Here, &self.control);
                     self.polisher.improve(&mut decoded, key, look, self.samples.get().map_or(&[], |s| s), load);
                 }
                 Some((decoded, is_stopped))
             };
             // A broken picture must not take the thread down with it.
             let (decoded, is_stopped) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finished)).ok().flatten().unzip();
+            if decoded.is_none() && reach == Reach::Here && self.source.is_away(key.0) {
+                let mut shelf = lock(&self.shelf);
+                shelf.in_work.remove(&key);
+                // It is not broken. Somebody may have got there by now, for whom it is worth a download.
+                shelf.wanted.retain(|wanted| wanted.key != key || wanted.reach == Reach::Anywhere);
+                drop(shelf);
+                self.waker.wake();
+                continue;
+            }
             let bytes = decoded.as_ref().map_or(0, bytes_of);
             let done = Done { key, look: look_number, decoded, is_stopped: is_stopped.unwrap_or(false), bytes };
             let mut shelf = lock(&self.shelf);
@@ -817,7 +846,7 @@ mod tests {
     struct Pages;
 
     impl Source for Pages {
-        fn load(&self, picture: u32, detail: Detail, _: &Control) -> Option<Decoded> {
+        fn load(&self, picture: u32, detail: Detail, _: Reach, _: &Control) -> Option<Decoded> {
             let side = if detail == Detail::Full { 200 } else { 100 };
             let data = (0..side * side).flat_map(|i| if i / side % 10 < 2 { [90, 90, 90, 255] } else { [210, 210, 210, 255] }).collect();
             let frame = (Pixels { width: side, height: side, data }, 0.1);
@@ -957,6 +986,55 @@ mod tests {
         gfx::shutdown();
     }
 
+    /// Pages of which the second one has gone to the cloud, and what was asked for.
+    #[derive(Default)]
+    struct Distant(Mutex<Vec<(u32, Reach)>>);
+
+    impl Source for Distant {
+        fn is_away(&self, picture: u32) -> bool {
+            picture == 1
+        }
+
+        fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded> {
+            lock(&self.0).push((picture, reach));
+            (picture != 1 || reach == Reach::Anywhere).then(|| Pages.load(picture, detail, reach, stop))?
+        }
+    }
+
+    #[test]
+    fn only_what_is_shown_is_worth_a_download() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let source = Arc::new(Distant::default());
+        let mut loader = Loader::new(source.clone(), 1, 64 << 20, Waker::none());
+        let mut look = |urgent: &[Key], ahead: &[Key]| {
+            for _ in 0..1000 {
+                loader.update(&c);
+                loader.want_near(urgent.to_vec(), ahead.to_vec(), Vec::new());
+                // What stays away is asked for again and again here. The window does not do that.
+                if urgent.iter().chain(ahead).all(|key| loader.has(*key) || key.0 == 1 && lock(&source.0).iter().any(|(id, _)| *id == 1)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            check(&loader);
+            // It is not there, and nothing is wrong with it either.
+            let is_there = (loader.has((1, FIT)), loader.is_broken(1));
+            (is_there, std::mem::take(&mut *lock(&source.0)).into_iter().filter(|(id, _)| *id == 1).any(|(_, reach)| reach == Reach::Anywhere))
+        };
+        const SMALL: Detail = Detail::Thumb(50);
+        assert_eq!(look(&[(0, FIT)], &[(1, FIT), (2, FIT)]), ((false, false), false));
+        // A thumbnail can be seen, but it is only a thumbnail.
+        assert_eq!(look(&[(0, SMALL), (1, SMALL)], &[]), ((false, false), false));
+        for _ in 0..1000 {
+            if look(&[(1, FIT)], &[(0, FIT)]).0 == (true, false) {
+                break;
+            }
+        }
+        assert_eq!(look(&[(1, FIT)], &[(0, FIT)]).0, (true, false));
+        drop((loader, c));
+        gfx::shutdown();
+    }
+
     /// Pictures that come out one after the other, like those of a solid archive.
     #[derive(Default)]
     struct Coming {
@@ -973,8 +1051,8 @@ mod tests {
             *lock(&self.listener) = Some(listener);
         }
 
-        fn load(&self, picture: u32, detail: Detail, stop: &Control) -> Option<Decoded> {
-            Pages.load(picture, detail, stop)
+        fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded> {
+            Pages.load(picture, detail, reach, stop)
         }
     }
 
@@ -1017,8 +1095,8 @@ mod tests {
     }
 
     impl Source for Tight {
-        fn load(&self, picture: u32, detail: Detail, stop: &Control) -> Option<Decoded> {
-            let mut decoded = Pages.load(picture, detail, stop)?;
+        fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded> {
+            let mut decoded = Pages.load(picture, detail, reach, stop)?;
             if detail == Detail::Full {
                 self.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if !self.has_room.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1092,7 +1170,7 @@ mod tests {
         let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
         let mut loader = Loader::new(Arc::new(Pages), 2, 64 << 20, Waker::none());
         let done = |id: u32, detail| {
-            let decoded = Pages.load(id, detail, &Control::default());
+            let decoded = Pages.load(id, detail, Reach::Here, &Control::default());
             Done { key: (id, detail), look: 0, bytes: decoded.as_ref().map_or(0, bytes_of), decoded, is_stopped: false }
         };
         {

@@ -326,7 +326,7 @@ impl Content {
             Column::Ratio => arrange(tree, &mut rows, descending, |id| self.ratio(id)),
             Column::Modified => arrange(tree, &mut rows, descending, |id| tree.get(id).modified),
             Column::Method => arrange(tree, &mut rows, descending, |id| self.method(id)),
-            Column::Crc => arrange(tree, &mut rows, descending, |id| self.crc(id)),
+            Column::Crc => arrange(tree, &mut rows, descending, |id| self.crc(id).map(u64::from)),
         }
         self.all = Totals::of(tree, &rows);
         self.rows = rows;
@@ -427,6 +427,13 @@ impl Content {
 /// The sort is stable, so equal entries keep the order of their names.
 fn arrange<T: Ord>(tree: &Tree, rows: &mut [u32], descending: bool, value: impl Fn(u32) -> Option<T>) {
     let mut keyed: Vec<_> = rows.iter().map(|id| (!tree.get(*id).is_dir(), value(*id), *id)).collect();
+    sort_keyed(&mut keyed, descending);
+    rows.iter_mut().zip(keyed).for_each(|(row, (.., id))| *row = id);
+}
+
+/// Separate from [`arrange`] so columns with the same key type share one copy of the sort code.
+#[inline(never)]
+fn sort_keyed<T: Ord>(keyed: &mut [(bool, Option<T>, u32)], descending: bool) {
     keyed.sort_by(|(a_is_file, a, _), (b_is_file, b, _)| {
         a_is_file.cmp(b_is_file).then_with(|| match (a, b) {
             (Some(a), Some(b)) if descending => b.cmp(a),
@@ -434,7 +441,6 @@ fn arrange<T: Ord>(tree: &Tree, rows: &mut [u32], descending: bool, value: impl 
             _ => a.is_none().cmp(&b.is_none()),
         })
     });
-    rows.iter_mut().zip(keyed).for_each(|(row, (.., id))| *row = id);
 }
 
 #[cfg(test)]

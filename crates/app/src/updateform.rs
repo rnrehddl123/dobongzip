@@ -14,6 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use crate::app::Go;
 use crate::gfx::{Align, Rect};
 use crate::mountain::emblem;
+use crate::portable;
 use crate::prompts::HEADING;
 use crate::setup::{launch, runs_installed, VERSION};
 use crate::shell;
@@ -143,7 +144,13 @@ impl UpdateForm {
                     let done = progress.done.load(Ordering::Relaxed) * 100 / (release.size as u64).max(1);
                     busy = Some(trf!("받는 중… {}%", "Downloading… {}%", done.min(100)));
                 }
-                let how = if installed { tr("설정은 그대로 둡니다.", "Your settings stay as they are.") } else { tr("웹 브라우저로 내려받아 실행하면 됩니다.", "Download it in your browser and run it.") };
+                let how = if installed {
+                    tr("설정은 그대로 둡니다.", "Your settings stay as they are.")
+                } else if portable::is_on() {
+                    tr("내려받아 이 폴더의 DobongZip.exe와 바꾸면 됩니다.", "Download it and replace DobongZip.exe in this folder.")
+                } else {
+                    tr("웹 브라우저로 내려받아 실행하면 됩니다.", "Download it in your browser and run it.")
+                };
                 let yes = if installed { tr("업데이트", "Update") } else { tr("내려받기", "Download") };
                 let no = if busy.is_some() { tr("취소", "Cancel") } else { tr("나중에", "Later") };
                 (tr("새 버전이 있습니다", "A new version is available"), trf!("{} 버전 ({size}) · {how}{notes}", "Version {} ({size}) · {how}{notes}", release.version), yes, no)

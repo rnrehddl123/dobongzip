@@ -11,8 +11,8 @@ use dz_engine::names;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::app::{Common, Go};
-use crate::compress::CompressForm;
-use crate::config::{self, Config, NewFolder};
+use crate::compress::{draw_ground, CompressForm, TOP};
+use crate::config::{self, Config, NewFolder, WindowSize};
 use crate::gfx::{Align, Rect};
 use crate::job::{extract_options, ExtractRequest, Request};
 use crate::licenses::Licenses;
@@ -21,11 +21,13 @@ use crate::partsform::PartsForm;
 use crate::prompts::{choice_row, confirm, designs, notice, HEADING};
 use crate::settings::{Settings, Tab, SAME_NAMES};
 use crate::setupform::SetupForm;
-use crate::shell;
+use crate::shelf::title_of;
 use crate::theme::{icon, SMALL, STRONG};
+use crate::tree::{kind_of, Kind};
 use crate::ui::{id, Cursor, Id, Look, Ui};
 use crate::updateform::UpdateForm;
-use crate::window;
+use crate::window::{self, View, Waker};
+use crate::{jobview, shell};
 
 pub enum Dialog {
     Notice { title: String, text: String },
@@ -64,7 +66,12 @@ impl Dialog {
                 let answer = confirm(ui, "confirm", title, text, yes, *dangerous)?;
                 Some(go.take().filter(|_| answer).map(|go| *go))
             }
-            Dialog::Extract(form) => form.frame(ui),
+            Dialog::Extract(form) => {
+                let mut result = None;
+                let (width, height) = form.size();
+                ui.dialog("extract-to", width, height, |ui, card| result = form.body(ui, card));
+                result
+            }
             Dialog::Archives(files) => archives(ui, files),
             Dialog::Compress(form) => {
                 let mut result = None;
@@ -200,70 +207,133 @@ impl ExtractForm {
         Go::Jobs(self.requests().into_iter().map(Request::Extract).collect())
     }
 
-    fn frame(&mut self, ui: &mut Ui) -> Option<Option<Go>> {
-        const PLACE: f32 = 42.0;
-        const SWITCH: f32 = 46.0;
+    const PLACE: f32 = 42.0;
+    const SWITCH: f32 = 46.0;
+
+    /// With room for everything in it. Another folder makes it higher.
+    fn size(&mut self) -> (f32, f32) {
         if let Some(folder) = self.picked.take() {
             config::remember_folder(&folder);
             self.at = self.offer(icon::FOLDER, "", Some(folder));
         }
-        let mut result = None;
-        let switches = SWITCH * if self.can_delete { 2.0 } else { 1.0 } + if self.config.expert { 104.0 } else { 0.0 };
-        let height = 72.0 + (self.places.len() + 1) as f32 * (PLACE + 5.0) + 15.0 + switches + 66.0;
-        ui.dialog("extract-to", 460.0, height, |ui, card| {
-            let (c, t) = (ui.c, ui.t);
-            let mut head = card.inset_xy(24.0, 20.0);
-            c.text(head.cut_top(24.0, 2.0), tr("어디에 풀까요?", "Where should it be extracted?"), HEADING, Align::Left, t.text);
-            c.text(head.cut_top(18.0, 0.0), &self.what, SMALL, Align::Left, t.dim);
-            let view = Rect::new(card.x + 1.0, card.y + 72.0, card.w - 2.0, card.h - 72.0 - 66.0);
-            self.content = ui.scroll_area("extract-rows", view, self.content, |ui, rows| {
-                let mut body = rows.inset_xy(23.0, 4.0);
-                for i in 0..self.places.len() {
-                    let (glyph, label, path) = &self.places[i];
-                    let row = body.cut_top(PLACE, 5.0);
-                    let (clicked, double) = place_row(ui, id(("target", i)), row, *glyph, label, &path.to_string_lossy(), self.at == i);
-                    if clicked {
-                        self.at = i;
-                    }
-                    if double {
-                        result = Some(Some(self.start()));
-                    }
-                }
-                let (pick, _) = place_row(ui, id("other-target"), body.cut_top(PLACE, 12.0), icon::MORE, tr("다른 폴더 고르기…", "Choose another folder…"), "", false);
-                if pick {
-                    let (picked, folder) = (self.picked.clone(), self.places[self.at].2.clone());
-                    ui.later(move |hwnd| *picked.borrow_mut() = shell::pick_folder(hwnd, tr("어디에 풀까요?", "Where should it be extracted?"), Some(&folder)));
-                }
-                let row = body.cut_top(SWITCH, 0.0);
-                ui.switch("new-folder", row, tr("새 폴더를 만들어 풀기", "Extract into a new folder"), tr("압축파일 이름으로 폴더를 만듭니다", "The folder is named after the archive"), &mut self.new_folder);
-                if self.can_delete {
-                    let row = body.cut_top(SWITCH, 0.0);
-                    ui.switch("then-delete", row, tr("다 풀리면 압축파일 삭제", "Delete the archive afterwards"), tr("하나라도 문제가 있으면 지우지 않습니다", "It is kept if anything goes wrong"), &mut self.delete);
-                }
-                let mut page = Page::new(ui, &mut self.config, body, "extract", false);
-                page.choice(Experts, tr("같은 이름이 있으면", "If names already exist"), tr("새 폴더 없이 풀 때", "Only without a new folder"), &named(&SAME_NAMES), |c| &mut c.same_names);
-                page.switch(Experts, tr("쓸모없는 파일 빼기", "Leave out useless files"), tr("__MACOSX, .DS_Store, Thumbs.db 따위", "Things like __MACOSX, .DS_Store and Thumbs.db"), |c| &mut c.without_junk);
-                page.bottom() + 4.0
-            });
+        let switches = Self::SWITCH * if self.can_delete { 2.0 } else { 1.0 } + if self.config.expert { 104.0 } else { 0.0 };
+        (460.0, 72.0 + (self.places.len() + 1) as f32 * (Self::PLACE + 5.0) + 15.0 + switches + 66.0)
+    }
 
-            let mut row = Rect::new(card.x + 24.0, card.bottom() - 54.0, card.w - 48.0, 38.0);
-            let label = if self.delete && self.can_delete { tr("풀고 삭제", "Extract and delete") } else { tr("여기에 풀기", "Extract here") };
-            let go = ui.button("extract-go", row.cut_right(ui.button_width(label, true), 8.0), Some(icon::ZIP), label, Look::Primary);
-            let cancel = ui.button("extract-cancel", row.cut_right(76.0, 0.0), None, tr("취소", "Cancel"), Look::Normal);
-            // Only now, because Enter belongs to the button that has the keyboard.
-            if cancel || ui.key(VK_ESCAPE) {
-                result = Some(None);
-            } else if go || ui.key(VK_RETURN) {
-                result = Some(Some(self.start()));
+    /// `Some` when it is over, with what is to be done or without.
+    fn body(&mut self, ui: &mut Ui, card: Rect) -> Option<Option<Go>> {
+        const PLACE: f32 = ExtractForm::PLACE;
+        const SWITCH: f32 = ExtractForm::SWITCH;
+        let mut result = None;
+        let (c, t) = (ui.c, ui.t);
+        let mut head = card.inset_xy(24.0, 20.0);
+        c.text(head.cut_top(24.0, 2.0), tr("어디에 풀까요?", "Where should it be extracted?"), HEADING, Align::Left, t.text);
+        c.text(head.cut_top(18.0, 0.0), &self.what, SMALL, Align::Left, t.dim);
+        let view = Rect::new(card.x + 1.0, card.y + 72.0, card.w - 2.0, card.h - 72.0 - 66.0);
+        self.content = ui.scroll_area("extract-rows", view, self.content, |ui, rows| {
+            let mut body = rows.inset_xy(23.0, 4.0);
+            for i in 0..self.places.len() {
+                let (glyph, label, path) = &self.places[i];
+                let row = body.cut_top(PLACE, 5.0);
+                let (clicked, double) = place_row(ui, id(("target", i)), row, *glyph, label, &path.to_string_lossy(), self.at == i);
+                if clicked {
+                    self.at = i;
+                }
+                if double {
+                    result = Some(Some(self.start()));
+                }
             }
-            if ui.key(VK_DOWN) {
-                self.at = (self.at + 1).min(self.places.len() - 1);
+            let (pick, _) = place_row(ui, id("other-target"), body.cut_top(PLACE, 12.0), icon::MORE, tr("다른 폴더 고르기…", "Choose another folder…"), "", false);
+            if pick {
+                let (picked, folder) = (self.picked.clone(), self.places[self.at].2.clone());
+                ui.later(move |hwnd| *picked.borrow_mut() = shell::pick_folder(hwnd, tr("어디에 풀까요?", "Where should it be extracted?"), Some(&folder)));
             }
-            if ui.key(VK_UP) {
-                self.at = self.at.saturating_sub(1);
+            let row = body.cut_top(SWITCH, 0.0);
+            ui.switch("new-folder", row, tr("새 폴더를 만들어 풀기", "Extract into a new folder"), tr("압축파일 이름으로 폴더를 만듭니다", "The folder is named after the archive"), &mut self.new_folder);
+            if self.can_delete {
+                let row = body.cut_top(SWITCH, 0.0);
+                ui.switch("then-delete", row, tr("다 풀리면 압축파일 삭제", "Delete the archive afterwards"), tr("하나라도 문제가 있으면 지우지 않습니다", "It is kept if anything goes wrong"), &mut self.delete);
             }
+            let mut page = Page::new(ui, &mut self.config, body, "extract", false);
+            page.choice(Experts, tr("같은 이름이 있으면", "If names already exist"), tr("새 폴더 없이 풀 때", "Only without a new folder"), &named(&SAME_NAMES), |c| &mut c.same_names);
+            page.switch(Experts, tr("쓸모없는 파일 빼기", "Leave out useless files"), tr("__MACOSX, .DS_Store, Thumbs.db 따위", "Things like __MACOSX, .DS_Store and Thumbs.db"), |c| &mut c.without_junk);
+            page.bottom() + 4.0
         });
+
+        let mut row = Rect::new(card.x + 24.0, card.bottom() - 54.0, card.w - 48.0, 38.0);
+        let label = if self.delete && self.can_delete { tr("풀고 삭제", "Extract and delete") } else { tr("여기에 풀기", "Extract here") };
+        let go = ui.button("extract-go", row.cut_right(ui.button_width(label, true), 8.0), Some(icon::ZIP), label, Look::Primary);
+        let cancel = ui.button("extract-cancel", row.cut_right(76.0, 0.0), None, tr("취소", "Cancel"), Look::Normal);
+        // Only now, because Enter belongs to the button that has the keyboard.
+        if cancel || ui.key(VK_ESCAPE) {
+            result = Some(None);
+        } else if go || ui.key(VK_RETURN) {
+            result = Some(Some(self.start()));
+        }
+        if ui.key(VK_DOWN) {
+            self.at = (self.at + 1).min(self.places.len() - 1);
+        }
+        if ui.key(VK_UP) {
+            self.at = self.at.saturating_sub(1);
+        }
         result
+    }
+}
+
+/// The question as a window of its own.
+struct ExtractWindow {
+    form: ExtractForm,
+    size: (f32, f32),
+}
+
+impl ExtractWindow {
+    /// `None` if there is nothing to extract.
+    fn new(archives: Vec<PathBuf>, config: Config) -> Option<ExtractWindow> {
+        let home = archives.first()?.parent().unwrap_or(Path::new(".")).to_path_buf();
+        // Whoever deletes a book after extracting it has lost it.
+        let can_delete = !archives.iter().any(|archive| kind_of(&archive.to_string_lossy()) == Kind::Book);
+        let requests: Vec<_> = archives.into_iter().map(|archive| ExtractRequest::new(archive, false)).collect();
+        let what = title_of(&requests);
+        let mut form = ExtractForm::with(requests, home, what, can_delete, config);
+        let (width, height) = form.size();
+        Some(ExtractWindow { form, size: (width, height + TOP) })
+    }
+}
+
+/// Asks where to extract these archives to. Everything else happens in the window with the progress.
+pub fn open_extract(archives: Vec<PathBuf>) {
+    let Some(content) = ExtractWindow::new(archives, Config::load()) else { return };
+    let options = window::Options {
+        title: tr("다른 곳에 풀기 - 도봉집", "Extract to - DobongZip").into(),
+        width: content.size.0,
+        height: content.size.1,
+        min: (400.0, 320.0),
+        resizable: false,
+        place: None,
+        on_place: None,
+        size: WindowSize::AsBefore,
+        over: None,
+    };
+    let _ = window::open(options, |_: Waker| Box::new(content));
+}
+
+impl View for ExtractWindow {
+    fn frame(&mut self, ui: &mut Ui) {
+        let window = ui.window();
+        draw_ground(ui);
+        ui.drag_area(Rect { h: 40.0, ..window });
+        ui.caption_buttons(40.0, true, false);
+        let (width, height) = self.form.size();
+        if std::mem::replace(&mut self.size, (width, height + TOP)) != self.size {
+            let (width, height) = self.size;
+            ui.later(move |hwnd| window::set_size(hwnd, width, height));
+        }
+        if let Some(go) = self.form.body(ui, Rect { y: TOP, h: window.h - TOP, ..window }) {
+            if let Some(Go::Jobs(requests)) = go {
+                ui.later(move |_| jobview::open(requests, None, None));
+            }
+            ui.s.close = true;
+        }
     }
 }
 
@@ -323,5 +393,39 @@ mod tests {
         let one = ExtractRequest { layout: Some(Layout::Flat), ..request };
         let form = ExtractForm::with(vec![one], home, String::new(), true, Config::default());
         assert!(!form.new_folder);
+    }
+
+    /// Explorer hands over whatever is selected, and there is no other window around it.
+    #[test]
+    fn the_question_can_be_a_window_of_its_own() {
+        use crate::{gfx::Canvas, theme::LIGHT, ui::{Key, State}};
+        let folder = PathBuf::from(r"C:\없는 폴더\받은 것");
+        let open = |names: &[&str]| ExtractWindow::new(names.iter().map(|name| folder.join(name)).collect(), Config::default());
+        assert!(open(&[]).is_none());
+        let what = |names: &[&str]| open(names).map(|window| (window.form.what.clone(), window.form.can_delete)).unwrap();
+        assert_eq!((what(&["a.zip"]), what(&["a.zip", "b.7z"])), (("a.zip".into(), true), ("압축파일 2개".into(), true)));
+        assert_eq!((what(&["a.epub"]), what(&["알 수 없음.pak"]).1), (("a.epub".into(), false), true));
+
+        // Whether it closes, and how many jobs begin then.
+        let press = |code: VIRTUAL_KEY| {
+            let mut content = open(&["a.zip", "b.7z"]).unwrap();
+            let c = Canvas::offscreen(content.size.0, content.size.1, 1.0).unwrap();
+            let mut state = State::default();
+            for keys in [Vec::new(), vec![Key { code: code.0, ctrl: false, shift: false, alt: false, again: false }]] {
+                assert!(!state.close && state.later.is_empty());
+                state.input.keys = keys;
+                let mut ui = Ui::begin(&c, LIGHT, &mut state);
+                content.frame(&mut ui);
+                ui.end();
+            }
+            (state.close, state.later.len())
+        };
+        assert_eq!([VK_RETURN, VK_ESCAPE, VK_DOWN].map(press), [(true, 1), (true, 0), (false, 0)]);
+        // All of them go to the folder that was chosen.
+        let mut window = open(&["a.zip", "b.7z"]).unwrap();
+        window.form.at = window.form.offer(icon::FOLDER, "", Some(r"D:\다른 곳".into()));
+        let requests = window.form.requests();
+        assert!(requests.len() == 2 && requests.iter().all(|r| r.destination == Some(r"D:\다른 곳".into()) && !r.delete));
+        crate::gfx::shutdown();
     }
 }

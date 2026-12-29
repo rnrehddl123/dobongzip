@@ -1,7 +1,6 @@
 //! The picture viewer, a page of the main window. Reads straight from archives, without extracting anything
 //! to the disk. Shows photos one by one, comics like a book, and web comics as one long strip.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,10 +29,10 @@ use crate::pairs::{self, Pairs, Shift};
 use crate::pdf::Pdf;
 use crate::place::{Bundle, Place};
 use crate::session::StayAlive;
-use crate::store::{affordable, Store};
+use crate::store::{affordable, Reach, Store};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, LIGHT, SMALL, SMALL_STRONG, STRONG};
-use crate::tree::{kind_of, Kind};
+use crate::tree::{is_in_cloud, kind_of, Kind};
 use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Ui};
 use crate::window::Waker;
 use crate::{keep, polish, prompts, shell};
@@ -71,11 +70,15 @@ fn order_in(origin: &Origin, config: &Config) -> Order {
 
 /// Puts entries in order that are sorted by their names already.
 fn arrange<T>(entries: &mut [T], order: Order, date: impl Fn(&T) -> u64) {
-    match order {
-        Order::Name => {}
-        Order::Newest => entries.sort_by_key(|e| Reverse(date(e))),
-        Order::Oldest => entries.sort_by_key(date),
-    }
+    let newest = match order {
+        Order::Name => return,
+        Order::Newest => true,
+        Order::Oldest => false,
+    };
+    entries.sort_by_key(|e| {
+        let value = date(e);
+        if newest { u64::MAX - value } else { value }
+    });
 }
 
 pub struct Entry {
@@ -180,14 +183,14 @@ impl Album {
         let opened = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         // Whoever opens it may have written the name differently than it is on the disk.
         let loosely = opened.to_lowercase();
-        let mut found: Vec<(String, u64, u64)> = std::fs::read_dir(folder)?
+        let mut found: Vec<(String, u64, bool, u64)> = std::fs::read_dir(folder)?
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // A file that was opened on purpose is shown whatever its name says.
                 let wanted = kind_of(&name) == Kind::Image || name.to_lowercase() == loosely;
                 let meta = entry.metadata().ok().filter(|m| wanted && m.is_file())?;
-                Some((name, meta.len(), meta.last_write_time()))
+                Some((name, meta.len(), is_in_cloud(meta.file_attributes()), meta.last_write_time()))
             })
             .collect();
         // Like in Explorer.
@@ -196,8 +199,9 @@ impl Album {
         arrange(&mut found, order, |(.., date)| *date);
         let same = found.iter().position(|(name, ..)| *name == opened);
         let start = same.or_else(|| found.iter().position(|(name, ..)| name.to_lowercase() == loosely)).ok_or(std::io::ErrorKind::NotFound)?;
-        let store = Arc::new(Store::files(found.iter().map(|(name, ..)| folder.join(name)).collect()));
-        let entries = found.into_iter().enumerate().map(|(i, (name, size, _))| Entry { id: i as u32, name, size }).collect();
+        let in_cloud = (0..).zip(&found).filter(|(_, (_, _, in_cloud, _))| *in_cloud).map(|(i, _)| i).collect();
+        let store = Arc::new(Store::files_and_cloud(found.iter().map(|(name, ..)| folder.join(name)).collect(), in_cloud));
+        let entries = found.into_iter().enumerate().map(|(i, (name, size, ..))| Entry { id: i as u32, name, size }).collect();
         Ok((Album { store, entries, origin, whole: order == Order::Name, is_book: false, right_to_left: false }, start))
     }
 }
@@ -903,7 +907,9 @@ impl Show {
             let store = &self.album.store;
             // Without a way to read only their beginnings, all of the pages would have to be read.
             let is_worth_it = store.has_starts() || self.is_handy;
-            let unknown = |e: &&Entry| !self.sizes.contains_key(&e.id);
+            // Nobody waits for those that would have to be downloaded. They tell their size when somebody gets there.
+            self.silent.extend(self.album.entries.iter().map(|e| e.id).filter(|id| store.is_in_cloud(*id)));
+            let unknown = |e: &&Entry| !self.sizes.contains_key(&e.id) && !store.is_in_cloud(e.id);
             let pages: Vec<u32> = self.album.entries.iter().filter(unknown).map(|e| e.id).filter(|_| is_worth_it).collect();
             let urgent = self.album.entries[..near].iter().filter(unknown).count();
             self.measured = pages.is_empty();
@@ -1462,7 +1468,7 @@ impl Show {
         let ids: Vec<u32> = current.iter().map(|p| self.id(*p)).collect();
         let sharp = if self.needs_full(&current, fit) { ids.as_slice() } else { &[] };
         let urgent = sharp.iter().map(|id| (*id, Detail::Full)).chain(ids.iter().map(|id| (*id, fit))).collect();
-        let near = near.into_iter().map(|p| (self.id(p), fit)).collect();
+        let near = near.into_iter().map(|p| self.id(p)).filter(|id| !self.album.store.is_in_cloud(*id)).map(|id| (id, fit)).collect();
         // Of all others the first moment is enough until somebody gets there.
         self.pictures.want_near(urgent, near, if self.config.animate { ids } else { Vec::new() });
 
@@ -1520,7 +1526,7 @@ impl Show {
                 }
             }
         }
-        self.thumbs.want(wanted.into_iter().map(|p| (self.id(p), detail)));
+        self.thumbs.want(wanted.into_iter().map(|p| self.id(p)).filter(|id| !self.album.store.is_in_cloud(*id)).map(|id| (id, detail)));
     }
 
     /// The scaled-down version is not sharp enough for the current zoom.
@@ -1695,7 +1701,7 @@ impl Show {
                 let left = forward != self.right_to_left;
                 let corner = (if left { 0.0 } else { 1.0 }, if forward { 0.0 } else { 1.0 });
                 self.entry = Some(Enlargement { level, page: corner, window: corner });
-            } else if self.config.flip && calm && flight.is_over() && view.w > 0.0 {
+            } else if self.config.flip && ui.style.page_turns && calm && flight.is_over() && view.w > 0.0 {
                 let old = last.or_else(|| self.scene(ui, &before));
                 let new = self.scene(ui, current);
                 if let (Some(old), Some(new)) = (old, new) {
@@ -2191,7 +2197,7 @@ impl Show {
         }
         let near = (position..=(position + ahead).min(last)).chain((self.at.saturating_sub(2)..self.at).rev());
         let seen: Vec<u32> = (self.at..position).map(|p| self.id(p)).collect();
-        let near = near.map(|p| (self.id(p), detail)).collect();
+        let near = near.map(|p| self.id(p)).filter(|id| !self.album.store.is_in_cloud(*id)).map(|id| (id, detail)).collect();
         self.pictures.want_near(seen.iter().map(|id| (*id, detail)).collect(), near, if animate { seen } else { Vec::new() });
     }
 
@@ -2713,6 +2719,7 @@ impl Show {
         if !self.info.is_needed() || id == NOTHING {
             // Whoever wants to know something again may have gone on to another picture by then.
             self.facts = None;
+            self.reader.try_again();
             return;
         }
         if self.looked_at.0 != id {
@@ -2724,8 +2731,9 @@ impl Show {
         const PASSING: f64 = 0.06;
         if !is_file {
         } else if waited >= PASSING || self.facts.is_none() {
-            let near = [self.at, self.at + 1, self.at.wrapping_sub(1)].into_iter().filter(|p| *p < self.album.entries.len());
-            let wishes: Vec<_> = near.map(|p| facts::Wish { id: self.id(p), bytes: self.album.entries[p].size, path: self.path(p) }).collect();
+            let is_here = |p: usize| p == self.at || !self.album.store.is_in_cloud(self.id(p));
+            let near = [self.at, self.at + 1, self.at.wrapping_sub(1)].into_iter().filter(|p| *p < self.album.entries.len() && is_here(*p));
+            let wishes: Vec<_> = near.map(|p| facts::Wish { id: self.id(p), bytes: self.album.entries[p].size, path: self.path(p), reach: if p == self.at { Reach::Anywhere } else { Reach::Here } }).collect();
             self.reader.want(&wishes);
         } else {
             ui.wake_in(PASSING - waited);
@@ -3902,6 +3910,114 @@ mod tests {
         assert!(show.menu.take().is_some());
         with_ui(|ui| show.command(ui, command::FACTS));
         assert_eq!((press(&mut show, None, 0.0), show.info.level), (400.0, factsview::Level::Full));
+    }
+
+    /// OneDrive would download all of them, one after the other, for somebody who looks at a single one.
+    #[test]
+    fn only_the_picture_that_was_opened_comes_out_of_the_cloud() {
+        let _imaging = crate::decode::ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-cloud");
+        let picture = crate::gfx::png(&Pixels { width: 40, height: 60, data: vec![0x80; 40 * 60 * 4] }).unwrap();
+        let files: Vec<PathBuf> = (0..12).map(|i| folder.write(&format!("{i:02}.png"), &picture)).collect();
+        // Somebody may also need room on the disk when the folder is open already.
+        for (mode, is_late) in [PageMode::Single, PageMode::Comic, PageMode::Strip].into_iter().flat_map(|mode| [(mode, false), (mode, true)]) {
+            // The first two are here.
+            let put_in_cloud = || files[2..].iter().for_each(|file| crate::tree::tests::put_in_cloud(file));
+            files.iter().for_each(|file| crate::tree::tests::arrive(file));
+            if !is_late {
+                put_in_cloud();
+            }
+            let config = Config { preload: Amount::Large, ..Config::default() };
+            let (album, start) = Album::around(&files[4], &config).unwrap();
+            assert_eq!(album.store.is_in_cloud(2), !is_late);
+            put_in_cloud();
+            let mut show = Show::new(album, Begin::At(start), None, &config, Waker::none());
+            (show.mode, show.mode_chosen, show.film_shown) = (mode, true, true);
+            (show.info.level, show.strip_width) = (factsview::Level::Full, 400.0);
+            let c = Canvas::offscreen(1000.0, 500.0, 1.0).unwrap();
+            let mut state = crate::ui::State::default();
+            // Long enough for everything that is wanted to be read.
+            let mut look = |show: &mut Show| {
+                let mut quiet = 0;
+                for _ in 0..1000 {
+                    (state.time, state.dt) = (state.time + 0.03, 0.03);
+                    c.begin(Color::BLACK);
+                    let mut ui = Ui::begin(&c, DARK, &mut state);
+                    show.frame(&mut ui, Flight { shown: 1.0, cell: None }, false);
+                    show.film_shown = true;
+                    ui.end();
+                    c.end(false).unwrap();
+                    let is_busy = show.pictures.is_loading() || show.thumbs.is_loading() || show.reader.is_reading() || show.measure.is_some();
+                    quiet = if is_busy || !show.sizes.contains_key(&show.current()) { 0 } else { quiet + 1 };
+                    if quiet > 20 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(quiet > 20 && !show.pictures.is_broken(show.current()), "{mode:?} {is_late}");
+                (0..12).filter(|i| !crate::tree::tests::is_away(&files[*i as usize])).collect::<Vec<u32>>()
+            };
+            // In a comic the page next to it can be seen as well, and in a strip whatever fits into the window.
+            let seen = look(&mut show);
+            let expected: &[u32] = match mode {
+                PageMode::Comic => &[0, 1, 3, 4],
+                _ => &[0, 1, 4],
+            };
+            assert_eq!(seen, expected, "{mode:?} {is_late}");
+            // Whoever goes on gets the next one.
+            let next = show.position_of(5).unwrap();
+            with_ui(|ui| show.go(ui, next));
+            let seen = look(&mut show);
+            assert!(seen.contains(&5) && !seen.contains(&2) && !seen.contains(&7), "{mode:?} {is_late} {seen:?}");
+        }
+    }
+
+    /// Somebody has no connection, and looks at a picture that would have to be downloaded.
+    #[test]
+    fn a_picture_that_does_not_arrive_is_asked_for_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _imaging = crate::decode::ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-offline");
+        let picture = crate::gfx::png(&Pixels { width: 40, height: 60, data: vec![0x80; 40 * 60 * 4] }).unwrap();
+        let files: Vec<PathBuf> = (0..3).map(|i| folder.write(&format!("{i}.png"), &picture)).collect();
+        crate::tree::tests::put_in_cloud(&files[1]);
+        let _locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&files[1]).unwrap();
+        let (album, start) = Album::around(&files[1], &Config::default()).unwrap();
+        assert!(album.store.is_in_cloud(1));
+        let store = album.store.clone();
+        let mut show = Show::new(album, Begin::At(start), None, &Config::default(), Waker::none());
+        let c = Canvas::offscreen(1000.0, 500.0, 1.0).unwrap();
+        let mut state = crate::ui::State::default();
+        // Until nothing is read any more. Returns how many files have been read so far.
+        let mut look = |show: &mut Show, level: factsview::Level| {
+            show.info.level = level;
+            let mut quiet = 0;
+            for _ in 0..3000 {
+                (state.time, state.dt) = (state.time + 0.03, 0.03);
+                c.begin(Color::BLACK);
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                show.frame(&mut ui, Flight { shown: 1.0, cell: None }, false);
+                ui.end();
+                c.end(false).unwrap();
+                let is_busy = show.pictures.is_loading() || show.thumbs.is_loading() || show.reader.is_reading() || show.measure.is_some();
+                quiet = if is_busy { 0 } else { quiet + 1 };
+                if quiet > 50 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(quiet > 50, "it never comes to an end after {} files", store.reads());
+            store.reads()
+        };
+        let before = look(&mut show, factsview::Level::Off);
+        // Those next to it are read as well, each of them once, and what can be seen from outside is said about it.
+        assert_eq!(look(&mut show, factsview::Level::Full), before + 3);
+        assert_eq!([0, 1, 2].map(|id| show.reader.get(id).is_some()), [true, false, true]);
+        assert_eq!(show.facts.as_ref().map(|(_, facts)| facts.name.as_str()), Some("1.png"));
+        assert_eq!(look(&mut show, factsview::Level::Full), before + 3);
+        // Whoever closes the column and opens it again wants to know whether it is there by now.
+        assert_eq!(look(&mut show, factsview::Level::Off), before + 3);
+        assert_eq!(look(&mut show, factsview::Level::Full), before + 4);
     }
 
     /// Hands over a frame, in which nothing is drawn.

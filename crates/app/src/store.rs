@@ -14,11 +14,21 @@ use dz_engine::streams::lock;
 use dz_engine::{util, Archive, ArchiveInfo, Control};
 
 use crate::pdf::Pdf;
+use crate::tree;
 
 /// Larger files are not treated as pictures.
 const LARGEST: usize = 512 << 20;
 
 pub type Bytes = Arc<Vec<u8>>;
+
+/// How far somebody goes for a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// To the cloud if need be, because somebody looks at this very picture.
+    Anywhere,
+    /// Only to the disk. What may be useful later on is not worth a download.
+    Here,
+}
 
 /// Hears of every picture that has come out of a solid archive, and says whether it wants to hear of more.
 pub type Listener = Box<dyn Fn() -> bool + Send + Sync>;
@@ -35,8 +45,8 @@ fn part_of(free: u64, share: u64, least: usize, most: usize) -> usize {
 pub struct Store(Arc<Inner>, #[cfg(test)] AtomicUsize);
 
 enum Inner {
-    /// Pictures are numbered by their position in this list.
-    Files(Vec<PathBuf>, Option<Turn>),
+    /// Pictures are numbered by their position in this list. The last ones are only in the cloud so far.
+    Files(Vec<PathBuf>, Option<Turn>, Mutex<HashSet<u32>>),
     /// Pictures are numbered by their index in the archive.
     Archive(Box<Shelf>),
     /// The pages of a PDF file, which only become pictures when they are needed.
@@ -127,16 +137,28 @@ impl Store {
         )
     }
 
-    /// How many pictures have been read as a whole.
+    /// How many pictures have been read as a whole. One that was left in the cloud does not count.
     #[cfg(test)]
     pub fn reads(&self) -> usize {
         self.1.load(Ordering::Relaxed)
     }
 
-    /// All of them are on the same disk.
+    #[cfg(test)]
     pub fn files(files: Vec<PathBuf>) -> Store {
+        Store::files_and_cloud(files, HashSet::new())
+    }
+
+    /// All of them are on the same disk, but some, by their numbers, would have to be downloaded first.
+    pub fn files_and_cloud(files: Vec<PathBuf>, in_cloud: HashSet<u32>) -> Store {
         let turn = files.first().and_then(|file| Turn::on(file));
-        Store::new(Inner::Files(files, turn))
+        Store::new(Inner::Files(files, turn, Mutex::new(in_cloud)))
+    }
+
+    /// Whether a picture would have to be downloaded, which only happens for somebody who wants to see that very one. It can
+    /// be read like all others, and then it is here. This is what was found last, without looking anew: files may go back to the
+    /// cloud at any time, which only those who read them find out.
+    pub fn is_in_cloud(&self, picture: u32) -> bool {
+        matches!(&*self.0, Inner::Files(_, _, in_cloud) if lock(in_cloud).contains(&picture))
     }
 
     /// `pictures` are the item indices that may be asked for.
@@ -169,7 +191,7 @@ impl Store {
     /// When a picture was written, in the ticks of Windows.
     pub fn modified(&self, picture: u32) -> Option<u64> {
         match &*self.0 {
-            Inner::Files(files, _) => Some(files.get(picture as usize)?.metadata().ok()?.last_write_time()),
+            Inner::Files(files, ..) => Some(files.get(picture as usize)?.metadata().ok()?.last_write_time()),
             Inner::Archive(shelf) => shelf.info.items.iter().find(|item| item.index == picture)?.modified,
             Inner::Pages(_) => None,
         }
@@ -201,7 +223,7 @@ impl Store {
     /// Whoever is in no hurry lets others go first who want to read whole pictures from the same hard disk.
     pub fn make_way(&self, stop: &Control) {
         let turn = match &*self.0 {
-            Inner::Files(_, turn) => turn.as_ref(),
+            Inner::Files(_, turn, _) => turn.as_ref(),
             Inner::Archive(shelf) => shelf.one_reader.as_ref(),
             Inner::Pages(_) => None,
         };
@@ -238,31 +260,52 @@ impl Store {
         }
     }
 
-    /// At least the first `count` bytes of a picture, if it has so many. Otherwise the same as [`Store::read`].
-    pub fn read_start(&self, picture: u32, count: usize, stop: &Control) -> Option<Bytes> {
+    /// At least the first `count` bytes of a picture, if it has so many. Otherwise the same as [`Store::read_from`].
+    pub fn read_start(&self, picture: u32, count: usize, reach: Reach, stop: &Control) -> Option<Bytes> {
         match &*self.0 {
-            Inner::Files(files, turn) => Turn::read(turn.as_ref(), false, || {
+            Inner::Files(files, turn, in_cloud) => Turn::read(turn.as_ref(), false, || {
+                let (path, _) = look_at(files, in_cloud, picture, reach)?;
                 let mut data = Vec::with_capacity(count);
-                File::open(files.get(picture as usize)?).ok()?.take(count as u64).read_to_end(&mut data).ok()?;
+                File::open(path).ok()?.take(count as u64).read_to_end(&mut data).ok()?;
+                #[cfg(test)]
+                tree::tests::arrive(path);
                 Some(Arc::new(data))
             }),
             Inner::Archive(shelf) if shelf.solid.is_none() => shelf.read_with(false, |archive| archive.read_start(picture, count).ok()),
-            _ => self.read(picture, stop),
+            _ => self.read_from(picture, reach, stop),
         }
     }
 
-    /// Blocks until the picture is there. `None` if it cannot be read or `stop` was cancelled.
+    /// For somebody who wants to have this very picture, wherever it is.
     pub fn read(&self, picture: u32, stop: &Control) -> Option<Bytes> {
+        self.read_from(picture, Reach::Anywhere, stop)
+    }
+
+    /// Blocks until the picture is there. `None` if it cannot be read, if it is out of reach or `stop` was cancelled.
+    pub fn read_from(&self, picture: u32, reach: Reach, stop: &Control) -> Option<Bytes> {
         #[cfg(test)]
-        self.1.fetch_add(1, Ordering::Relaxed);
+        let count = || _ = self.1.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if !matches!(&*self.0, Inner::Files(..)) {
+            count();
+        }
         match &*self.0 {
-            Inner::Files(files, turn) => Turn::read(turn.as_ref(), true, || {
-                let path = files.get(picture as usize)?;
+            Inner::Files(files, turn, in_cloud) => Turn::read(turn.as_ref(), true, || {
                 // Whoever has waited for a turn may not be needed any more.
-                if stop.is_cancelled() || path.metadata().ok()?.len() > LARGEST as u64 {
+                if stop.is_cancelled() {
                     return None;
                 }
-                std::fs::read(path).ok().map(Arc::new)
+                let (path, size) = look_at(files, in_cloud, picture, reach)?;
+                if size > LARGEST as u64 {
+                    return None;
+                }
+                #[cfg(test)]
+                count();
+                let data = std::fs::read(path).ok()?;
+                #[cfg(test)]
+                tree::tests::arrive(path);
+                lock(in_cloud).remove(&picture);
+                Some(Arc::new(data))
             }),
             Inner::Pages(pdf) => pdf.picture(picture, stop).map(Arc::new),
             Inner::Archive(shelf) => match &shelf.solid {
@@ -284,6 +327,18 @@ impl Store {
             },
         }
     }
+}
+
+/// A file that is about to be read, and its size. Files go back to the cloud whenever somebody needs their room, also after the
+/// folder was listed. So this looks anew, as late as possible.
+fn look_at<'a>(files: &'a [PathBuf], in_cloud: &Mutex<HashSet<u32>>, picture: u32, reach: Reach) -> Option<(&'a Path, u64)> {
+    let path = files.get(picture as usize)?;
+    let about = path.metadata().ok()?;
+    if reach == Reach::Here && tree::is_in_cloud(about.file_attributes()) {
+        lock(in_cloud).insert(picture);
+        return None;
+    }
+    Some((path, about.len()))
 }
 
 impl Drop for Store {
@@ -376,7 +431,7 @@ impl Solid {
     }
 
     fn write_out(&self, data: &[u8]) -> Option<Piece> {
-        let folder = std::env::temp_dir();
+        let folder = crate::portable::temp();
         if util::free_space(&folder)? < (2 << 30) + data.len() as u64 {
             return None;
         }
@@ -384,6 +439,7 @@ impl Solid {
         if spill.is_none() {
             const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
             const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+            std::fs::create_dir_all(&folder).ok()?;
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -452,8 +508,8 @@ mod tests {
         let stop = Control::default();
         let folder = Store::files(files.clone());
         assert_eq!(*folder.read(3, &stop).unwrap(), content(3));
-        assert_eq!(*folder.read_start(3, 100, &stop).unwrap(), content(3)[..100]);
-        assert!(folder.read(99, &stop).is_none() && folder.read_start(99, 100, &stop).is_none());
+        assert_eq!(*folder.read_start(3, 100, Reach::Here, &stop).unwrap(), content(3)[..100]);
+        assert!(folder.read(99, &stop).is_none() && folder.read_start(99, 100, Reach::Here, &stop).is_none());
 
         for kind in [Kind::Zip, Kind::SevenZip] {
             let output = root.join(format!("a.{}", kind.extension()));
@@ -466,7 +522,7 @@ mod tests {
             assert_eq!(store.has_starts(), info.is_random_access_read());
             for n in [11, 0, 7, 7, 3] {
                 for count in [100, 1 << 20] {
-                    let start = store.read_start(find(n), count, &stop).unwrap();
+                    let start = store.read_start(find(n), count, Reach::Here, &stop).unwrap();
                     assert!(start.len() >= count.min(content(n).len()) && content(n).starts_with(&start));
                 }
                 assert_eq!(*store.read(find(n), &stop).unwrap(), content(n), "{kind:?} {n}");
@@ -475,6 +531,47 @@ mod tests {
             assert!(store.read(9999, &stop).is_none());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_picture_in_the_cloud_is_here_once_somebody_has_read_it() {
+        let dir = crate::stream::tests::Folder::new("cloud-store");
+        let files = vec![dir.write("0.jpg", "here"), dir.write("1.jpg", "far away"), dir.0.join("2.jpg")];
+        let (store, stop) = (Store::files_and_cloud(files.clone(), HashSet::from([1, 2])), Control::default());
+        let in_cloud = || [0, 1, 2, 99].map(|n| store.is_in_cloud(n));
+        assert_eq!(in_cloud(), [false, true, true, false]);
+        // Asking for it does not change anything, but reading does. One that did not arrive is still there.
+        store.request(1);
+        assert_eq!((store.is_ready(1), in_cloud()), (true, [false, true, true, false]));
+        assert_eq!(*store.read(1, &stop).unwrap(), b"far away");
+        assert!(store.read(2, &stop).is_none());
+        assert_eq!(in_cloud(), [false, false, true, false]);
+        assert!(!Store::files(files).is_in_cloud(1));
+    }
+
+    /// Somebody frees room on the disk while the folder is open.
+    #[test]
+    fn a_picture_may_go_to_the_cloud_at_any_time() {
+        let dir = crate::stream::tests::Folder::new("cloud-later");
+        let files = vec![dir.write("0.jpg", "here"), dir.write("1.jpg", "far away")];
+        let (store, stop) = (Store::files(files.clone()), Control::default());
+        let in_cloud = || [0, 1].map(|n| (store.is_in_cloud(n), tree::tests::is_away(&files[n as usize])));
+        tree::tests::put_in_cloud(&files[1]);
+        assert_eq!(in_cloud(), [(false, false), (false, true)]);
+        // Nobody reads it in advance, neither as a whole nor its beginning.
+        assert!(store.read_start(1, 3, Reach::Here, &stop).is_none());
+        assert_eq!((in_cloud(), store.reads()), ([(false, false), (true, true)], 0));
+        assert!(store.read_from(1, Reach::Here, &stop).is_none());
+        assert_eq!((store.read_from(0, Reach::Here, &stop).unwrap().len(), store.reads()), (4, 1));
+        assert_eq!(in_cloud(), [(false, false), (true, true)]);
+        // Somebody looks at it, and afterwards it is like all others.
+        assert_eq!((store.read(1, &stop).unwrap().len(), store.reads()), (8, 2));
+        assert_eq!(in_cloud(), [(false, false); 2]);
+        assert!(store.read_from(1, Reach::Here, &stop).is_some());
+        // The same once more, for somebody who only needs the beginning.
+        tree::tests::put_in_cloud(&files[1]);
+        assert_eq!(*store.read_start(1, 3, Reach::Anywhere, &stop).unwrap(), b"far");
+        assert_eq!(in_cloud(), [(false, false); 2]);
     }
 
     #[test]
@@ -523,12 +620,12 @@ mod tests {
     fn whoever_is_in_no_hurry_waits_for_whole_pictures() {
         let (turn, stop) = (Turn::default(), Control::default());
         turn.pictures.store(1, Ordering::Relaxed);
-        let store = Store::new(Inner::Files(vec![PathBuf::from("nothing")], Some(turn)));
+        let store = Store::new(Inner::Files(vec![PathBuf::from("nothing")], Some(turn), Mutex::default()));
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| store.make_way(&stop));
             std::thread::sleep(Duration::from_millis(50));
             assert!(!waiting.is_finished());
-            let Inner::Files(_, Some(turn)) = &*store.0 else { unreachable!() };
+            let Inner::Files(_, Some(turn), _) = &*store.0 else { unreachable!() };
             turn.pictures.store(0, Ordering::Relaxed);
             waiting.join().unwrap();
             // Those who read are counted, and leave when they are done.

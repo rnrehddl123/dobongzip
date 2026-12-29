@@ -12,8 +12,10 @@ use windows::core::HSTRING;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
 
-fn log_path() -> PathBuf {
-    app_data_dir().join("crash.log")
+use crate::portable;
+
+pub fn log_path() -> PathBuf {
+    portable::current().map_or_else(app_data_dir, |own| own.root().join("crash")).join("crash.log")
 }
 
 /// The message about the end is on the screen. It keeps the windows running, which stopped in the middle of something.
@@ -41,7 +43,7 @@ fn describe(info: &PanicHookInfo) -> String {
     )
 }
 
-fn write_down(line: &str) -> std::io::Result<()> {
+pub fn write_down(line: &str) -> std::io::Result<()> {
     let path = log_path();
     std::fs::create_dir_all(path.parent().unwrap())?;
     // Old entries are of no use to anyone.
@@ -58,9 +60,23 @@ fn is_silent(arguments: &[String]) -> bool {
     first == "--sweep" || first == "--uninstall" && arguments.iter().any(|a| a == "--quiet")
 }
 
+fn runs_silently() -> bool {
+    is_silent(&std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>())
+}
+
+/// Ends the program before it has begun with anything, and says why.
+pub fn give_up(reason: &str) -> ! {
+    if cfg!(debug_assertions) {
+        eprintln!("{reason}");
+    } else if !runs_silently() {
+        unsafe { MessageBoxW(None, &HSTRING::from(reason), &HSTRING::from(tr("도봉집", "DobongZip")), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+    }
+    std::process::exit(1)
+}
+
 /// Must be called before anything else.
 pub fn watch() {
-    let is_silent = is_silent(&std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>());
+    let is_silent = runs_silently();
     // While developing, a console is there to read the message.
     let is_trial = cfg!(debug_assertions);
     std::panic::set_hook(Box::new(move |info| {

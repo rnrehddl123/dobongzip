@@ -25,7 +25,8 @@ use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Programs, FOLDER
 use crate::config::KEY;
 use crate::explorer;
 use crate::icons::{icon_number, APP_ICON};
-use crate::registry;
+use crate::portable;
+use crate::registry::{self, Found, Saved};
 use crate::shell::{self, ShellThread};
 use crate::tree::PAPERS;
 use crate::update;
@@ -43,6 +44,7 @@ const EXE: &str = "DobongZip.exe";
 /// The shortcut keeps the name that it had at first when the language is changed.
 const LINKS: Text = Text("도봉집.lnk", "DobongZip.lnk");
 const DESCRIPTION: Text = Text("압축파일을 풀고, 사진과 동영상, 책을 바로 봅니다", "Extracts archives and opens pictures, videos and books right away");
+const NOT_UNDONE: Text = Text("이전 상태로 모두 되돌리지도 못했습니다. 다시 설치해 주세요.", "Not everything could be put back as it was, either. Please install it again.");
 
 /// Pictures that Windows can be asked to open with this program.
 pub const PICTURES: [&str; 13] =
@@ -161,14 +163,37 @@ fn register(exe: &Path, version: &str, menu: bool) -> bool {
     good & write_menu(exe, menu)
 }
 
+/// Takes the menu away, and with it what only older versions have written.
+fn erase_menu(exe: &Path) {
+    // Comes first: the keys above these go below, if they are empty by then.
+    explorer::former_keys().for_each(|key| registry::delete_tree(&key));
+    menu_lines(exe, true).erase();
+}
+
 fn write_menu(exe: &Path, on: bool) -> bool {
     // Older entries may have to go in both cases.
-    menu_lines(exe, true).erase();
+    erase_menu(exe);
     !on || menu_lines(exe, explorer_sees_classes()).write()
 }
 
+/// All that [`register`] and [`unregister`] may change, as it is now. The entries of another version can only be put back
+/// this way: this one would write its own, which the other one does not understand. An error if any of it cannot be read,
+/// because that would be missing afterwards.
+fn registered() -> Result<Vec<Saved>, String> {
+    let classes = file_types().into_iter().map(|(extension, ..)| format!(r"{CLASSES}\DobongZip.{extension}"));
+    let own = [UNINSTALL, APP_PATH, APPLICATION, CAPABILITIES].map(str::to_string).into_iter().chain(classes).chain(explorer::own_keys());
+    let shared = file_types().into_iter().map(|(extension, ..)| (format!(r"{CLASSES}\.{extension}\OpenWithProgids"), format!("DobongZip.{extension}")));
+    let shared = shared.chain([(REGISTERED.to_string(), "DobongZip".to_string())]);
+    let own = own.map(|key| Saved::tree(&key).map_err(|_| unreadable(&key)));
+    own.chain(shared.map(|(key, name)| Saved::value(&key, &name).map_err(|_| unreadable(&key)))).collect()
+}
+
+fn unreadable(key: &str) -> String {
+    trf!("지금 등록된 상태를 읽지 못해서, 아무것도 바꾸지 않고 멈췄습니다. 잠시 뒤에 다시 해 보세요.\n{key}", "Could not read what is registered now, so nothing was changed. Try again in a moment.\n{key}")
+}
+
 fn unregister(exe: &Path) {
-    menu_lines(exe, true).erase();
+    erase_menu(exe);
     for name in ["EstimatedSize", "NoModify", "NoRepair"] {
         registry::delete_value(UNINSTALL, name);
     }
@@ -201,6 +226,18 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Whether anything has this name. An error if Windows does not say, because whoever takes that for nothing may delete what
+/// is there.
+fn is_present(path: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    tests::may_look()?;
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Virus scanners look at new programs right after they were written and block them for a moment.
 fn patiently(work: impl Fn() -> io::Result<()>) -> io::Result<()> {
     patiently_if(|_| true, work)
@@ -229,25 +266,39 @@ pub fn launch(exe: &Path, argument: &str) -> io::Result<()> {
     patiently_if(is_blocked, || std::process::Command::new(exe).arg(argument).spawn()).map(drop)
 }
 
-/// The program in its place, and next to it the version that was there before.
+/// What was in the place of the program before.
+#[derive(Debug)]
+enum Before {
+    Nothing,
+    /// The very same file, which has not been touched.
+    Itself,
+    /// Another version, and where it is now.
+    Old(PathBuf),
+}
+
+/// The program in its place.
 #[derive(Debug)]
 struct Placed {
     exe: PathBuf,
-    old: Option<PathBuf>,
+    before: Before,
 }
 
 impl Placed {
     /// The new version is here to stay. As long as the old one is running, it cannot be deleted, see [`clean_up_old`].
     fn keep(self) -> PathBuf {
-        if let Some(old) = &self.old {
+        if let Before::Old(old) = &self.before {
             let _ = fs::remove_file(old);
         }
         self.exe
     }
 
-    /// Puts the old version back over the new one. False if there is none, or if it could not be moved.
+    /// Puts the old version back over the new one, or takes the new one away if there was none. False if that did not work.
     fn undo(&self) -> bool {
-        self.old.as_ref().is_some_and(|old| patiently(|| fs::rename(old, &self.exe)).is_ok())
+        match &self.before {
+            Before::Nothing => patiently(|| fs::remove_file(&self.exe)).is_ok(),
+            Before::Itself => true,
+            Before::Old(old) => patiently(|| fs::rename(old, &self.exe)).is_ok(),
+        }
     }
 }
 
@@ -255,13 +306,13 @@ impl Placed {
 fn place_program(own: &Path, folder: &Path) -> io::Result<Placed> {
     let target = folder.join(EXE);
     if is_same_file(own, &target) {
-        return Ok(Placed { exe: target, old: None });
+        return Ok(Placed { exe: target, before: Before::Itself });
     }
+    let replaces = is_present(&target)?;
     fs::create_dir_all(folder)?;
     // Written anew instead of copied: the mark of a downloaded file would make Windows ask again on every start.
     let fresh = folder.join(format!("DobongZip.{}.new", unique_id()));
     let old = folder.join(format!("DobongZip.{}.old", unique_id()));
-    let replaces = target.exists();
     let result = fs::write(&fresh, fs::read(own)?).and_then(|()| {
         // A running program can be renamed, but not replaced.
         if replaces {
@@ -269,33 +320,57 @@ fn place_program(own: &Path, folder: &Path) -> io::Result<Placed> {
         }
         patiently(|| fs::rename(&fresh, &target)).inspect_err(|_| {
             if replaces {
-                let _ = fs::rename(&old, &target);
+                let _ = patiently(|| fs::rename(&old, &target));
             }
         })
     });
     let _ = fs::remove_file(&fresh);
-    result.map(|()| Placed { exe: target, old: replaces.then_some(old) })
-}
-
-/// What was installed before.
-struct Before {
-    version: String,
-    menu: bool,
+    result.map(|()| Placed { exe: target, before: if replaces { Before::Old(old) } else { Before::Nothing } })
 }
 
 /// Puts the program into the folder and has it registered with its version and the menu. If that fails, the version from
-/// before is there again as if nothing had happened.
-fn put_in_place(own: &Path, folder: &Path, menu: bool, before: Option<&Before>, register: impl Fn(&Path, &str, bool) -> bool) -> Result<PathBuf, String> {
-    let placed = place_program(own, folder).map_err(|e| format!("{}\n{}", folder.display(), os_message(&e)))?;
+/// before is there again as if nothing had happened, and `restore` does the same for what is registered. It says whether that
+/// has worked, and if not, the error says so as well.
+fn put_in_place(own: &Path, folder: &Path, menu: bool, register: impl Fn(&Path, &str, bool) -> bool, restore: impl Fn() -> bool) -> Result<PathBuf, String> {
+    let failure = |text: String, is_undone: bool| if is_undone { text } else { format!("{text}\n{}", NOT_UNDONE.get()) };
+    let placed = place_program(own, folder).map_err(|e| failure(format!("{}\n{}", folder.display(), os_message(&e)), restore()))?;
     if register(&placed.exe, VERSION, menu) {
         return Ok(placed.keep());
     }
-    if let Some(before) = before.filter(|_| placed.undo()) {
-        // Whatever kept the new one from being registered may do the same here. Then the entries stay as they are, which
-        // lead to the same place.
-        register(&placed.exe, &before.version, before.menu);
-    }
-    Err(tr("Windows에 등록하지 못했습니다. 보안 프로그램이 막고 있을 수 있습니다.", "Could not register with Windows. Security software may be blocking it.").into())
+    let is_undone = match (placed.undo(), &placed.before) {
+        // If the new program has to stay, its own entries fit better than those of the old one.
+        (false, Before::Old(_)) => false,
+        (is_undone, _) => restore() && is_undone,
+    };
+    Err(failure(tr("Windows에 등록하지 못했습니다. 보안 프로그램이 막고 있을 수 있습니다.", "Could not register with Windows. Security software may be blocking it.").into(), is_undone))
+}
+
+/// Installs `own` into the folder. Nothing is changed before all that is registered has been read, no matter whether that looks
+/// like an installation: a part of it may be missing, and the program from before is there all the same. If it fails, only
+/// what it has made itself goes away again.
+fn install_program(own: &Path, folder: &Path, menu: bool, register: impl Fn(&Path, &str, bool) -> bool) -> Result<PathBuf, String> {
+    let look = |at: &Path| is_present(at).map_err(|e| unseen(at, &e));
+    // Whether there is a program is asked again when it is replaced. Here it matters that Windows can tell.
+    look(&folder.join(EXE))?;
+    let has_folder = look(folder)?;
+    let before = registered()?;
+    // Comes first, because `sweep` may still be clearing the folder after the program was removed.
+    registry::write_string(UNINSTALL, "InstallLocation", &folder.to_string_lossy());
+    // All of them, even if one does not work.
+    let restore = || before.iter().filter(|saved| !saved.put_back()).count() == 0;
+    // Half an installation is worse than none.
+    put_in_place(own, folder, menu, register, restore).inspect_err(|_| {
+        if !has_folder {
+            // Only when nothing is left in it.
+            let _ = fs::remove_dir(folder);
+        }
+        explorer::refresh();
+    })
+}
+
+fn unseen(at: &Path, error: &io::Error) -> String {
+    let (at, reason) = (at.display(), os_message(error));
+    trf!("설치할 곳에 무엇이 있는지 확인하지 못해서, 아무것도 바꾸지 않고 멈췄습니다. 잠시 뒤에 다시 해 보세요.\n{at}\n{reason}", "Could not find out what is in the place to install to, so nothing was changed. Try again in a moment.\n{at}\n{reason}")
 }
 
 /// An existing shortcut.
@@ -353,6 +428,9 @@ fn remove_link(at: &Path, exe: &Path) {
 pub fn clean_up_old() {
     std::thread::spawn(|| {
         update::clean_up();
+        if portable::is_on() {
+            return portable::clean_up();
+        }
         let Some(folder) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return };
         if !Places::find().is_some_and(|p| is_same_file(&p.program, &folder)) {
             return;
@@ -372,9 +450,40 @@ pub struct Installed {
     pub version: String,
 }
 
+impl Installed {
+    /// Whether it knows what this program would write into the menu of Explorer. Another one may have other entries, even if
+    /// it calls itself the same version.
+    pub fn is_alike(&self) -> bool {
+        std::env::current_exe().is_ok_and(|own| self.is_like(&own))
+    }
+
+    /// The version counts as well: a window that was open during an update still has the path of the program that has
+    /// taken its place.
+    fn is_like(&self, own: &Path) -> bool {
+        self.version == VERSION && (is_same_file(own, &self.exe) || has_same_contents(own, &self.exe))
+    }
+}
+
+/// False if one of them cannot be read.
+fn has_same_contents(a: &Path, b: &Path) -> bool {
+    let size = |file: &Path| file.metadata().map(|m| m.len());
+    matches!((size(a), size(b)), (Ok(a), Ok(b)) if a == b) && matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 pub fn installed() -> Option<Installed> {
-    let exe = PathBuf::from(registry::read_string(UNINSTALL, "InstallLocation")?).join(EXE);
-    exe.is_file().then_some(Installed { exe, version: registry::read_string(UNINSTALL, "DisplayVersion")? })
+    find_installed().ok().flatten()
+}
+
+/// An error if nobody can tell. That there is none does not mean that nothing is left of one, see [`install_program`].
+fn find_installed() -> Result<Option<Installed>, String> {
+    let read = |name| match registry::find_string(UNINSTALL, name) {
+        Found::Value(data) => Ok(Some(registry::text(&data))),
+        Found::Missing => Ok(None),
+        Found::Error => Err(unreadable(UNINSTALL)),
+    };
+    let (Some(folder), Some(version)) = (read("InstallLocation")?, read("DisplayVersion")?) else { return Ok(None) };
+    let exe = PathBuf::from(folder).join(EXE);
+    Ok(exe.is_file().then_some(Installed { exe, version }))
 }
 
 /// Whether this is the installed program and not a copy from somewhere else.
@@ -401,6 +510,9 @@ pub fn is_newer(version: &str, than: &str) -> bool {
 
 /// What to suggest to someone who has just started the program.
 pub fn offer() -> Option<Offer> {
+    if portable::is_on() {
+        return None;
+    }
     match installed() {
         Some(there) => is_newer(VERSION, &there.version).then_some(Offer::Update { from: there.version }),
         None => registry::read_string(KEY, "SetupDeclined").is_none().then_some(Offer::Install),
@@ -438,16 +550,30 @@ pub fn has_menu() -> bool {
     registry::key_exists(r"Software\Classes\DobongZip.Menu.Archive")
 }
 
+/// Not for another program, see [`Installed::is_alike`].
 pub fn set_menu(on: bool) {
-    if let Some(there) = installed() {
+    if let Ok(own) = std::env::current_exe() {
+        set_menu_from(&own, on);
+    }
+}
+
+fn set_menu_from(own: &Path, on: bool) {
+    if let Some(there) = installed().filter(|there| there.is_like(own)) {
         write_menu(&there.exe, on);
         explorer::refresh();
     }
 }
 
-/// Writes down what Windows shows about the program in the language that it speaks now.
+/// Writes down what Windows shows about the program in the language that it speaks now. Another program stays as it is until it
+/// is updated.
 pub fn translate() {
-    if let Some(there) = installed() {
+    if let Ok(own) = std::env::current_exe() {
+        translate_from(&own);
+    }
+}
+
+fn translate_from(own: &Path) {
+    if let Some(there) = installed().filter(|there| there.is_like(own)) {
         register(&there.exe, &there.version, has_menu());
         explorer::refresh();
     }
@@ -455,21 +581,13 @@ pub fn translate() {
 
 /// Installs this very program, or replaces an older version by it. Takes a moment.
 pub fn install(wishes: Wishes) -> Result<PathBuf, String> {
+    if portable::is_on() {
+        return Err(portable::UNAVAILABLE.get().into());
+    }
     let _com = ShellThread::new();
     let places = Places::find().ok_or(tr("설치할 폴더를 찾지 못했습니다.", "The folder to install to was not found."))?;
     let own = std::env::current_exe().map_err(|e| os_message(&e))?;
-    let before = installed().map(|there| Before { version: there.version, menu: has_menu() });
-    // Comes first, because `sweep` may still be clearing the folder after the program was removed.
-    registry::write_string(UNINSTALL, "InstallLocation", &places.program.to_string_lossy());
-    let done = put_in_place(&own, &places.program, wishes.menu, before.as_ref(), register);
-    // Half an installation is worse than none. An older version stays where it is.
-    let exe = done.inspect_err(|_| {
-        if before.is_none() {
-            unregister(&places.program.join(EXE));
-            delete_program(&places.program);
-        }
-        explorer::refresh();
-    })?;
+    let exe = install_program(&own, &places.program, wishes.menu, register)?;
     // The installed program has no other files next to it.
     update::install_bundled_components();
     // Whoever removes it again one day may be asked again, too.
@@ -502,6 +620,10 @@ fn clear_data(folder: &Path, everything: bool) {
 
 /// Removes the program. `everything` includes settings, bookmarks and remembered passwords.
 pub fn uninstall(everything: bool) -> Result<(), String> {
+    // The one that is installed belongs to somebody else.
+    if portable::is_on() {
+        return Err(portable::UNAVAILABLE.get().into());
+    }
     let places = Places::find().ok_or(tr("설치한 폴더를 찾지 못했습니다.", "The installation folder was not found."))?;
     let exe = places.program.join(EXE);
     let own = std::env::current_exe().map_err(|e| os_message(&e))?;
@@ -590,6 +712,9 @@ fn delete_program(folder: &Path) -> bool {
 
 /// Waits for a program to end and deletes it.
 pub fn sweep(process: u32, folder: &Path) {
+    if portable::is_on() {
+        return;
+    }
     if process != 0 {
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, process) {
@@ -610,13 +735,27 @@ pub fn sweep(process: u32, folder: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::registry::tests::{refuse, refuse_nothing, Deed};
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Mutex;
     use windows::core::PWSTR;
     use windows::Win32::System::Registry::*;
+
+    thread_local! {
+        /// How many more times [`is_present`] works before Windows does not answer once.
+        static BLIND_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub fn may_look() -> io::Result<()> {
+        let left = BLIND_AFTER.take();
+        BLIND_AFTER.set(left.and_then(|left| left.checked_sub(1)));
+        if left == Some(0) { Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32)) } else { Ok(()) }
+    }
 
     fn temp(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("dz-setup-{name}-{}", unique_id()));
@@ -649,8 +788,29 @@ mod tests {
         }
     }
 
+    /// Names of the keys right below one, in the order in which Windows goes through them.
+    fn children(key: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        unsafe {
+            let mut handle = HKEY::default();
+            assert!(RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(key), None, KEY_READ, &mut handle).is_ok(), "{key}");
+            for i in 0.. {
+                let (mut name, mut length) = ([0u16; 512], 512);
+                if RegEnumKeyExW(handle, i, Some(PWSTR(name.as_mut_ptr())), &mut length, None, None, None, None).is_err() {
+                    break;
+                }
+                names.push(String::from_utf16_lossy(&name[..length as usize]));
+            }
+            let _ = RegCloseKey(handle);
+        }
+        names
+    }
+
     /// Runs with a registry of its own in a file. The real one is not touched.
-    fn with_own_registry(work: impl FnOnce(&dyn Fn() -> BTreeMap<String, Vec<u8>>)) {
+    pub fn with_own_registry(work: impl FnOnce(&dyn Fn() -> BTreeMap<String, Vec<u8>>)) {
+        // It is the one of the whole process, so only one test at a time can have it.
+        static ALONE: Mutex<()> = Mutex::new(());
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let folder = temp("registry");
         unsafe {
             let mut hive = HKEY::default();
@@ -736,6 +896,386 @@ mod tests {
         });
     }
 
+    /// Archives used to have entries of their own next to the submenu.
+    #[test]
+    fn former_entries_go_with_an_update() {
+        let folder = temp("former");
+        let exe = folder.join(EXE);
+        fs::write(&exe, "").unwrap();
+        with_own_registry(|all| {
+            let shell = |extension: &str| format!(r"Software\Classes\SystemFileAssociations\.{extension}\shell");
+            // What other programs have written. The upper two levels stay in any case.
+            registry::write_string(&format!(r"{}\Other.Extract", shell("zip")), "MUIVerb", "다른 것");
+            registry::write_string(REGISTERED, "Other", "x");
+            registry::write_string(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Other", "DisplayName", "Other");
+            let before = all();
+            assert!(register(&exe, VERSION, true));
+            let fresh = all();
+            let write_former = || {
+                for extension in ["zip", "7z", "rar", "001"] {
+                    for (name, command) in [("Extract", "x"), ("ExtractDelete", "x --delete"), ("ExtractTo", "xto")] {
+                        let key = format!(r"{}\DobongZip.{name}", shell(extension));
+                        for value in ["MUIVerb", "Icon", "MultiSelectModel"] {
+                            registry::write_string(&key, value, "x");
+                        }
+                        registry::write_string(&format!(r"{key}\command"), "", &format!("\"{}\" {command} \"%1\"", exe.display()));
+                        registry::write_string(&format!(r"{key}\command"), "DelegateExecute", "x");
+                    }
+                }
+            };
+
+            // An update that keeps the menu.
+            write_former();
+            assert_eq!(children(&shell("7z")), ["DobongZip.Extract", "DobongZip.ExtractDelete", "DobongZip.ExtractTo", "DobongZip.Menu"]);
+            assert!(register(&exe, VERSION, true));
+            assert_eq!(all(), fresh);
+            assert_eq!(children(&shell("7z")), ["DobongZip.Menu"]);
+            assert_eq!(children(&shell("epub")), ["DobongZip.Menu"]);
+            assert_eq!(children(&shell("zip")), ["DobongZip.Menu", "Other.Extract"]);
+            // Explorer shows them in this order.
+            assert_eq!(
+                children(r"Software\Classes\DobongZip.Menu.Archive\shell"),
+                ["0aExtract", "0bExtractTo", "0cExtractDelete", "1Open", "2Look", "3Compress", "4Zip", "5Test"].map(|name| format!("DobongZip.{name}"))
+            );
+
+            // An update without the menu.
+            write_former();
+            assert!(register(&exe, VERSION, false) && !has_menu());
+            assert_eq!(children(&shell("zip")), ["Other.Extract"]);
+            assert!(!registry::key_exists(&shell("7z")));
+
+            // The switch in the settings, and removing the program.
+            write_former();
+            assert!(write_menu(&exe, true));
+            assert_eq!(all(), fresh);
+            write_former();
+            unregister(&exe);
+            assert_eq!(all(), before);
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// What 1.9.0 has written, with two entries next to the submenu. The number is one that this program never has.
+    fn write_former(exe: &Path) {
+        assert!(register(exe, "0.9", true));
+        for name in ["0aExtract", "0bExtractTo", "0cExtractDelete"] {
+            registry::delete_tree(&format!(r"Software\Classes\DobongZip.Menu.Archive\shell\DobongZip.{name}"));
+        }
+        for (extension, _) in explorer::archive_extensions().filter(|(_, family)| family.key != "book") {
+            for (name, command) in [("Extract", "x"), ("ExtractDelete", "x --delete")] {
+                let key = format!(r"Software\Classes\SystemFileAssociations\.{extension}\shell\DobongZip.{name}");
+                for value in ["MUIVerb", "Icon", "MultiSelectModel"] {
+                    registry::write_string(&key, value, "x");
+                }
+                registry::write_string(&format!(r"{key}\command"), "", &format!("\"{}\" {command} \"%1\"", exe.display()));
+                registry::write_string(&format!(r"{key}\command"), "DelegateExecute", "x");
+            }
+        }
+    }
+
+    /// The program that is installed does not know the entries of this one.
+    #[test]
+    fn another_version_keeps_its_own_menu() {
+        let folder = temp("alike");
+        let exe = folder.join(EXE);
+        fs::write(&exe, "old").unwrap();
+        with_own_registry(|all| {
+            registry::write_string(REGISTERED, "Other", "x");
+            registry::write_string(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Other", "DisplayName", "Other");
+            registry::write_string(r"Software\Classes\Other", "", "x");
+            let bare = all();
+            write_former(&exe);
+            let old = all();
+            assert_eq!(children(r"Software\Classes\DobongZip.Menu.Archive\shell"), ["1Open", "2Look", "3Compress", "4Zip", "5Test"].map(|name| format!("DobongZip.{name}")));
+            assert!(!installed().unwrap().is_alike());
+            // The switch in the settings, off and on, and another language.
+            set_menu(false);
+            assert_eq!(all(), old);
+            set_menu(true);
+            translate();
+            assert_eq!(all(), old);
+
+            // An update that Windows did not want to know about, wherever it has stopped.
+            let own = folder.join("new.exe");
+            fs::write(&own, "new").unwrap();
+            for stops in ["at once", "before the menu", "without the menu", "at the end"] {
+                let saved = registered().unwrap();
+                registry::write_string(UNINSTALL, "InstallLocation", r"C:\Somewhere else");
+                let register = |exe: &Path, version: &str, _: bool| {
+                    match stops {
+                        "at once" => {}
+                        "before the menu" => assert!(registration(exe, version).write()),
+                        _ => assert!(register(exe, version, stops == "at the end")),
+                    }
+                    false
+                };
+                assert!(put_in_place(&own, &folder, true, register, || saved.iter().all(Saved::put_back)).is_err());
+                assert_eq!(all(), old, "{stops}");
+                assert_eq!(fs::read(&exe).unwrap(), b"old");
+            }
+
+            // One that works, and then the menu is up to this program.
+            put_in_place(&own, &folder, true, register, || panic!()).unwrap();
+            let fresh = all();
+            assert!(!fresh.keys().any(|key| key.contains(r"\DobongZip.Extract")));
+            set_menu_from(&own, false);
+            assert!(!has_menu());
+            set_menu_from(&own, true);
+            translate_from(&own);
+            assert_eq!(all(), fresh);
+
+            // This one can also remove the older one without leaving anything behind.
+            unregister(&exe);
+            write_former(&exe);
+            unregister(&exe);
+            assert_eq!(all(), bare);
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Its number says nothing about its menu: it may have been built from something else.
+    #[test]
+    fn another_program_of_the_same_version_keeps_its_own_menu() {
+        let folder = temp("same-version");
+        let (exe, copy, other) = (folder.join(EXE), folder.join("copy.exe"), folder.join("other.exe"));
+        fs::write(&exe, "eins").unwrap();
+        fs::write(&copy, "eins").unwrap();
+        fs::write(&other, "zwei").unwrap();
+        with_own_registry(|all| {
+            assert!(register(&exe, VERSION, true));
+            let fresh = all();
+            // Entries that this program would write in another way.
+            registry::delete_tree(r"Software\Classes\DobongZip.Menu.Archive\shell\DobongZip.0bExtractTo");
+            registry::write_string(r"Software\Classes\DobongZip.zip", "", "In another language");
+            let old = all();
+            assert_ne!(old, fresh);
+            let there = installed().unwrap();
+            assert_eq!(there.version, VERSION);
+            // The last one is the program that runs this test.
+            assert!(!there.is_like(&other) && !there.is_like(&folder.join("none.exe")) && !there.is_alike());
+            for own in [&other, &folder.join("none.exe")] {
+                set_menu_from(own, false);
+                set_menu_from(own, true);
+                translate_from(own);
+                assert_eq!(all(), old);
+            }
+            set_menu(false);
+            translate();
+            assert_eq!(all(), old);
+
+            // What has been installed from the same file, and the installed program itself.
+            for own in [&copy, &exe] {
+                assert!(there.is_like(own));
+                set_menu_from(own, false);
+                assert!(!has_menu());
+                set_menu_from(own, true);
+                translate_from(own);
+                assert_eq!(all(), fresh);
+            }
+
+            // Another version has been installed while a window was open.
+            write_former(&exe);
+            let old = all();
+            assert!(!installed().unwrap().is_like(&exe));
+            set_menu_from(&exe, false);
+            translate_from(&exe);
+            assert_eq!(all(), old);
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_changed_unless_all_of_it_can_be_put_back() {
+        let folder = temp("unreadable");
+        let (home, own) = (folder.join("home"), folder.join("new.exe"));
+        let exe = home.join(EXE);
+        fs::create_dir(&home).unwrap();
+        fs::write(&exe, "old").unwrap();
+        fs::write(&own, "new").unwrap();
+        with_own_registry(|all| {
+            write_former(&exe);
+            let old = all();
+            let keys = [
+                UNINSTALL,
+                REGISTERED,
+                r"Software\Classes\.zip\OpenWithProgids",
+                r"Software\Classes\DobongZip.Menu.Archive",
+                r"Software\Classes\DobongZip.Menu.Archive\shell",
+                r"Software\Classes\DobongZip.Menu.Archive\shell\DobongZip.1Open\command",
+                r"Software\Classes\SystemFileAssociations\.zip\shell\DobongZip.Extract",
+            ];
+            for key in keys {
+                refuse(Deed::Read, key, 1);
+                let error = install_program(&own, &home, true, |_: &Path, _: &str, _: bool| panic!("{key}")).unwrap_err();
+                assert!(refuse_nothing() && key.starts_with(error.lines().last().unwrap()), "{key}: {error}");
+                assert_eq!(all(), old, "{key}");
+                assert_eq!((fs::read(&exe).unwrap(), fs::read_dir(&home).unwrap().count()), (b"old".to_vec(), 1), "{key}");
+            }
+            // It was only for a moment.
+            assert_eq!(install_program(&own, &home, true, register).unwrap(), exe);
+            assert_eq!((fs::read(&exe).unwrap(), installed().unwrap().version.as_str()), (b"new".to_vec(), VERSION));
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_failed_registration_is_undone_or_says_so() {
+        const COMMAND: &str = r"Software\Classes\DobongZip.Menu.Archive\shell\DobongZip.1Open\command";
+        let folder = temp("rollback");
+        let (home, own) = (folder.join("home"), folder.join("new.exe"));
+        let exe = home.join(EXE);
+        fs::create_dir(&home).unwrap();
+        fs::write(&exe, "old").unwrap();
+        fs::write(&own, "new").unwrap();
+        with_own_registry(|all| {
+            write_former(&exe);
+            let old = all();
+            let is_old_program = || fs::read(&exe).unwrap() == b"old" && fs::read_dir(&home).unwrap().count() == 1;
+            // The menu is written even if something before it has failed.
+            let keys = [
+                APP_PATH,
+                r"Software\Classes\.zip\OpenWithProgids",
+                explorer::CLASS_KEY,
+                r"Software\Classes\DobongZip.Menu.Archive\shell\DobongZip.0bExtractTo",
+                COMMAND,
+                r"Software\Classes\SystemFileAssociations\.zip\shell\DobongZip.Menu",
+            ];
+            for key in keys {
+                refuse(Deed::Write, key, 1);
+                let error = install_program(&own, &home, true, register).unwrap_err();
+                assert!(refuse_nothing() && error.contains("등록") && !error.contains(NOT_UNDONE.get()), "{key}: {error}");
+                assert_eq!(all(), old, "{key}");
+                assert!(is_old_program(), "{key}");
+            }
+
+            // Whatever is in the way does not go away. All the rest is as it was.
+            refuse(Deed::Write, COMMAND, usize::MAX);
+            let error = install_program(&own, &home, true, register).unwrap_err();
+            assert!(!refuse_nothing() && error.contains(NOT_UNDONE.get()), "{error}");
+            let rest = |all: BTreeMap<String, Vec<u8>>| all.into_iter().filter(|(path, _)| !path.contains(COMMAND)).collect::<BTreeMap<_, _>>();
+            let now = all();
+            assert_ne!(now, old);
+            assert_eq!(rest(now), rest(old));
+            assert!(is_old_program());
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Something has taken away a part of what is registered, or all of it, but not the program.
+    #[test]
+    fn half_an_installation_is_not_taken_for_none() {
+        let folder = temp("incomplete");
+        let (home, own) = (folder.join("home"), folder.join("new.exe"));
+        let exe = home.join(EXE);
+        fs::create_dir(&home).unwrap();
+        fs::write(&own, "new").unwrap();
+        with_own_registry(|all| {
+            registry::write_string(REGISTERED, "Other", "x");
+            for missing in ["DisplayVersion", "InstallLocation", "both", "all of the key", "everything"] {
+                fs::write(&exe, "old").unwrap();
+                write_former(&exe);
+                match missing {
+                    "both" => ["DisplayVersion", "InstallLocation"].iter().for_each(|name| registry::delete_value(UNINSTALL, name)),
+                    "all of the key" => registry::delete_tree(UNINSTALL),
+                    "everything" => unregister(&exe),
+                    name => registry::delete_value(UNINSTALL, name),
+                }
+                let old = all();
+                assert!(installed().is_none(), "{missing}");
+                // The second one is the program that is there already. It has nothing to go back to.
+                for own in [&own, &exe] {
+                    refuse(Deed::Write, APP_PATH, 1);
+                    let error = install_program(own, &home, true, register).unwrap_err();
+                    assert!(refuse_nothing() && error.contains("등록") && !error.contains(NOT_UNDONE.get()), "{missing}: {error}");
+                    assert_eq!((fs::read(&exe).unwrap(), fs::read_dir(&home).unwrap().count()), (b"old".to_vec(), 1), "{missing}");
+                    assert_eq!(all(), old, "{missing}");
+                }
+                // Neither is there anything to lose if the new program cannot be read.
+                assert!(install_program(&folder.join("none.exe"), &home, true, register).is_err());
+                assert_eq!((fs::read(&exe).unwrap(), all()), (b"old".to_vec(), old), "{missing}");
+
+                assert_eq!(install_program(&own, &home, true, register).unwrap(), exe);
+                assert_eq!((fs::read(&exe).unwrap(), installed().unwrap().version.as_str()), (b"new".to_vec(), VERSION), "{missing}");
+            }
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The program is there, but Windows does not say so for a moment.
+    #[test]
+    fn a_program_that_cannot_be_seen_is_not_taken_for_none() {
+        let folder = temp("unseen");
+        let (home, own) = (folder.join("home"), folder.join("new.exe"));
+        let exe = home.join(EXE);
+        fs::create_dir(&home).unwrap();
+        fs::write(&exe, "old").unwrap();
+        fs::write(&own, "new").unwrap();
+        with_own_registry(|all| {
+            write_former(&exe);
+            for is_whole in [true, false] {
+                if !is_whole {
+                    registry::delete_value(UNINSTALL, "DisplayVersion");
+                }
+                let old = all();
+                // The program and its folder before anything is changed, and the program again right before it is replaced.
+                for (looks, at) in [Some(&exe), Some(&home), None].into_iter().enumerate() {
+                    BLIND_AFTER.set(Some(looks));
+                    // Nothing may be written either, not even for a moment.
+                    if at.is_some() {
+                        refuse(Deed::Write, UNINSTALL, 1);
+                    }
+                    let error = install_program(&own, &home, true, |_: &Path, _: &str, _: bool| panic!("{looks}")).unwrap_err();
+                    assert_eq!((BLIND_AFTER.take(), refuse_nothing()), (None, at.is_none()), "{looks}");
+                    assert!(at.is_none_or(|at| error.contains("아무것도 바꾸지 않고") && error.contains(&at.display().to_string())), "{error}");
+                    assert!(!error.contains(NOT_UNDONE.get()), "{error}");
+                    assert_eq!(all(), old, "{looks}");
+                    assert_eq!((fs::read(&exe).unwrap(), fs::read_dir(&home).unwrap().count()), (b"old".to_vec(), 1), "{looks}");
+                }
+            }
+            assert_eq!(install_program(&own, &home, true, register).unwrap(), exe);
+            assert_eq!((fs::read(&exe).unwrap(), installed().unwrap().version.as_str()), (b"new".to_vec(), VERSION));
+        });
+        assert!(is_present(&exe).unwrap() && !is_present(&folder.join("none")).unwrap() && !is_present(&folder.join("none").join(EXE)).unwrap());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_first_installation_that_fails_takes_only_itself_away() {
+        let folder = temp("first");
+        let (home, own) = (folder.join("home"), folder.join("new.exe"));
+        fs::write(&own, "new").unwrap();
+        with_own_registry(|all| {
+            registry::write_string(REGISTERED, "Other", "x");
+            registry::write_string(r"Software\Classes\.zip\OpenWithProgids", "Other.zip", "");
+            registry::write_string(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Other", "DisplayName", "Other");
+            let bare = all();
+            let fail = || {
+                for own in [&own, &folder.join("none.exe")] {
+                    let register = |exe: &Path, version: &str, menu: bool| {
+                        assert!(register(exe, version, menu));
+                        false
+                    };
+                    let error = install_program(own, &home, true, register).unwrap_err();
+                    assert!(!error.contains(NOT_UNDONE.get()), "{error}");
+                    assert_eq!(all(), bare);
+                }
+            };
+            fail();
+            assert!(!home.exists());
+            // A folder that was there stays, and so does what is in it.
+            fs::create_dir(&home).unwrap();
+            fail();
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+            for name in ["DobongZip.1.old", "내 파일.txt"] {
+                fs::write(home.join(name), name).unwrap();
+            }
+            fail();
+            let left: Vec<_> = fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, ["DobongZip.1.old", "내 파일.txt"]);
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn the_copy_that_sweeps_takes_itself_away() {
         let folder = temp("sweep & %TEMP% !x!");
@@ -781,7 +1321,6 @@ mod tests {
 
     #[test]
     fn new_programs_may_be_blocked_for_a_moment() {
-        use std::cell::Cell;
         let error = |e: windows::Win32::Foundation::WIN32_ERROR| io::Error::from_raw_os_error(e.0 as i32);
         let tries = Cell::new(0);
         let result = patiently_if(is_blocked, || {
@@ -828,23 +1367,43 @@ mod tests {
                 works
             }
         };
-        let target = put_in_place(&first, &home, true, None, register(true)).unwrap();
+        let restored = std::cell::Cell::new(0);
+        let restore = || {
+            restored.set(restored.get() + 1);
+            true
+        };
+        let target = put_in_place(&first, &home, true, register(true), restore).unwrap();
         assert_eq!(told.take(), [("eins".to_string(), VERSION.to_string(), true, 0)]);
 
-        let before = Before { version: "0.9".into(), menu: false };
+
         // Windows opens running programs like this.
         let running = OpenOptions::new().read(true).share_mode(5).open(&target).unwrap();
-        assert!(put_in_place(&second, &home, true, Some(&before), register(false)).unwrap_err().contains("등록"));
-        assert_eq!(told.take(), [("zwei".to_string(), VERSION.to_string(), true, 1), ("eins".to_string(), "0.9".to_string(), false, 0)]);
+        assert_eq!(restored.get(), 0);
+        let is_back = || {
+            assert_eq!(fs::read(&target).unwrap(), b"eins");
+            restore()
+        };
+        assert!(put_in_place(&second, &home, true, register(false), is_back).unwrap_err().contains("등록"));
+        assert_eq!((told.take(), restored.get()), (vec![("zwei".to_string(), VERSION.to_string(), true, 1)], 1));
         assert_eq!((fs::read(&target).unwrap(), names()), (b"eins".to_vec(), vec![EXE.to_string()]));
         drop(running);
 
-        put_in_place(&second, &home, true, Some(&before), register(true)).unwrap();
+        // Without a program there is nothing to register.
+        assert!(put_in_place(&folder.join("none"), &home, true, register(true), restore).is_err());
+        assert_eq!((fs::read(&target).unwrap(), told.take().len(), restored.get()), (b"eins".to_vec(), 0, 2));
+
+        put_in_place(&second, &home, true, register(true), restore).unwrap();
         assert_eq!((fs::read(&target).unwrap(), names()), (b"zwei".to_vec(), vec![EXE.to_string()]));
-        assert_eq!(told.take().len(), 1);
-        // There is nothing to put back if the program that is being installed is the installed one.
-        assert!(put_in_place(&target, &home, true, Some(&before), register(false)).is_err());
-        assert_eq!((fs::read(&target).unwrap(), told.take().len()), (b"zwei".to_vec(), 1));
+        assert_eq!((told.take().len(), restored.get()), (1, 2));
+        // If the program that is being installed is the installed one, only its entries can be put back.
+        assert!(put_in_place(&target, &home, true, register(false), restore).is_err());
+        assert_eq!((fs::read(&target).unwrap(), told.take().len(), restored.get()), (b"zwei".to_vec(), 1, 3));
+
+        // Whoever could not put everything back says so, no matter what has gone wrong before.
+        for own in [&first, &folder.join("none")] {
+            assert!(put_in_place(own, &home, true, register(false), || false).unwrap_err().ends_with(NOT_UNDONE.get()));
+            assert_eq!((fs::read(&target).unwrap(), names()), (b"zwei".to_vec(), vec![EXE.to_string()]));
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 

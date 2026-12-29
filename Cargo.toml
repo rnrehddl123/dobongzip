@@ -19,6 +19,10 @@ opt-level = 1
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
+
+# The last crate decides the level of the whole link-time optimization, so this holds for the engine there as well. Measured: no slower.
+[profile.release.package.dobongzip]
+opt-level = 2

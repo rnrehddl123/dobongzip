@@ -37,6 +37,7 @@ use crate::paper::{self, Paper, Reading};
 use crate::partsform::PartsForm;
 use crate::place::{is_same_archive, outputs, Bundle, Folder, Inside, Place};
 use crate::player::{Films, Player};
+use crate::portable;
 use crate::reader::{self, Reader, Volume};
 use crate::session::{self, Session, StayAlive, Unfinished, WindowSession};
 use crate::settings::Tab;
@@ -54,6 +55,9 @@ use crate::update::{self, Next, Release};
 use crate::updateform::UpdateForm;
 use crate::viewer::{self, Album, Begin, Flight, Leave, Origin, Show};
 use crate::window::{self, View, Waker};
+
+/// How long the viewer takes to come and to go.
+const SECONDS: f64 = 0.30;
 
 /// Height of the title bar.
 pub const BAR: f32 = 46.0;
@@ -477,6 +481,8 @@ pub struct App {
     front: Option<Front>,
     /// The viewer is coming (true) or going. With the time it started, after its first frame.
     flight: Option<(Option<f64>, bool)>,
+    /// When the viewer was closed, or when somebody has pressed Escape once more right after that.
+    left_at: Option<f64>,
     /// Nobody has asked for the page below the viewer, so the way back skips it.
     passing: bool,
     before: Vec<Spot>,
@@ -545,6 +551,7 @@ impl App {
             shelf: None,
             front: None,
             flight: None,
+            left_at: None,
             passing: false,
             before: Vec::new(),
             after: Vec::new(),
@@ -802,6 +809,10 @@ impl App {
                 }
             }
             Start::Settings => self.dialog = Some(Dialog::settings(Tab::General)),
+            // A portable copy has nothing to do with an installed one.
+            Start::Install | Start::Update | Start::Updated | Start::Welcome | Start::Uninstall if portable::is_on() => {
+                self.dialog = Some(Dialog::notice(tr("포터블 모드", "Portable mode"), portable::UNAVAILABLE.get()));
+            }
             Start::Install => self.dialog = Some(Dialog::Setup(SetupForm::offer(setup::offer().unwrap_or(Offer::Install)))),
             Start::Update => match (setup::offer(), setup::installed()) {
                 (Some(offer), _) => self.dialog = Some(Dialog::Setup(SetupForm::at_once(offer))),
@@ -1112,6 +1123,7 @@ impl App {
 
     fn put_in_front(&mut self, ui: &mut Ui, front: Front) {
         self.front = Some(front);
+        self.left_at = None;
         self.toast = None;
         self.ground = None;
         ui.s.focus = None;
@@ -1272,12 +1284,28 @@ impl App {
         }
         ui.s.lend = Some(false);
         self.flight = Some((None, false));
+        self.left_at = Some(ui.s.time);
         ui.s.animating = true;
+    }
+
+    /// Escape closes the viewer, but on the page below it takes back what is chosen and then closes the window. Whoever presses it several
+    /// times in a row wants to get out of the viewer, also where that is gone at once instead of taking a moment.
+    fn heed_escape(&mut self, ui: &mut Ui) {
+        let now = ui.s.time;
+        self.left_at = self.left_at.filter(|left| now - left < SECONDS);
+        if self.left_at.is_none() {
+            return;
+        }
+        let keys = &mut ui.s.input.keys;
+        let count = keys.len();
+        keys.retain(|key| key.code != VK_ESCAPE.0);
+        if keys.len() < count {
+            self.left_at = Some(now);
+        }
     }
 
     /// How much of the viewer is there, from 0 to 1.
     fn advance_flight(&mut self, ui: &mut Ui) -> f32 {
-        const SECONDS: f64 = 0.30;
         let Some((start, coming)) = &mut self.flight else { return 1.0 };
         let coming = *coming;
         let start = *start.get_or_insert(ui.s.time);
@@ -1466,7 +1494,7 @@ impl App {
         let own = progress.clone();
         let task = Task::start(waker, move || {
             let _alive = alive;
-            let session = Session::new().map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &std::env::temp_dir(), &e))?;
+            let session = Session::new().map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &portable::temp(), &e))?;
             let (mut paths, missing) = pull(&info, &tree, password, selection, &session.root, &nodes, base, &own)?;
             match then {
                 Then::Archive | Then::Paper => {
@@ -2164,6 +2192,7 @@ pub fn crumb_row(ui: &mut Ui, mut row: Rect, crumbs: &[(String, Step)], go: &mut
 
 impl View for App {
     fn frame(&mut self, ui: &mut Ui) {
+        self.heed_escape(ui);
         self.receive(ui);
         // Before anything is done with a click on the question. This is asked again and again, but only until somebody has answered.
         let is_waiting = self.asks_design || matches!(self.dialog, Some(Dialog::Design));
@@ -2308,11 +2337,12 @@ impl View for App {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
-    use crate::gfx::Canvas;
+    use crate::gfx::{self, Canvas};
     use crate::shell::tests::SAID;
     use crate::store::Store;
     use crate::stream::tests::Folder as Temp;
-    use crate::ui::State;
+    use crate::style::UiStyle;
+    use crate::ui::{Key, State};
     use dz_engine::create::Kind as Format;
     use dz_engine::OpenOptions;
 
@@ -2538,6 +2568,97 @@ mod tests {
         }
         drop(c);
         crate::gfx::shutdown();
+    }
+
+    /// The list and the start page close the window with the same key. In a static design the viewer is gone in the next frame, so what
+    /// was still meant for it came to them.
+    #[test]
+    fn escape_leads_out_of_the_viewer_and_not_out_of_the_window() {
+        let _com = shell::ShellThread::new();
+        let c = Canvas::offscreen(1040.0, 700.0, 1.0).unwrap();
+        let dir = Temp::new("escape");
+        let picture = gfx::png(&gfx::Pixels { width: 4, height: 3, data: vec![0x80; 4 * 3 * 4] }).unwrap();
+        let file = dir.write("1.png", picture);
+        let config = Config { no_records: true, ..Config::default() };
+
+        struct Desk<'a>(App, State, &'a Canvas);
+        impl Desk<'_> {
+            fn frame(&mut self, seconds: f64) {
+                (self.1.time, self.1.dt) = (self.1.time + seconds, seconds as f32);
+                self.2.begin(Color::BLACK);
+                let mut ui = Ui::begin(self.2, DARK, &mut self.1);
+                self.0.frame(&mut ui);
+                ui.end();
+                self.2.end(false).unwrap();
+            }
+
+            fn wait(&mut self, seconds: f64) {
+                (0..(seconds * 50.0).round() as u32).for_each(|_| self.frame(0.02));
+            }
+
+            fn escape(&mut self, again: bool) {
+                self.1.input.keys.push(Key { code: VK_ESCAPE.0, ctrl: false, shift: false, alt: false, again });
+                self.frame(0.01);
+            }
+        }
+
+        let styles = [(Design::Classic, &UiStyle::CLASSIC), (Design::Default, &UiStyle::DEFAULT), (Design::Default, &UiStyle::STILL), (Design::Classic, &UiStyle::STILL_CLASSIC)];
+        for ((design, style), has_list) in styles.into_iter().flat_map(|style| [(style, true), (style, false)]) {
+            window::set_design(design);
+            let desk = || {
+                let mut app = App::new(Start::Home, config.clone(), Waker::none());
+                (app.start, app.has_looked) = (None, true);
+                app.ask_no_more();
+                if has_list {
+                    let place = Place::Folder(Rc::new(Folder::read(&dir.0).unwrap()));
+                    (app.home, app.shelf) = (None, Some(Box::new(Shelf::new(place, 0, Waker::none()))));
+                }
+                let (album, start) = Album::around(&file, &config).unwrap();
+                app.front = Some(Front::Show(Box::new(Show::new(album, Begin::At(start), None, &config, Waker::none()))));
+                let mut state = State::default();
+                (state.style, state.active_window, state.time) = (style, true, 5.0);
+                let mut desk = Desk(app, state, &c);
+                desk.wait(0.2);
+                desk
+            };
+            let chosen = |desk: &Desk| desk.0.shelf.as_ref().map_or(0, |shelf| shelf.content.chosen.len());
+            let name = format!("{design:?}, static: {}, list: {has_list}", style.static_mode);
+
+            // Pressed once.
+            let mut once = desk();
+            once.escape(false);
+            once.wait(1.0);
+            assert!(once.0.front.is_none() && !once.1.close && chosen(&once) == has_list as usize, "{name}");
+            // After that it means what it always does on that page.
+            if has_list {
+                once.escape(false);
+                assert!(!once.1.close && chosen(&once) == 0, "{name}");
+                once.wait(0.02);
+            }
+            once.escape(false);
+            assert!(once.1.close, "{name}");
+
+            // Held down for two seconds. Windows repeats it after a quarter of a second at the earliest.
+            let mut held = desk();
+            held.escape(false);
+            held.wait(0.24);
+            for _ in 0..60 {
+                held.escape(true);
+                held.wait(0.02);
+            }
+            assert!(held.0.front.is_none() && !held.1.close && chosen(&held) == has_list as usize, "{name}");
+
+            // Pressed again and again, also for longer than the viewer takes to go.
+            let mut often = desk();
+            for _ in 0..8 {
+                often.escape(false);
+                often.wait(0.14);
+            }
+            assert!(often.0.front.is_none() && !often.1.close && chosen(&often) == has_list as usize, "{name}");
+        }
+        window::set_design(Design::Default);
+        drop(c);
+        gfx::shutdown();
     }
 
     /// Waits for something that is on its way, but not forever.

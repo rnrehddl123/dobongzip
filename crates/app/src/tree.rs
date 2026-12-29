@@ -35,6 +35,8 @@ pub struct Node {
     pub size: Option<u64>,
     pub modified: Option<u64>,
     pub encrypted: bool,
+    /// Only its name is on this disk. Whoever reads anything of it has all of it downloaded.
+    pub in_cloud: bool,
     /// Number of files below a folder.
     pub files: u32,
     /// Folders first, then files, each in Explorer's order.
@@ -47,6 +49,16 @@ impl Node {
     pub fn is_dir(&self) -> bool {
         self.kind == Kind::Folder
     }
+}
+
+/// What OneDrive and others give to files that are only downloaded when somebody reads them: `FILE_ATTRIBUTE_OFFLINE`,
+/// `FILE_ATTRIBUTE_RECALL_ON_OPEN` and `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`.
+const IN_CLOUD: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000;
+
+/// Whether reading a file with these attributes would download it. That is up to somebody who opens it, and nothing to be
+/// done in advance.
+pub fn is_in_cloud(attributes: u32) -> bool {
+    attributes & IN_CLOUD != 0
 }
 
 /// The folders below each folder, by their names.
@@ -131,6 +143,7 @@ impl Tree {
                 size: item.size,
                 modified: item.modified,
                 encrypted: item.encrypted,
+                in_cloud: false,
                 files: 0,
                 children: Vec::new(),
                 rank: 0,
@@ -159,8 +172,8 @@ impl Tree {
             if meta.file_attributes() & FOLDER != 0 {
                 tree.add(Node { modified, size: None, ..Tree::folder(name, 0) });
             } else {
-                let kind = kind_of_file(&name, meta.len());
-                tree.add(Node { kind, item: Some(files), modified, size: Some(meta.len()), ..Tree::folder(name, 0) });
+                let (kind, in_cloud) = (kind_of_file(&name, meta.len()), is_in_cloud(meta.file_attributes()));
+                tree.add(Node { kind, item: Some(files), modified, size: Some(meta.len()), in_cloud, ..Tree::folder(name, 0) });
                 files += 1;
             }
         }
@@ -178,6 +191,7 @@ impl Tree {
             size: Some(0),
             modified: None,
             encrypted: false,
+            in_cloud: false,
             files: 0,
             children: Vec::new(),
             rank: 0,
@@ -230,9 +244,10 @@ impl Tree {
         &self.nodes[id as usize]
     }
 
-    /// Same entries with the same sizes and dates.
+    /// Same entries with the same sizes and dates, and none of them has been downloaded in the meantime.
     pub fn is_like(&self, other: &Tree) -> bool {
-        let same = |a: &Node, b: &Node| a.name == b.name && a.size == b.size && a.modified == b.modified && a.kind == b.kind && a.parent == b.parent;
+        let about = |node: &Node| (node.size, node.modified, node.kind, node.parent, node.in_cloud);
+        let same = |a: &Node, b: &Node| a.name == b.name && about(a) == about(b);
         self.nodes.len() == other.nodes.len() && self.nodes.iter().zip(&other.nodes).all(|(a, b)| same(a, b))
     }
 
@@ -394,7 +409,7 @@ fn initial(c: char) -> char {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use dz_engine::create::{create, CreateOptions, Kind as Format};
     use dz_engine::{Archive, OpenOptions};
@@ -424,6 +439,48 @@ mod tests {
         assert!(tree.find("사진/겨울").is_none());
         drop(archive);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_is_only_in_the_cloud_can_be_told_from_the_listing() {
+        use windows::Win32::Storage::FileSystem::*;
+        for attribute in [FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS] {
+            assert!(is_in_cloud(attribute.0) && is_in_cloud((attribute | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT).0), "{attribute:?}");
+        }
+        // Those that OneDrive has already brought here, or always keeps here, are files like all others.
+        let here = [FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_SPARSE_FILE];
+        assert!(here.iter().all(|attributes| !is_in_cloud(attributes.0)));
+
+        let dir = crate::stream::tests::Folder::new("cloud-tree");
+        std::fs::create_dir(dir.0.join("c")).unwrap();
+        let files = ["a.jpg", "b.jpg"].map(|name| dir.write(name, "x"));
+        let look = || Tree::read_folder(&dir.0).unwrap();
+        let in_cloud = |tree: &Tree| tree.nodes.iter().filter(|n| n.in_cloud).map(|n| n.name.clone()).collect::<Vec<_>>();
+        let before = look();
+        assert!(in_cloud(&before).is_empty() && before.is_like(&look()));
+        put_in_cloud(&files[1]);
+        let after = look();
+        assert_eq!((in_cloud(&after), after.nodes.len()), (vec!["b.jpg".to_string()], before.nodes.len()));
+        assert!(!before.is_like(&after));
+    }
+
+    /// Whether a file still looks like one that nobody has read.
+    pub fn is_away(path: &Path) -> bool {
+        is_in_cloud(path.metadata().unwrap().file_attributes())
+    }
+
+    /// What OneDrive does to a file as soon as somebody reads it.
+    pub fn arrive(path: &Path) {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+        if is_away(path) {
+            unsafe { SetFileAttributesW(&windows::core::HSTRING::from(path.as_os_str()), FILE_ATTRIBUTE_NORMAL) }.unwrap();
+        }
+    }
+
+    /// Makes a file look like one that is still to be downloaded. It can be read all the same.
+    pub fn put_in_cloud(path: &Path) {
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+        unsafe { SetFileAttributesW(&windows::core::HSTRING::from(path.as_os_str()), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
     }
 
     /// A tree of files with these paths and sizes, as an archive may list them.

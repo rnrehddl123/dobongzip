@@ -68,7 +68,7 @@ impl MediaStream {
             return MediaStream(Kind::Whole { source, offset, size });
         }
         let expected = info.items.iter().find(|i| i.index == index).and_then(|i| i.size);
-        let unpacking = Arc::new(Unpacking::new(expected, room(limit, util::memory().1), std::env::temp_dir()));
+        let unpacking = Arc::new(Unpacking::new(expected, room(limit, util::memory().1), crate::portable::temp()));
         let (worker, info) = (unpacking.clone(), info.clone());
         std::thread::spawn(move || worker.run(&info, index, password));
         MediaStream(Kind::Unpacking(unpacking))
@@ -350,7 +350,7 @@ impl Unpacking {
             }
             Ok(file)
         };
-        let file = options.open(self.temp.join(name)).and_then(write_all).map_err(|e| self.failed(&e))?;
+        let file = std::fs::create_dir_all(&self.temp).and_then(|()| options.open(self.temp.join(name))).and_then(write_all).map_err(|e| self.failed(&e))?;
         Ok(Body::Disk { file, checked })
     }
 

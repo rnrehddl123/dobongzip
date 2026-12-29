@@ -126,6 +126,14 @@ pub struct Frame {
     pub buttons: Vec<(Caption, Rect)>,
 }
 
+impl Frame {
+    /// The window can be moved from there.
+    pub fn is_bar(&self, point: (f32, f32)) -> bool {
+        let over = |list: &[Rect]| list.iter().any(|r| r.contains(point));
+        over(&self.drag) && !over(&self.solid)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Cursor {
     #[default]

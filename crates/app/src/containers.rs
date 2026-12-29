@@ -11,6 +11,8 @@ pub struct Tracks {
     pub video: bool,
     pub audio: bool,
     pub subtitles: bool,
+    /// There is sound, but nothing that Windows is known to play out of such a file by itself. Some computers have learned more.
+    pub unsupported_audio: bool,
 }
 
 /// `None` for files that are of another kind, or damaged. May have to wait for the end of the file, where some have their
@@ -134,12 +136,31 @@ pub fn elements(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut
     }
 }
 
+/// By itself, Windows does not play a film at all if its sound is packed like this, and takes a while to say so. Somebody may have
+/// taught it to, so this only tells that help is likely to be needed.
+fn is_unknown_to_windows(codec: &[u8]) -> bool {
+    matches!(codec, b"A_VORBIS" | b"A_DTS" | b"A_TRUEHD" | b"A_MLP") || codec.starts_with(b"A_DTS/") || codec.starts_with(b"A_REAL/")
+}
+
+/// How a track is packed. Such names may end with zeros.
+fn codec(source: &dyn Source, from: u64, to: u64) -> Vec<u8> {
+    /// Those that matter here are shorter.
+    const LONGEST: u64 = 32;
+    let mut name = vec![0; to.saturating_sub(from).min(LONGEST) as usize];
+    let count = source.read_at(&mut name, from, &PATIENT).unwrap_or(0);
+    name.truncate(count);
+    name.truncate(name.iter().position(|b| *b == 0).unwrap_or(count));
+    name
+}
+
 fn in_matroska(source: &dyn Source) -> Option<Tracks> {
     const SEGMENT: u64 = 0x1853_8067;
     const TRACKS: u64 = 0x1654_AE6B;
     const CLUSTER: u64 = 0x1F43_B675;
     const TRACK: u64 = 0xAE;
     const KIND: u64 = 0x83;
+    const CODEC: u64 = 0x86;
+    const SOUND: Option<[u8; 1]> = Some([2]);
     let mut found = None;
     elements(source, 0, source.size()?, |kind, from, to| {
         if kind != SEGMENT {
@@ -147,24 +168,30 @@ fn in_matroska(source: &dyn Source) -> Option<Tracks> {
         }
         elements(source, from, to, |kind, from, to| {
             if kind == TRACKS {
-                let mut tracks = Tracks::default();
+                // Whether Windows may play one of those with sound. What does not say how it is packed counts as well.
+                let (mut tracks, mut is_playable) = (Tracks::default(), false);
                 elements(source, from, to, |kind, from, to| {
                     if kind == TRACK {
+                        // They may come in any order.
+                        let (mut what, mut is_unknown) = (None, None);
                         elements(source, from, to, |kind, from, to| {
-                            if kind != KIND {
-                                return true;
-                            }
-                            match bytes::<1>(source, to.saturating_sub(1).max(from)) {
-                                Some([1]) => tracks.video = true,
-                                Some([2]) => tracks.audio = true,
-                                Some([0x11]) => tracks.subtitles = true,
+                            match kind {
+                                KIND => what = Some(bytes::<1>(source, to.saturating_sub(1).max(from))),
+                                CODEC => is_unknown = Some(is_unknown_to_windows(&codec(source, from, to))),
                                 _ => {}
                             }
-                            false
+                            what.is_none_or(|what| what == SOUND && is_unknown.is_none())
                         });
+                        match what.flatten() {
+                            Some([1]) => tracks.video = true,
+                            SOUND => (tracks.audio, is_playable) = (true, is_playable || is_unknown != Some(true)),
+                            Some([0x11]) => tracks.subtitles = true,
+                            _ => {}
+                        }
                     }
                     true
                 });
+                tracks.unsupported_audio = tracks.audio && !is_playable;
                 found = Some(tracks);
             }
             // The film itself begins there, and looking for a header behind it would take too long.
@@ -226,6 +253,8 @@ pub struct Piece {
     pub at: u64,
     /// In seconds since the beginning of the first one.
     pub time: f64,
+    /// Nothing in front of it is needed to draw its pictures. They are cut every second, and most of those need others.
+    pub is_key: bool,
 }
 
 /// Nothing to be heard, as AAC writes it for two channels and for six.
@@ -287,6 +316,8 @@ struct Part {
     /// Where the beginning is written, and whether there is room for a long number.
     place: usize,
     is_long: bool,
+    /// Its first sample does not need any others.
+    is_key: bool,
 }
 
 impl Part {
@@ -394,8 +425,8 @@ impl Mender {
                 if &whole[4..8] == b"moov" {
                     self.read_tracks(&whole);
                 } else {
-                    let time = self.mend(&mut whole, out);
-                    self.pieces.extend(time.map(|time| Piece { at: self.done + (out.len() - before) as u64, time }));
+                    let mended = self.mend(&mut whole, out);
+                    self.pieces.extend(mended.map(|(time, is_key)| Piece { at: self.done + (out.len() - before) as u64, time, is_key }));
                 }
                 out.append(&mut whole);
             } else if n == 0 {
@@ -459,7 +490,11 @@ impl Mender {
         let number = |at: u64| bytes::<4>(&source, at).map_or(0, u32::from_be_bytes);
         boxes(&source, 8, piece.len() as u64, |kind, from, to| {
             if &kind == b"traf" {
+                /// What is said of samples that need others.
+                const NEEDS_OTHERS: u32 = 0x1_0000;
                 let (mut track, mut usual, mut length, mut begin) = (None, 0, 0i64, None);
+                // The same for all of its samples, and then for the first one.
+                let (mut usual_kind, mut first_kind) = (None, None);
                 boxes(&source, from, to, |kind, from, to| {
                     let flags = number(from) & 0xFF_FFFF;
                     match &kind {
@@ -467,6 +502,11 @@ impl Mender {
                             track = self.tracks.iter().find(|t| t.number == number(from + 4)).copied();
                             if flags & 8 != 0 {
                                 usual = number(from + 8 + if flags & 1 != 0 { 8 } else { 0 } + if flags & 2 != 0 { 4 } else { 0 });
+                            }
+                            if flags & 0x20 != 0 {
+                                // Behind one long number and three short ones, as far as they are there.
+                                let short = (flags & 2 | flags >> 1 & 0xC).count_ones() as u64;
+                                usual_kind = Some(number(from + 8 + 8 * (flags & 1) as u64 + 4 * short));
                             }
                         }
                         b"tfdt" => {
@@ -490,13 +530,22 @@ impl Mender {
                                 (count as i64).saturating_mul(usual as i64)
                             };
                             length = length.saturating_add(sum);
+                            if count > 0 && first_kind.is_none() {
+                                first_kind = Some(match flags {
+                                    _ if flags & 4 != 0 => Some(number(first - 4)),
+                                    // Behind how long it takes, and its size.
+                                    _ if flags & 0x400 != 0 => Some(number(first + 4 * (flags >> 8 & 3).count_ones() as u64)),
+                                    _ => usual_kind,
+                                });
+                            }
                         }
                         _ => {}
                     }
                     true
                 });
                 if let (Some(track), Some((begin, place, is_long))) = (track, begin) {
-                    parts.push(Part { track, begin, length, place, is_long });
+                    let is_key = first_kind.flatten().is_some_and(|kind| kind & NEEDS_OTHERS == 0);
+                    parts.push(Part { track, begin, length, place, is_long, is_key });
                 }
             }
             true
@@ -505,8 +554,8 @@ impl Mender {
     }
 
     /// Takes the time of the first piece away from those of this one, and puts silence in front of it if there is a hole.
-    /// Returns when it begins.
-    fn mend(&mut self, piece: &mut [u8], out: &mut Vec<u8>) -> Option<f64> {
+    /// Returns when it begins, and whether it can be drawn without those in front of it.
+    fn mend(&mut self, piece: &mut [u8], out: &mut Vec<u8>) -> Option<(f64, bool)> {
         let mut parts = self.parts(piece);
         let first = parts.iter().min_by(|a, b| a.seconds().total_cmp(&b.seconds())).copied();
         if let Some(first) = first {
@@ -535,7 +584,8 @@ impl Mender {
             self.heard = own.map_or(self.heard, Part::end);
         }
         self.number(piece);
-        time
+        let is_key = !self.tracks.iter().any(|t| t.has_pictures) || parts.iter().any(|p| p.track.has_pictures && p.is_key);
+        time.map(|time| (time, is_key))
     }
 
     /// Puts silence into the hole that ends at `until`.
@@ -606,8 +656,13 @@ pub mod tests {
     }
 
     pub fn matroska(kinds: &[u8]) -> Vec<u8> {
-        let track = |kind: &u8| element(&[0xAE], &[element(&[0xD7], &[1]), element(&[0x83], &[*kind])].concat());
-        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &kinds.iter().flat_map(track).collect::<Vec<_>>());
+        matroska_with(&kinds.iter().map(|kind| element(&[0x83], &[*kind])).collect::<Vec<_>>())
+    }
+
+    /// With what is said about each track.
+    fn matroska_with(tracks: &[Vec<u8>]) -> Vec<u8> {
+        let track = |about: &Vec<u8>| element(&[0xAE], &[element(&[0xD7], &[1]), about.clone()].concat());
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &tracks.iter().flat_map(track).collect::<Vec<_>>());
         let info = element(&[0x15, 0x49, 0xA9, 0x66], &[0; 40]);
         let cluster = element(&[0x1F, 0x43, 0xB6, 0x75], &[0; 900]);
         // The length of the whole is not known, as in films that were recorded live.
@@ -625,7 +680,7 @@ pub mod tests {
 
     #[test]
     fn headers_say_what_there_is() {
-        let of = |video, audio, subtitles| Some(Tracks { video, audio, subtitles });
+        let of = |video, audio, subtitles| Some(Tracks { video, audio, subtitles, unsupported_audio: false });
         assert_eq!(tracks(&mp4(&[b"vide", b"soun"])), of(true, true, false));
         assert_eq!(tracks(&mp4(&[b"vide", b"sbtl"])), of(true, false, true));
         assert_eq!(tracks(&mp4(&[])), of(false, false, false));
@@ -640,6 +695,32 @@ pub mod tests {
         let mut odd = mp4(&[b"vide"]);
         odd[16..20].copy_from_slice(&3u32.to_be_bytes());
         assert_eq!(tracks(&odd), None);
+    }
+
+    #[test]
+    fn sound_that_windows_does_not_know_is_noticed() {
+        let sound = |codec: &str| [element(&[0x83], &[2]), element(&[0x86], codec.as_bytes())].concat();
+        let video = [element(&[0x83], &[1]), element(&[0x86], b"V_MPEG4/ISO/AVC")].concat();
+        let is_unsupported = |sounds: &[Vec<u8>]| {
+            let found = tracks(&matroska_with(&[std::slice::from_ref(&video), sounds].concat())).unwrap();
+            assert_eq!((found.video, found.audio), (true, !sounds.is_empty()));
+            found.unsupported_audio
+        };
+        for codec in ["A_VORBIS", "A_DTS", "A_DTS/LOSSLESS", "A_DTS/EXPRESS", "A_TRUEHD", "A_MLP", "A_REAL/COOK", "A_VORBIS\0\0"] {
+            assert!(is_unsupported(&[sound(codec)]), "{codec}");
+            // One that Windows knows is enough, wherever it is.
+            for other in ["A_AAC", "A_OPUS"] {
+                assert!(!is_unsupported(&[sound(codec), sound(other)]) && !is_unsupported(&[sound(other), sound(codec)]), "{codec} {other}");
+            }
+        }
+        assert!(is_unsupported(&[sound("A_VORBIS"), sound("A_DTS"), sound("A_TRUEHD")]));
+        for codec in ["A_AAC/MPEG4/LC/SBR", "A_OPUS", "A_FLAC", "A_MPEG/L3", "A_AC3", "A_EAC3", "A_PCM/INT/LIT", "A_VORBIS2", "A_DTSX", "a_vorbis", ""] {
+            assert!(!is_unsupported(&[sound(codec)]), "{codec}");
+        }
+        // The name may come first, or not at all, and what is not sound does not count.
+        let turned = [element(&[0x86], b"A_VORBIS"), element(&[0x83], &[2])].concat();
+        assert!(is_unsupported(&[turned]) && !is_unsupported(&[]) && !is_unsupported(&[element(&[0x83], &[2])]));
+        assert!(!tracks(&matroska_with(&[[element(&[0x83], &[1]), element(&[0x86], b"A_VORBIS")].concat()])).unwrap().unsupported_audio);
     }
 
     #[test]
@@ -708,7 +789,7 @@ pub mod tests {
             let second = (expected[0].len() + expected[1].len()) as u64;
             // The sound of the second one begins before its pictures.
             let time = moved(660416) as f64 / 48000.0;
-            assert_eq!((mender.pieces.len(), mender.pieces[0].time, mender.pieces[1]), (2, 0.0, Piece { at: second, time }));
+            assert_eq!((mender.pieces.len(), mender.pieces[0].time, mender.pieces[1]), (2, 0.0, Piece { at: second, time, is_key: true }));
         }
         // A film may begin a little before zero.
         let early = [head(), piece(1, &[part(1, -1024, 30, 1024, 0)], &[3; 5]), piece(2, &[part(1, 29696, 1, 1024, 0)], &[4; 5])];
@@ -716,6 +797,39 @@ pub mod tests {
         assert!(mender.base() == Some(-0.064) && mender.pieces[1].time == 1.92);
         // What is no film is not waited for.
         assert!(!Mender::default().feed(&[0, 0, 0, 5, 1, 2, 3, 4, 5], &mut Vec::new()));
+    }
+
+    /// As if ffmpeg had made these pieces: where they are, when they begin, and whether they can be drawn alone.
+    pub fn made(base: f64, pictures_from: Option<f64>, pieces: &[(u64, f64, bool)], until: f64) -> Mender {
+        let pieces = pieces.iter().map(|(at, time, is_key)| Piece { at: *at, time: *time, is_key: *is_key }).collect();
+        Mender { base: Some(((base * 1000.0) as i64, 1000)), pieces, pictures_from, until, ..Default::default() }
+    }
+
+    #[test]
+    fn pieces_say_whether_they_need_others() {
+        const ALONE: u32 = 0x0200_0000;
+        const NOT_ALONE: u32 = 0x0101_0000;
+        // What is said of all samples, of the first one, and of each of them.
+        let part = |track: u32, usual: Option<u32>, first: Option<u32>, each: Option<u32>| {
+            let long = |number: Option<u32>| number.map(u32::to_be_bytes).into_iter().flatten().collect::<Vec<u8>>();
+            let tfhd = atom(b"tfhd", &[&[0, 2, 0, 0x18 | if usual.is_some() { 0x20 } else { 0 }], &track.to_be_bytes(), &1000u32.to_be_bytes(), &[0; 4], &long(usual)]);
+            let flags = [0, 0, if each.is_some() { 7 } else { 0 }, if first.is_some() { 5 } else { 1 }];
+            let trun = atom(b"trun", &[&flags, &1u32.to_be_bytes(), &[0; 4], &long(first), &if each.is_some() { [1000u32.to_be_bytes(), [0xFF; 4]].concat() } else { vec![] }, &long(each)]);
+            atom(b"traf", &[&tfhd, &atom(b"tfdt", &[&[0; 8]]), &trun])
+        };
+        let sound = || part(2, Some(ALONE), None, None);
+        let is_key = |parts: &[Vec<u8>]| mended(Mender::default(), &[head(), piece(1, parts, &[1; 9])].concat()).0.pieces[0].is_key;
+        for (first, expected) in [(ALONE, true), (NOT_ALONE, false)] {
+            let other = Some(ALONE ^ NOT_ALONE ^ first);
+            for own in [part(1, Some(first), None, None), part(1, other, Some(first), None), part(1, other, None, Some(first))] {
+                assert_eq!((is_key(&[own.clone(), sound()]), is_key(&[own])), (expected, expected));
+            }
+        }
+        // Nobody says so, or there are no pictures in this one.
+        assert!(!is_key(&[part(1, None, None, None), sound()]) && !is_key(&[sound()]));
+        // Sound never needs anything else.
+        let alone = [atom(b"moov", &[&track(2, b"soun", 48000)]), piece(1, &[sound()], &[1; 9])].concat();
+        assert!(mended(Mender::default(), &alone).0.pieces[0].is_key);
     }
 
     #[test]

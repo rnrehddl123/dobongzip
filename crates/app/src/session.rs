@@ -11,8 +11,16 @@ use std::time::Duration;
 use dz_engine::streams::lock;
 use dz_engine::util;
 
+use crate::portable;
+
 fn base() -> PathBuf {
-    std::env::temp_dir().join("DobongZip")
+    portable::temp().join("DobongZip")
+}
+
+/// Removes the folder that all of them are in if there is none left.
+pub fn tidy() {
+    let _ = fs::remove_dir(base());
+    portable::tidy();
 }
 
 /// Exists as long as the value does. A lock file next to it tells other instances to leave it alone.
@@ -78,7 +86,7 @@ fn remove(root: &Path) {
         }
     }
     let _ = fs::remove_file(lock_path(root));
-    let _ = fs::remove_dir(base());
+    tidy();
 }
 
 /// A folder cannot be renamed while another program has a file in it open. Then nothing in it is deleted either.
@@ -101,8 +109,13 @@ fn is_free(lock: &Path) -> bool {
 pub fn clean_up_old() {
     std::thread::spawn(|| {
         clean_up_in(&base());
-        let _ = fs::remove_dir(base());
+        tidy();
     });
+}
+
+/// Whether this is one of the folders here, one that was about to be deleted, or the lock of one. Everything else is somebody's own.
+fn is_own(name: &str) -> bool {
+    util::is_unique_id(name.strip_suffix(".gone").or(name.strip_suffix(".lock")).unwrap_or(name))
 }
 
 fn clean_up_in(base: &Path) {
@@ -110,7 +123,7 @@ fn clean_up_in(base: &Path) {
     for entry in fs::read_dir(base).into_iter().flatten().flatten() {
         let path = entry.path();
         let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|m| m.elapsed().is_ok_and(|age| age > PATIENCE));
-        if !old {
+        if !old || !is_own(&entry.file_name().to_string_lossy()) {
             continue;
         }
         if path.is_dir() {
@@ -231,25 +244,52 @@ mod tests {
             file.set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 60 * 60)).unwrap();
             file
         };
+        let own = |letter: &str, rest: &str| format!("{letter}-18a5d3f0c4b21e00-0{rest}");
         // One that is left over, one of a program that is still running, a new one, and those of folders that are there.
-        drop(lock("a.lock", 5));
-        let running = lock("b.lock", 5);
-        drop(lock("c.lock", 1));
-        drop(lock("d.lock", 5));
-        drop(lock("e.lock", 5));
+        drop(lock(&own("a", ".lock"), 5));
+        let running = lock(&own("b", ".lock"), 5);
+        drop(lock(&own("c", ".lock"), 1));
+        drop(lock(&own("d", ".lock"), 5));
+        drop(lock(&own("e", ".lock"), 5));
         drop(lock("other.txt", 5));
-        fs::create_dir(base.join("d")).unwrap();
-        fs::create_dir(base.join("e.gone")).unwrap();
+        fs::create_dir(base.join(own("d", ""))).unwrap();
+        fs::create_dir(base.join(own("e", ".gone"))).unwrap();
         let names = || {
             let mut names: Vec<_> = fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
             names.sort();
             names
         };
+        let left = [own("c", ".lock"), own("d", ""), own("d", ".lock"), own("e", ".gone"), own("e", ".lock"), "other.txt".into()];
         clean_up_in(&base);
-        assert_eq!(names(), ["b.lock", "c.lock", "d", "d.lock", "e.gone", "e.lock", "other.txt"]);
+        assert_eq!(names(), [&[own("b", ".lock")], &left[..]].concat());
         drop(running);
         clean_up_in(&base);
-        assert_eq!(names(), ["c.lock", "d", "d.lock", "e.gone", "e.lock", "other.txt"]);
+        assert_eq!(names(), left);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// On a stick, this folder may have been there before the program came, and with anything in it.
+    #[test]
+    fn what_belongs_to_somebody_else_is_never_cleaned_up() {
+        let base = std::env::temp_dir().join(format!("dz-theirs-{}", util::unique_id()));
+        let theirs = ["2024-01-05", "mine", "work.gone", "자료"];
+        let own = [util::unique_id(), format!("{}.gone", util::unique_id())];
+        for folder in theirs.iter().copied().chain(own.iter().map(String::as_str)) {
+            fs::create_dir_all(base.join(folder)).unwrap();
+            fs::write(base.join(folder).join("notes.txt"), "x").unwrap();
+        }
+        fs::write(base.join("poetry.lock"), "x").unwrap();
+        fs::write(base.join(format!("{}.lock", util::unique_id())), "x").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(100 * 60 * 60);
+        for entry in fs::read_dir(&base).unwrap() {
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(entry.unwrap().path()).unwrap().set_modified(old).unwrap();
+        }
+        clean_up_in(&base);
+        let mut names: Vec<_> = fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["2024-01-05", "mine", "poetry.lock", "work.gone", "자료"]);
+        assert!(theirs.iter().all(|folder| base.join(folder).join("notes.txt").is_file()));
         fs::remove_dir_all(base).unwrap();
     }
 

@@ -11,7 +11,7 @@ use dz_engine::trf;
 use dz_engine::{names, util};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::config::{self, Config, Solid, WindowSize};
+use crate::config::{self, Config, Design, Solid, WindowSize};
 use crate::edit::Edit;
 use crate::gfx::{Align, Rect};
 use crate::job::{CreateRequest, Request};
@@ -522,13 +522,19 @@ struct CompressWindow {
 }
 
 /// Room above the form for the buttons of the window.
-const TOP: f32 = 12.0;
+pub const TOP: f32 = 12.0;
 
 impl CompressWindow {
     /// Tall enough for everything that may appear later.
     fn size(expert: bool) -> (f32, f32) {
         if expert { (560.0, 700.0 + TOP) } else { (470.0, 556.0 + TOP) }
     }
+}
+
+/// What a form in a window of its own is written on. The flat design has nothing behind it that could shine through.
+pub fn draw_ground(ui: &Ui) {
+    let alpha = if window::design() == Design::Classic { 1.0 } else if ui.t.dark { 0.9 } else { 0.8 };
+    ui.c.fill(ui.window(), 0.0, ui.t.popup.alpha(alpha));
 }
 
 pub fn open(sources: Vec<PathBuf>) {
@@ -552,7 +558,7 @@ pub fn open(sources: Vec<PathBuf>) {
 impl View for CompressWindow {
     fn frame(&mut self, ui: &mut Ui) {
         let window = ui.window();
-        ui.c.fill(window, 0.0, ui.t.popup.alpha(if ui.style.static_mode { 1.0 } else if ui.t.dark { 0.9 } else { 0.8 }));
+        draw_ground(ui);
         ui.drag_area(Rect { h: 40.0, ..window });
         ui.caption_buttons(40.0, true, false);
         if let Some(requests) = self.form.body(ui, Rect { y: TOP, h: window.h - TOP, ..window }) {

@@ -56,6 +56,7 @@ mod place;
 mod playback;
 mod player;
 mod polish;
+mod portable;
 mod printer;
 mod prompts;
 mod reader;
@@ -91,6 +92,10 @@ mod window;
 
 fn main() {
     crash::watch();
+    if let Err(error) = portable::start() {
+        config::Language::System.apply();
+        crash::give_up(&portable::undecided(&error));
+    }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     unsafe { windows::Win32::System::Ole::OleInitialize(None).unwrap() };
     #[cfg(debug_assertions)]
@@ -109,7 +114,7 @@ fn main() {
         setup::clean_up_old();
     }
     if let Some(library) = registry::read_string(config::KEY, "Engine").filter(|l| !l.is_empty()) {
-        dz_engine::use_library(library.into());
+        dz_engine::use_library(portable::to_path(&library));
     }
     // A library that is loaded cannot be deleted, and these two are about to remove the program.
     if !matches!(order, start::Order::Sweep { .. } | start::Order::Uninstall { .. }) {
@@ -124,6 +129,7 @@ fn main() {
     media::shutdown();
     gfx::shutdown();
     session::wait_for_others();
+    session::tidy();
 }
 
 /// Pictures of the windows for looking at the design, and the icons for `build.rs`.

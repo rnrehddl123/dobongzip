@@ -16,6 +16,7 @@ use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
 use crate::decode::{decode_exactly, turned, ImagingThread};
 use crate::gfx;
 use crate::loader::Detail;
+use crate::portable;
 use crate::shell::ShellThread;
 
 /// Puts a picture into the folder, next to whatever is there. `date` is that of the file it comes from, if there is one.
@@ -105,7 +106,7 @@ fn has(folder: &Path, data: &[u8]) -> io::Result<bool> {
 /// Makes a picture the background of the desktop. `quarters` says how often it was turned to the right, and `side` how
 /// many pixels are enough. Only for background threads.
 pub fn put_on_desktop(data: &[u8], quarters: u8, side: u32) -> Result<(), String> {
-    let folder = util::app_data_dir().join("wallpaper");
+    let folder = portable::data().join("wallpaper");
     let file = prepare(&folder, data, quarters, side)?;
     let set = || -> windows::core::Result<()> {
         let _com = ShellThread::new();
@@ -115,13 +116,18 @@ pub fn put_on_desktop(data: &[u8], quarters: u8, side: u32) -> Result<(), String
         }
     };
     let result = set();
-    // Of the new one and the ones before it, only what the desktop shows is of any use.
-    for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
-        if (entry.path() == file) == result.is_err() {
+    forget_backgrounds(&folder, |path| (path == file) == result.is_err());
+    result.map_err(|e| trf!("배경화면을 바꾸지 못했습니다: {}", "Could not change the wallpaper: {}", e.message()))
+}
+
+/// Of the new one and the ones before it, only what the desktop shows is of any use. Other files in this folder are not from here.
+fn forget_backgrounds(folder: &Path, is_useless: impl Fn(&Path) -> bool) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let is_own = entry.file_name().to_string_lossy().strip_suffix(".png").is_some_and(util::is_unique_id);
+        if is_own && is_useless(&entry.path()) {
             let _ = fs::remove_file(entry.path());
         }
     }
-    result.map_err(|e| trf!("배경화면을 바꾸지 못했습니다: {}", "Could not change the wallpaper: {}", e.message()))
 }
 
 /// Windows does not know every kind of picture as a background, and nothing about how somebody has turned it here. So it
@@ -248,7 +254,11 @@ mod tests {
         assert!(prepare(&folder, b"no picture", 0, 4000).is_err());
         // Nobody would ever know that there was not enough memory for more of it.
         let large = with_free(0, || prepare(&folder, &bitmap(6100, 6000), 1, 7680)).unwrap();
-        assert_eq!(size_of(&fs::read(large).unwrap()), Some((6000, 6100)));
+        assert_eq!(size_of(&fs::read(&large).unwrap()), Some((6000, 6100)));
+        // All but the last one go away, and nothing that somebody else has put there.
+        fs::write(folder.join("mine.png"), "x").unwrap();
+        forget_backgrounds(&folder, |path| path != large);
+        assert!(fs::read_dir(&folder).unwrap().count() == 2 && large.is_file() && folder.join("mine.png").is_file());
         fs::remove_dir_all(folder).unwrap();
     }
 

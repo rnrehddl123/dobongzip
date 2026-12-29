@@ -9,7 +9,7 @@ use crate::app::{self, Start};
 use crate::compress;
 use crate::job::{ExtractRequest, Request};
 use crate::tree::{kind_of, Kind};
-use crate::{config, explorer, jobview, setup};
+use crate::{config, explorer, forms, jobview, setup};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
@@ -20,6 +20,8 @@ pub enum Order {
     /// The same as opening, but in a process of its own that writes nothing down.
     Private(Vec<PathBuf>),
     Extract { archives: Vec<PathBuf>, delete: bool },
+    /// Asks where to.
+    ExtractTo(Vec<PathBuf>),
     /// Asks for name, format and so on.
     Compress(Vec<PathBuf>),
     /// A ZIP next to the files, without asking anything.
@@ -93,6 +95,7 @@ impl Order {
             "open" => Order::Open(paths),
             "view" => Order::Look(paths),
             "x" => Order::Extract { archives: paths, delete },
+            "xto" => Order::ExtractTo(paths),
             "a" => Order::Compress(paths),
             "zip" => Order::Zip(paths),
             "t" => Order::Test(paths),
@@ -113,6 +116,7 @@ impl Order {
             Order::Extract { archives, delete } => {
                 work(archives_among(archives).into_iter().map(|a| Request::Extract(ExtractRequest::new(a, delete))).collect());
             }
+            Order::ExtractTo(paths) => forms::open_extract(archives_among(paths)),
             Order::Compress(paths) => compress::open(paths),
             Order::Zip(paths) => work(compress::quick(paths).into_iter().collect()),
             Order::Test(paths) => work(archives_among(paths).into_iter().map(Request::Test).collect()),
@@ -166,6 +170,8 @@ mod tests {
         assert_eq!(parse(&[r"C:\가 나\a.zip"]), Order::Open(vec![zip.clone()]));
         assert_eq!(parse(&["x", r"C:\가 나\a.zip", r"D:\b.7z"]), Order::Extract { archives: vec![zip.clone(), other.clone()], delete: false });
         assert_eq!(parse(&["x", "--delete", r"C:\가 나\a.zip"]), Order::Extract { archives: vec![zip.clone()], delete: true });
+        assert_eq!(parse(&["xto", r"C:\가 나\a.zip", r"D:\b.7z"]), Order::ExtractTo(vec![zip.clone(), other.clone()]));
+        assert_eq!(parse(&["XTO", r"D:\b.7z"]), Order::ExtractTo(vec![other.clone()]));
         assert_eq!(parse(&["view", r"D:\b.7z"]), Order::Look(vec![other.clone()]));
         assert_eq!(parse(&["a", r"D:\b.7z"]), Order::Compress(vec![other.clone()]));
         assert_eq!(parse(&["zip", r"D:\b.7z"]), Order::Zip(vec![other.clone()]));
@@ -186,11 +192,13 @@ mod tests {
     fn only_extracting_knows_a_switch() {
         let here = |name: &str| std::env::current_dir().unwrap().join(name);
         assert_eq!(parse(&["a", "--delete"]), Order::Compress(vec![here("--delete")]));
+        // Whether the archive goes away is asked there as well.
+        assert_eq!(parse(&["xto", "--delete", "foo.zip"]), Order::ExtractTo(vec![here("--delete"), here("foo.zip")]));
         assert_eq!(parse(&["open", "--delete", "foo.zip"]), Order::Open(vec![here("--delete"), here("foo.zip")]));
         assert_eq!(parse(&["x", "foo.zip", "--delete"]), Order::Extract { archives: vec![here("foo.zip")], delete: true });
         // There is nothing to extract, so these are two files.
         assert_eq!(parse(&["x", "--delete"]), Order::Open(vec![here("x"), here("--delete")]));
-        for word in ["open", "view", "x", "a", "zip", "t"] {
+        for word in ["open", "view", "x", "xto", "a", "zip", "t"] {
             assert_eq!(Order::command(word, Vec::new(), true), None);
         }
     }

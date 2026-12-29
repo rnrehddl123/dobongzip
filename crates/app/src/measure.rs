@@ -10,7 +10,7 @@ use dz_engine::Control;
 
 use crate::decode;
 use crate::loader::step_back;
-use crate::store::Store;
+use crate::store::{Reach, Store};
 use crate::window::Waker;
 
 /// Pictures tell their size somewhere in here, unless there is a large preview or color profile in front of it.
@@ -85,12 +85,13 @@ impl Drop for Measure {
     }
 }
 
+/// Nothing is downloaded for that. Whoever gets to such a picture finds out how large it is.
 fn size_in(store: &Store, picture: u32, stop: &Control) -> Option<(u32, u32)> {
-    let start = store.read_start(picture, START, stop)?;
+    let start = store.read_start(picture, START, Reach::Here, stop)?;
     let size = decode::size_of(&start).or_else(|| {
         // Only photos have so much in front of their size.
         let is_cut = start.len() >= START && start.starts_with(&[0xFF, 0xD8]) && !stop.is_cancelled();
-        decode::size_of(&is_cut.then(|| store.read(picture, stop))??)
+        decode::size_of(&is_cut.then(|| store.read_from(picture, Reach::Here, stop))??)
     });
     size.filter(|(w, h)| *w > 0 && *h > 0)
 }

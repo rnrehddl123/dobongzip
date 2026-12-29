@@ -27,7 +27,7 @@ use crate::printer::{Lit, Printer};
 use crate::session::{Session, WindowSession};
 use crate::shell;
 use crate::sidebar::{self, Choice, Sidebar, Tab};
-use crate::store::Store;
+use crate::store::{Reach, Store};
 use crate::styles;
 use crate::task::Task;
 use crate::theme::{icon, Theme, BODY, DARK, LIGHT, SMALL, SMALL_STRONG, STRONG};
@@ -57,7 +57,7 @@ impl Volume {
         let paths = info.items.iter().filter(|item| !item.is_dir).map(|item| (item.path.clone(), item.index));
         let files = Files::new(paths, move |number| own.read(number, &Control::default()));
         let own = store.clone();
-        let files = Arc::new(files.with_starts(move |number, count| own.read_start(number, count, &Control::default())));
+        let files = Arc::new(files.with_starts(move |number, count| own.read_start(number, count, Reach::Anywhere, &Control::default())));
         // Whatever is wrong with a book, its archive can be opened all the same.
         let book = catch_unwind(AssertUnwindSafe(|| Book::read(&files))).unwrap_or(Err(Fault::Empty))?;
         let print = comic::print_of(&Origin::Archive(info.path.clone()));
@@ -927,7 +927,7 @@ impl Reader {
             let calm = now - self.shown_since > 0.26 * self.config.flip_time() && !ui.s.resized;
             self.shown_since = now;
             self.flip = match (before.filter(|b| b.plan == sheet.plan), self.turned) {
-                (Some(before), Some(forward)) if self.config.flip && calm && is_there => self.turn_over(c, &t, view, [&before, &sheet], forward, now),
+                (Some(before), Some(forward)) if self.config.flip && ui.style.page_turns && calm && is_there => self.turn_over(c, &t, view, [&before, &sheet], forward, now),
                 _ => None,
             };
         }

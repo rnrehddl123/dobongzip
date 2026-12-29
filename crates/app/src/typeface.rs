@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 
 use dz_engine::lang::Text;
 use dz_engine::streams::lock;
-use dz_engine::util;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::*;
 
 use crate::config::KEY;
 use crate::gfx::{with_fonts, EmbeddedFont};
+use crate::portable;
 use crate::registry;
 use crate::update;
 
@@ -46,15 +46,17 @@ static NOW: Mutex<Option<Typeface>> = Mutex::new(None);
 
 /// Where the font lies after this program has brought it here.
 pub fn own_place() -> PathBuf {
-    util::app_data_dir().join("fonts").join("PretendardVariable.ttf")
+    portable::data().join("fonts").join("PretendardVariable.ttf")
 }
 
 fn own_font() -> Option<EmbeddedFont> {
-    if !update::try_install_bundled_font() {
-        return None;
-    }
-    let data = std::fs::read(own_place()).ok()?;
-    EmbeddedFont::read(&Arc::new(data), LARGEST).ok()
+    let data = if update::try_install_bundled_font() {
+        Arc::new(std::fs::read(own_place()).ok()?)
+    } else {
+        // It cannot be kept if the folder of a portable copy is write-protected, and has to be unpacked every time then.
+        update::unpack_bundled_font().filter(|_| portable::is_on())?
+    };
+    EmbeddedFont::read(&data, LARGEST).ok()
 }
 
 /// Takes the first one that is there. What is installed comes first, because it may be newer.
@@ -117,9 +119,10 @@ pub fn about() -> (&'static str, bool) {
     with_fonts(|fonts| Ok((fonts.face.name.get(), fonts.face.is_best))).unwrap_or((OTHERS[OTHERS.len() - 1].1.get(), true))
 }
 
+pub const OFFERED: &str = "FontOffered";
+
 /// Whether to offer the better font now. That happens once, and never while nothing can be written down.
 pub fn is_to_be_offered() -> bool {
-    const OFFERED: &str = "FontOffered";
     if registry::FROZEN.load(Ordering::Relaxed) || about().1 || registry::read_u32(KEY, OFFERED).is_some() {
         return false;
     }

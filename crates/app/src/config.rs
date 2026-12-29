@@ -1,4 +1,4 @@
-//! User settings, kept in the registry below HKEY_CURRENT_USER.
+//! User settings, kept in the registry below HKEY_CURRENT_USER, or in a file next to the program if that is portable.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use dz_engine::util;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
+use crate::portable::{self, Ini};
 use crate::registry::{self, Found};
 use crate::style::UiStyle;
 use crate::window::ThemeChoice;
@@ -71,11 +72,11 @@ impl Setting for Option<PathBuf> {
     const IS_TEXT: bool = true;
 
     fn store(&self) -> Value {
-        Value::Text(self.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()))
+        Value::Text(self.as_ref().map_or(String::new(), |p| portable::to_text(p)))
     }
 
     fn restore(value: Value) -> Option<Option<PathBuf>> {
-        String::restore(value).map(|text| (!text.is_empty()).then(|| PathBuf::from(text)))
+        String::restore(value).map(|text| (!text.is_empty()).then(|| portable::to_path(&text)))
     }
 }
 
@@ -309,7 +310,8 @@ macro_rules! settings {
 
         impl Config {
             /// Takes everything from `get`, which is told a name and whether that is a text.
-            fn read(get: impl Fn(&str, bool) -> Option<Value>) -> Config {
+            #[inline(never)]
+            fn read(get: &dyn Fn(&str, bool) -> Option<Value>) -> Config {
                 let mut config = Config::default();
                 $(if let Some(value) = get($name, <$type as Setting>::IS_TEXT).and_then(<$type as Setting>::restore) {
                     config.$field = value$(.clamp(*$limits.start(), *$limits.end()))?;
@@ -322,7 +324,8 @@ macro_rules! settings {
             }
 
             /// Hands over what is different from before.
-            fn write(&self, before: &Config, mut set: impl FnMut(&str, Value)) {
+            #[inline(never)]
+            fn write(&self, before: &Config, set: &mut dyn FnMut(&str, Value)) {
                 $(if self.$field != before.$field {
                     set($name, self.$field.store());
                 })+
@@ -531,18 +534,39 @@ pub fn use_sample_progress(progress: HashMap<u64, u8>) {
 
 impl Config {
     pub fn load() -> Config {
+        if let Some(own) = portable::current() {
+            // The file is only read once for all of them.
+            return Config::of(&own.read().unwrap_or_default());
+        }
         #[cfg(debug_assertions)]
         if let Some(config) = &*dz_engine::streams::lock(&SAMPLE) {
             return config.clone();
         }
-        Config::read(|name, is_text| {
+        Config::read(&|name, is_text| {
             if is_text { registry::read_string(KEY, name).map(Value::Text) } else { registry::read_u32(KEY, name).map(Value::Number) }
+        })
+    }
+
+    /// What is in the file of a portable copy.
+    pub fn of(ini: &Ini) -> Config {
+        Config::read(&|name, is_text| {
+            let value = ini.get(name)?;
+            if is_text { Some(Value::Text(value.to_string())) } else { value.parse().ok().map(Value::Number) }
         })
     }
 
     /// Leaves alone what is the same as before, because another window may have changed it meanwhile.
     pub fn save(&self, before: &Config) {
-        self.write(before, |name, value| {
+        if let Some(own) = portable::current() {
+            own.change(|ini| {
+                self.write(before, &mut |name, value| match value {
+                    Value::Number(number) => ini.set(name, &number.to_string()),
+                    Value::Text(text) => ini.set(name, &text),
+                });
+            });
+            return;
+        }
+        self.write(before, &mut |name, value| {
             match value {
                 Value::Number(number) => registry::write_u32(KEY, name, number),
                 Value::Text(text) => registry::write_string(KEY, name, &text),
@@ -591,6 +615,10 @@ impl Config {
 
 /// Tests and samples have nothing to do with what is set on this computer.
 fn is_apart() -> bool {
+    // This one has settings of its own, also in a test.
+    if portable::is_on() {
+        return false;
+    }
     #[cfg(debug_assertions)]
     if is_sample() {
         return true;
@@ -657,7 +685,12 @@ pub fn save_place(window: &str, rect: [i32; 4], maximized: bool) {
 // ---- recent archives ----
 
 pub fn recent() -> Vec<PathBuf> {
-    registry::read_strings(KEY, "Recent").into_iter().map(PathBuf::from).collect()
+    registry::read_strings(KEY, "Recent").iter().map(|text| portable::to_path(text)).collect()
+}
+
+/// Takes a path out of the list, however it was written there.
+fn leave_out(list: &mut Vec<String>, path: &str) {
+    list.retain(|text| !portable::to_text(&portable::to_path(text)).eq_ignore_ascii_case(path));
 }
 
 /// The changed list, or none if the one before could not be read. Better one line too few than all of them lost.
@@ -689,13 +722,27 @@ fn change_list(name: &str, change: impl FnOnce(&mut Vec<String>)) {
     });
 }
 
-pub fn add_recent(path: &Path) {
-    if is_secret() {
-        return;
+/// Changes a list of what was opened, unless that is nobody's business. The answer to that has to be as new as the list, or else a
+/// file that could not be read for a moment gives a secret away. False if nothing was written down.
+fn record(name: &str, change: impl FnOnce(&mut Vec<String>)) -> bool {
+    if is_private() {
+        return false;
     }
-    let text = path.to_string_lossy().into_owned();
-    change_list("Recent", |list| {
-        list.retain(|p| !p.eq_ignore_ascii_case(&text));
+    let write = || match portable::current() {
+        Some(own) => own.record(|ini| {
+            let mut list = ini.list(name).unwrap_or_default();
+            change(&mut list);
+            ini.set_list(name, &list);
+        }),
+        None => !is_secret() && changed(registry::find_strings(KEY, name), change).is_some_and(|list| registry::write_strings(KEY, name, &list)),
+    };
+    in_turn(KEY, write).unwrap_or(false)
+}
+
+pub fn add_recent(path: &Path) {
+    let text = portable::to_text(path);
+    record("Recent", |list| {
+        leave_out(list, &text);
         list.insert(0, text);
         list.truncate(8);
     });
@@ -705,8 +752,8 @@ pub fn forget_recent(path: &Path) {
     if is_apart() {
         return;
     }
-    let text = path.to_string_lossy();
-    change_list("Recent", |list| list.retain(|p| !p.eq_ignore_ascii_case(&text)));
+    let text = portable::to_text(path);
+    change_list("Recent", |list| leave_out(list, &text));
 }
 
 pub fn clear_recent() {
@@ -718,8 +765,11 @@ pub fn clear_recent() {
 
 /// The folder that was picked last for extracting or compressing.
 pub fn remember_folder(folder: &Path) {
-    if !is_secret() {
-        Config::update(|c| c.last_folder = Some(folder.to_path_buf()));
+    match portable::current() {
+        _ if is_private() => {}
+        Some(own) => drop(own.record(|ini| ini.set("LastFolder", &portable::to_text(folder)))),
+        None if is_secret() => {}
+        None => Config::update(|c| c.last_folder = Some(folder.to_path_buf())),
     }
 }
 
@@ -827,9 +877,7 @@ pub fn find_book(books: &[Book], own: u64, print: Option<u64>) -> Option<&Book> 
 }
 
 pub fn remember_book(book: Book) {
-    if !is_secret() {
-        change_list("Books", |list| add_book(list, &book));
-    }
+    record("Books", |list| add_book(list, &book));
 }
 
 fn add_book(list: &mut Vec<String>, book: &Book) {
@@ -904,14 +952,9 @@ fn find_reading(list: &[String], own: u64, print: Option<u64>) -> Option<usize> 
 /// Writes down what `renew` makes of what is kept of a book by now, which another window may have changed since it was
 /// opened. Gives it back, or nothing if it could not be written down.
 pub fn change_reading(own: u64, print: Option<u64>, renew: impl FnOnce(Option<Reading>) -> Reading) -> Option<Reading> {
-    if is_secret() {
-        return None;
-    }
-    in_turn(KEY, || {
-        let mut list = registry::find_strings(KEY, "Reading").lines()?;
-        let reading = renew_reading(&mut list, own, print, renew);
-        registry::write_strings(KEY, "Reading", &list).then_some(reading)
-    })?
+    let mut reading = None;
+    let is_written = record("Reading", |list| reading = Some(renew_reading(list, own, print, renew)));
+    reading.filter(|_| is_written)
 }
 
 fn renew_reading(list: &mut Vec<String>, own: u64, print: Option<u64>, renew: impl FnOnce(Option<Reading>) -> Reading) -> Reading {
@@ -980,26 +1023,76 @@ fn protect(data: &[u8], seal: bool) -> Option<Vec<u8>> {
     }
 }
 
-pub fn passwords() -> Vec<String> {
-    unsealed(registry::find_binary(KEY, "Passwords")).unwrap_or_default()
+/// Passwords that somebody wanted to keep, and how they are written down. Whoever takes a portable copy from one computer to the
+/// next has a part for each account there, and only that account can read it. After the password of Windows was reset, nobody can
+/// read what was there before.
+#[derive(Debug, Default, PartialEq)]
+struct Sealed {
+    /// The most recently used one comes first.
+    own: Vec<String>,
+    /// What cannot be read here. It is of no use to this account, but it is not for this account to throw it away either.
+    others: Vec<String>,
 }
 
-/// None if they could not be read. What another account has sealed is of no use here, and may be replaced.
-fn unsealed(found: Found) -> Option<Vec<String>> {
-    let data = match found {
-        Found::Value(data) => protect(&data, false).unwrap_or_default(),
-        Found::Missing => Vec::new(),
+impl Sealed {
+    /// All of them are tried one after the other.
+    const MOST: usize = 50;
+
+    fn read<'a>(parts: impl Iterator<Item = &'a str>) -> Sealed {
+        let mut sealed = Sealed::default();
+        for part in parts.filter(|part| !part.is_empty()) {
+            let (list, new) = match registry::from_hex(part).and_then(|data| protect(&data, false)) {
+                Some(data) => (&mut sealed.own, String::from_utf8(data).unwrap_or_default().split('\0').map(str::to_string).collect()),
+                None => (&mut sealed.others, vec![part.to_string()]),
+            };
+            for text in new {
+                if !text.is_empty() && !list.contains(&text) {
+                    list.push(text);
+                }
+            }
+        }
+        // Several parts may have more than one alone.
+        sealed.own.truncate(Self::MOST);
+        sealed
+    }
+
+    fn add(&mut self, password: &str) {
+        self.own.retain(|p| p != password);
+        self.own.insert(0, password.to_string());
+        self.own.truncate(Self::MOST);
+    }
+
+    fn seal(&self) -> Option<Vec<u8>> {
+        protect(self.own.join("\0").as_bytes(), true)
+    }
+}
+
+const PASSWORDS: &str = "Passwords";
+/// In the registry, what could not be read moves there before anything else takes its place.
+const UNREADABLE: &str = "PasswordsKept";
+
+/// In a file, all of them are in one setting with commas in between.
+fn sealed_in(ini: &Ini) -> Sealed {
+    Sealed::read(ini.get(PASSWORDS).unwrap_or_default().split(','))
+}
+
+/// Together with what is in [`UNREADABLE`]. `None` if one of the two could not be read at all.
+fn sealed_below(key: &str) -> Option<(Sealed, Vec<String>)> {
+    let last = match registry::find_binary(key, PASSWORDS) {
+        Found::Value(data) => registry::to_hex(&data),
+        Found::Missing => String::new(),
         Found::Error => return None,
     };
-    Some(String::from_utf8(data).unwrap_or_default().split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+    let kept = registry::find_strings(key, UNREADABLE).lines()?;
+    Some((Sealed::read(std::iter::once(&last).chain(&kept).map(String::as_str)), kept))
 }
 
-fn save_passwords(list: &[String]) {
-    if list.is_empty() {
-        registry::delete_value(KEY, "Passwords");
-    } else if let Some(data) = protect(list.join("\0").as_bytes(), true) {
-        registry::write_binary(KEY, "Passwords", &data);
-    }
+pub fn passwords() -> Vec<String> {
+    let sealed = match portable::current() {
+        Some(own) => own.read().map(|ini| sealed_in(&ini)),
+        None => sealed_below(KEY).map(|(sealed, _)| sealed),
+    };
+    sealed.unwrap_or_default().own
 }
 
 /// The most recently used password is tried first.
@@ -1007,29 +1100,72 @@ pub fn remember_password(password: &str) {
     if password.is_empty() || password.contains('\0') {
         return;
     }
-    in_turn(KEY, || {
-        let Some(mut list) = unsealed(registry::find_binary(KEY, "Passwords")) else { return };
-        list.retain(|p| p != password);
-        list.insert(0, password.to_string());
-        list.truncate(50);
-        save_passwords(&list);
+    let Some(own) = portable::current() else { return remember_below(KEY, password) };
+    own.change(|ini| {
+        let mut sealed = sealed_in(ini);
+        sealed.add(password);
+        if let Some(data) = sealed.seal() {
+            let parts: Vec<String> = std::iter::once(registry::to_hex(&data)).chain(sealed.others).collect();
+            ini.set(PASSWORDS, &parts.join(","));
+        }
     });
 }
 
+fn remember_below(key: &str, password: &str) {
+    remember_with(key, password, |data| registry::write_binary(key, PASSWORDS, data));
+}
+
+/// Whatever fails in between, every password that was there is still in one of the two values.
+fn remember_with(key: &str, password: &str, write: impl FnOnce(&[u8]) -> bool) {
+    in_turn(key, || {
+        let Some((mut sealed, mut kept)) = sealed_below(key) else { return };
+        sealed.add(password);
+        let Some(data) = sealed.seal() else { return };
+        // First of all, what is going to be replaced. What can be read again stays as well, because it is nowhere else yet.
+        let new: Vec<String> = sealed.others.iter().filter(|part| !kept.contains(part)).cloned().collect();
+        if !new.is_empty() {
+            kept.extend(new);
+            if !registry::write_strings(key, UNREADABLE, &kept) {
+                return;
+            }
+        }
+        if !write(&data) {
+            return;
+        }
+        // From here on, that is with all the others. Otherwise it would come back after newer ones have taken its place.
+        if sealed.others.is_empty() && !kept.is_empty() {
+            registry::delete_value(key, UNREADABLE);
+        } else if kept.iter().any(|part| !sealed.others.contains(part)) {
+            registry::write_strings(key, UNREADABLE, &sealed.others);
+        }
+    });
+}
+/// Those of this account. In a portable copy, there may be others.
 pub fn forget_passwords() {
-    in_turn(KEY, || save_passwords(&[]));
+    let Some(own) = portable::current() else { return forget_below(KEY) };
+    own.change(|ini| {
+        let others = sealed_in(ini).others;
+        if others.is_empty() { ini.remove(PASSWORDS) } else { ini.set(PASSWORDS, &others.join(",")) }
+    });
+}
+
+fn forget_below(key: &str) {
+    in_turn(key, || {
+        registry::delete_value(key, PASSWORDS);
+        // If that did not work, nothing has been forgotten, and then nothing is lost either.
+        if registry::find_binary(key, PASSWORDS) == Found::Missing {
+            registry::delete_value(key, UNREADABLE);
+        }
+    });
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// Every setting has a name of its own and comes back as it was.
-    #[test]
-    fn settings_survive() {
-        let usual = Config::default();
-        // All of them different from what they are at first.
-        let changed = Config {
+    /// All of them different from what they are at first.
+    pub fn all_changed() -> Config {
+        Config {
             theme: ThemeChoice::Dark,
             design: Design::Classic,
             language: Language::English,
@@ -1137,24 +1273,31 @@ mod tests {
             delete_sources_for_good: true,
             pack_to: Some(r"D:\묶음".into()),
             last_folder: Some(r"D:\".into()),
-        };
+        }
+    }
+
+    /// Every setting has a name of its own and comes back as it was.
+    #[test]
+    fn settings_survive() {
+        let usual = Config::default();
+        let changed = all_changed();
         let mut stored: HashMap<String, Value> = HashMap::new();
         let mut count = 0;
-        changed.write(&usual, |name, value| {
+        changed.write(&usual, &mut |name, value| {
             assert!(stored.insert(name.to_string(), value).is_none(), "{name} is there twice");
             count += 1;
         });
         // A setting that is missing here would have been left out above.
         assert_eq!(count, format!("{changed:?}").matches(": ").count(), "{stored:?}");
         let read = |stored: &HashMap<String, Value>| {
-            Config::read(|name, is_text| stored.get(name).filter(|v| matches!(v, Value::Text(_)) == is_text).cloned())
+            Config::read(&|name, is_text| stored.get(name).filter(|v| matches!(v, Value::Text(_)) == is_text).cloned())
         };
         assert_eq!(read(&stored), changed);
         assert_eq!(read(&HashMap::new()), usual);
 
         // Only what has changed is written, and nonsense does no harm.
         let mut names = Vec::new();
-        Config { trim: true, last_folder: None, ..usual.clone() }.write(&usual, |name, value| names.push((name.to_string(), value)));
+        Config { trim: true, last_folder: None, ..usual.clone() }.write(&usual, &mut |name, value| names.push((name.to_string(), value)));
         assert_eq!(names, [("Trim".to_string(), Value::Number(1))]);
         let odd = HashMap::from([("Theme", 77), ("Design", 9), ("Tile", 5), ("Comics", 0), ("Flip", 9), ("After", 2)].map(|(name, n)| (name.to_string(), Value::Number(n))));
         assert_eq!(read(&odd), Config { tile: 88, flip: false, after: After::Stay, ..usual });
@@ -1165,7 +1308,7 @@ mod tests {
     /// People have these numbers in their registries.
     #[test]
     fn old_settings_keep_their_meaning() {
-        let config = |name: &'static str, number| Config::read(move |n, _| (n == name).then_some(Value::Number(number)));
+        let config = |name: &'static str, number| Config::read(&move |n, _| (n == name).then_some(Value::Number(number)));
         assert_eq!(config("Theme", 1).theme, ThemeChoice::Light);
         // Whoever comes from a version without designs keeps the one there was, with the small pictures as they were set.
         let old = config("Film", 0);
@@ -1362,9 +1505,89 @@ mod tests {
         assert_eq!(add(Found::Error, book(1, 5)), None);
         assert_eq!(add(Found::Missing, book(1, 5)), Some(vec![book(1, 5).line()]));
         assert_eq!(add(stored(&[book(1, 2), book(2, 3)]), book(2, 9)), Some(vec![book(2, 9).line(), book(1, 2).line()]));
+    }
 
-        assert_eq!((unsealed(Found::Error), unsealed(Found::Missing)), (None, Some(Vec::new())));
-        assert_eq!(unsealed(Found::Value(protect(b"one\0two", true).unwrap())), Some(vec!["one".to_string(), "two".to_string()]));
-        assert_eq!(unsealed(Found::Value(b"of another account".to_vec())), Some(Vec::new()));
+    /// Whoever could not unseal them once would otherwise lose all of them with the next password.
+    #[test]
+    fn passwords_that_cannot_be_unsealed_are_kept() {
+        let seal = |text: &str| registry::to_hex(&protect(text.as_bytes(), true).unwrap());
+        let (first, second) = (seal("one\0two"), seal("two\0three"));
+        let sealed = Sealed::read([first.as_str(), "", "0102", "x", &second, "0102"].into_iter());
+        assert_eq!((sealed.own.join(" "), sealed.others.join(" ")), ("one two three".to_string(), "0102 x".to_string()));
+        assert_eq!(Sealed::read(std::iter::empty()), Sealed::default());
+
+        crate::setup::tests::with_own_registry(|_| {
+            let key = r"Software\DobongZip-Test-Passwords";
+            let own = || sealed_below(key).unwrap().0.own;
+            let kept = || registry::read_strings(key, UNREADABLE);
+            remember_below(key, "one");
+            remember_below(key, "two");
+            assert_eq!((own().join(" "), kept().len()), ("two one".to_string(), 0));
+            // Twice, nobody can read any more what was there before.
+            for (times, unreadable) in [(1, "of another time"), (2, "and another one")] {
+                registry::write_binary(key, PASSWORDS, unreadable.as_bytes());
+                assert!(own().is_empty());
+                remember_below(key, "new");
+                remember_below(key, "newer");
+                assert_eq!((own().join(" "), kept().len()), ("newer new".to_string(), times));
+                assert!(kept().contains(&registry::to_hex(unreadable.as_bytes())));
+            }
+            // It can be read again.
+            registry::write_strings(key, UNREADABLE, &[first.clone(), "0102".into()]);
+            assert_eq!(own().join(" "), "newer new one two");
+            forget_below(key);
+            assert_eq!((registry::find_binary(key, PASSWORDS), registry::find_strings(key, UNREADABLE)), (Found::Missing, Found::Missing));
+        });
+    }
+
+    #[test]
+    fn passwords_that_can_be_unsealed_again_are_like_all_others() {
+        let seal = |text: &str| registry::to_hex(&protect(text.as_bytes(), true).unwrap());
+        let many = |name: &str, count: usize| (0..count).map(|i| format!("{name}{i}")).collect::<Vec<_>>();
+        // However many parts there are.
+        let read = Sealed::read([seal(&many("a", 40).join("\0")), seal(&many("b", 40).join("\0")), "0102".into()].iter().map(String::as_str));
+        assert_eq!((read.own, read.others), ([many("a", 40), many("b", 10)].concat(), vec!["0102".to_string()]));
+
+        crate::setup::tests::with_own_registry(|_| {
+            let key = r"Software\DobongZip-Test-Passwords";
+            let own = || sealed_below(key).unwrap().0.own;
+            let kept = || registry::read_strings(key, UNREADABLE);
+            let start = |last: &[u8], kept: &[&str]| {
+                registry::write_binary(key, PASSWORDS, last);
+                registry::write_strings(key, UNREADABLE, &kept.iter().map(|part| part.to_string()).collect::<Vec<_>>());
+            };
+            let (sealed_a, sealed_b) = (protect(b"A", true).unwrap(), seal("B"));
+
+            // Newer ones take its place, and it does not come back.
+            start(&sealed_a, &[&sealed_b, "0102"]);
+            assert_eq!(own(), ["A", "B"]);
+            for (i, password) in many("new", 50).iter().enumerate() {
+                remember_below(key, password);
+                assert_eq!((own().len(), kept()), ((i + 3).min(50), vec!["0102".to_string()]));
+            }
+            let newest: Vec<String> = many("new", 50).into_iter().rev().collect();
+            assert_eq!(own(), newest);
+            // Nor does it if it could not be taken away, or if nothing else is kept.
+            registry::write_strings(key, UNREADABLE, std::slice::from_ref(&sealed_b));
+            assert_eq!(own(), newest);
+            remember_below(key, "last");
+            assert_eq!((own().len(), own().contains(&"B".to_string())), (50, false));
+            assert_eq!(registry::find_strings(key, UNREADABLE), Found::Missing);
+
+            // Only the last value cannot be read, and the new one cannot be written.
+            start(b"A of another time", &[&sealed_b]);
+            remember_with(key, "new", |_| false);
+            assert_eq!(own(), ["B"]);
+            let other = registry::to_hex(b"A of another time");
+            assert_eq!((registry::find_binary(key, PASSWORDS), kept()), (Found::Value(b"A of another time".to_vec()), vec![sealed_b.clone(), other.clone()]));
+            // What was there before is in one of the two at any time.
+            remember_with(key, "new", |data| {
+                assert_eq!(kept(), [sealed_b.clone(), other.clone()]);
+                registry::write_binary(key, PASSWORDS, data)
+            });
+            assert_eq!((own(), kept()), (vec!["new".to_string(), "B".to_string()], vec![other]));
+            forget_below(key);
+            assert_eq!((registry::find_binary(key, PASSWORDS), registry::find_strings(key, UNREADABLE)), (Found::Missing, Found::Missing));
+        });
     }
 }

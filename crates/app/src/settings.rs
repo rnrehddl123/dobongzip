@@ -22,6 +22,7 @@ use crate::options::{
     Page, Picked,
 };
 use crate::partsform::PartsForm;
+use crate::portable;
 use crate::prompts::HEADING;
 use crate::setup::{self, Installed, Offer, VERSION};
 use crate::setupform::SetupForm;
@@ -65,6 +66,8 @@ impl Tab {
 /// What is not up to this dialog. Windows, other windows of the program and its older versions change it as well.
 struct Known {
     installed: Option<Installed>,
+    /// Whether the menu can be changed from here, see [`Installed::is_alike`].
+    is_alike: bool,
     menu: bool,
     /// Programs that open archives and pictures at the moment.
     programs: String,
@@ -75,10 +78,13 @@ struct Known {
 
 impl Known {
     fn find() -> Known {
+        let installed = setup::installed();
         Known {
-            installed: setup::installed(),
+            is_alike: installed.as_ref().is_some_and(Installed::is_alike),
+            installed,
             menu: setup::has_menu(),
-            programs: programs(),
+            // A portable copy is none of them, so it does not have to look.
+            programs: if portable::is_on() { String::new() } else { programs() },
             passwords: config::passwords().len(),
             recent: config::recent().len(),
             books: config::count_books(),
@@ -334,11 +340,24 @@ impl Settings {
 
         page.heading(tr("Windows와 함께 쓰기", "Working with Windows"));
         match &mut self.known {
+            _ if portable::is_on() => {
+                let is_stuck = portable::current().is_some_and(|own| own.is_stuck());
+                let detail = if is_stuck {
+                    tr("이 폴더에 쓸 수 없어서, 바꾼 설정은 닫으면 사라집니다", "This folder is write-protected, so changes are lost on closing")
+                } else {
+                    tr("설정과 기록을 이 폴더의 DobongZip.ini에만 저장합니다", "Settings and history are only kept in DobongZip.ini in this folder")
+                };
+                page.action(tr("포터블 모드", "Portable mode"), detail, "", false);
+                page.action(tr("설치 · 탐색기 메뉴 · 기본 앱", "Installation · Explorer menu · Default apps"), portable::UNAVAILABLE.get(), "", false);
+            }
             None => {
                 page.action(tr("설치", "Installation"), LOOKING.get(), tr("설치", "Install"), false);
             }
-            Some(Known { installed: Some(there), menu, programs, .. }) => {
-                if page.flag(tr("탐색기 오른쪽 클릭 메뉴", "Right-click menu in Explorer"), tr("알아서 풀기 · 풀고 삭제 · 압축하기", "Extract · Extract and delete · Compress"), menu) {
+            Some(Known { installed: Some(there), is_alike, menu, programs, .. }) => {
+                if !*is_alike {
+                    let detail = trf!("{} 버전이 설치되어 있어, 설치된 도봉집에서 바꿀 수 있습니다", "Version {} is installed, so this is changed there", there.version);
+                    page.action(tr("탐색기 오른쪽 클릭 메뉴", "Right-click menu in Explorer"), &detail, "", false);
+                } else if page.flag(tr("탐색기 오른쪽 클릭 메뉴", "Right-click menu in Explorer"), tr("‘도봉집’ 하나에 풀기 · 열기 · 압축하기를 모아 둡니다", "One ‘DobongZip’ entry to extract, open and compress"), menu) {
                     let on = *menu;
                     self.looking = None;
                     page.ui.later(move |_| setup::set_menu(on));
@@ -369,8 +388,14 @@ impl Settings {
                 next = Some(Dialog::Parts(PartsForm::new(Next::Full(parts))));
             }
         }
-        page.switch(All, tr("새 버전 알려 주기", "Tell me about new versions"), tr("하루에 한 번, 새 버전이 나왔는지만 확인합니다", "Only checks once a day whether there is a new version"), |c| &mut c.updates);
-        if page.action(tr("업데이트", "Update"), tr("새 버전이 있으면 받아서 바꿉니다", "Downloads and installs a new version if there is one"), tr("확인", "Check"), true) {
+        let detail = if portable::is_on() {
+            page.action(tr("새 버전 알려 주기", "Tell me about new versions"), portable::UNAVAILABLE.get(), "", false);
+            tr("새 버전이 있는지 확인하고, 내려받는 곳을 엽니다", "Looks for a new version and opens the download page")
+        } else {
+            page.switch(All, tr("새 버전 알려 주기", "Tell me about new versions"), tr("하루에 한 번, 새 버전이 나왔는지만 확인합니다", "Only checks once a day whether there is a new version"), |c| &mut c.updates);
+            tr("새 버전이 있으면 받아서 바꿉니다", "Downloads and installs a new version if there is one")
+        };
+        if page.action(tr("업데이트", "Update"), detail, tr("확인", "Check"), true) {
             next = Some(Dialog::Update(UpdateForm::new()));
         }
         next
@@ -659,7 +684,7 @@ mod tests {
             let count = looks.clone();
             let is_read = settings.refresh(is_active, Waker::none(), move || {
                 count.fetch_add(1, Ordering::Relaxed);
-                Known { installed: None, menu: false, programs: String::new(), passwords: 1, recent: 2, books: 3 }
+                Known { installed: None, is_alike: false, menu: false, programs: String::new(), passwords: 1, recent: 2, books: 3 }
             });
             // Until it has been found, so that all of them are counted.
             while let Some(looking) = &settings.looking {

@@ -52,9 +52,9 @@ unsafe fn start_in(dialog: &IFileDialog, folder: Option<&Path>) {
     }
 }
 
-/// Windows keeps a list of its own of what was picked in these dialogs.
+/// Windows keeps a list of its own of what was picked in these dialogs. A portable copy leaves nothing on the computer.
 fn recent_or_not() -> FILEOPENDIALOGOPTIONS {
-    if crate::config::is_secret() { FOS_DONTADDTORECENT } else { FILEOPENDIALOGOPTIONS(0) }
+    if crate::portable::is_on() || crate::config::is_secret() { FOS_DONTADDTORECENT } else { FILEOPENDIALOGOPTIONS(0) }
 }
 
 /// Lets the user choose files. Must be called outside of a frame, because the dialog runs its own message loop.

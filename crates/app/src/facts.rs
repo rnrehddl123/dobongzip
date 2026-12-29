@@ -1,6 +1,7 @@
 //! Everything that is known about a picture or a film, in the words and in the order in which people want to read it. What the
 //! files say comes from `imageinfo` and `filminfo`, and `factsview` shows it.
 
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,8 +16,9 @@ use crate::filminfo::{Kind, Movie, Track};
 use crate::imageinfo::Found;
 use crate::player::clock;
 use crate::recipe::{self, Recipe};
-use crate::store::Store;
+use crate::store::{Reach, Store};
 use crate::task::Task;
+use crate::tree::is_in_cloud;
 use crate::window::Waker;
 use crate::{novel, shell, subtitle};
 
@@ -634,7 +636,9 @@ pub struct Reader {
     waker: Waker,
     /// Those that were looked at last are at the end.
     known: Vec<(u32, Known)>,
-    task: Option<(u32, Task<Option<Known>>, Arc<Control>)>,
+    /// Those in the cloud that did not arrive although somebody looks at them. They are left alone until that changes.
+    failed: Vec<u32>,
+    task: Option<(Wish, Task<Option<Known>>, Arc<Control>)>,
 }
 
 /// One of the pictures that somebody wants to know about.
@@ -644,6 +648,8 @@ pub struct Wish {
     pub bytes: u64,
     /// If it is a file of its own.
     pub path: Option<PathBuf>,
+    /// Whoever goes on is not going to need it for all of those next to it.
+    pub reach: Reach,
 }
 
 /// Of files that are larger than this only the beginning is read. Nearly all of them say everything there.
@@ -651,10 +657,10 @@ const LONGEST: u64 = 64 << 20;
 /// Nobody writes more about one picture.
 const LONGEST_TEXT: u64 = 1 << 20;
 
-/// The text in a file that differs only in its ending.
+/// The text in a file that differs only in its ending, unless it would have to be downloaded for that.
 fn text_beside(path: &Path) -> Option<String> {
     let file = path.with_extension("txt");
-    let is_short = file.metadata().is_ok_and(|about| about.is_file() && about.len() <= LONGEST_TEXT);
+    let is_short = file.metadata().is_ok_and(|about| about.is_file() && about.len() <= LONGEST_TEXT && !is_in_cloud(about.file_attributes()));
     is_short.then(|| std::fs::read(file).ok()).flatten().map(|data| novel::text_of(&data).0)
 }
 
@@ -665,7 +671,7 @@ impl Reader {
     const ROOM: usize = 64 << 20;
 
     pub fn new(store: Arc<Store>, waker: Waker) -> Reader {
-        Reader { store, waker, known: Vec::new(), task: None }
+        Reader { store, waker, known: Vec::new(), failed: Vec::new(), task: None }
     }
 
     pub fn get(&self, id: u32) -> Option<&Known> {
@@ -674,10 +680,16 @@ impl Reader {
 
     /// The most urgent one comes first. Whatever is not wanted any more is left alone.
     pub fn want(&mut self, wishes: &[Wish]) {
-        if let Some((id, result)) = self.task.as_ref().and_then(|(id, task, _)| Some((*id, task.poll()?))) {
+        if let Some((id, reach, result)) = self.task.as_ref().and_then(|(wish, task, _)| Some((wish.id, wish.reach, task.poll()?))) {
             self.task = None;
-            // Nothing is known about one that cannot be read, and that does not change by asking again.
-            self.known.push((id, result.ok().flatten().unwrap_or_default()));
+            let found = result.ok().flatten();
+            // Nothing is known about one that cannot be read, and that does not change by asking again. One that has gone to the
+            // cloud can be read as soon as somebody looks at it, unless that is what has just failed.
+            if found.is_some() || !self.store.is_in_cloud(id) {
+                self.known.push((id, found.unwrap_or_default()));
+            } else if reach == Reach::Anywhere {
+                self.failed.push(id);
+            }
             let is_full = |known: &[(u32, Known)]| known.len() > Reader::MOST || known.iter().map(|(_, known)| known.weight()).sum::<usize>() > Reader::ROOM;
             while is_full(&self.known) {
                 // Those that somebody wants to see would have to be read again right away.
@@ -685,24 +697,32 @@ impl Reader {
                 self.known.remove(at);
             }
         }
-        if let Some((_, _, control)) = self.task.as_ref().filter(|(id, ..)| !wishes.iter().any(|wish| wish.id == *id)) {
+        // Whoever comes back to one gets another try, and so does one that somebody else was able to read in the meantime.
+        let store = &self.store;
+        self.failed.retain(|id| store.is_in_cloud(*id) && wishes.iter().any(|wish| wish.id == *id && wish.reach == Reach::Anywhere));
+        if let Some((_, _, control)) = self.task.as_ref().filter(|(own, ..)| !wishes.iter().any(|wish| wish.id == own.id)) {
             control.cancel();
             self.task = None;
         }
         if self.task.is_some() {
             return;
         }
-        let Some(wish) = wishes.iter().find(|wish| self.get(wish.id).is_none()).cloned() else { return };
-        let (store, control) = (self.store.clone(), Arc::<Control>::default());
+        let Some(wish) = wishes.iter().find(|wish| self.get(wish.id).is_none() && !self.failed.contains(&wish.id)).cloned() else { return };
+        let (store, control, own) = (self.store.clone(), Arc::<Control>::default(), wish.clone());
         let stop = control.clone();
         let work = move || {
             let _imaging = ImagingThread::new();
             store.make_way(&stop);
-            let data = if wish.bytes > LONGEST { store.read_start(wish.id, LONGEST as usize, &stop) } else { store.read(wish.id, &stop) }?;
+            let data = if wish.bytes > LONGEST { store.read_start(wish.id, LONGEST as usize, wish.reach, &stop) } else { store.read_from(wish.id, wish.reach, &stop) }?;
             let modified = store.modified(wish.id).map(shell::format_time).unwrap_or_default();
             Some(Known::read(&data, wish.path.as_deref().and_then(text_beside).as_deref(), modified))
         };
-        self.task = Some((wish.id, Task::start(self.waker, work), control));
+        self.task = Some((own, Task::start(self.waker, work), control));
+    }
+
+    /// Whatever did not arrive may be asked for once more.
+    pub fn try_again(&mut self) {
+        self.failed.clear();
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -1074,6 +1094,89 @@ pub mod tests {
         assert_eq!(all().find(|fact| fact.name == "카메라").map(|fact| fact.value.as_str()), Some(long.trim()));
     }
 
+    #[test]
+    fn what_has_gone_to_the_cloud_is_read_when_somebody_gets_there() {
+        let _thread = crate::decode::ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("facts-cloud");
+        let picture = crate::gfx::png(&crate::gfx::Pixels { width: 4, height: 6, data: vec![0x80; 4 * 6 * 4] }).unwrap();
+        let path = folder.write("a.png", &picture);
+        let store = Arc::new(Store::files(vec![path.clone()]));
+        let mut reader = Reader::new(store.clone(), Waker::none());
+        crate::tree::tests::put_in_cloud(&path);
+        let mut want = |reach: Reach| {
+            let wish = Wish { id: 0, bytes: picture.len() as u64, path: Some(path.clone()), reach };
+            // It is asked for again and again. The window stops that as soon as it is known where the picture is.
+            let mut left = 5000;
+            while left > 0 {
+                reader.want(std::slice::from_ref(&wish));
+                let is_clear = reader.get(0).is_some() || reach == Reach::Here && store.is_in_cloud(0);
+                left = if is_clear { left.min(20) - 1 } else { left - 1 };
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            (reader.get(0).is_some(), crate::tree::tests::is_away(&path))
+        };
+        // Nothing is known about it, but that does not stay like that.
+        assert_eq!((want(Reach::Here), want(Reach::Here)), ((false, true), (false, true)));
+        assert_eq!(want(Reach::Anywhere), (true, false));
+    }
+
+    /// Whoever has no connection gets nothing by asking for it with every frame, and those next to it are here.
+    #[test]
+    fn what_does_not_arrive_is_not_asked_for_again_and_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _thread = ImagingThread::new();
+        let folder = Folder::new("facts-offline");
+        let files: Vec<PathBuf> = ["a.png", "b.png", "c.png"].iter().map(|name| folder.write(name, png(&[(b"tEXt", b"Title\0one")]))).collect();
+        crate::tree::tests::put_in_cloud(&files[0]);
+        // Everybody can see that it is there, but nobody can read it.
+        let lock = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&files[0]).unwrap();
+        let locked = lock();
+        let store = Arc::new(Store::files_and_cloud(files.clone(), [0].into()));
+        let mut reader = Reader::new(store.clone(), Waker::none());
+        let wish = |id: u32, reach: Reach| Wish { id, bytes: 100, path: Some(files[id as usize].clone()), reach };
+        // Long after there is nothing left to do. Returns what is known, and how many files have been read so far.
+        let look = |reader: &mut Reader, wishes: &[Wish]| {
+            let mut quiet = 0;
+            for _ in 0..5000 {
+                reader.want(wishes);
+                quiet = if reader.is_reading() { 0 } else { quiet + 1 };
+                if quiet > 50 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(quiet > 50, "it never comes to an end after {} files", store.reads());
+            ([0, 1, 2].map(|id| reader.get(id).is_some()), store.reads())
+        };
+        let first = [wish(0, Reach::Anywhere), wish(1, Reach::Here), wish(2, Reach::Here)];
+        assert_eq!(look(&mut reader, &first), ([false, true, true], 3));
+        assert_eq!(look(&mut reader, &first), ([false, true, true], 3));
+        // Somebody goes on, and comes back.
+        let second = [wish(1, Reach::Anywhere), wish(2, Reach::Here)];
+        assert_eq!(look(&mut reader, &second), ([false, true, true], 3));
+        assert_eq!(look(&mut reader, &first), ([false, true, true], 4));
+        reader.try_again();
+        assert_eq!(look(&mut reader, &first), ([false, true, true], 5));
+        // The connection is there again, and the picture itself was read by whoever shows it.
+        drop(locked);
+        assert_eq!(look(&mut reader, &first), ([false, true, true], 5));
+        assert!(store.read(0, &Control::default()).is_some());
+        assert_eq!(look(&mut reader, &first), ([true; 3], 7));
+
+        // Those that were left out before somebody got there are still read then.
+        crate::tree::tests::put_in_cloud(&files[0]);
+        let mut reader = Reader::new(store.clone(), Waker::none());
+        for _ in 0..5000 {
+            reader.want(&[wish(0, Reach::Here)]);
+            if store.is_in_cloud(0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!((store.is_in_cloud(0), store.reads()), (true, 7));
+        assert_eq!(look(&mut reader, &first[..1]), ([true, false, false], 8));
+    }
+
     /// Some archives give a whole file, even if somebody wants to have only its beginning.
     #[test]
     fn only_the_beginning_of_large_files_is_read() {
@@ -1090,7 +1193,7 @@ pub mod tests {
         let files = [folder.write("a.png", png(&[(b"tEXt", b"Title\0one")])), folder.write("b.png", png(&[(b"tEXt", b"Title\0two")])), folder.0.join("gone.png")];
         folder.write("b.txt", WEBUI);
         let mut reader = Reader::new(Arc::new(Store::files(files.to_vec())), Waker::none());
-        let wishes: Vec<Wish> = files.iter().enumerate().map(|(id, path)| Wish { id: id as u32, bytes: 100, path: Some(path.clone()) }).collect();
+        let wishes: Vec<Wish> = files.iter().enumerate().map(|(id, path)| Wish { id: id as u32, bytes: 100, path: Some(path.clone()), reach: Reach::Here }).collect();
         let until = |reader: &mut Reader, wishes: &[Wish]| {
             for _ in 0..500 {
                 reader.want(wishes);
@@ -1108,13 +1211,13 @@ pub mod tests {
         // The date comes from the disk.
         assert_eq!((reader.get(0).unwrap().modified.len(), reader.get(2).unwrap().modified.as_str()), ("2026-12-28 10:00".len(), ""));
         // Only those looked at last are kept.
-        let many: Vec<Wish> = (10..60).map(|id| Wish { id, bytes: 0, path: None }).collect();
+        let many: Vec<Wish> = (10..60).map(|id| Wish { id, bytes: 0, path: None, reach: Reach::Here }).collect();
         for wish in many.chunks(1) {
             until(&mut reader, wish);
         }
         assert!(reader.get(0).is_none() && reader.get(59).is_some() && reader.known.len() == Reader::MOST);
         // Those that somebody goes back to stay, however long ago they were read.
-        let wish = |id: u32| Wish { id, bytes: 0, path: None };
+        let wish = |id: u32| Wish { id, bytes: 0, path: None, reach: Reach::Here };
         until(&mut reader, &[wish(28), wish(70)]);
         assert_eq!([28, 29, 30, 70].map(|id| reader.get(id).is_some()), [true, false, true, true]);
         // Some say so much that there is no room for many of them.

@@ -213,7 +213,8 @@ impl Home {
         if ui.key_with(VK_W, true, false) {
             ui.s.close = true;
         }
-        if ui.key(VK_ESCAPE) {
+        // Not while it is still held down from closing something else.
+        if ui.key_once(VK_ESCAPE) {
             *go = Some(Go::Leave);
         }
     }
@@ -609,7 +610,7 @@ impl Home {
             to = Some(bars[(bar + 2) % 3]);
         } else if ui.key(VK_F6) {
             to = Some(bars[(bar + 1) % 3]);
-        } else if bar < 2 && ui.key(VK_ESCAPE) {
+        } else if bar < 2 && ui.key_once(VK_ESCAPE) {
             to = Some(list);
         }
         if let Some(at) = in_quick {
@@ -760,6 +761,24 @@ mod tests {
         page.key(VK_DOWN);
         assert_eq!(page.row(), Some(1));
         drop(page);
+        gfx::shutdown();
+    }
+
+    /// It may be held down since it has closed something else.
+    #[test]
+    fn holding_escape_does_not_lead_out_of_the_start_page() {
+        for design in [Design::Classic, Design::Default] {
+            let mut page = Page::new(&RECENT_FILES, Config::default());
+            window::set_design(design);
+            page.state.style = design.style();
+            let mut press = |again| {
+                page.state.input.keys.push(Key { code: VK_ESCAPE.0, ctrl: false, shift: false, alt: false, again });
+                page.frame()
+            };
+            assert!(press(true).is_none() && press(true).is_none(), "{design:?}");
+            assert!(matches!(press(false), Some(Go::Leave)), "{design:?}");
+            drop(page);
+        }
         gfx::shutdown();
     }
 

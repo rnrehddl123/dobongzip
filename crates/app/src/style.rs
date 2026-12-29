@@ -37,6 +37,8 @@ pub struct UiStyle {
     pub hairlines: bool,
     /// Nothing changes its size or place on its own.
     pub static_mode: bool,
+    /// A page may go over like a sheet of paper, for whoever has chosen that. This is not something that happens on its own.
+    pub page_turns: bool,
 }
 
 impl UiStyle {
@@ -60,6 +62,7 @@ impl UiStyle {
         gradients: true,
         hairlines: false,
         static_mode: false,
+        page_turns: true,
     };
 
     /// Flat, with more in less space.
@@ -83,7 +86,12 @@ impl UiStyle {
         gradients: false,
         hairlines: true,
         static_mode: true,
+        page_turns: true,
     };
+
+    /// The same two for whoever has turned off animations in Windows.
+    pub const STILL: UiStyle = UiStyle { static_mode: true, page_turns: false, ..UiStyle::DEFAULT };
+    pub const STILL_CLASSIC: UiStyle = UiStyle { static_mode: true, page_turns: false, ..UiStyle::CLASSIC };
 
     pub fn shadow(&self, c: &Canvas, rect: Rect, radius: f32, blur: f32, opacity: f32) {
         if self.shadows {
@@ -125,7 +133,7 @@ mod tests {
     /// What lies in something else must not be rounder than that, or it would stick out at the corners.
     #[test]
     fn small_things_are_not_rounder_than_what_they_lie_in() {
-        for style in [UiStyle::DEFAULT, UiStyle::CLASSIC] {
+        for style in [UiStyle::DEFAULT, UiStyle::CLASSIC, UiStyle::STILL, UiStyle::STILL_CLASSIC] {
             for (inner, outer) in [
                 (style.mark, style.item),
                 (style.item, style.control),

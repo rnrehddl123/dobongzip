@@ -2,7 +2,7 @@
 //! that lies behind everything else in the window. Some editions of Windows come without it, and this program has to start
 //! there as well, so nothing of it may be linked.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
@@ -320,8 +320,40 @@ pub enum Event {
     Ended,
     /// Nothing can be played, or not all of it.
     Failed(HRESULT),
-    /// The graphics card has been taken away.
+    /// The graphics card has been taken away, or it does not go where it was sent. Another beginning helps.
     Lost,
+}
+
+/// Where a player goes. It cannot be sent to another place before it has arrived, so that has to wait.
+#[derive(Default)]
+struct Course(Cell<Option<f64>>);
+
+impl Course {
+    /// Where it is sent as soon as it has arrived.
+    fn next(&self) -> Option<f64> {
+        self.0.get()
+    }
+
+    /// Only the last place counts. False if the player does not want to go there.
+    fn go(&self, time: f64, is_seeking: bool, send: impl FnOnce(f64) -> Result<()>) -> bool {
+        if is_seeking {
+            self.0.set(Some(time));
+            return true;
+        }
+        // It may have arrived without anybody having noticed. What was to come after that is out of date.
+        self.0.set(None);
+        send(time).is_ok()
+    }
+
+    /// Says the same after it has arrived somewhere. The place is not forgotten if the player does not want to go there.
+    fn go_on(&self, is_seeking: bool, send: impl FnOnce(f64) -> Result<()>) -> bool {
+        let Some(next) = self.0.get().filter(|_| !is_seeking) else { return true };
+        let is_sent = send(next).is_ok();
+        if is_sent {
+            self.0.set(None);
+        }
+        is_sent
+    }
 }
 
 struct Inbox {
@@ -428,6 +460,9 @@ struct Surfaces {
 /// More bytes than any film needs for a picture, but some files say that theirs are larger.
 const LARGEST_PICTURE: u64 = 512 << 20;
 
+/// See [`Film::ask_before_going`].
+type Gate = Box<dyn Fn(&AtomicBool) -> bool>;
+
 pub struct Film {
     engine: IMFMediaEngineEx,
     inbox: Arc<Inbox>,
@@ -446,8 +481,9 @@ pub struct Film {
     fetched: RefCell<Fetched>,
     /// See [`Film::nudge`].
     speck: RefCell<Option<ID3D11Texture2D>>,
-    /// Where to go after the way that it is on.
-    next: Cell<Option<f64>>,
+    course: Course,
+    /// See [`Film::ask_before_going`].
+    gate: OnceCell<Gate>,
     /// When the last picture comes, as soon as it was there. Without sound, Windows sometimes says that a film is over while
     /// its clock is still a few pictures behind.
     last: Cell<Option<f64>>,
@@ -492,7 +528,8 @@ impl Film {
                 size: Cell::default(),
                 fetched: RefCell::default(),
                 speck: RefCell::default(),
-                next: Cell::new(None),
+                course: Course::default(),
+                gate: OnceCell::new(),
                 last: Cell::new(None),
                 is_sent: Cell::new(false),
             };
@@ -511,7 +548,7 @@ impl Film {
             self.is_loaded.set(true);
         }
         // The news of the end may come when somebody has just sent it elsewhere. It is not at the end any more then.
-        if self.is_sent.get() && (self.next.get().is_some() || self.is_seeking() || !self.is_at_end()) {
+        if self.is_sent.get() && (self.course.next().is_some() || self.is_seeking() || !self.is_at_end()) {
             events.retain(|event| *event != Event::Ended);
         }
         if events.contains(&Event::Ended) {
@@ -519,10 +556,8 @@ impl Film {
             // In units of 100 nanoseconds, and before zero if there has not been any.
             self.last.set(self.tick().map(|time| time as f64 / 1e7));
         }
-        if !events.is_empty() && !self.is_seeking() {
-            if let Some(next) = self.next.take() {
-                self.seek(next);
-            }
+        if !events.is_empty() && !self.course.go_on(self.is_seeking(), |time| self.send(time)) {
+            events.push(Event::Lost);
         }
         events
     }
@@ -557,18 +592,36 @@ impl Film {
 
     /// In seconds, or where it is on its way to.
     pub fn time(&self) -> f64 {
-        self.next.get().unwrap_or_else(|| unsafe { self.engine.GetCurrentTime() }.max(self.last.get().unwrap_or(0.0)))
+        self.course.next().unwrap_or_else(|| unsafe { self.engine.GetCurrentTime() }.max(self.last.get().unwrap_or(0.0)))
     }
 
-    /// Whoever pulls the mouse along the film wants to go to many places in a moment. It goes to the last one of them.
-    pub fn seek(&self, time: f64) {
+    /// Whoever pulls the mouse along the film wants to go to many places in a moment. It goes to the last one of them. False if
+    /// it does not go anywhere any more.
+    pub fn seek(&self, time: f64) -> bool {
+        self.course.go(time, self.is_seeking(), |time| self.send(time))
+    }
+
+    /// From now on, `gate` is asked right before it is really sent to another place, which may be long after somebody wanted
+    /// that. It gets the switch that stops those who read until then, and says whether the film can still go there.
+    pub fn ask_before_going(&self, gate: impl Fn(&AtomicBool) -> bool + 'static) {
+        let _ = self.gate.set(Box::new(gate));
+    }
+
+    fn send(&self, time: f64) -> Result<()> {
+        #[cfg(test)]
+        if tests::STUBBORN.get() == Some(self.key) {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        if let Some(gate) = self.gate.get() {
+            let round = self.rounds.now().ok_or(E_ABORT)?;
+            if !gate(&round.is_over) {
+                return Err(E_FAIL.into());
+            }
+        }
+        unsafe { self.engine.SetCurrentTime(time)? };
         self.last.set(None);
         self.is_sent.set(true);
-        if self.is_seeking() {
-            self.next.set(Some(time));
-        } else {
-            let _ = unsafe { self.engine.SetCurrentTime(time) };
-        }
+        Ok(())
     }
 
     pub fn duration(&self) -> Option<f64> {
@@ -889,6 +942,73 @@ pub mod tests {
         lock(&film.inbox.events).contains(&Event::Ended)
     }
 
+    thread_local! {
+        /// The film that does not go where it is sent.
+        pub static STUBBORN: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// From now on, it stays where it is.
+    pub fn break_down(film: &Film) {
+        STUBBORN.set(Some(film.key));
+    }
+
+    /// Goes where it is sent, and gets there when somebody says so.
+    #[derive(Default)]
+    struct Player {
+        is_seeking: Cell<bool>,
+        is_broken: Cell<bool>,
+        /// Where it was sent.
+        places: RefCell<Vec<f64>>,
+    }
+
+    impl Player {
+        fn send(&self, time: f64) -> Result<()> {
+            if self.is_broken.get() {
+                return Err(E_FAIL.into());
+            }
+            self.is_seeking.set(true);
+            self.places.borrow_mut().push(time);
+            Ok(())
+        }
+
+        fn arrive(&self) {
+            assert!(self.is_seeking.replace(false));
+        }
+    }
+
+    #[test]
+    fn the_last_place_is_the_one_that_counts() {
+        let (player, course) = (Player::default(), Course::default());
+        let go = |time: f64| course.go(time, player.is_seeking.get(), |time| player.send(time));
+        let hear = || course.go_on(player.is_seeking.get(), |time| player.send(time));
+        // What somebody sees who looks at the clock, and where the player really is.
+        let shown = || course.next().or(player.places.borrow().last().copied()).unwrap();
+        assert!(go(1.0) && go(2.0) && go(3.0));
+        assert_eq!((player.places.borrow().clone(), shown()), (vec![1.0], 3.0));
+        // The news comes while it is still on its way.
+        assert!(hear() && course.next() == Some(3.0));
+        // It has arrived, and somebody goes elsewhere before anybody has heard of that.
+        player.arrive();
+        assert!(go(4.0));
+        assert_eq!((player.places.borrow().clone(), course.next(), shown()), (vec![1.0, 4.0], None, 4.0));
+        assert!(hear());
+        player.arrive();
+        assert!(hear());
+        assert_eq!((player.places.borrow().clone(), shown()), (vec![1.0, 4.0], 4.0));
+        // Nobody goes elsewhere, so it goes on to the last place.
+        assert!(go(5.0) && go(6.0));
+        player.arrive();
+        assert!(hear());
+        assert_eq!((player.places.borrow().clone(), course.next()), (vec![1.0, 4.0, 5.0, 6.0], None));
+
+        // Nothing works any more. Whoever has asked for it hears of that, and where he wanted to go is still known.
+        assert!(go(7.0));
+        player.arrive();
+        player.is_broken.set(true);
+        assert!(!hear() && shown() == 7.0 && course.next() == Some(7.0));
+        assert!(!go(8.0) && course.next().is_none());
+    }
+
     /// As if the player had only got around to telling this now.
     pub fn tell_the_end(film: &Film) {
         lock(&film.inbox.events).push(Event::Ended);
@@ -945,6 +1065,37 @@ pub mod tests {
             film.play();
             wait_for(&film, |e| e.contains(&Event::Ended));
         }
+        shutdown();
+        gfx::shutdown();
+    }
+
+    /// What it needs there may go away while it is still on its way to another place.
+    #[test]
+    fn a_film_asks_before_it_goes_on() {
+        if !ready() {
+            return;
+        }
+        let film = Film::open(Arc::new(TINY.to_vec()), "tiny.mp4", 0.0, Waker::none()).unwrap();
+        film.set_volume(0.0, true);
+        film.play();
+        wait_for(&film, |e| e.contains(&Event::Loaded));
+        film.pause();
+        let asked = Rc::new(Cell::new(0));
+        let count = asked.clone();
+        film.ask_before_going(move |_| {
+            count.set(count.get() + 1);
+            count.get() == 1
+        });
+        assert!(film.seek(1.0) && asked.get() == 1);
+        // It is refused when the film has arrived, or at once if that was so quick.
+        if film.seek(2.0) {
+            assert_eq!(asked.get(), 1);
+            wait_for(&film, |e| e.contains(&Event::Lost));
+            // Whoever begins again knows where.
+            assert_eq!(film.time(), 2.0);
+        }
+        assert!(asked.get() >= 2 && !film.seek(0.5));
+        drop(film);
         shutdown();
         gfx::shutdown();
     }

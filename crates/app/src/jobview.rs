@@ -816,7 +816,7 @@ mod tests {
     use dz_engine::extract::Problem;
 
     #[cfg(debug_assertions)]
-    use crate::{gfx::Canvas, theme::LIGHT, ui::State};
+    use crate::{gfx::Canvas, style::UiStyle, theme::LIGHT, ui::State};
 
     fn report(archive: &str, problems: &[(&str, &str)], original: Original) -> Report {
         let problems = problems.iter().map(|(path, reason)| Problem { path: path.to_string(), reason: reason.to_string() }).collect();
@@ -912,6 +912,25 @@ mod tests {
         assert_eq!(deleting(true, false), "지우기 시작하면 취소할 수 없습니다");
         assert_eq!(deleting(false, false), "취소하면 이 원본 다음부터 멈춥니다");
         assert_eq!((deleting(true, true), deleting(false, true)), ("이 원본까지만 지우고 멈춥니다", "이 원본까지만 지우고 멈춥니다"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_job_does_not_move_if_nothing_else_does() {
+        window::set_design(Design::Default);
+        let c = Canvas::offscreen(SIZE.0, SIZE.1, 1.0).unwrap();
+        let next = |style: &'static UiStyle| {
+            let mut view = JobView::new(vec![Request::Test(r"Q:\nowhere\a.zip".into())], Config::default(), Waker::none(), None);
+            view.pretend(Some(Pretended::default()));
+            let mut state = State::default();
+            (state.style, state.time) = (style, 1.0);
+            let mut ui = Ui::begin(&c, LIGHT, &mut state);
+            view.frame(&mut ui);
+            ui.end();
+            (state.animating, state.wake_at.map(|at| ((at - state.time) * 1000.0).round()))
+        };
+        // The climb goes on all the time, and otherwise only the numbers do.
+        assert_eq!((next(&UiStyle::DEFAULT), next(&UiStyle::STILL)), ((true, Some(17.0)), (false, Some(100.0))));
     }
 
     /// A window that has been left paused over night must not keep the processor busy.

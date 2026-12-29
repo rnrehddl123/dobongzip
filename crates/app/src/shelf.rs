@@ -1219,7 +1219,8 @@ impl Shelf {
                 }
             }
             None => {
-                let waiting = is_picture && matches!(picture, Some((false, _)));
+                // Nobody loads what is only in the cloud.
+                let waiting = is_picture && picture.is_some_and(|(broken, p)| !broken && !self.place.store().is_in_cloud(p));
                 c.fill(sheet, radius, t.text.fade(0.045 + 0.03 * hover));
                 if !waiting {
                     let side = (face.w * 0.42).min(72.0);
@@ -1279,7 +1280,8 @@ impl Shelf {
                 Kind::Folder if gallery => *self.covers.entry(node).or_insert_with(|| tree.cover(node)),
                 _ => None,
             };
-            Some((self.place.picture_id(picture?)?, Detail::Thumb(side)))
+            let picture = self.place.picture_id(picture?)?;
+            (!self.place.store().is_in_cloud(picture)).then_some((picture, Detail::Thumb(side)))
         };
         let seen: Vec<_> = visible.filter_map(&mut thumb).collect();
         let ahead = ahead.filter_map(&mut thumb).filter(|key| !seen.contains(key)).collect();
@@ -1493,11 +1495,12 @@ impl Shelf {
             if ui.is_focused(id(COPY_PATH)) && ui.key_with(VK_C, true, false) {
                 *go = self.command(command::COPY_PATH, config);
             }
-            if !free && ui.key(VK_ESCAPE) {
+            if !free && ui.key_once(VK_ESCAPE) {
                 ui.s.focus = Some(search_id());
             }
         }
-        if ui.key(VK_ESCAPE) {
+        // Not while it is still held down from closing something else, because in the end it closes the window.
+        if ui.key_once(VK_ESCAPE) {
             if searching || !self.search.quiet {
                 self.search.set("");
                 self.search.quiet = true;
@@ -2205,7 +2208,7 @@ fn target(bundle: &Bundle, config: &Config) -> PathBuf {
 }
 
 /// What is about to be extracted. Other files may be chosen as well, even before the archive.
-fn title_of(requests: &[ExtractRequest]) -> String {
+pub fn title_of(requests: &[ExtractRequest]) -> String {
     match requests {
         [one] => one.archive.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         _ => trf!("압축파일 {}개", requests.len(); "{}", many(requests.len() as u64, "archive")),
@@ -2622,6 +2625,54 @@ mod tests {
         assert!(asks_about_deleting(&mut shelf, &config));
     }
 
+    /// Looking through a folder must not download everything in it.
+    #[test]
+    fn pictures_in_the_cloud_have_no_thumbnails_until_somebody_opens_them() {
+        let _imaging = crate::decode::ImagingThread::new();
+        // The second time, it only goes there when the folder is open already.
+        for is_late in [false, true] {
+            let dir = Folder::new("shelf-cloud");
+            let picture = gfx::png(&gfx::Pixels { width: 40, height: 30, data: vec![0x80; 40 * 30 * 4] }).unwrap();
+            for name in ["a.png", "b.png", "c.png"] {
+                dir.write(name, &picture);
+            }
+            let put_in_cloud = || crate::tree::tests::put_in_cloud(&dir.0.join("b.png"));
+            if !is_late {
+                put_in_cloud();
+            }
+            let mut shelf = folder(&dir);
+            shelf.grid.w = 128.0;
+            let store = shelf.place.store().clone();
+            let id = |shelf: &Shelf, name: &str| shelf.place.picture_id(shelf.content.rows.iter().copied().find(|n| shelf.content.tree.get(*n).name == name).unwrap()).unwrap();
+            let [a, b, c] = ["a.png", "b.png", "c.png"].map(|name| id(&shelf, name));
+            assert_eq!(store.is_in_cloud(b), !is_late);
+            put_in_cloud();
+            let (canvas, mut state) = (Canvas::offscreen(640.0, 700.0, 1.0).unwrap(), State::default());
+            let mut look = |shelf: &mut Shelf, visible: std::ops::Range<usize>, wanted: &[u32]| {
+                for _ in 0..1000 {
+                    canvas.begin(Color::BLACK);
+                    let mut ui = Ui::begin(&canvas, DARK, &mut state);
+                    shelf.request_thumbs(&ui, visible.clone(), true);
+                    ui.end();
+                    canvas.end(false).unwrap();
+                    let thumbs = shelf.thumbs.as_mut().unwrap();
+                    if !thumbs.is_loading() && wanted.iter().all(|id| thumbs.small(*id).is_some()) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                [a, b, c].map(|id| shelf.thumbs.as_mut().unwrap().small(id).is_some())
+            };
+            // The last one is loaded in advance, and then all of them can be seen.
+            assert_eq!((look(&mut shelf, 0..2, &[a, c]), store.is_in_cloud(b), store.reads()), ([true, false, true], true, 2));
+            assert_eq!((look(&mut shelf, 0..3, &[a, c]), store.is_in_cloud(b), store.reads()), ([true, false, true], true, 2));
+            assert!(crate::tree::tests::is_away(&dir.0.join("b.png")));
+            // Once somebody has opened it, it is like all others.
+            assert_eq!(*store.read(b, &Default::default()).unwrap(), picture);
+            assert_eq!((look(&mut shelf, 0..3, &[a, b, c]), store.is_in_cloud(b)), ([true; 3], false));
+        }
+    }
+
     #[test]
     fn a_folder_with_the_name_of_a_book_cannot_be_read() {
         let dir = Folder::new("manual");
@@ -2808,6 +2859,31 @@ mod tests {
             }
         }
         assert_eq!((Grid::default().cell(3).x, Grid::default().height(3), Grid::default().visible(0.0, 0.0, 3)), (0.0, 0.0, 0..0));
+        drop(canvas);
+        gfx::shutdown();
+    }
+
+    /// It may be held down since it has closed something else.
+    #[test]
+    fn holding_escape_does_not_lead_out_of_the_list() {
+        let dir = Folder::new("held-escape");
+        dir.write("a.txt", "x");
+        let (canvas, mut state) = (Canvas::offscreen(640.0, 700.0, 1.0).unwrap(), State::default());
+        for design in [Design::Default, Design::Classic] {
+            let mut shelf = folder(&dir);
+            let mut press = |shelf: &mut Shelf, again: bool| {
+                state.focus = Some(search_id());
+                state.input.keys = vec![Key { code: VK_ESCAPE.0, ctrl: false, shift: false, alt: false, again }];
+                let mut go = None;
+                shelf.keys(&mut Ui::begin(&canvas, DARK, &mut state), &Config { design, ..Config::default() }, &mut go);
+                go
+            };
+            choose(&mut shelf, &["a.txt"]);
+            assert!(press(&mut shelf, true).is_none() && shelf.content.chosen.len() == 1, "{design:?}");
+            assert!(press(&mut shelf, false).is_none() && shelf.content.chosen.is_empty(), "{design:?}");
+            assert!(press(&mut shelf, true).is_none(), "{design:?}");
+            assert!(matches!(press(&mut shelf, false), Some(Go::Leave)), "{design:?}");
+        }
         drop(canvas);
         gfx::shutdown();
     }

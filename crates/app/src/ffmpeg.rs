@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use windows::Win32::System::JobObjects::*;
 
 use crate::containers::{Mender, SILENCE};
 use crate::loopback::Server;
+use crate::portable;
 use crate::stream::{stopped, Source, HEARS_AFTER};
 use crate::window::Waker;
 
@@ -26,7 +28,7 @@ const NAME: &str = "ffmpeg.exe";
 
 /// Where it lies after this program has brought it here.
 pub fn own_place() -> PathBuf {
-    util::app_data_dir().join("tools").join(NAME)
+    portable::current().map_or_else(|| util::app_data_dir().join("tools"), |own| own.root().join("tools").join("ffmpeg")).join(NAME)
 }
 
 /// The place that the user has chosen comes first.
@@ -438,11 +440,14 @@ fn ways(about: &About, may_copy: bool) -> Vec<Way> {
     (may_copy && video.may_be_copied()).then_some(Way::Copy).into_iter().chain(encoders).collect()
 }
 
+/// Whoever wants to be in front of this place gets the film from its very beginning.
+const FROM_THE_BEGINNING: f64 = 0.5;
+
 /// Where ffmpeg has to begin, so that everything is there at `from`.
 fn begins_at(about: &About, from: f64) -> f64 {
     // These files have no list of the places where pictures begin. ffmpeg takes the next one instead of the one before.
     let is_without_list = matches!(about.format.as_str(), "mpegts" | "mpeg");
-    if from < 0.5 { 0.0 } else { (from - if is_without_list { 4.0 } else { 0.0 }).max(0.0) }
+    if from < FROM_THE_BEGINNING { 0.0 } else { (from - if is_without_list { 4.0 } else { 0.0 }).max(0.0) }
 }
 
 /// What comes after the film. The new one keeps the times of the old one: pictures that are
@@ -473,7 +478,8 @@ fn arguments(about: &About, way: Way) -> Vec<String> {
     }
     if let Some(audio) = about.audio {
         let (count, rate) = if about.has_many_channels() { ("6", "384k") } else { ("2", "192k") };
-        add(&["-map", &format!("0:{}", audio.index), "-c:a", "aac", "-b:a", rate, "-ar", "48000", "-ac", count]);
+        // The usual way of packing it takes three times as long, and longer than everything else if pictures are only copied.
+        add(&["-map", &format!("0:{}", audio.index), "-c:a", "aac", "-aac_coder", "fast", "-b:a", rate, "-ar", "48000", "-ac", count]);
     }
     add(&["-map_metadata", "-1", "-map_chapters", "-1", "-copyts", "-avoid_negative_ts", "disabled", "-use_editlist", "0"]);
     add(&["-frag_duration", "1000000", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof+frag_discont", "pipe:1"]);
@@ -504,6 +510,14 @@ struct Buffer {
     end: u64,
     /// Everything until there has been read.
     read: u64,
+    /// Everything until there may be read soon, because somebody was sent there.
+    sent: u64,
+    /// What has to stay until he gets there.
+    stay: Option<Stay>,
+    /// The same for the place where he goes as soon as he is there. Nobody looks for that before he was sent on.
+    waits: Option<Range<u64>>,
+    /// Who has read last.
+    reader: Reader,
     mender: Mender,
     is_over: bool,
     is_closed: bool,
@@ -513,6 +527,34 @@ struct Buffer {
     trouble: Option<String>,
     /// How it has ended, if nobody has stopped it.
     how: Option<End>,
+}
+
+/// All that is read between one jump and the next has the same switch to stop it. This is where that switch lies.
+type Reader = usize;
+
+fn reader_of(stop: &AtomicBool) -> Reader {
+    std::ptr::from_ref(stop) as Reader
+}
+
+/// Somebody was sent to another place. Others who do not know that yet may read on, and what is needed there would go away for it.
+#[derive(Clone, Copy, Debug)]
+struct Stay {
+    from: u64,
+    until: u64,
+    /// Whoever has read before that is not the one who was sent.
+    before: Reader,
+}
+
+impl Stay {
+    /// Nobody needs it any more: he is there, or has gone so far beyond it that he will never come.
+    fn is_over(&self, reader: Reader, at: u64, end: u64) -> bool {
+        reader != self.before && at < self.until && end > self.from || is_too_far(self.from, end)
+    }
+}
+
+/// So much is not kept for anybody.
+fn is_too_far(from: u64, end: u64) -> bool {
+    end > from + BEHIND + AHEAD
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -537,6 +579,61 @@ impl Buffer {
 /// Only so much is made before anybody needs it, and so much is kept for whoever wants to go back a little.
 const AHEAD: u64 = 48 << 20;
 const BEHIND: u64 = 16 << 20;
+/// While somebody goes back, others may still read on, and more goes away for that. So much of it does no harm.
+const SEEK_MARGIN: u64 = 2 << 20;
+/// Times are rounded, and Windows must not look in front of a picture for that.
+const A_LITTLE_LATER: f64 = 0.002;
+
+impl Buffer {
+    /// Until where everything has gone away, except for the very beginning.
+    fn gone(&self) -> u64 {
+        match (self.parts.front(), self.parts.get(1)) {
+            (Some((at, part)), Some((next, _))) if at + (part.len() as u64) < *next => *next,
+            _ => 0,
+        }
+    }
+
+    /// From where on everything has to stay for those who are not there yet, if all until `end` has been read.
+    fn kept_from(&self, end: u64) -> u64 {
+        let waits = self.waits.as_ref().map(|waits| waits.start).filter(|from| !is_too_far(*from, end));
+        self.stay.map(|stay| stay.from).into_iter().chain(waits).min().unwrap_or(u64::MAX)
+    }
+
+    /// Where the piece ends that has something for this time.
+    fn piece_end(&self, time: f64) -> u64 {
+        let pieces = &self.mender.pieces;
+        let next = pieces.iter().rposition(|piece| piece.time <= time).map_or(0, |own| own + 1);
+        pieces.get(next).map_or(self.end, |piece| piece.at)
+    }
+
+    /// Where the last piece begins from which on Windows can certainly draw what there is at `place`, see [`Buffer::reaches`].
+    fn needed_from(&self, place: f64) -> u64 {
+        let (mut from, mut latest) = (0, f64::MIN);
+        for pair in self.mender.pieces.windows(2) {
+            latest = latest.max(pair[0].time);
+            if pair[0].is_key && place >= latest.max(pair[1].time) {
+                from = pair[0].at;
+            }
+        }
+        from
+    }
+
+    /// Whether Windows finds everything there that it needs for `place`, if all until `read` is read in the meantime.
+    fn reaches(&self, place: f64, read: u64) -> bool {
+        let pieces = &self.mender.pieces;
+        let floor = self.gone().max(read.saturating_sub(BEHIND - SEEK_MARGIN));
+        let first = pieces.partition_point(|piece| piece.at < floor);
+        if first == 0 {
+            // Nothing has gone away, and nothing will.
+            return true;
+        }
+        // Pictures are drawn from the last one on that needs no others, which may be many pieces in front of them. Silence comes
+        // before the piece that it belongs to, and times may go back a little. So the first of these pieces is left out.
+        let Some(key) = pieces[first..].iter().position(|piece| piece.is_key).map(|more| first + more) else { return false };
+        let Some(next) = pieces.get(key + 1) else { return false };
+        place >= pieces[..=key].iter().map(|piece| piece.time).fold(next.time, f64::max)
+    }
+}
 
 impl Bridge {
     /// Goes on from `from` seconds, or a little before. Without `may_copy`, pictures are always made anew.
@@ -568,8 +665,52 @@ impl Bridge {
         };
         // Windows does not find a place before the first picture, and goes on to the end then. The first pictures of all are
         // there without looking for them.
-        let place = (self.0.wanted - begins).max(pictures) + 0.002;
+        let place = (self.0.wanted - begins).max(pictures) + A_LITTLE_LATER;
         Some((begins, if place < 0.12 { 0.0 } else { place }))
+    }
+
+    /// Where in the new film `time` of the old one is, if somebody who is at `current` can go there without another beginning.
+    /// Whoever hears that is taken to go there as soon as he can, see [`Bridge::gate`]. Windows gives up on the film if anything
+    /// is missing on the way.
+    pub fn seek_place(&self, time: f64, current: f64) -> Option<f64> {
+        let mut buffer = lock(&self.0.buffer);
+        if buffer.is_wanted_no_more() {
+            return None;
+        }
+        let begins = buffer.mender.base()? - self.0.start;
+        let pictures = match buffer.mender.pictures_from {
+            None if self.0.has_pictures => return None,
+            pictures => pictures.unwrap_or(0.0),
+        };
+        // The last piece may have come only halfway, or never get any further.
+        let pieces = &buffer.mender.pieces;
+        let last = if buffer.how == Some(End::Whole) { buffer.mender.until } else { pieces.get(pieces.len().checked_sub(2)?)?.time };
+        let place = time - begins;
+        if place > last {
+            return None;
+        }
+        let place = match (place + A_LITTLE_LATER).min(last) {
+            place if place >= pictures => place,
+            // There is nothing before the first picture of all, and only from zero Windows finds it by itself.
+            _ if self.0.wanted < FROM_THE_BEGINNING => 0.0,
+            _ => return None,
+        };
+        // It may still be on its way to a place where nobody has read anything yet.
+        let sent = buffer.sent.max(buffer.piece_end(place));
+        if !buffer.reaches(place, buffer.read.max(sent).max(buffer.piece_end(current - begins))) {
+            return None;
+        }
+        buffer.sent = sent;
+        // Windows first gets to where it was sent before, if it is still on its way there. What is needed there stays as well.
+        buffer.waits = Some(buffer.needed_from(place)..buffer.piece_end(place));
+        Some(place)
+    }
+
+    /// Has to be asked right before the player is really sent to the last place of [`Bridge::seek_place`], with the switch of
+    /// those who read until then. False if too much has been read in the meantime, and what is needed there has gone away.
+    pub fn gate(&self) -> impl Fn(&AtomicBool) -> bool + 'static {
+        let shared = self.0.clone();
+        move |now| shared.lets_go(now)
     }
 
     /// Until where in the old film the new one has been made. That says nothing about how long it will be.
@@ -616,6 +757,18 @@ impl Drop for Bridge {
 }
 
 impl Shared {
+    /// See [`Bridge::gate`].
+    fn lets_go(&self, now: &AtomicBool) -> bool {
+        let mut buffer = lock(&self.buffer);
+        let Some(waits) = buffer.waits.take() else { return true };
+        if buffer.gone() > waits.start {
+            return false;
+        }
+        // It has arrived at the place before that, or does not want to go there any more.
+        buffer.stay = Some(Stay { from: waits.start, until: waits.end, before: reader_of(now) });
+        true
+    }
+
     fn run(&self, tool: &Path, input: &Input, about: &About, from: f64, may_copy: bool) {
         let (mut trouble, mut how) = (String::new(), None);
         for way in ways(about, may_copy) {
@@ -745,7 +898,8 @@ impl Source for Shared {
             }
             buffer = self.changed.wait_timeout(buffer, HEARS_AFTER).unwrap_or_else(PoisonError::into_inner).0;
         }
-        if buffer.is_closed {
+        // Also if everything is there. Nothing may go away for somebody who does not want it any more.
+        if buffer.is_closed || stop.load(Ordering::Acquire) {
             return Err(stopped());
         }
         let end = wanted.min(buffer.end);
@@ -772,10 +926,15 @@ impl Source for Shared {
                 break;
             }
         }
+        buffer.reader = reader_of(stop);
+        if buffer.stay.is_some_and(|stay| stay.is_over(buffer.reader, at, end)) {
+            buffer.stay = None;
+        }
         if end > buffer.read {
             buffer.read = end;
+            let gone = end.saturating_sub(BEHIND + 1).min(buffer.kept_from(end));
             // The very beginning says what kind of film it is, and is read more than once.
-            while buffer.parts.len() > 2 && buffer.parts[1].0 + (buffer.parts[1].1.len() as u64) + BEHIND < end {
+            while buffer.parts.len() > 2 && buffer.parts[1].0 + (buffer.parts[1].1.len() as u64) <= gone {
                 buffer.parts.remove(1);
             }
             self.changed.notify_all();
@@ -1101,7 +1260,7 @@ At least one output file must be specified
 
         let line = |about: &About, way| arguments(about, way).join(" ");
         let copy = line(&about, Way::Copy);
-        let sound = "-c:a aac -b:a 192k -ar 48000 -ac 2 ";
+        let sound = "-c:a aac -aac_coder fast -b:a 192k -ar 48000 -ac 2 ";
         assert!(copy.starts_with(&format!("-map 0:1 -c:v copy -map 0:3 {sound}")), "{copy}");
         assert!(copy.ends_with("-f mp4 -movflags frag_keyframe+empty_moov+default_base_moof+frag_discont pipe:1"), "{copy}");
         assert!(line(&about, Way::Encode(0)).starts_with("-map 0:1 -c:v h264_nvenc ") && line(&about, Way::Encode(0)).contains(" -pix_fmt yuv420p "));
@@ -1113,7 +1272,7 @@ At least one output file must be specified
         assert!(line(&about, Way::Encode(0)).contains("-vf scale=trunc"));
         // Only sound.
         (about.video, about.audio) = (None, Some(Audio { index: 0, channels: 8 }));
-        let sound = "-c:a aac -b:a 384k -ar 48000 -ac 6 ";
+        let sound = "-c:a aac -aac_coder fast -b:a 384k -ar 48000 -ac 6 ";
         assert!(ways(&about, true) == [Way::Copy] && line(&about, Way::Copy).starts_with(&format!("-map 0:0 {sound}")));
 
         about.format = "mpegts".into();
@@ -1158,6 +1317,263 @@ At least one output file must be specified
         assert_eq!(shared.read_at(&mut [0; 10], 40 * PART, &AtomicBool::new(true)).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         lock(&shared.buffer).is_over = true;
         assert_eq!((shared.size(), read(40 * PART - 5, 10).unwrap().0, read(41 * PART, 10).unwrap().0), (Some(40 * PART), 5, 0));
+    }
+
+    const PART: u64 = 1 << 20;
+
+    /// So many pieces of a megabyte and a second each, of which every `key`th can be drawn alone. The film begins at `base`.
+    fn made(count: u64, key: u64, base: f64, wanted: f64) -> Bridge {
+        let shared = Shared { wanted, ..empty_bridge() };
+        let pieces: Vec<_> = (0..count).map(|i| (i * PART + 100, i as f64, i % key == 0)).collect();
+        *lock(&shared.buffer) = Buffer {
+            parts: (0..count).map(|i| (i * PART, vec![0; PART as usize])).collect(),
+            end: count * PART,
+            mender: crate::containers::tests::made(base, Some(0.0), &pieces, count as f64),
+            ..Default::default()
+        };
+        Bridge(Arc::new(shared))
+    }
+
+    fn read(bridge: &Bridge, part: u64) {
+        assert_eq!(read_as(bridge, part * PART, &PATIENT).unwrap(), 200);
+    }
+
+    fn read_as(bridge: &Bridge, at: u64, stop: &AtomicBool) -> io::Result<usize> {
+        bridge.0.read_at(&mut [0; 200], at, stop)
+    }
+
+    /// Whether somebody gets there who is at `current`, without sending him there.
+    fn reaches(bridge: &Bridge, time: f64, current: f64) -> bool {
+        let state = || lock(&bridge.0.buffer);
+        let sent = state().sent;
+        let waits = state().waits.clone();
+        let place = bridge.seek_place(time, current);
+        (state().sent, state().waits) = (sent, waits);
+        assert!(place.is_none_or(|place| (place - time).abs() < 0.01), "{place:?} instead of {time}");
+        place.is_some()
+    }
+
+    #[test]
+    fn whatever_is_there_can_be_reached_at_once() {
+        // Everything but the last piece, as long as that may not be complete.
+        let bridge = made(10, 1, 0.0, 0.0);
+        assert_eq!([0.0, 3.5, 7.9, 8.0, 8.1, 9.5].map(|time| reaches(&bridge, time, 0.0)), [true, true, true, true, false, false]);
+        lock(&bridge.0.buffer).how = Some(End::Broken);
+        assert!(reaches(&bridge, 8.0, 0.0) && !reaches(&bridge, 8.1, 0.0));
+        lock(&bridge.0.buffer).how = Some(End::Whole);
+        assert!(reaches(&bridge, 9.5, 0.0) && reaches(&bridge, 10.0, 0.0) && !reaches(&bridge, 10.1, 0.0));
+        // Nothing more is to come out of it, or nobody reads it any more.
+        lock(&bridge.0.buffer).is_enough = true;
+        assert!(!reaches(&bridge, 3.0, 0.0));
+        (lock(&bridge.0.buffer).is_enough, lock(&bridge.0.buffer).is_closed) = (false, true);
+        assert!(!reaches(&bridge, 3.0, 0.0));
+        // There is hardly anything yet.
+        assert!(!reaches(&made(1, 1, 0.0, 0.0), 0.0, 0.0) && Bridge(Arc::new(empty_bridge())).seek_place(0.0, 0.0).is_none());
+        assert!(reaches(&made(2, 1, 0.0, 0.0), 0.0, 0.0));
+    }
+
+    #[test]
+    fn nobody_is_sent_before_the_first_picture() {
+        // From the middle of the film: what lies before that needs another beginning.
+        let middle = made(10, 1, 60.0, 60.5);
+        assert_eq!([59.0, 59.9, 60.0, 65.0].map(|time| middle.seek_place(time, 61.0).is_some()), [false, false, true, true]);
+        assert!((middle.seek_place(65.0, 61.0).unwrap() - 5.0).abs() < 0.01);
+        lock(&middle.0.buffer).mender.pictures_from = Some(0.4);
+        assert!(middle.seek_place(60.3, 61.0).is_none() && middle.seek_place(60.4, 61.0).is_some());
+        // At the beginning of the film, there is nothing else.
+        let first = made(10, 1, 0.0, 0.0);
+        lock(&first.0.buffer).mender.pictures_from = Some(0.4);
+        assert_eq!((first.seek_place(0.0, 5.0), first.seek_place(0.3, 5.0)), (Some(0.0), Some(0.0)));
+        assert!(first.seek_place(0.4, 5.0).unwrap() >= 0.4);
+        // Pictures are to come, but nobody knows when.
+        lock(&first.0.buffer).mender.pictures_from = None;
+        assert_eq!(first.seek_place(3.0, 5.0), None);
+        // The clock of the film does not begin at zero.
+        let late = Shared { start: 60.0, ..empty_bridge() };
+        std::mem::swap(&mut *lock(&late.buffer), &mut *lock(&made(10, 1, 60.0, 0.0).0.buffer));
+        assert!((Bridge(Arc::new(late)).seek_place(5.0, 1.0).unwrap() - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn what_has_gone_away_is_not_looked_for() {
+        let bridge = made(60, 1, 0.0, 0.0);
+        read(&bridge, 13);
+        assert!(lock(&bridge.0.buffer).gone() == 0 && reaches(&bridge, 0.0, 13.0));
+        // Nothing has gone away yet, but a little more would be enough for that.
+        read(&bridge, 15);
+        assert!(lock(&bridge.0.buffer).gone() == 0 && !reaches(&bridge, 0.0, 15.0) && !reaches(&bridge, 2.0, 15.0) && reaches(&bridge, 3.0, 15.0));
+        // The parts until the 23rd have gone.
+        read(&bridge, 40);
+        assert_eq!(lock(&bridge.0.buffer).gone(), 24 * PART);
+        assert_eq!([0.0, 20.0, 24.5, 27.9, 28.0, 39.0, 50.0].map(|time| reaches(&bridge, time, 40.0)), [false, false, false, false, true, true, true]);
+        // The same at the end of a film that is complete.
+        lock(&bridge.0.buffer).how = Some(End::Whole);
+        assert!(!reaches(&bridge, 27.9, 40.0) && reaches(&bridge, 28.0, 40.0) && reaches(&bridge, 59.5, 40.0));
+        // A clock that goes back a little.
+        lock(&bridge.0.buffer).mender.pieces[27].time = 28.3;
+        assert!(!reaches(&bridge, 28.1, 40.0) && reaches(&bridge, 28.4, 40.0));
+    }
+
+    #[test]
+    fn whoever_is_still_on_his_way_counts_as_well() {
+        // The film is somewhere where nobody has read anything yet.
+        let bridge = made(60, 1, 0.0, 0.0);
+        read(&bridge, 5);
+        assert!(reaches(&bridge, 2.0, 5.0) && !reaches(&bridge, 2.0, 40.0) && reaches(&bridge, 30.0, 40.0));
+        // It was sent far away, and then somewhere else before it was there. Only the last place can be seen from outside.
+        assert!(bridge.seek_place(40.0, 5.0).is_some() && bridge.seek_place(30.0, 40.0).is_some());
+        assert!(!reaches(&bridge, 2.0, 30.0) && reaches(&bridge, 29.0, 30.0));
+        // What was refused does not count.
+        let other = made(60, 1, 0.0, 0.0);
+        assert!(other.seek_place(59.0, 0.0).is_none() && reaches(&other, 2.0, 5.0));
+    }
+
+    #[test]
+    fn pictures_need_those_that_they_are_drawn_from() {
+        // One in ten pieces can be drawn alone: 0, 10, 20, and so on.
+        let bridge = made(60, 10, 0.0, 0.0);
+        read(&bridge, 40);
+        assert_eq!([28.0, 29.0, 30.5, 31.0, 38.0].map(|time| reaches(&bridge, time, 40.0)), [false, false, false, true, true]);
+        // So far away that the one they need would have gone before they are there.
+        let long = made(60, 30, 0.0, 0.0);
+        assert_eq!([10.0, 25.0, 29.0, 31.0, 40.0, 50.0].map(|time| reaches(&long, time, 0.0)), [true, false, false, true, true, false]);
+    }
+
+    /// Sends somebody there at once who has read with `now` until then.
+    fn send(bridge: &Bridge, time: f64, current: f64, now: &AtomicBool) -> bool {
+        bridge.seek_place(time, current).is_some() && bridge.gate()(now)
+    }
+
+    /// Whether somebody is still to be sent somewhere.
+    pub fn has_to_wait(bridge: &Bridge) -> bool {
+        lock(&bridge.0.buffer).waits.is_some()
+    }
+
+    /// Windows goes on reading for a moment after somebody has gone elsewhere.
+    #[test]
+    fn what_somebody_was_sent_to_stays_until_he_is_there() {
+        // One in ten pieces can be drawn alone. That of 31 seconds needs the one of 30.
+        let bridge = made(60, 10, 0.0, 0.0);
+        let (old, new, last) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        assert!(read_as(&bridge, 40 * PART, &old).is_ok() && send(&bridge, 31.0, 40.0, &old));
+        assert!(read_as(&bridge, 48 * PART, &old).is_ok());
+        assert_eq!(lock(&bridge.0.buffer).gone(), 30 * PART);
+        assert_eq!(read_as(&bridge, 30 * PART + 100, &new).unwrap(), 200);
+        // From then on, everything is as usual.
+        assert!(lock(&bridge.0.buffer).stay.is_none());
+        assert!(read_as(&bridge, 48 * PART + 100, &new).is_ok());
+        assert_eq!(lock(&bridge.0.buffer).gone(), 32 * PART);
+        assert_eq!(read_as(&bridge, 30 * PART + 100, &new).unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        // Two places in a moment, in both orders. Windows gets to the first one before it goes to the second.
+        for places in [[33.0, 21.0], [21.0, 33.0]] {
+            let bridge = made(60, 10, 0.0, 0.0);
+            assert!(read_as(&bridge, 30 * PART, &old).is_ok());
+            assert!(send(&bridge, places[0], 30.0, &old) && bridge.seek_place(places[1], places[0]).is_some(), "{places:?}");
+            assert!(read_as(&bridge, 48 * PART, &old).is_ok());
+            let key = |place: f64| (place / 10.0) as u64 * 10 * PART + 100;
+            assert!(read_as(&bridge, key(places[0]), &new).is_ok(), "{places:?}");
+            assert!(bridge.gate()(&new) && read_as(&bridge, key(places[1]), &last).is_ok(), "{places:?}");
+        }
+
+        // Nobody ever comes. That does not fill the memory.
+        let bridge = made(200, 10, 0.0, 0.0);
+        assert!(read_as(&bridge, 40 * PART, &old).is_ok() && send(&bridge, 31.0, 40.0, &old));
+        for part in 41..94 {
+            assert!(read_as(&bridge, part * PART, &old).is_ok());
+            assert_eq!(lock(&bridge.0.buffer).gone(), (part - 16).min(30) * PART);
+        }
+        assert!(read_as(&bridge, 95 * PART, &old).is_ok() && lock(&bridge.0.buffer).stay.is_none());
+        assert_eq!(lock(&bridge.0.buffer).gone(), 79 * PART);
+    }
+
+    /// Both places need the same picture. Whoever gets to the first one does not get to the second one with that.
+    #[test]
+    fn the_first_of_two_does_not_take_away_what_the_second_needs() {
+        let (old, first, second) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let begin = |count: u64| {
+            let bridge = made(count, 10, 0.0, 0.0);
+            assert!(read_as(&bridge, 40 * PART, &old).is_ok());
+            // The second one has to wait until the player has arrived at the first one.
+            assert!(send(&bridge, 31.0, 40.0, &old) && bridge.seek_place(32.0, 31.0).is_some());
+            assert_eq!(read_as(&bridge, 30 * PART + 100, &first).unwrap(), 200);
+            assert!(lock(&bridge.0.buffer).stay.is_none() && has_to_wait(&bridge));
+            bridge
+        };
+        let gone = |bridge: &Bridge| lock(&bridge.0.buffer).gone();
+
+        let bridge = begin(60);
+        assert!(read_as(&bridge, 48 * PART, &first).is_ok());
+        assert_eq!(gone(&bridge), 30 * PART);
+        // It is sent on, but what was wanted for the first place still comes, also from the same piece.
+        assert!(bridge.gate()(&first) && !has_to_wait(&bridge));
+        assert!(read_as(&bridge, 30 * PART + 100, &first).is_ok() && read_as(&bridge, 49 * PART, &first).is_ok());
+        assert_eq!(gone(&bridge), 30 * PART);
+        assert_eq!(read_as(&bridge, 30 * PART + 100, &second).unwrap(), 200);
+        // From then on, everything is as usual.
+        assert!(lock(&bridge.0.buffer).stay.is_none() && read_as(&bridge, 50 * PART, &second).is_ok());
+        assert_eq!(gone(&bridge), 34 * PART);
+
+        // So much is read for the first one that the memory would be full. Then nobody is sent to the second one.
+        let bridge = begin(200);
+        for part in 41..94 {
+            assert!(read_as(&bridge, part * PART, &first).is_ok());
+            assert_eq!(gone(&bridge), (part - 16).min(30) * PART);
+        }
+        assert!(read_as(&bridge, 95 * PART, &first).is_ok());
+        assert_eq!(gone(&bridge), 79 * PART);
+        assert!(!bridge.gate()(&first) && bridge.seek_place(32.0, 95.0).is_none());
+    }
+
+    #[test]
+    fn nothing_goes_away_for_whoever_was_stopped() {
+        let bridge = made(60, 1, 0.0, 0.0);
+        read(&bridge, 20);
+        let state = |bridge: &Bridge| {
+            let buffer = lock(&bridge.0.buffer);
+            (buffer.read, buffer.parts.len(), buffer.gone(), buffer.reader)
+        };
+        let before = state(&bridge);
+        // Everything that he asks for is there, but he has been stopped in the meantime.
+        for at in [0, 20 * PART, 50 * PART, 60 * PART - 100] {
+            assert_eq!(read_as(&bridge, at, &AtomicBool::new(true)).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        }
+        assert_eq!(state(&bridge), before);
+        read(&bridge, 50);
+        assert_eq!(state(&bridge).2, 34 * PART);
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn pieces_of_a_real_film_say_what_they_need() {
+        let Some(tool) = find(None) else { return };
+        let dir = crate::stream::tests::Folder::new("keys");
+        let tiny = dir.write("tiny.mp4", TINY);
+        // One picture in three seconds, or in each second.
+        for (every, keys) in [("99", 1), ("10", 3)] {
+            let Some(film) = made_with(&tool, &tiny, &["-c:v", "libx264", "-g", every, "-sc_threshold", "0", "-c:a", "copy"], &dir.0.join(format!("{every}.mkv"))) else { return };
+            let input = Input::File(film);
+            let bridge = Bridge::start(&tool, &input, &look_into(&tool, &input).unwrap(), 0.0, true, Waker::none());
+            let began = Instant::now();
+            while bridge.source().size().is_none() {
+                assert!(began.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let pieces: Vec<bool> = lock(&bridge.0.buffer).mender.pieces.iter().map(|piece| piece.is_key).collect();
+            assert!(pieces.len() >= 3 && pieces[0] && pieces.iter().filter(|is_key| **is_key).count() == keys, "{every}: {pieces:?}");
+        }
+    }
+
+    /// As if ffmpeg were still at work, and had only made the first three pieces so far.
+    pub fn is_still_made(bridge: &Bridge) {
+        let mut buffer = lock(&bridge.0.buffer);
+        buffer.mender.pieces.truncate(3);
+        buffer.how = None;
+    }
+
+    /// Whether somebody has ended ffmpeg.
+    pub fn is_stopped(bridge: &Bridge) -> bool {
+        lock(&bridge.0.buffer).is_enough
     }
 
     /// Only with ffmpeg on this computer.

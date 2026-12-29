@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use dz_engine::streams::lock;
 use dz_engine::Control;
-use windows::core::{implement, w, IUnknown, Interface, Ref, Result, BOOL, HSTRING};
+use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL, HSTRING};
 use windows::Win32::Foundation::{E_ABORT, E_FAIL};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -1177,7 +1177,7 @@ fn outlines(text: &str, font: &Font) -> Result<(String, f32)> {
         let (family, collection) = font.family(fonts);
         let weight = if font.bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
         let style = if font.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
-        let format = fonts.factory.CreateTextFormat(&family, collection, weight, style, DWRITE_FONT_STRETCH_NORMAL, font.size, w!("ko-kr"))?;
+        let format = fonts.factory.CreateTextFormat(&family, collection, weight, style, DWRITE_FONT_STRETCH_NORMAL, font.size, fonts.locale())?;
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         let letters: Vec<u16> = text.encode_utf16().collect();
         let layout = fonts.factory.CreateTextLayout(&letters, &format, 1e6, 1e6)?;

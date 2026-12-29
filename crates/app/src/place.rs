@@ -34,10 +34,11 @@ impl Folder {
         let tree = Tree::read_folder(path)?;
         // The files are numbered in this order.
         let files = tree.nodes.iter().filter(|n| n.item.is_some()).map(|n| path.join(&n.name)).collect();
+        let in_cloud = tree.nodes.iter().filter(|n| n.in_cloud).filter_map(|n| n.item).collect();
         Ok(Folder {
             path: path.to_path_buf(),
             tree: Arc::new(tree),
-            store: Arc::new(Store::files(files)),
+            store: Arc::new(Store::files_and_cloud(files, in_cloud)),
             way: way_to(path),
             free: util::free_space(path),
         })

@@ -5,10 +5,10 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dz_engine::lang::tr;
-use windows::core::{w, Result, HSTRING, PCWSTR};
+use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -23,8 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{self, Design, WindowSize};
 use crate::crash;
 use crate::dragdrop;
-use crate::gfx::{forget_device, Canvas, Color, Rect, Shown};
+use crate::gfx::{forget_device, Canvas, Color, Shown};
 use crate::session;
+use crate::style::UiStyle;
 use crate::theme::{Theme, DARK, LIGHT};
 use crate::ui::{Caption, Cursor, Frame, Key, State, Ui};
 
@@ -94,8 +95,38 @@ struct Core {
     state: State,
     started: Instant,
     last: Instant,
-    /// Consecutive slow animated frames on a weak integrated GPU.
-    slow_frames: u8,
+    pace: Pace,
+}
+
+/// Whether the graphics card keeps up with what moves. If it does not, that is drawn in a simpler way until it does again.
+#[derive(Debug, Default)]
+struct Pace {
+    is_slow: bool,
+    /// How many frames in a row speak against that.
+    count: u16,
+    /// How many of them it takes to go back.
+    patience: u16,
+}
+
+impl Pace {
+    /// A frame that takes this long to draw is late on every screen.
+    const LATE: Duration = Duration::from_millis(28);
+    const TOO_MANY: u16 = 4;
+    /// About half a second. A graphics card that is only fast enough because of the simpler way would be too slow again right
+    /// after that, so it takes twice as long every time, up to four seconds.
+    const PATIENCE: (u16, u16) = (30, 240);
+
+    /// A frame that moves was drawn. `took` must not contain the wait for the screen, which only says how slow the screen is.
+    fn after(&mut self, took: Duration) {
+        let is_late = took >= Pace::LATE;
+        self.count = if is_late != self.is_slow { self.count + 1 } else { 0 };
+        if self.count >= if self.is_slow { self.patience } else { Pace::TOO_MANY } {
+            if !self.is_slow {
+                self.patience = (self.patience * 2).clamp(Pace::PATIENCE.0, Pace::PATIENCE.1);
+            }
+            (self.is_slow, self.count) = (!self.is_slow, 0);
+        }
+    }
 }
 
 struct Window {
@@ -116,11 +147,34 @@ struct Window {
     before_fullscreen: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     /// Maximized only for what is shown at the moment.
     lent: Cell<bool>,
+    grip: Grip,
     dark: Cell<Option<bool>>,
     /// What its frame was made for.
     design: Cell<Option<Design>>,
     /// Windows has destroyed it.
     gone: Cell<bool>,
+}
+
+/// Where the left button went down on the bar of a full screen, in pixels, for as long as it has hardly moved from there. A click
+/// means nothing there, but whoever pulls at the bar takes the window out of full screen.
+#[derive(Default)]
+struct Grip(Cell<Option<POINT>>);
+
+impl Grip {
+    fn press(&self, at: POINT, is_on_bar: bool) {
+        self.0.set(is_on_bar.then_some(at));
+    }
+
+    /// Says once where it was pressed, as soon as the mouse is further away from there than `slack`.
+    fn pull(&self, at: POINT, slack: (i32, i32)) -> Option<POINT> {
+        let from = self.0.get().filter(|from| (at.x - from.x).abs() > slack.0 || (at.y - from.y).abs() > slack.1)?;
+        self.let_go();
+        Some(from)
+    }
+
+    fn let_go(&self) {
+        self.0.set(None);
+    }
 }
 
 thread_local! {
@@ -269,7 +323,7 @@ pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Resu
         let now = Instant::now();
         let window = Rc::new(Window {
             hwnd,
-            core: RefCell::new(Core { view: make(Waker::new(hwnd)), canvas: None, state: State::default(), started: now, last: now, slow_frames: 0 }),
+            core: RefCell::new(Core { view: make(Waker::new(hwnd)), canvas: None, state: State::default(), started: now, last: now, pace: Pace::default() }),
             events: RefCell::default(),
             frame: RefCell::default(),
             cursor: Cell::default(),
@@ -281,6 +335,7 @@ pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Resu
             ime_on: Cell::new(None),
             before_fullscreen: Cell::new(None),
             lent: Cell::new(false),
+            grip: Grip::default(),
             dark: Cell::new(None),
             design: Cell::new(None),
             gone: Cell::new(false),
@@ -368,6 +423,35 @@ fn has_mica() -> bool {
     })
 }
 
+// The same.
+thread_local!(static ANIMATES: Cell<Option<bool>> = const { Cell::new(None) });
+
+/// Whether Windows itself shows animations. Some people get sick of them.
+fn animates() -> bool {
+    ANIMATES.get().unwrap_or_else(|| {
+        let mut on = BOOL(1);
+        let asked = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut BOOL as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+        let animates = asked.is_err() || on.as_bool();
+        ANIMATES.set(Some(animates));
+        animates
+    })
+}
+
+/// What a design looks like. Nothing moves by itself if Windows does not want that, whatever the design is.
+fn style_for(design: Design, animates: bool) -> &'static UiStyle {
+    match design {
+        _ if animates => design.style(),
+        Design::Default => &UiStyle::STILL,
+        Design::Classic => &UiStyle::STILL_CLASSIC,
+    }
+}
+
+/// Windows 10 knows dark title bars by another number before its version 2004.
+fn make_dark(set: impl Fn(DWMWINDOWATTRIBUTE) -> Result<()>) -> Result<()> {
+    const BEFORE_20H1: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(19);
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE).or_else(|_| set(BEFORE_20H1))
+}
+
 /// Centered on the monitor with the mouse, or where the window was last time if that is still visible.
 unsafe fn initial_place(options: &Options, style: WINDOW_STYLE) -> RECT {
     let mut mouse = POINT::default();
@@ -428,9 +512,36 @@ fn on_screen(kept: RECT, monitor: RECT, work: RECT) -> RECT {
     RECT { left: kept.left + x, top: kept.top + y, right: kept.right + x, bottom: kept.bottom + y }
 }
 
+/// The other way around.
+fn as_kept(place: RECT, monitor: RECT, work: RECT) -> RECT {
+    on_screen(place, work, monitor)
+}
+
+/// Where a window of the size of `kept` goes when it is pulled out of a full screen. `grip` is where the bar was taken, counted from the
+/// corner of the monitor, and `mouse` where that is by now. The bar stays in the hand: at the same height, and as far along as before.
+fn under_mouse(kept: RECT, grip: POINT, mouse: POINT, monitor: RECT) -> RECT {
+    let (w, h) = (kept.right - kept.left, kept.bottom - kept.top);
+    let along = grip.x as f32 / (monitor.right - monitor.left).max(1) as f32;
+    let left = mouse.x - ((along * w as f32) as i32).clamp(0, (w - 1).max(0));
+    let top = mouse.y - grip.y.clamp(0, (h - 1).max(0));
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// Whether the left button is down right now, and not when the message that is being handled was sent.
+fn is_left_down() -> bool {
+    let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let button = if is_swapped { VK_RBUTTON } else { VK_LBUTTON };
+    let state = unsafe { GetAsyncKeyState(button.0 as i32) };
+    state < 0
+}
+
 /// Position of the mouse in a message, in pixels of the client area.
 fn mouse_in(lparam: LPARAM) -> (f32, f32) {
     (lparam.0 as i16 as f32, (lparam.0 >> 16) as i16 as f32)
+}
+
+fn point_in(lparam: LPARAM) -> POINT {
+    POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 }
 }
 
 /// Thickness of the invisible resize border.
@@ -573,6 +684,7 @@ impl Window {
     /// The mouse button came up somewhere else, such as at the end of a drag.
     fn button_lost(&self) {
         self.pressed.set(false);
+        self.grip.let_go();
         if let Ok(mut core) = self.core.try_borrow_mut() {
             core.state.input.down = false;
             core.state.input.released = true;
@@ -637,29 +749,26 @@ impl Window {
         if self.design.get() != Some(design) {
             self.apply_frame();
         }
-        core.state.style = design.style();
+        core.state.style = style_for(design, animates());
         let own = core.view.backdrop();
         let theme = own.map_or(if is_dark() { DARK } else { LIGHT }, |(_, theme)| theme);
         if self.dark.replace(Some(theme.dark)) != Some(theme.dark) {
             let value = theme.dark as i32;
-            let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value as *const i32 as _, 4) };
+            let _ = make_dark(|attribute| unsafe { DwmSetWindowAttribute(self.hwnd, attribute, &value as *const i32 as _, 4) });
         }
         let canvas = core.canvas.as_ref().unwrap();
-        let draw_start = Instant::now();
+        // Until this frame begins, that is what the last one has wanted.
+        canvas.set_fast_draw(core.pace.is_slow, core.state.animating);
+        let begun = Instant::now();
         canvas.begin(own.map_or_else(|| ground(design, has_mica(), &theme), |(color, _)| color));
         let mut ui = Ui::begin(canvas, theme, &mut core.state);
         core.view.frame(&mut ui);
         ui.end();
-        let result = canvas.end(true);
-        if core.state.animating && !canvas.is_software() {
-            if draw_start.elapsed().as_millis() >= 28 {
-                core.slow_frames = core.slow_frames.saturating_add(1);
-                if core.slow_frames >= 4 {
-                    canvas.set_fast_draw(true);
-                }
-            } else {
-                core.slow_frames = 0;
-            }
+        let finished = canvas.finish();
+        let took = begun.elapsed().max(canvas.drawn_in());
+        let (result, is_rough) = (finished.and_then(|()| canvas.show(true)), canvas.is_rough());
+        if core.state.animating {
+            core.pace.after(took);
         }
 
         *self.frame.borrow_mut() = core.state.frame.clone();
@@ -673,7 +782,8 @@ impl Window {
                 // Nothing to see in a minimized window, but progress may still have to reach the taskbar.
                 let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
                 let least = if minimized { 250.0 } else { 10.0 };
-                if core.state.animating && shown == Shown::Visible && !minimized {
+                // What has come to rest is drawn once more, as well as possible.
+                if (core.state.animating || is_rough) && shown == Shown::Visible && !minimized {
                     self.invalidate();
                 } else if core.state.animating {
                     unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME, 100.max(least as u32), None) };
@@ -725,6 +835,33 @@ impl Window {
         let zoom = WS_MAXIMIZE.0 as isize;
         before.showCmd = if zoomed { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL }.0 as u32;
         self.before_fullscreen.set(Some((if zoomed { style | zoom } else { style & !zoom }, before)));
+    }
+
+    /// The bar of a full screen was taken at `grip`, and the mouse is at `now`. The window gets the size back that it had before it was
+    /// maximized, comes under the mouse, and Windows moves it from there on like any other.
+    fn pull_out(&self, grip: POINT, now: POINT) {
+        let mut mouse = now;
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut mouse) };
+        self.zoom_after_fullscreen(false);
+        let Some((style, mut before)) = self.before_fullscreen.get() else { return };
+        let info = unsafe { monitor_info(self.hwnd) };
+        let place = under_mouse(before.rcNormalPosition, grip, mouse, info.rcMonitor);
+        // So that it does not show up at its old place first.
+        before.rcNormalPosition = as_kept(place, info.rcMonitor, info.rcWork);
+        self.before_fullscreen.set(Some((style, before)));
+        self.button_lost();
+        let _ = unsafe { ReleaseCapture() };
+        self.set_fullscreen(false);
+        // This is what somebody wants, so nothing goes back to another size later.
+        self.lent.set(false);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            // Otherwise the window would stick to the mouse until the next click.
+            if is_left_down() {
+                let at = (mouse.x as u16 as u32 | (mouse.y as u16 as u32) << 16) as i32 as isize;
+                SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(at)));
+            }
+        }
     }
 
     /// Fills the screen for something that needs the room, and goes back to the size it had. This is not remembered.
@@ -828,12 +965,14 @@ impl Window {
                 };
             }
         }
-        let over = |list: &[Rect]| list.iter().any(|r| r.contains(point));
-        if over(&frame.drag) && !over(&frame.solid) && self.before_fullscreen.get().is_none() {
-            HTCAPTION
-        } else {
-            HTCLIENT
-        }
+        // Windows cannot move a full screen, so that is up to `pull_out`.
+        if frame.is_bar(point) && self.before_fullscreen.get().is_none() { HTCAPTION } else { HTCLIENT }
+    }
+
+    /// Whether a full screen can be taken by its bar there, in pixels of the client area.
+    fn is_grip(&self, at: POINT) -> bool {
+        let scale = self.scale();
+        self.before_fullscreen.get().is_some() && self.frame.borrow().is_bar((at.x as f32 / scale, at.y as f32 / scale))
     }
 
     fn set_caption(&self, hover: Option<Caption>, down: Option<Option<Caption>>) {
@@ -1053,8 +1192,9 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             None
         }
         WM_SETTINGCHANGE => {
-            // Somebody may have turned off transparency.
+            // Somebody may have turned off transparency or animations.
             MICA.set(None);
+            ANIMATES.set(None);
             window.apply_frame();
             window.invalidate();
             None
@@ -1072,6 +1212,13 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                     dwHoverTime: 0,
                 };
                 let _ = TrackMouseEvent(&mut track);
+            }
+            let at = point_in(lparam);
+            let dpi = GetDpiForWindow(hwnd);
+            let slack = (GetSystemMetricsForDpi(SM_CXDRAG, dpi), GetSystemMetricsForDpi(SM_CYDRAG, dpi));
+            if let Some(grip) = window.grip.pull(at, slack).filter(|_| window.pressed.get()) {
+                window.pull_out(grip, at);
+                return Some(0);
             }
             window.mouse_at(lparam);
             window.invalidate();
@@ -1091,6 +1238,9 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             window.pressed.set(true);
             SetCapture(hwnd);
+            // As it was drawn when somebody pressed there. The second click of two is not the beginning of anything.
+            let at = point_in(lparam);
+            window.grip.press(at, message == WM_LBUTTONDOWN && window.is_grip(at));
             window.mouse_at(lparam);
             window.send(Event::MouseDown { double: message == WM_LBUTTONDBLCLK });
             Some(0)
@@ -1098,6 +1248,7 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
         WM_LBUTTONUP => {
             // Letting go of the mouse on purpose is reported like losing it.
             window.pressed.set(false);
+            window.grip.let_go();
             let _ = ReleaseCapture();
             window.mouse_at(lparam);
             window.send(Event::MouseUp);
@@ -1236,6 +1387,87 @@ mod tests {
         assert_eq!(grounds, [Color::CLEAR, LIGHT.base, LIGHT.base]);
     }
 
+    /// Says after which frames the simpler way begins and ends.
+    fn changes(pace: &mut Pace, frames: impl IntoIterator<Item = u64>) -> Vec<(usize, bool)> {
+        let mut changes = Vec::new();
+        for (number, took) in (1..).zip(frames) {
+            let before = pace.is_slow;
+            pace.after(Duration::from_millis(took));
+            if pace.is_slow != before {
+                changes.push((number, pace.is_slow));
+            }
+        }
+        changes
+    }
+
+    #[test]
+    fn a_slow_screen_is_no_slow_graphics_card() {
+        // At 30 Hz every frame takes 33 ms, but only a few of them are for drawing.
+        let mut pace = Pace::default();
+        assert_eq!(changes(&mut pace, (0..1000).map(|i| 2 + i % 9)), []);
+        // One that took long now and then, for example because a picture had to be uploaded, does not matter either.
+        assert_eq!(changes(&mut pace, (0..1000).map(|i| if i % 5 < 3 { 40 } else { 5 })), []);
+        assert_eq!(changes(&mut pace, [27; 1000]), []);
+    }
+
+    #[test]
+    fn a_slow_graphics_card_gets_less_to_do_until_it_keeps_up() {
+        let mut pace = Pace::default();
+        assert_eq!(changes(&mut pace, [40; 4]), [(4, true)]);
+        // It has to keep up for a while, without a break.
+        assert_eq!(changes(&mut pace, [[5; 29].as_slice(), &[40]].concat()), []);
+        assert_eq!(changes(&mut pace, [5; 100]), [(30, false)]);
+        // One that only keeps up because of the simpler way does not go back and forth all the time.
+        let often = |pace: &mut Pace| (changes(pace, [40; 4]), changes(pace, [5; 500]));
+        for patience in [60, 120, 240, 240, 240] {
+            assert_eq!(often(&mut pace), (vec![(4, true)], vec![(patience, false)]));
+        }
+    }
+
+    #[test]
+    fn nothing_moves_if_windows_does_not_want_that() {
+        for design in [Design::Default, Design::Classic] {
+            assert_eq!(style_for(design, true), design.style());
+            let still = style_for(design, false);
+            assert!(still.static_mode && !still.page_turns && still.grow(3.0) == 0.0);
+            // Otherwise it looks the same.
+            assert_eq!(UiStyle { static_mode: design.style().static_mode, page_turns: true, ..*still }, *design.style());
+
+            let c = Canvas::offscreen(64.0, 64.0, 1.0).unwrap();
+            let mut state = State::default();
+            state.style = still;
+            for target in [0.0, 1.0, 0.0] {
+                (state.time, state.dt) = (state.time + 0.01, 0.01);
+                let mut ui = Ui::begin(&c, LIGHT, &mut state);
+                assert_eq!((ui.glide(7, target, 0.3), ui.spring_from(8, 0.5, target)), (target, target));
+                ui.end();
+                assert!(!state.animating);
+            }
+        }
+        // It is asked for only once, until the settings have changed.
+        let now = animates();
+        ANIMATES.set(Some(!now));
+        assert_eq!(animates(), !now);
+        ANIMATES.set(None);
+        assert_eq!(animates(), now);
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn older_versions_get_a_dark_title_bar_as_well() {
+        let ask = |known: &[i32]| {
+            let asked = RefCell::new(Vec::new());
+            let good = make_dark(|attribute| {
+                asked.borrow_mut().push(attribute.0);
+                if known.contains(&attribute.0) { Ok(()) } else { Err(E_INVALIDARG.into()) }
+            });
+            (good.is_ok(), asked.take())
+        };
+        assert_eq!(ask(&[20]), (true, vec![20]));
+        assert_eq!(ask(&[19]), (true, vec![20, 19]));
+        assert_eq!(ask(&[]), (false, vec![20, 19]));
+    }
+
     #[test]
     fn only_f10_with_shift_is_kept_from_windows() {
         let key = Key { code: VK_F10.0, ctrl: false, shift: true, alt: false, again: false };
@@ -1269,6 +1501,50 @@ mod tests {
         // On a second monitor to the left of the first one, only the taskbar makes a difference.
         let second = on_screen(rect(-1800, 50, -900, 650), rect(-1920, 0, 0, 1080), rect(-1920, 48, 0, 1080));
         assert_eq!(second, rect(-1800, 98, -900, 698));
+    }
+
+    #[test]
+    fn only_pulling_at_the_bar_leaves_full_screen() {
+        let (at, slack) = (|x, y| POINT { x, y }, (4, 4));
+        let grip = Grip::default();
+        // Nobody has pressed anything, or not on the bar.
+        assert_eq!(grip.pull(at(500, 500), slack), None);
+        grip.press(at(300, 20), false);
+        assert_eq!(grip.pull(at(500, 500), slack), None);
+        // A hand is never quite still during a click.
+        grip.press(at(300, 20), true);
+        assert_eq!([at(300, 20), at(304, 16), at(296, 24)].map(|now| grip.pull(now, slack)), [None; 3]);
+        grip.let_go();
+        assert_eq!(grip.pull(at(300, 90), slack), None);
+        // In any direction, but only once.
+        for now in [at(305, 20), at(295, 20), at(300, 25), at(300, -40)] {
+            grip.press(at(300, 20), true);
+            assert_eq!((grip.pull(now, slack), grip.pull(now, slack)), (Some(at(300, 20)), None));
+        }
+        // Another press elsewhere takes its place.
+        grip.press(at(300, 20), true);
+        grip.press(at(300, 400), false);
+        assert_eq!(grip.pull(at(300, 500), slack), None);
+    }
+
+    #[test]
+    fn the_bar_stays_in_the_hand() {
+        let (at, monitor, kept) = (|x, y| POINT { x, y }, rect(0, 0, 2000, 1200), rect(700, 300, 1700, 900));
+        // As far along as before, and at the same height. The window keeps its size.
+        assert_eq!(under_mouse(kept, at(1000, 20), at(1000, 26), monitor), rect(500, 6, 1500, 606));
+        assert_eq!(under_mouse(kept, at(400, 20), at(420, 20), monitor), rect(220, 0, 1220, 600));
+        for (x, y) in [(0, 0), (1, 45), (999, 10), (1999, 45)] {
+            let (mouse, small) = (at(x + 30, y + 200), rect(5, 5, 640, 400));
+            for (kept, monitor, mouse) in [(kept, monitor, mouse), (small, monitor, mouse), (kept, rect(-2000, -300, 0, 900), at(mouse.x - 2000, mouse.y - 300))] {
+                let place = under_mouse(kept, at(x, y), mouse, monitor);
+                assert!((place.left..place.right).contains(&mouse.x) && mouse.y - place.top == y, "{place:?} for {mouse:?}");
+                assert_eq!((place.right - place.left, place.bottom - place.top), (kept.right - kept.left, kept.bottom - kept.top));
+            }
+        }
+        // Windows counts it from the corner beside the taskbar, wherever that is.
+        for work in [rect(0, 0, 2000, 1152), rect(0, 48, 2000, 1200), rect(62, 0, 2000, 1200)] {
+            assert_eq!(on_screen(as_kept(kept, monitor, work), monitor, work), kept);
+        }
     }
 
     #[test]

@@ -165,6 +165,20 @@ impl Reel {
     fn has_pictures(&self) -> bool {
         self.film.as_ref().is_some_and(Film::has_pictures)
     }
+
+    /// It can be sent to another place, and is not stuck on its way to the last one.
+    fn is_free(&self) -> bool {
+        !self.is_dead && self.sought.is_none_or(|sought| sought.elapsed() < SOON)
+    }
+
+    /// `place` counts from where this one begins. False if it does not go there.
+    fn go(&mut self, place: f64) -> bool {
+        let is_sent = self.film.as_ref().is_some_and(|film| film.seek(place));
+        if is_sent {
+            self.sought = self.sought.or(Some(Instant::now()));
+        }
+        is_sent
+    }
 }
 
 /// Whoever pulls the mouse along the film, or keeps a key pressed, wants to go to many places in a moment.
@@ -698,6 +712,11 @@ impl Playback {
         }
         if self.declared.is_none() {
             self.declared = self.tracks.as_ref().and_then(Task::poll).map(|tracks| tracks.ok().flatten());
+            if self.declared.flatten().is_some_and(|tracks| tracks.unsupported_audio) {
+                // Most likely, ffmpeg is about to be needed, and finding out what it knows takes a while. Whether that is so only
+                // shows when Windows has tried: some computers have learned more kinds of sound than others.
+                self.ask();
+            }
         }
         let Some(declared) = self.declared else { return };
         let Some(film) = self.next.iter().chain(&self.now).find(|reel| reel.loaded.is_some()).and_then(|reel| reel.film.as_ref()) else { return };
@@ -834,7 +853,12 @@ impl Playback {
         let begun = self.next.as_ref().and_then(has_begun).map(|(begins, place, source)| (begins, self.film(source, "film.mp4", place)));
         let Some(next) = &mut self.next else { return };
         match begun {
-            Some((begins, film)) => (next.begins, next.is_dead, next.film, next.opened) = (begins, film.is_none(), film, Instant::now()),
+            Some((begins, film)) => {
+                if let (Some(film), Some(bridge)) = (&film, &next.bridge) {
+                    film.ask_before_going(bridge.gate());
+                }
+                (next.begins, next.is_dead, next.film, next.opened) = (begins, film.is_none(), film, Instant::now());
+            }
             None => next.is_dead |= next.film.is_none() && next.bridge.as_ref().is_none_or(|bridge| bridge.trouble().is_some()),
         }
         for event in next.listen() {
@@ -937,6 +961,8 @@ impl Playback {
         }
         // It stands still already, and only stays until there is something else to be seen.
         if self.next.is_some() || self.wanted.is_some() || now.is_dead || self.is_over {
+            // Whoever is about to go elsewhere does not get there in this one any more.
+            now.is_dead |= has_failed;
             return;
         }
         is_over |= now.bridge.is_some() && end.is_some_and(|end| now.time() > end + TOO_FAR);
@@ -980,30 +1006,34 @@ impl Playback {
         let has_settled = since.elapsed() >= SETTLES;
         match self.stage {
             Stage::Direct => {
-                let is_free = |now: &&mut Reel| !now.is_dead && now.sought.is_none_or(|sought| sought.elapsed() < SOON);
-                let now = self.now.as_mut().filter(|_| self.next.is_none()).filter(is_free);
-                if let Some((film, sought)) = now.and_then(|now| Some((now.film.as_ref()?, &mut now.sought))) {
-                    film.seek(time);
-                    *sought = sought.or(Some(Instant::now()));
+                let now = self.now.as_mut().filter(|now| self.next.is_none() && now.is_free());
+                if now.is_some_and(|now| now.go(time)) {
                     self.wanted = None;
                     self.run();
                 } else if has_settled {
-                    // It is still on its way to a place that has to be unpacked first, and nobody wants to go there any more.
+                    // It is still on its way to a place that has to be unpacked first, and nobody wants to go there any more. Or it does
+                    // not go anywhere at all.
                     self.wanted = None;
                     self.next = Some(self.direct(time));
                     self.run();
                 }
             }
             Stage::Bridged => {
-                if let Some(now) = self.now.as_ref().filter(|_| self.next.is_none()) {
+                if let Some(now) = self.now.as_mut().filter(|_| self.next.is_none()) {
+                    let bridge = now.bridge.as_ref().filter(|_| now.is_free() && now.film.is_some());
+                    if bridge.and_then(|bridge| bridge.seek_place(time, now.time())).is_some_and(|place| now.go(place)) {
+                        // What ffmpeg has made already is enough.
+                        (self.wanted, self.back) = (None, None);
+                        return self.run();
+                    }
                     self.back = Some(now.time());
-                }
-                // Nobody needs the rest of it.
-                if let Some(bridge) = self.now.as_ref().and_then(|now| now.bridge.as_ref()) {
-                    bridge.stop();
                 }
                 self.run();
                 if has_settled {
+                    // Nobody needs the rest of the old one. Until now, somebody might have come back to it.
+                    if let Some(bridge) = self.now.as_ref().and_then(|now| now.bridge.as_ref()) {
+                        bridge.stop();
+                    }
                     self.wanted = None;
                     self.next = Some(self.bridged(time));
                 }
@@ -1034,9 +1064,9 @@ mod tests {
     use dz_engine::create::{Kind as Format, Level};
     use dz_engine::{Archive, OpenOptions};
 
-    use crate::ffmpeg::tests::made_with;
+    use crate::ffmpeg::tests::{has_to_wait, is_still_made, is_stopped, made_with};
     use crate::gfx::{self, Color};
-    use crate::media::tests::{has_told_the_end, ready, tell_the_end, TINY};
+    use crate::media::tests::{break_down, has_told_the_end, ready, tell_the_end, TINY};
     use crate::stream::tests::Folder;
 
     /// A film in front of somebody who hears everything.
@@ -1312,7 +1342,7 @@ mod tests {
         let open = |origin: &Origin, tool: Option<PathBuf>| {
             let mut show = Show::new(origin.clone(), tool, false);
             show.until(|p| p.next.is_some());
-            show.playback.declared = Some(Some(Tracks { video: true, audio: true, subtitles: false }));
+            show.playback.declared = Some(Some(Tracks { video: true, audio: true, ..Default::default() }));
             show
         };
         let mut show = open(&quiet, None);
@@ -1359,8 +1389,9 @@ mod tests {
             assert!((show.playback.duration().unwrap() - 3.0).abs() < 0.3, "{name}: {:?}", show.playback.duration());
             assert_eq!((show.playback.picture_size(), show.playback.time() < 1.5), (Some((96, 64)), true), "{name}");
 
-            // Every other place is another beginning for ffmpeg. The old picture stays until then.
+            // Every place that is not there any more is another beginning for ffmpeg. The old picture stays until then.
             show.playback.pause();
+            bridge(&show).stop();
             show.playback.seek(0.5);
             show.playback.seek(1.75);
             assert!(show.playback.is_waiting() && show.playback.has_pictures());
@@ -1613,6 +1644,267 @@ mod tests {
         made_with(tool, &tiny, &[&["-an", "-c:v", "ffv1"], more].concat(), &dir.0.join(format!("strange{}.mkv", more.concat()))).unwrap()
     }
 
+    /// What ffmpeg has made of the film that can be seen.
+    #[track_caller]
+    fn bridge(show: &Show) -> &Bridge {
+        show.playback.now.as_ref().and_then(|now| now.bridge.as_ref()).expect("ffmpeg should help")
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn what_ffmpeg_has_made_already_is_used_again() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("made-already");
+        let mut show = Show::new(Origin::File(strange(&tool, &dir, &[])), Some(tool.clone()), false);
+        show.until(|p| is_playing(p) && p.time() > 0.15 && p.now.as_ref().unwrap().bridge.as_ref().unwrap().is_whole());
+        show.playback.pause();
+        // Whether it is still the same one.
+        let own = |show: &Show| show.playback.now.as_ref().unwrap().opened;
+        let first = own(&show);
+        // Forwards, backwards, to the very beginning, and to many places in a moment, of which the last one counts.
+        for places in [&[1.75][..], &[0.5], &[0.0], &[1.0, 0.2, 1.9, 1.2]] {
+            for place in places {
+                show.playback.seek(*place);
+                assert!(show.playback.wanted.is_none() && show.playback.next.is_none(), "{place}");
+            }
+            // ffmpeg hears that it is sent to the last one. Until then it only stands at the first one for a moment, although the clock
+            // says already where it is going to be. On a computer that has a lot to do, that moment can be a long one.
+            show.until(|p| p.now.as_ref().and_then(|now| now.bridge.as_ref()).is_some_and(|bridge| !has_to_wait(bridge)));
+            let time = show.rests_at();
+            assert!((time - places[places.len() - 1]).abs() < 0.05 && own(&show) == first, "{places:?}: {time}");
+            assert!(show.playback.is_paused() && show.playback.has_pictures() && !is_stopped(bridge(&show)));
+        }
+        // It goes on from there until the end, and from the beginning again.
+        show.playback.play();
+        show.until(|p| p.time() > 1.4);
+        show.until(Playback::is_over);
+        show.playback.play();
+        show.until(|p| is_playing(p) && p.time() > 0.2);
+        assert!(show.playback.time() < 1.5 && own(&show) == first, "{}", show.playback.time());
+        assert_eq!(show.news, [News::Helped, News::Ended]);
+        // The same as soon as it is over, because somebody goes back a little.
+        show.until(Playback::is_over);
+        show.playback.seek(1.0);
+        show.until(|p| is_playing(p) && p.time() > 1.1);
+        assert!(show.playback.time() < 2.5 && own(&show) == first && !show.playback.is_over());
+
+        // Whoever leaves what is there and comes back in the same moment finds ffmpeg still at work.
+        show.playback.pause();
+        is_still_made(bridge(&show));
+        show.playback.seek(1.9);
+        assert!(show.playback.wanted.is_some() && show.playback.is_waiting() && !is_stopped(bridge(&show)));
+        show.playback.seek(0.5);
+        assert!(show.playback.wanted.is_none() && show.playback.back.is_none() && !is_stopped(bridge(&show)));
+        assert!((show.rests_at() - 0.5).abs() < 0.05 && own(&show) == first);
+        // Whoever stays there gets another beginning.
+        show.playback.seek(1.9);
+        show.until(|p| p.next.is_some());
+        assert!(is_stopped(bridge(&show)) && own(&show) == first);
+        show.until(|p| !p.is_waiting());
+        assert!((show.playback.time() - 1.9).abs() < 0.25 && own(&show) != first && !is_stopped(bridge(&show)), "{}", show.playback.time());
+        // What came before that is not there any more.
+        let second = own(&show);
+        assert!(show.playback.now.as_ref().unwrap().begins > 0.7);
+        show.playback.seek(0.2);
+        assert!(show.playback.wanted.is_some());
+        show.until(|p| !p.is_waiting());
+        assert!((show.playback.time() - 0.2).abs() < 0.25 && own(&show) != second);
+        end();
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn nobody_is_sent_to_what_has_gone_away() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("gone-away");
+        let tiny = dir.write("tiny.mp4", TINY);
+        // Forty seconds of noise, about a megabyte each. Every tenth of them has a picture that needs no others.
+        let noise = "loop=loop=-1:size=30,trim=end_frame=400,setpts=N/10/TB,scale=320:240,noise=alls=100:allf=t";
+        let how = ["-an", "-vf", noise, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "15", "-g", "100", "-sc_threshold", "0"];
+        let Some(path) = made_with(&tool, &tiny, &how, &dir.0.join("noise.flv")) else { return };
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!((30 << 20..46 << 20).contains(&size), "{size}");
+        let mut show = Show::new(Origin::File(path), Some(tool), false);
+        show.until(|p| is_playing(p) && p.now.as_ref().unwrap().bridge.as_ref().unwrap().is_whole());
+        show.playback.pause();
+        let own = |show: &Show| show.playback.now.as_ref().unwrap().opened;
+        let first = own(&show);
+        show.playback.seek(36.0);
+        assert!((show.rests_at() - 36.0).abs() < 0.05 && own(&show) == first);
+        // Back as far as that is possible at once, and Windows finds everything on its way.
+        let mut reached = Vec::new();
+        for tenths in (0..36).rev().map(|i| i * 10 + 3) {
+            let place = tenths as f64 / 10.0;
+            show.playback.seek(place);
+            if show.playback.wanted.is_some() {
+                break;
+            }
+            assert!((show.rests_at() - place).abs() < 0.05 && own(&show) == first && show.playback.next.is_none(), "{place}");
+            reached.push(place);
+        }
+        // The next one is still there, but not what its pictures are drawn from. That is another beginning.
+        show.until(|p| !p.is_waiting());
+        assert!(own(&show) != first && reached.len() > 3 && reached[reached.len() - 1] > 30.0, "{reached:?}");
+        assert_eq!(show.news, [News::Helped]);
+        end();
+    }
+
+    /// Whoever wants to go somewhere gets there, also if the player has given up.
+    #[test]
+    fn a_player_that_does_not_go_there_is_replaced() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("stubborn");
+        let mut films = vec![(Origin::File(dir.write("tiny.mp4", TINY)), None)];
+        // With ffmpeg, only on computers that have it.
+        films.extend(ffmpeg::find(None).map(|tool| (Origin::File(strange(&tool, &dir, &[])), Some(tool))));
+        for (origin, tool) in films {
+            let mut show = Show::new(origin, tool, false);
+            show.until(|p| is_playing(p) && p.time() > 0.15);
+            show.playback.pause();
+            let news = show.news.clone();
+            break_down(show.playback.now.as_ref().unwrap().film.as_ref().unwrap());
+            show.playback.seek(1.5);
+            // The place is not lost.
+            assert!(show.playback.wanted.is_some() && show.playback.time() == 1.5);
+            show.until(|p| p.next.is_some());
+            let time = show.rests_at();
+            assert!((time - 1.5).abs() < 0.25 && show.playback.has_pictures() && show.playback.is_paused(), "{time}");
+            assert_eq!(show.news, news);
+        }
+        end();
+    }
+
+    /// As if the header of the film had said this.
+    fn declares(show: &mut Show, tracks: Tracks) {
+        show.until(|p| p.next.is_some());
+        (show.playback.declared, show.playback.tracks) = (None, Some(Task::start(Waker::none(), move || Some(tracks))));
+    }
+
+    const FORETOLD: Tracks = Tracks { video: true, audio: true, subtitles: false, unsupported_audio: true };
+
+    #[track_caller]
+    fn until_a_question(show: &mut Show, need: Need) {
+        // Nobody is asked anything else before that.
+        show.until(|p| match p.status() {
+            Status::NeedsTool(asked) => {
+                assert_eq!(asked, need);
+                true
+            }
+            _ => false,
+        });
+    }
+
+    #[test]
+    fn what_windows_does_counts_more_than_what_the_file_says() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("foretold");
+        // This computer knows more than others, whether or not ffmpeg is there, and whenever that is known.
+        let tools = [None].into_iter().chain(ffmpeg::find(None).map(Some));
+        for (tool, is_late) in tools.flat_map(|tool| [(tool.clone(), false), (tool, true)]) {
+            let mut show = Show::new(Origin::File(dir.write("tiny.mp4", TINY)), None, false);
+            let is_allowed = Arc::new(std::sync::atomic::AtomicBool::new(!is_late));
+            let (own, found) = (is_allowed.clone(), tool.clone());
+            show.playback.find = Arc::new(move || {
+                while !own.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                found.clone()
+            });
+            declares(&mut show, FORETOLD);
+            let is_good = |p: &Playback| {
+                // Not even for a moment.
+                assert!(matches!(p.stage, Stage::Opening(_) | Stage::Measuring | Stage::Direct) && p.need() == Need::Everything);
+                is_playing(p)
+            };
+            show.until(|p| is_good(p) && p.time() > 0.3);
+            assert!(show.playback.is_judged && show.playback.asking.is_some() == is_late);
+            is_allowed.store(true, std::sync::atomic::Ordering::Release);
+            show.until(|p| is_good(p) && p.answer.is_some() && p.time() > 0.5);
+            assert!(show.playback.now.as_ref().unwrap().bridge.is_none() && show.playback.films().all(Film::has_sound));
+            assert!(show.playback.helper().is_some() == tool.is_some() && show.news.is_empty(), "{:?}", show.news);
+        }
+
+        // Windows shows the pictures. That is asked about once, and it goes on without sound.
+        let quiet = packed(&dir, "소리.mp4", &without(&[b"soun"]), Level::Store);
+        let mut show = Show::new(quiet.clone(), None, false);
+        declares(&mut show, FORETOLD);
+        until_a_question(&mut show, Need::Sound);
+        show.until(Playback::has_pictures);
+        assert!(show.rests_at() < 0.3 && !show.playback.is_running());
+        show.playback.do_without();
+        show.until(|p| is_playing(p) && p.time() > 0.2);
+        assert!(show.playback.is_judged && !show.playback.is_helped() && show.news.is_empty(), "{:?}", show.news);
+
+        // There are no pictures either, or nothing can be played. Then nobody is asked about the sound.
+        let text = b"This is not a film at all. ".repeat(500);
+        for (name, data) in [("화면.mp4", without(&[b"vide"])), ("글.mkv", text)] {
+            let mut show = Show::new(packed(&dir, name, &data, Level::Store), None, false);
+            declares(&mut show, FORETOLD);
+            until_a_question(&mut show, Need::Everything);
+            show.wait(50);
+            assert!(show.status() == "needs a tool for Everything" && show.news.is_empty(), "{name}: {:?}", show.news);
+        }
+
+        if let Some(tool) = ffmpeg::find(None) {
+            // It comes later, and helps right away.
+            let mut show = Show::new(quiet, None, false);
+            declares(&mut show, FORETOLD);
+            until_a_question(&mut show, Need::Sound);
+            show.playback.find = Arc::new(move || Some(tool.clone()));
+            show.playback.try_again();
+            show.until(|p| is_playing(p) && p.time() > 0.3);
+            assert!(show.playback.is_helped() && show.playback.need() == Need::Sound && show.news == [News::Helped]);
+            assert!(show.playback.films().next().unwrap().has_sound());
+        }
+        end();
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn sound_that_windows_does_not_know_is_left_to_ffmpeg() {
+        let (true, true, Some(tool)) = (ready(), media::has_speakers(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("vorbis");
+        let tiny = dir.write("tiny.mp4", TINY);
+        let Some(path) = made_with(&tool, &tiny, &["-c:v", "copy", "-c:a", "libvorbis"], &dir.0.join("vorbis.mkv")) else { return };
+        let origin = Origin::File(path);
+        let mut show = Show::new(origin.clone(), Some(tool.clone()), false);
+        show.until(|p| is_playing(p) && p.time() > 0.3);
+        assert!(show.playback.declared == Some(Some(FORETOLD)) && show.playback.films().next().unwrap().has_sound());
+        if !show.playback.is_helped() {
+            // Somebody has taught Windows to play it, and then it does.
+            assert!(show.news.is_empty(), "{:?}", show.news);
+            return end();
+        }
+        assert_eq!(show.news, [News::Helped]);
+
+        // Windows gives up while ffmpeg is still being looked for. Nothing is lost, whether or not it is found.
+        for found in [Some(tool), None] {
+            let is_allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (own, result) = (is_allowed.clone(), found.clone());
+            let mut show = Show::new(origin.clone(), None, false);
+            show.playback.find = Arc::new(move || {
+                while !own.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result.clone()
+            });
+            show.until(|p| p.asking.is_some() && matches!(p.stage, Stage::Asking));
+            is_allowed.store(true, std::sync::atomic::Ordering::Release);
+            if found.is_some() {
+                show.until(|p| is_playing(p) && p.time() > 0.3);
+                assert_eq!(show.news, [News::Helped]);
+            } else {
+                show.until(|p| matches!(p.status(), Status::NeedsTool(_)));
+                assert!(show.news.is_empty());
+            }
+        }
+        end();
+    }
+
     /// Only with ffmpeg on this computer.
     #[test]
     fn a_place_that_cannot_be_reached_is_not_the_end() {
@@ -1625,6 +1917,7 @@ mod tests {
         show.rests_at();
         // Another name does not matter, not even for a film of less than five seconds.
         std::fs::rename(&path, dir.0.join("somewhere else.mkv")).unwrap();
+        bridge(&show).stop();
         show.playback.seek(0.0);
         show.until(|p| !p.is_waiting());
         assert!(show.playback.time() < 0.1 && show.news == [News::Helped], "{} {:?}", show.playback.time(), show.news);
@@ -1639,6 +1932,8 @@ mod tests {
             show.until(|p| !p.is_waiting());
             show.news.clear();
             set_tool(&mut show, Path::new(r"Q:\nowhere\ffmpeg.exe"));
+            // Otherwise the whole film is there already.
+            bridge(&show).stop();
             show.playback.seek(to);
             show.until(|p| !p.is_waiting() && p.now.as_ref().is_some_and(|now| now.is_dead));
             assert_eq!(show.news, [News::Says("그 위치로 이동할 수 없습니다".into()), News::Says(LOST.get().into())], "{to}");

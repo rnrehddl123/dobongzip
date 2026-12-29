@@ -158,7 +158,7 @@ impl SetupForm {
             c.paragraph(body.cut_top(lines, 10.0), &shown, BODY, Align::Left, color, LINE, 6);
             match self.step {
                 Step::Install => {
-                    ui.switch("setup-menu", body.cut_top(48.0, 0.0), tr("오른쪽 클릭 메뉴에 넣기", "Add to the right-click menu"), tr("알아서 풀기 · 풀고 삭제 · 압축하기", "Extract · Extract and delete · Compress"), &mut self.wishes.menu);
+                    ui.switch("setup-menu", body.cut_top(48.0, 0.0), tr("오른쪽 클릭 메뉴에 넣기", "Add to the right-click menu"), tr("‘도봉집’ 하나에 풀기 · 열기 · 압축하기를 모아 둡니다", "One ‘DobongZip’ entry to extract, open and compress"), &mut self.wishes.menu);
                     ui.switch("setup-desktop", body.cut_top(48.0, 0.0), tr("바탕 화면에 아이콘 만들기", "Create a desktop icon"), tr("시작 메뉴에는 항상 들어갑니다", "It is always in the Start menu"), &mut self.wishes.desktop);
                 }
                 Step::Remove => {
