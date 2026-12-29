@@ -370,7 +370,7 @@ fn decimal(value: f64) -> String {
 }
 
 fn divided((above, below): (i64, i64)) -> Option<f64> {
-    (below != 0).then(|| above as f64 / below as f64)
+    (below != 0).then_some(above as f64 / below as f64)
 }
 
 impl Value {

@@ -1434,7 +1434,7 @@ fn in_object(kind: usize, data: &[u8], movie: &mut Movie, tracks: &mut Vec<(usiz
         }
         object::MORE_ABOUT_STREAM if said.len() < MOST => {
             let time = number(52, 8)?;
-            said.push(Said { number: number(48, 2)?, language: number(50, 2), rate: (time > 0).then(|| 1e7 / time as f64), bitrate: number(16, 4).and_then(some).map(u64::from) });
+            said.push(Said { number: number(48, 2)?, language: number(50, 2), rate: (time > 0).then_some(1e7 / time as f64), bitrate: number(16, 4).and_then(some).map(u64::from) });
         }
         object::BITRATES => {
             let bitrate = |one: &[u8; 6]| Some(Said { number: small(one, 0, 2)? & 0x7F, bitrate: some(small(one, 2, 4)?).map(u64::from), ..Default::default() });
