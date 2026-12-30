@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -42,41 +42,57 @@ struct Trouble {
     /// All of it, for copying.
     path: String,
     reason: String,
-    /// Nothing went wrong with this one. An original is still there, that is all.
-    is_notice: bool,
+    about: About,
 }
 
-/// Everything that went wrong, everything that was left behind, and every original that was not deleted.
-fn troubles(reports: &[Report]) -> Vec<Trouble> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum About {
+    /// Something went wrong.
+    Problem,
+    /// Nothing went wrong with this one. An original is still there, that is all.
+    Original,
+    /// Nor with this one. It is only somewhere else than usual.
+    Place,
+}
+
+/// Everything that went wrong, everything that was left behind, and every original that was not deleted. New archives that should have
+/// gone to the folder `away` as well.
+fn troubles(reports: &[Report], away: Option<&Path>) -> Vec<Trouble> {
     let mut list = Vec::new();
     for report in reports {
         let whole = report.archive.to_string_lossy();
-        let mut add = |path: &str, reason: String, is_notice| {
+        let mut add = |path: &str, reason: String, about| {
             // Of the archive itself only the name is known in there.
             let path = if path == report.name() { &whole } else { path };
             let whole_name = path.trim_end_matches(['/', '\\']);
             let (folder, name) = whole_name.rsplit_once(['/', '\\']).unwrap_or(("", whole_name));
-            list.push(Trouble { name: name.into(), folder: folder.into(), path: path.into(), reason, is_notice });
+            list.push(Trouble { name: name.into(), folder: folder.into(), path: path.into(), reason, about });
         };
         match &report.result {
             Err(Error::Cancelled) => {}
-            Err(e) => add(&whole, e.to_string(), false),
+            Err(e) => add(&whole, e.to_string(), About::Problem),
             Ok(done) => {
-                done.problems.iter().for_each(|p| add(&p.path, p.reason.clone(), false));
+                done.problems.iter().for_each(|p| add(&p.path, p.reason.clone(), About::Problem));
                 match &done.warning {
-                    Some(Warning::Damaged(why)) => add(&whole, trf!("파일 {}개를 복구했습니다. {why}", format_count(done.files); "Recovered {}. {why}", many(done.files, "file")), false),
+                    Some(Warning::Damaged(why)) => add(&whole, trf!("파일 {}개를 복구했습니다. {why}", format_count(done.files); "Recovered {}. {why}", many(done.files, "file")), About::Problem),
                     // Otherwise the reason is what is said about the originals.
                     Some(Warning::Unchecked) if !matches!(done.original, Original::Kept(_)) => {
-                        add(&whole, tr("검사를 취소해서 만든 압축파일에 이상이 없는지는 확인하지 못했습니다.", "The check was cancelled, so it is not known whether the new archive is all right.").into(), false)
+                        add(&whole, tr("검사를 취소해서 만든 압축파일에 이상이 없는지는 확인하지 못했습니다.", "The check was cancelled, so it is not known whether the new archive is all right.").into(), About::Problem)
                     }
                     _ => {}
                 }
                 if let Original::Kept(why) = &done.original {
-                    add(&whole, why.clone(), true);
+                    add(&whole, why.clone(), About::Original);
+                }
+                if let Some(away) = away.filter(|_| report.purpose == Purpose::Create) {
+                    let away = away.display();
+                    let reason = trf!("설정에서 정한 폴더에 연결되지 않아 여기에 저장했습니다: {away}", "Saved here, because the folder from the settings could not be reached: {away}");
+                    let how = tr("설정의 ‘압축’에서 전문가용을 켜면 바꿀 수 있습니다.", "To change it, see Compress in the advanced settings.");
+                    add(&done.output.to_string_lossy(), format!("{reason}\n{how}"), About::Place);
                 }
             }
         }
-        report.left.iter().for_each(|p| add(&p.path, p.reason.clone(), false));
+        report.left.iter().for_each(|p| add(&p.path, p.reason.clone(), About::Problem));
     }
     list
 }
@@ -113,9 +129,9 @@ fn finished_title(purpose: Purpose, reports: &[Report]) -> &'static str {
 
 /// "문제가 3건 있습니다 · 지우지 않은 원본 1건"
 fn count_troubles(list: &[Trouble]) -> String {
-    let notices = list.iter().filter(|t| t.is_notice).count();
+    let of = |about| list.iter().filter(|t| t.about == about).count();
     let count = |n: usize| format_count(n as u64);
-    match (list.len() - notices, notices) {
+    match (of(About::Problem), of(About::Original)) {
         (0, n) => trf!("원본을 지우지 않은 것이 {}건 있습니다", count(n); "{} not deleted", many(n as u64, "original")),
         (n, 0) => trf!("문제가 {}건 있습니다", count(n); "{}", many(n as u64, "problem")),
         (errors, notices) => trf!("문제가 {}건 있습니다  ·  지우지 않은 원본 {}건", count(errors), count(notices); "{}  ·  {} not deleted", many(errors as u64, "problem"), many(notices as u64, "original")),
@@ -227,6 +243,8 @@ pub struct JobView {
     job: Arc<Job>,
     purpose: Purpose,
     config: Config,
+    /// See [`CreateRequest::away`](crate::job::CreateRequest).
+    away: Option<PathBuf>,
     climb: Climb,
     shown: f32,
     speed: Speed,
@@ -281,11 +299,13 @@ fn time_left(seconds: f64) -> String {
 impl JobView {
     pub fn new(requests: Vec<Request>, config: Config, waker: Waker, notify: Option<Notify>) -> JobView {
         let purpose = requests.first().map_or(Purpose::Extract, Request::purpose);
+        let away = requests.iter().find_map(|request| if let Request::Create(create) = request { create.away.clone() } else { None });
         let job = Job::start(requests, config.clone(), waker, notify);
         JobView {
             job,
             purpose,
             config,
+            away,
             climb: Climb::default(),
             shown: 0.0,
             speed: Speed::default(),
@@ -467,7 +487,7 @@ impl JobView {
     fn on_finished(&mut self, ui: &mut Ui, state: &State, good: bool) {
         self.finished_at = Some(ui.s.time);
         self.mouse = ui.s.input.mouse;
-        self.troubles = troubles(&state.reports).into();
+        self.troubles = troubles(&state.reports, self.away.as_deref()).into();
         #[cfg(debug_assertions)]
         if let Some((folder, shown)) = &self.pretended_folder {
             self.troubles = self.troubles.iter().map(|t| Trouble { folder: t.folder.replace(folder, shown), ..t.clone() }).collect();
@@ -548,7 +568,9 @@ impl View for JobView {
             state.finished = false;
             (state.phase, state.number, state.count) = (phase, number, count);
         }
-        let good = state.finished && !state.reports.is_empty() && state.reports.iter().all(Report::is_good);
+        let all_good = state.finished && !state.reports.is_empty() && state.reports.iter().all(Report::is_good);
+        // Then the window stays until somebody has seen where the archive is.
+        let good = all_good && self.away.is_none();
         if state.finished && self.finished_at.is_none() {
             self.on_finished(ui, &state, good);
         }
@@ -562,7 +584,7 @@ impl View for JobView {
 
         // The number never runs backwards, whatever the steps report.
         #[allow(unused_mut)]
-        let mut fraction = if good { 1.0 } else { self.job.fraction() as f32 };
+        let mut fraction = if all_good { 1.0 } else { self.job.fraction() as f32 };
         #[cfg(debug_assertions)]
         if let Some(pretended) = &self.pretended {
             fraction = pretended.fraction;
@@ -570,8 +592,9 @@ impl View for JobView {
         self.shown = self.shown.max(fraction.min(1.0));
         // There is always some progress, so gliding there would never come to rest and draw as often as the screen can show it.
         let done = if is_spared { ui.put(id("done"), self.shown) } else { ui.glide_from(id("done"), 0.0, self.shown, if state.finished { 0.35 } else { 0.55 }) };
-        let finish = if good && done > 0.985 { ui.spring_from(id("finish"), 0.0, 1.0) } else { 0.0 };
-        let trouble = ui.glide(id("trouble"), !problems.is_empty() as u8 as f32, 0.4);
+        let finish = if all_good && done > 0.985 { ui.spring_from(id("finish"), 0.0, 1.0) } else { 0.0 };
+        // An archive that is only in another place has made it to the top all the same.
+        let trouble = ui.glide(id("trouble"), (!problems.is_empty() && !all_good) as u8 as f32, 0.4);
 
         if window::design() == Design::Classic {
             self.classic(ui, &state, &problems, good, asking);
@@ -590,7 +613,7 @@ impl View for JobView {
             }
         }
         let bar = if state.finished {
-            if good { Bar::None } else { Bar::Failed }
+            if all_good { Bar::None } else { Bar::Failed }
         } else if self.job.control().is_paused() || question.is_some() {
             Bar::Paused((self.shown * 1000.0) as u32)
         } else if self.shown <= 0.0 {
@@ -773,7 +796,7 @@ impl JobView {
             if !one.folder.is_empty() {
                 c.text(area.cut_top(18.0, 4.0), &one.folder, SMALL, Align::Left, t.faint);
             }
-            c.paragraph(area, &one.reason, BODY, Align::Left, if one.is_notice { t.dim } else { t.danger }, 21.0, 4);
+            c.paragraph(area, &one.reason, BODY, Align::Left, if one.about == About::Problem { t.danger } else { t.dim }, 21.0, 4);
             return;
         }
         c.text(area.cut_top(22.0, 6.0), &count_troubles(problems), NAME, Align::Left, t.text);
@@ -793,7 +816,7 @@ impl JobView {
             if line.w > 40.0 {
                 c.text(line, &one.folder, SMALL, Align::Left, t.faint);
             }
-            let color = if one.is_notice { t.dim } else { t.danger };
+            let color = if one.about == About::Problem { t.danger } else { t.dim };
             c.text(row, &one.reason.replace('\n', " "), SMALL, Align::Left, color);
         }
         ui.pop_clip();
@@ -815,8 +838,6 @@ impl JobView {
 mod tests {
     use super::*;
 
-    use std::path::PathBuf;
-
     use dz_engine::extract::Problem;
 
     #[cfg(debug_assertions)]
@@ -834,18 +855,42 @@ mod tests {
             let mut report = report(r"D:\a\b.zip", &[], original);
             report.result.as_mut().unwrap().warning = Some(warning);
             assert!(!report.is_good());
-            troubles(&[report])
+            troubles(&[report], None)
         };
         let damaged = warned(Warning::Damaged("잘림".into()), Original::Untouched);
-        assert_eq!((damaged.len(), damaged[0].reason.as_str(), damaged[0].is_notice), (1, "파일 1개를 복구했습니다. 잘림", false));
+        assert_eq!((damaged.len(), damaged[0].reason.as_str(), damaged[0].about), (1, "파일 1개를 복구했습니다. 잘림", About::Problem));
         assert_eq!(warned(Warning::Unchecked, Original::Untouched).len(), 1);
         // Once is enough.
         assert_eq!(warned(Warning::Unchecked, Original::Kept("검사를 취소해서".into())).len(), 1);
 
         let left = vec![Problem { path: r"D:\a\메모.txt".into(), reason: "남겼음".into() }];
         let stopped = Report { result: Err(Error::Cancelled), left, ..report("a.zip", &[], Original::Untouched) };
-        let list = troubles(&[stopped]);
+        let list = troubles(&[stopped], None);
         assert_eq!((list.len(), list[0].name.as_str(), list[0].folder.as_str()), (1, "메모.txt", r"D:\a"));
+    }
+
+    /// Whoever compresses without a form is told where to look, although everything went well.
+    #[test]
+    fn an_archive_in_another_place_is_told() {
+        let away = Path::new(r"\\nas\share\압축");
+        let made = |problems: &[(&str, &str)]| {
+            let mut report = Report { purpose: Purpose::Create, ..report(r"C:\여행\여행.zip", problems, Original::Untouched) };
+            report.result.as_mut().unwrap().output = r"C:\여행\여행 (2).zip".into();
+            report
+        };
+        let list = troubles(&[made(&[])], Some(away));
+        let [one] = list.as_slice() else { panic!("{list:?}") };
+        assert_eq!((one.name.as_str(), one.folder.as_str(), one.about), ("여행 (2).zip", r"C:\여행", About::Place));
+        assert!(one.reason.contains(r"\\nas\share\압축") && one.reason.contains("설정"), "{}", one.reason);
+        assert!(made(&[]).is_good() && finished_title(Purpose::Create, &[made(&[])]) == "압축했습니다");
+        // It is none of the problems.
+        let list = troubles(&[made(&[("a.txt", "이유")])], Some(away));
+        assert_eq!((list.len(), count_troubles(&list).as_str()), (2, "문제가 1건 있습니다"));
+        // Nothing to look for, or nothing to tell.
+        let failed = Report { result: Err(Error::OutOfMemory), ..made(&[]) };
+        let stopped = Report { result: Err(Error::Cancelled), ..made(&[]) };
+        assert!(troubles(&[failed], Some(away)).iter().all(|t| t.about == About::Problem));
+        assert!(troubles(&[stopped], Some(away)).is_empty() && troubles(&[made(&[])], None).is_empty());
     }
 
     #[test]
@@ -1048,19 +1093,19 @@ mod tests {
         let folders = "아주 긴 이름을 가진 폴더/".repeat(20);
         let long = format!("{folders}마지막 사진.jpg");
         let kept = || Original::Kept("풀지 못한 파일이 있어서 원본을 지우지 않았습니다.".into());
-        let list = troubles(&[report(r"D:\받은 파일\앨범.zip", &[(&long, "CRC 오류")], kept())]);
+        let list = troubles(&[report(r"D:\받은 파일\앨범.zip", &[(&long, "CRC 오류")], kept())], None);
         let [error, notice] = list.as_slice() else { panic!("{list:?}") };
         // The name can be seen, and nothing of the path gets lost.
-        assert_eq!((error.name.as_str(), error.path.as_str(), error.is_notice), ("마지막 사진.jpg", long.as_str(), false));
+        assert_eq!((error.name.as_str(), error.path.as_str(), error.about), ("마지막 사진.jpg", long.as_str(), About::Problem));
         assert_eq!(error.folder, folders.trim_end_matches('/'));
-        assert_eq!((notice.name.as_str(), notice.path.as_str(), notice.is_notice), ("앨범.zip", r"D:\받은 파일\앨범.zip", true));
+        assert_eq!((notice.name.as_str(), notice.path.as_str(), notice.about), ("앨범.zip", r"D:\받은 파일\앨범.zip", About::Original));
         assert_eq!(count_troubles(&list), "문제가 1건 있습니다  ·  지우지 않은 원본 1건");
         assert_eq!((count_troubles(&list[..1]), count_troubles(&list[1..])), ("문제가 1건 있습니다".into(), "원본을 지우지 않은 것이 1건 있습니다".into()));
 
         // What is wrong with the archive as a whole leads to the archive.
-        let list = troubles(&[report(r"D:\a\b.tar", &[("b.tar", "잘림"), ("x/", "없음")], Original::Untouched)]);
+        let list = troubles(&[report(r"D:\a\b.tar", &[("b.tar", "잘림"), ("x/", "없음")], Original::Untouched)], None);
         assert_eq!((list[0].path.as_str(), list[1].name.as_str()), (r"D:\a\b.tar", "x"));
         let stopped = Report { result: Err(Error::Cancelled), ..report("a.zip", &[], Original::Untouched) };
-        assert!(troubles(&[stopped, report("b.zip", &[], Original::Recycled)]).is_empty());
+        assert!(troubles(&[stopped, report("b.zip", &[], Original::Recycled)], None).is_empty());
     }
 }

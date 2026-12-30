@@ -789,10 +789,17 @@ fn job(archive: &Path, folder: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf
 
     let options = CreateOptions::new(output.join("새 압축.zip"), Kind::Zip);
     let sources = vec![folder.join("demo/source/준비물.txt")];
-    let mut view = start(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false }));
+    let mut view = start(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false, away: None }));
     let mut screen = Screen::new(500.0, 330.0, dark);
     screen.run(&mut view, 1.8);
     screen.save(&file("job-created"));
+
+    let options = CreateOptions::new(output.join("새 압축.zip"), Kind::Zip);
+    let sources = vec![folder.join("demo/source/준비물.txt")];
+    let mut view = start(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false, away: Some(r"\\nas\share\압축".into()) }));
+    let mut screen = Screen::new(500.0, 330.0, dark);
+    screen.run(&mut view, 1.8);
+    screen.save(&file("job-created-elsewhere"));
     if window::design() != Design::Classic {
         return;
     }
@@ -1087,7 +1094,8 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     let whole = Parts { codec: true, font: true };
     let all = [
         ("dialog-extract", Dialog::Extract(Box::new(ExtractForm::new(request(), home, "도봉산 가을 산행.zip".into(), true)))),
-        ("dialog-compress", Dialog::Compress(Box::new(CompressForm::new(sources)))),
+        ("dialog-compress", Dialog::Compress(Box::new(CompressForm::new(sources.clone())))),
+        ("dialog-compress-elsewhere", Dialog::Compress(Box::new(CompressForm::sample(sources)))),
         ("dialog-settings", Dialog::settings(Tab::General)),
         ("dialog-archives", Dialog::Archives(vec![archive.to_path_buf(), archive.with_file_name("b.zip")])),
         ("dialog-notice", Dialog::notice("열지 못했습니다", "메모.zip\n압축파일이 아니거나 지원하지 않는 형식입니다.")),

@@ -38,6 +38,7 @@ use crate::partsform::PartsForm;
 use crate::place::{is_same_archive, outputs, Bundle, Folder, Inside, Place};
 use crate::player::{Films, Player};
 use crate::portable;
+use crate::reach;
 use crate::reader::{self, Reader, Volume};
 use crate::session::{self, Session, StayAlive, Unfinished, WindowSession};
 use crate::store::Bytes;
@@ -375,7 +376,8 @@ impl Start {
         let is_picture = kind_of(&path.to_string_lossy()) == Kind::Image;
         let origin = match path.parent() {
             Some(folder) if is_picture => Origin::Folder(folder.to_path_buf()),
-            _ if path.is_dir() => Origin::Folder(path.clone()),
+            // There is not even a window yet.
+            _ if reach::is_folder(path) => Origin::Folder(path.clone()),
             _ => Origin::Archive(path.clone()),
         };
         size_for(&origin, config)

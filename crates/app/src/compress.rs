@@ -22,6 +22,7 @@ use crate::options::{
     Page,
 };
 use crate::prompts::HEADING;
+use crate::reach;
 use crate::shell;
 use crate::theme::{icon, BODY, SMALL, STRONG};
 use crate::ui::{id, Look, Ui};
@@ -49,6 +50,15 @@ const SPLITS: [(Text, Option<u64>); 6] = [
     (Text("직접", "Custom"), None),
 ];
 
+/// Below the folder that is taken instead.
+const NOT_REACHED: Text = Text(
+    "설정에서 정한 폴더에 연결되지 않아, 대신 이 폴더에 저장합니다. 설정의 ‘압축’에서 전문가용을 켜면 바꿀 수 있습니다.",
+    "The folder from the settings cannot be reached, so this one is used. To change it, see Compress in the advanced settings.",
+);
+
+/// Height that this takes.
+const AWAY: f32 = 53.0;
+
 /// The last one of them, with a number of its own.
 const OWN_SPLIT: usize = SPLITS.len() - 1;
 
@@ -56,6 +66,8 @@ pub struct CompressForm {
     sources: Vec<PathBuf>,
     name: Edit,
     folder: PathBuf,
+    /// Where the archive would have gone if that could be reached.
+    away: Option<PathBuf>,
     /// Belongs to this form alone, until it is made the usual one.
     config: Config,
     usual: Config,
@@ -92,10 +104,15 @@ fn suggested_name(sources: &[PathBuf], config: &Config) -> String {
     if config.date_in_name { format!("{name} {}", shell::today()) } else { name }
 }
 
-/// Where new archives go: next to the files, unless there is a place for all of them.
-fn usual_folder(sources: &[PathBuf], config: &Config) -> PathBuf {
-    let chosen = config.pack_to.clone().filter(|f| f.is_dir());
-    chosen.or_else(|| sources.first()?.parent().map(Path::to_path_buf)).or_else(shell::desktop).unwrap_or_default()
+/// Where new archives go: next to the files, unless there is a place for all of them. If that one is on another computer or drive that
+/// cannot be reached now, it is returned as well, because somebody has to be told.
+fn usual_folder(sources: &[PathBuf], config: &Config, is_folder: impl Fn(&Path) -> bool) -> (PathBuf, Option<PathBuf>) {
+    let chosen = config.pack_to.as_ref();
+    if let Some(folder) = chosen.filter(|f| is_folder(f)) {
+        return (folder.clone(), None);
+    }
+    let beside = sources.first().and_then(|s| s.parent()).map(Path::to_path_buf);
+    (beside.or_else(shell::desktop).unwrap_or_default(), chosen.filter(|f| reach::is_elsewhere(f)).cloned())
 }
 
 /// Characters that Windows does not allow in file names are replaced, just like in archives.
@@ -149,10 +166,14 @@ fn way_of_deleting(config: &Config) -> &'static str {
 
 /// A ZIP without any questions. It never replaces the files, because nobody was asked about that either.
 pub fn quick(sources: Vec<PathBuf>) -> Option<Request> {
-    let config = Config::load();
-    let output = output(&usual_folder(&sources, &config), &suggested_name(&sources, &config), Kind::Zip)?;
-    let options = create_options(&config, output, Kind::Zip);
-    Some(Request::Create(CreateRequest { sources, options, verify: config.verify, delete_sources: false }))
+    quick_with(sources, &Config::load(), reach::is_folder)
+}
+
+fn quick_with(sources: Vec<PathBuf>, config: &Config, is_folder: impl Fn(&Path) -> bool) -> Option<Request> {
+    let (folder, away) = usual_folder(&sources, config, is_folder);
+    let output = output(&folder, &suggested_name(&sources, config), Kind::Zip)?;
+    let options = create_options(config, output, Kind::Zip);
+    Some(Request::Create(CreateRequest { sources, options, verify: config.verify, delete_sources: false, away }))
 }
 
 // ---- rows that the settings have as well ----
@@ -248,13 +269,21 @@ pub fn content_rows(page: &mut Page, leave_out: &mut Edit) {
 
 impl CompressForm {
     pub fn new(sources: Vec<PathBuf>) -> CompressForm {
-        CompressForm::with(sources, Config::load())
+        CompressForm::with(sources, Config::load(), reach::is_folder)
     }
 
-    fn with(sources: Vec<PathBuf>, config: Config) -> CompressForm {
+    /// As if the folder from the settings could not be reached.
+    #[cfg(debug_assertions)]
+    pub fn sample(sources: Vec<PathBuf>) -> CompressForm {
+        CompressForm::with(sources, Config { pack_to: Some(r"\\nas\share".into()), ..Config::load() }, |_| false)
+    }
+
+    fn with(sources: Vec<PathBuf>, config: Config, is_folder: impl Fn(&Path) -> bool) -> CompressForm {
+        let (folder, away) = usual_folder(&sources, &config, is_folder);
         CompressForm {
             name: Edit::new(&suggested_name(&sources, &config)),
-            folder: usual_folder(&sources, &config),
+            folder,
+            away,
             sources,
             delete: config.delete_sources,
             usual: config.clone(),
@@ -273,6 +302,12 @@ impl CompressForm {
         }
     }
 
+    /// Whoever has decided does not have to hear any more about the usual place.
+    fn choose(&mut self, folder: PathBuf) {
+        self.folder = folder;
+        self.away = None;
+    }
+
     /// Hiding names only makes sense together with a password.
     fn can_hide(&self) -> bool {
         self.config.format == Kind::SevenZip && !self.password.is_empty()
@@ -280,7 +315,8 @@ impl CompressForm {
 
     /// Width and height that it needs.
     pub fn size(&self) -> (f32, f32) {
-        if self.config.expert { (560.0, 680.0) } else { (470.0, if self.can_hide() { 556.0 } else { 504.0 }) }
+        let more = if self.away.is_some() { AWAY } else { 0.0 };
+        if self.config.expert { (560.0, 680.0) } else { (470.0, more + if self.can_hide() { 556.0 } else { 504.0 }) }
     }
 
     /// What is wrong with the password, if anything.
@@ -310,7 +346,7 @@ impl CompressForm {
                 volume_size,
                 ..create_options(&self.config, output(&self.folder, name, kind)?, kind)
             };
-            Some(Request::Create(CreateRequest { sources: sources.to_vec(), options, verify: self.config.verify, delete_sources: self.delete }))
+            Some(Request::Create(CreateRequest { sources: sources.to_vec(), options, verify: self.config.verify, delete_sources: self.delete, away: None }))
         };
         if self.makes_several() {
             self.sources.chunks(1).filter_map(|one| request(one, &suggested_name(one, &self.config))).collect()
@@ -328,7 +364,7 @@ impl CompressForm {
         let (c, t) = (ui.c, ui.t);
         if let Some(folder) = self.picked.take() {
             config::remember_folder(&folder);
-            self.folder = folder;
+            self.choose(folder);
         }
         if !std::mem::replace(&mut self.started, true) {
             ui.s.focus = Some(id("archive-name"));
@@ -400,7 +436,7 @@ impl CompressForm {
             ui.checkbox("each", row, &trf!("원본마다 따로 압축하기 (압축파일 {}개)", "Compress each one separately ({} archives)", self.sources.len()), &mut self.each);
         }
 
-        let mut row = labelled(body, tr("저장할 곳", "Save in"), 34.0, 14.0);
+        let mut row = labelled(body, tr("저장할 곳", "Save in"), 34.0, if self.away.is_some() { 2.0 } else { 14.0 });
         let change = row.cut_right(72.0, 10.0);
         if ui.button("change-folder", change, None, tr("바꾸기", "Change"), Look::Normal) {
             let (picked, folder) = (self.picked.clone(), self.folder.clone());
@@ -410,6 +446,11 @@ impl CompressForm {
         c.text(row, &path, BODY, Align::Left, t.text);
         if c.text_width(&path, BODY) > row.w {
             ui.tip(id("compress-folder"), row, ui.is_over(row), &path);
+        }
+        if let Some(away) = &self.away {
+            let row = labelled(body, "", AWAY - 2.0, 14.0);
+            c.paragraph(row, NOT_REACHED.get(), SMALL, Align::Left, t.dim, 17.0, 3);
+            ui.tip(id("compress-away"), row, ui.is_over(row), &away.to_string_lossy());
         }
 
         let row = labelled(body, tr("형식", "Format"), 36.0, 8.0);
@@ -526,8 +567,9 @@ pub const TOP: f32 = 12.0;
 
 impl CompressWindow {
     /// Tall enough for everything that may appear later.
-    fn size(expert: bool) -> (f32, f32) {
-        if expert { (560.0, 700.0 + TOP) } else { (470.0, 556.0 + TOP) }
+    fn size(form: &CompressForm) -> (f32, f32) {
+        let more = if form.away.is_some() { AWAY } else { 0.0 };
+        if form.config.expert { (560.0, 700.0 + TOP) } else { (470.0, 556.0 + more + TOP) }
     }
 }
 
@@ -540,7 +582,7 @@ pub fn draw_ground(ui: &Ui) {
 pub fn open(sources: Vec<PathBuf>) {
     let form = CompressForm::new(sources);
     let expert = form.config.expert;
-    let (width, height) = CompressWindow::size(expert);
+    let (width, height) = CompressWindow::size(&form);
     let options = window::Options {
         title: tr("압축하기 - 도봉집", "Compress - DobongZip").into(),
         width,
@@ -569,7 +611,7 @@ impl View for CompressWindow {
         }
         let expert = self.form.config.expert;
         if std::mem::replace(&mut self.expert, expert) != expert {
-            let (width, height) = CompressWindow::size(expert);
+            let (width, height) = CompressWindow::size(&self.form);
             ui.later(move |hwnd| window::set_size(hwnd, width, height));
         }
     }
@@ -581,7 +623,7 @@ mod tests {
     use super::*;
 
     fn form(names: &[&str], config: Config) -> CompressForm {
-        CompressForm::with(names.iter().map(|n| PathBuf::from(format!(r"C:\없는 폴더\여행\{n}"))).collect(), config)
+        CompressForm::with(names.iter().map(|n| PathBuf::from(format!(r"C:\없는 폴더\여행\{n}"))).collect(), config, |folder| folder.is_dir())
     }
 
     fn created(form: &CompressForm) -> Vec<CreateRequest> {
@@ -647,6 +689,51 @@ mod tests {
             form.name.set(&name);
             let file = created(&form)[0].options.output.file_name().unwrap().to_string_lossy().into_owned();
             assert!(file.ends_with("가.7z") && (230..=255).contains(&file.encode_utf16().count()), "{file}");
+        }
+    }
+
+    /// The NAS is switched off, or the notebook is somewhere else.
+    #[test]
+    fn a_folder_that_cannot_be_reached_is_replaced_and_told() {
+        let sources = [PathBuf::from(r"C:\없는 폴더\여행\a.jpg")];
+        let beside = PathBuf::from(r"C:\없는 폴더\여행");
+        let to = |folder: &str| Config { pack_to: Some(folder.into()), ..Config::default() };
+        let nas = PathBuf::from(r"\\nas\share\압축");
+        let config = to(r"\\nas\share\압축");
+        assert_eq!(usual_folder(&sources, &config, |_| true), (nas.clone(), None));
+        assert_eq!(usual_folder(&sources, &config, |_| false), (beside.clone(), Some(nas.clone())));
+        // One on this computer that was deleted does not come back by itself, and that has never been worth a word.
+        assert_eq!(usual_folder(&sources, &to(r"C:\없는 폴더\압축"), |_| false), (beside.clone(), None));
+        assert_eq!(usual_folder(&sources, &Config::default(), |_| panic!("there is nothing to look for")), (beside.clone(), None));
+        // Nothing to put it next to.
+        assert_eq!(usual_folder(&[], &config, |_| false), (shell::desktop().unwrap_or_default(), Some(nas.clone())));
+
+        let mut form = CompressForm::with(sources.to_vec(), config.clone(), |_| false);
+        let usual = CompressForm::with(sources.to_vec(), config.clone(), |_| true);
+        assert_eq!((&form.folder, &form.away, &usual.folder, &usual.away), (&beside, &Some(nas.clone()), &nas, &None));
+        assert_eq!((form.size().1, CompressWindow::size(&form).1), (usual.size().1 + AWAY, CompressWindow::size(&usual).1 + AWAY));
+        // The form has said so already, and what is set stays as it is.
+        let request = created(&form).pop().unwrap();
+        assert_eq!((request.options.output, request.away), (beside.join("a.zip"), None));
+        assert_eq!(form.config, config);
+        form.choose(r"D:\다른 곳".into());
+        assert_eq!((form.folder, form.away), (PathBuf::from(r"D:\다른 곳"), None));
+
+        // Without a form, the window that shows the progress has to say it.
+        let quick = |is_there: bool| {
+            let Some(Request::Create(request)) = quick_with(sources.to_vec(), &config, |_| is_there) else { panic!() };
+            (request.options.output, request.away)
+        };
+        assert_eq!((quick(true), quick(false)), ((nas.join("a.zip"), None), (beside.join("a.zip"), Some(nas.clone()))));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_notice_has_enough_room() {
+        let c = crate::gfx::Canvas::offscreen(470.0, 600.0, 1.0).unwrap();
+        for text in [NOT_REACHED.0, NOT_REACHED.1] {
+            let height = c.paragraph_height(470.0 - 2.0 - 46.0 - 74.0, text, SMALL, 17.0, 9);
+            assert!(height <= AWAY - 2.0, "{text}: {height}");
         }
     }
 

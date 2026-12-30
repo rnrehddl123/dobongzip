@@ -99,6 +99,8 @@ pub struct CreateRequest {
     /// Reads the archive once more. That happens in any case before something is deleted.
     pub verify: bool,
     pub delete_sources: bool,
+    /// The folder from the settings, if it could not be reached and nobody has been told yet that the archive goes somewhere else.
+    pub away: Option<PathBuf>,
 }
 
 pub enum Request {
@@ -852,7 +854,7 @@ pub mod tests {
         let create = |name: &str, leave_out: &[&str]| {
             let leave_out = leave_out.iter().map(|n| n.to_string()).collect();
             let options = CreateOptions { leave_out, ..CreateOptions::new(dir.0.join(name), Format::Zip) };
-            run(Request::Create(CreateRequest { sources: vec![dir.0.join("일")], options, verify: true, delete_sources: true }), &config, None).0
+            run(Request::Create(CreateRequest { sources: vec![dir.0.join("일")], options, verify: true, delete_sources: true, away: None }), &config, None).0
         };
         let first = create("a.zip", &["*.tmp"]);
         assert!(matches!(first.original, Original::Kept(_)) && first.problems.is_empty(), "{first:?}");
@@ -871,7 +873,7 @@ pub mod tests {
             let options = CreateOptions { volume_size, ..CreateOptions::new(dir.0.join(output), Format::Zip) };
             // The folder may be written differently.
             let sources = vec![dir.0.join("Album")];
-            run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: true }), &config, None).0
+            run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: true, away: None }), &config, None).0
         };
         dir.write("album/a.txt", "a");
         dir.write("album/sub/b.txt", "b");
@@ -911,7 +913,7 @@ pub mod tests {
         let sources = vec![dir.write("a.txt", "a"), dir.write("b.txt", "b")];
         let archive = dir.0.join("c.zip");
         let options = CreateOptions::new(archive.clone(), Format::Zip);
-        run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false }), &Config::default(), None);
+        run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false, away: None }), &Config::default(), None);
         let config = Config { delete_for_good: true, ..Config::default() };
         let extract = |selection| {
             let request = ExtractRequest { selection, destination: Some(dir.0.join("out")), ..ExtractRequest::new(archive.clone(), true) };
@@ -1307,7 +1309,7 @@ pub mod tests {
         let sources = vec![dir.write("일/a.txt", "new"), dir.write("일/b.txt", "b"), dir.write("일/Thumbs.db", "x")];
         let archive = dir.0.join("일.zip");
         let options = CreateOptions::new(archive.clone(), Format::Zip);
-        run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false }), &Config::default(), None);
+        run(Request::Create(CreateRequest { sources, options, verify: false, delete_sources: false, away: None }), &Config::default(), None);
         dir.write("모음/a.txt", "old");
 
         let config = Config {
@@ -1602,7 +1604,7 @@ pub mod tests {
             fs::File::create(&source).unwrap().set_len(SIZE).unwrap();
             let time = source.metadata().unwrap().modified().unwrap();
             let options = CreateOptions { level: dz_engine::create::Level::Store, threads: Some(2), ..CreateOptions::new(dir.0.join("x.zip"), Format::Zip) };
-            let request = CreateRequest { sources: vec![dir.0.join("in")], options, verify, delete_sources };
+            let request = CreateRequest { sources: vec![dir.0.join("in")], options, verify, delete_sources, away: None };
             let job = Job::start(vec![Request::Create(request)], config.clone(), Waker::none(), None);
             let done = || job.progress.done.load(std::sync::atomic::Ordering::Relaxed);
             while done() == 0 && !job.state().finished {
@@ -1651,7 +1653,7 @@ pub mod tests {
         // Somebody cancels as soon as the archive is there. Now and then it has been checked by then.
         let cancelled = |delete_sources: bool| {
             let options = CreateOptions { level: dz_engine::create::Level::Store, ..CreateOptions::new(dir.0.join("x.zip"), Format::Zip) };
-            let request = CreateRequest { sources: vec![source.clone()], options, verify: true, delete_sources };
+            let request = CreateRequest { sources: vec![source.clone()], options, verify: true, delete_sources, away: None };
             let job = Job::start(Vec::new(), config.clone(), Waker::none(), None);
             let done = std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -1687,7 +1689,7 @@ pub mod tests {
             ..CreateOptions::new(dir.0.join("project.zip"), Format::Zip)
         };
         let request = CreateRequest {
-            sources: vec![dir.0.join("project")], options, verify: true, delete_sources: true,
+            sources: vec![dir.0.join("project")], options, verify: true, delete_sources: true, away: None,
         };
         let (done, _) = run(Request::Create(request), &cfg, None);
         assert!(matches!(done.original, Original::Kept(_)), "{done:?}");

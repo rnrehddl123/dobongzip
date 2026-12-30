@@ -59,6 +59,7 @@ mod polish;
 mod portable;
 mod printer;
 mod prompts;
+mod reach;
 mod reader;
 mod recipe;
 mod registry;

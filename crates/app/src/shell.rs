@@ -27,6 +27,7 @@ use crate::decode::{decode_exactly, ImagingThread};
 use crate::gfx::Pixels;
 use crate::icons::FAMILIES;
 use crate::loader::Detail;
+use crate::reach;
 use crate::session::{Session, StayAlive};
 use crate::setup::PICTURES;
 use crate::subtitle;
@@ -45,7 +46,8 @@ pub unsafe fn path_of(item: &IShellItem) -> Option<PathBuf> {
 }
 
 unsafe fn start_in(dialog: &IFileDialog, folder: Option<&Path>) {
-    if let Some(folder) = folder.filter(|f| f.is_dir()) {
+    // Without one that does not answer, the dialog begins where Windows wants it to.
+    if let Some(folder) = folder.filter(|f| reach::is_folder(f)) {
         if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_os_str()), None) {
             let _ = dialog.SetFolder(&item);
         }
