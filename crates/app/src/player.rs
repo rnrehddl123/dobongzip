@@ -1266,6 +1266,9 @@ impl Player {
     }
 
     fn toggle_fullscreen(&mut self, ui: &mut Ui) {
+        if self.is_song() && !ui.s.fullscreen {
+            return;
+        }
         ui.s.set_fullscreen = Some(!ui.s.fullscreen);
         // From now on it is what the user wants.
         self.came_full = false;
@@ -1796,7 +1799,7 @@ impl Player {
                 ui.no_drag(exit);
                 ui.caption_buttons(high, false, false) + 46.0
             } else {
-                ui.caption_buttons(high, true, true)
+                ui.caption_buttons(high, true, !self.is_song())
             };
             let (is_pressed, taken) = chrome::pin_button_in(ui, taken, high);
             if is_pressed {

@@ -1445,6 +1445,7 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             window.change(|state| (state.input.on_bar, state.input.caption, state.input.caption_down) = (false, None, None));
             None
         }
+        WM_NCLBUTTONDBLCLK if wparam.0 == HTCAPTION as usize && (window.small.get() || window.compacted.get().is_some()) => Some(0),
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption_of(wparam.0).is_some() => {
             let caption = caption_of(wparam.0);
             window.change(move |state| (state.input.caption, state.input.caption_down) = (caption, caption));
