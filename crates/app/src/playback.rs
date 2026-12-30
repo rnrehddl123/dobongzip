@@ -592,9 +592,9 @@ impl Playback {
         self.hurried = self.now.as_ref().filter(|now| now.bridge.is_none() && now.loaded.is_some() && !now.has_pictures()).map(|now| (Instant::now(), now.time()));
         let was_direct = matches!(self.stage, Stage::Direct);
         self.keep_up();
-        if !was_direct || matches!(self.stage, Stage::Direct) {
+        if self.is_judged && (!was_direct || matches!(self.stage, Stage::Direct)) {
             self.speed_before = speed;
-        } else {
+        } else if self.is_judged {
             self.speed_before = before;
         }
     }

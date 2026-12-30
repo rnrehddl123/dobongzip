@@ -87,7 +87,12 @@ impl Source for Store {
             Some(pdf) => pdf.draw(picture, detail, stop),
             None => {
                 let _heavy = if matches!(detail, Detail::Thumb(_)) {
-                    crate::stills::wait_heavy_thumb(&self.name(picture), self.byte_size(picture), stop).ok()?
+                    let name = self.name(picture);
+                    if crate::stills::is_helped(&name) {
+                        crate::stills::wait_heavy_thumb(&name, self.byte_size(picture), stop).ok()?
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -105,7 +110,12 @@ impl Source for Store {
             return Some((self.load(picture, detail, reach, stop)?, false));
         }
         let _heavy = if matches!(detail, Detail::Thumb(_)) {
-            crate::stills::wait_heavy_thumb(&self.name(picture), self.byte_size(picture), stop).ok()?
+            let name = self.name(picture);
+            if crate::stills::is_helped(&name) {
+                crate::stills::wait_heavy_thumb(&name, self.byte_size(picture), stop).ok()?
+            } else {
+                None
+            }
         } else {
             None
         };
