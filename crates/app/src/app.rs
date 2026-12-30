@@ -2405,6 +2405,9 @@ impl View for App {
             && self.dialog.is_none()
             && self.work.is_none()
             && self.loading.is_none();
+        if is_compact_music && ui.s.fullscreen {
+            ui.s.set_fullscreen = Some(false);
+        }
         ui.s.compact = is_compact_music.then_some(FOR_MUSIC);
         self.keep_title(ui);
     }

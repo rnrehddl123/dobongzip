@@ -686,6 +686,13 @@ impl Player {
             return;
         }
         self.keep_place();
+        self.open_at(ui, to);
+    }
+
+    fn open_at(&mut self, ui: &mut Ui, to: usize) {
+        if to >= self.films.entries.len() {
+            return;
+        }
         self.at = to;
         self.stop_bringing();
         let origin = self.entry().origin.clone();
@@ -1073,8 +1080,9 @@ impl Player {
         if let Some(found) = self.coming.as_ref().and_then(|(task, _)| task.poll()) {
             let texts = self.coming.take().map(|(_, texts)| texts).unwrap_or_default();
             if let Ok(Ok((films, at))) = found {
+                self.keep_place();
                 self.films = films;
-                self.go(ui, at);
+                self.open_at(ui, at);
                 self.bring(texts);
             } else {
                 self.say(ui, tr("파일을 열지 못했습니다", "Could not open the file"));
@@ -2612,6 +2620,24 @@ mod tests {
         stage.player.playback.seek(99.0);
         stage.until(|p| p.playback.is_over() && p.kept.is_none());
         assert_eq!(kept(&places), [None]);
+        drop(stage);
+
+        // Dropping a shorter list (e.g. a single song + subtitle) onto a long video at a nonzero index saves the outgoing bookmark without panicking.
+        let long_second = dir.0.join("films/3.mp4");
+        std::fs::copy(&film, &long_second).unwrap();
+        let (list, at) = Films::around(&long_second).unwrap();
+        assert!(at > 0);
+        let drop_places = Places::default();
+        let drop_kept = drop_places.clone();
+        let drop_tools = Tools { keep: Arc::new(move |_, place| drop_kept.lock().unwrap().1.push(place)), ..no_tools() };
+        let mut stage = Stage::new(list, at, &quiet(), drop_tools);
+        stage.until(is_playing);
+        stage.player.playback.seek(18.0);
+        let song = dir.write("drop/노래.wav", tone(3));
+        let sub = dir.write("drop/a.srt", "1\n00:00:00,000 --> 00:00:03,000\nHi\n");
+        assert_eq!(stage.player.take(vec![sub, song]), None);
+        stage.until(|p| p.title() == "노래.wav");
+        assert_eq!(kept(&drop_places), [Some(18)]);
         drop(stage);
 
         // Nobody is asked where that is a secret, or not wanted, and nothing is written down.
