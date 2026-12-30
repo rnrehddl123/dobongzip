@@ -648,7 +648,7 @@ impl Player {
     }
 
     fn remembers(&self) -> bool {
-        self.config.remember_video && !self.config.is_secret() && !self.is_song()
+        self.config.remember_video && !self.config.is_secret() && !self.is_music()
     }
 
     /// Writes down where to go on with this film the next time, or that there is no such place.
@@ -840,10 +840,14 @@ impl Player {
     }
 
     fn next_sound(&mut self, ui: &mut Ui) {
+        if self.card().is_some() {
+            return;
+        }
         let count = self.playback.sounds().len();
         if count < 2 {
             return self.say(ui, tr("다른 오디오 트랙이 없습니다", "There is no other audio track"));
         }
+        self.keep_place();
         self.playback.choose_sound(self.playback.sound().map_or(0, |at| (at + 1) % count));
         self.tell_sound(ui);
     }
@@ -1065,6 +1069,7 @@ impl Player {
                 News::Ended => self.ending = (self.at + 1 < self.films.entries.len() && !self.is_song()).then(|| Ending::new(ui, true)),
             }
         }
+        self.speed = self.playback.speed();
         if let Some(found) = self.coming.as_ref().and_then(|(task, _)| task.poll()) {
             let texts = self.coming.take().map(|(_, texts)| texts).unwrap_or_default();
             if let Ok(Ok((films, at))) = found {
@@ -1410,7 +1415,7 @@ impl Player {
             let label = if self.films.archive.is_some() { tr("압축파일 위치 열기", "Show archive in Explorer") } else { tr("파일 위치 열기", "Show file in Explorer") };
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
         }
-        items.push(self.info.entry(command::FACTS, self.config.tab_key));
+        items.push(self.info.entry(command::FACTS, self.config.tab_key).enabled(self.card().is_none()));
         if is_song {
             // As few as possible, because the window may be very low. A button is there for everything else.
             items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
@@ -1480,6 +1485,9 @@ impl Player {
         match command {
             command::HELP => {
                 let is_helped = self.playback.is_helped();
+                if !is_helped {
+                    self.keep_place();
+                }
                 self.playback.let_help(!is_helped);
                 if is_helped {
                     self.say(ui, tr("FFmpeg 없이 재생합니다", "Playing without FFmpeg"));
@@ -1558,6 +1566,10 @@ impl Player {
                 }
             }
             sound if sound >= command::SOUND => {
+                if self.card().is_some() {
+                    return;
+                }
+                self.keep_place();
                 self.playback.choose_sound((sound - command::SOUND) as usize);
                 self.tell_sound(ui);
             }

@@ -780,6 +780,12 @@ pub fn is_due(config: &Config) -> bool {
 }
 
 fn is_time(config: &Config) -> bool {
+    if let Some(own) = portable::current() {
+        let Some(ini) = own.read() else { return false };
+        let allowed = ini.get("Updates").is_some_and(|value| value == "1");
+        let checked = ini.get("UpdateChecked").and_then(|value| value.parse::<u32>().ok());
+        return allowed && checked != Some(today());
+    }
     config.updates && registry::read_u32(KEY, "UpdateChecked") != Some(today())
 }
 

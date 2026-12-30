@@ -72,7 +72,9 @@ pub fn pick_files(owner: HWND, title: &str, ours: bool, folder: Option<&Path>) -
                 let extensions = |books: bool| FAMILIES.iter().filter(move |f| (f.key == "book") == books).flat_map(|f| f.extensions).copied();
                 // Some programs are archives that extract themselves.
                 let archives: Vec<&str> = extensions(false).chain(["exe"]).collect();
-                let pictures: Vec<&str> = PICTURES.into_iter().chain(["ico"]).collect();
+                let mut pictures: Vec<&str> = PICTURES.into_iter().chain(["ico", "svg", "svgz"]).chain(crate::stills::ENDINGS).collect();
+                pictures.sort_unstable();
+                pictures.dedup();
                 let books: Vec<&str> = extensions(true).chain(PAPERS).collect();
                 let all = patterns(&[archives.as_slice(), &pictures, &books, &VIDEOS, &AUDIOS].concat());
                 let (archives, pictures, books, films, songs) = (patterns(&archives), patterns(&pictures), patterns(&books), patterns(&VIDEOS), patterns(&AUDIOS));

@@ -132,6 +132,11 @@ enum Piece {
     Missing,
 }
 
+/// Looks up an archive item by its 7-Zip index in O(1) for the common dense order, falling back to a scan.
+fn archive_item(items: &[dz_engine::archive::Item], index: u32) -> Option<&dz_engine::archive::Item> {
+    items.get(index as usize).filter(|item| item.index == index).or_else(|| items.iter().find(|item| item.index == index))
+}
+
 impl Store {
     fn new(inner: Inner) -> Store {
         Store(
@@ -207,9 +212,19 @@ impl Store {
     pub fn name(&self, picture: u32) -> String {
         match &*self.0 {
             Inner::Files(files, ..) => files.get(picture as usize).and_then(|file| file.file_name()).unwrap_or_default().to_string_lossy().into_owned(),
-            Inner::Archive(shelf) => shelf.info.items.iter().find(|item| item.index == picture).map(|item| item.path.clone()).unwrap_or_default(),
+            Inner::Archive(shelf) => archive_item(&shelf.info.items, picture).map(|item| item.path.clone()).unwrap_or_default(),
             Inner::Memory(_, name) => name.clone(),
             Inner::Pages(_) => String::new(),
+        }
+    }
+
+    /// How many bytes the source file holds, when cheaply known without reading it.
+    pub fn byte_size(&self, picture: u32) -> Option<u64> {
+        match &*self.0 {
+            Inner::Files(files, ..) => Some(files.get(picture as usize)?.metadata().ok()?.len()),
+            Inner::Archive(shelf) => archive_item(&shelf.info.items, picture)?.size,
+            Inner::Memory(bytes, _) => Some(bytes.len() as u64),
+            Inner::Pages(_) => None,
         }
     }
 
@@ -222,7 +237,7 @@ impl Store {
     pub fn modified(&self, picture: u32) -> Option<u64> {
         match &*self.0 {
             Inner::Files(files, ..) => Some(files.get(picture as usize)?.metadata().ok()?.last_write_time()),
-            Inner::Archive(shelf) => shelf.info.items.iter().find(|item| item.index == picture)?.modified,
+            Inner::Archive(shelf) => archive_item(&shelf.info.items, picture)?.modified,
             Inner::Pages(_) | Inner::Memory(..) => None,
         }
     }

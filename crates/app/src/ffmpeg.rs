@@ -963,6 +963,11 @@ impl Shared {
                 self.waker.wake();
             }
             self.changed.notify_all();
+            if on_card && buffer.end > buffer.read + AHEAD && buffer.mender.pictures_from.is_none() {
+                drop(buffer);
+                self.give_up_on_card();
+                break false;
+            }
             while buffer.end > buffer.read + AHEAD && !buffer.is_wanted_no_more() && !buffer.is_refused {
                 buffer = self.changed.wait(buffer).unwrap_or_else(PoisonError::into_inner);
             }
@@ -1452,7 +1457,17 @@ At least one output file must be specified
     /// Only with ffmpeg on this computer.
     #[test]
     fn nothing_is_lost_if_the_card_fails() {
-        let Some(tool) = find(None) else { return };
+        let _guard = lock(&CARD_TESTS);
+        let saved: [bool; 3] = std::array::from_fn(|i| REFUSED[i].load(Ordering::Relaxed));
+        for flag in &REFUSED {
+            flag.store(false, Ordering::Relaxed);
+        }
+        let Some(tool) = find(None) else {
+            for (i, was) in saved.into_iter().enumerate() {
+                REFUSED[i].store(was, Ordering::Relaxed);
+            }
+            return;
+        };
         const ONLY_SOUND: &str = "{tool} -hide_banner -nostdin -loglevel error -f lavfi -i sine=duration=2 -c:a aac -frag_duration 1000000 -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof+frag_discont pipe:1\r\nexit /b 69";
         const COMPLAINTS: &str = ":more\r\necho Error submitting packet to decoder: Function not implemented 1>&2\r\ngoto more";
         for (name, fails) in [("nothing", "exit /b 1"), ("sound", ONLY_SOUND), ("complaints", COMPLAINTS)] {
@@ -1477,11 +1492,18 @@ At least one output file must be specified
             }
             assert_eq!(asked(), before, "{name}");
         }
+        for (i, was) in saved.into_iter().enumerate() {
+            REFUSED[i].store(was, Ordering::Relaxed);
+        }
     }
+
+    /// Keeps card-refusal tests from seeing each other's shared `REFUSED` flags.
+    static CARD_TESTS: Mutex<()> = Mutex::new(());
 
     /// Only with ffmpeg on this computer.
     #[test]
     fn a_card_that_has_failed_is_not_asked_again() {
+        let _guard = lock(&CARD_TESTS);
         let Some(tool) = find(None) else { return };
         let dir = crate::stream::tests::Folder::new("refused");
         let tiny = dir.write("tiny.mp4", TINY);
@@ -1505,6 +1527,8 @@ At least one output file must be specified
     /// Only with ffmpeg on this computer. Whether the card helps depends on the card, but the film is there in any case.
     #[test]
     fn what_is_hard_to_unpack_is_made_into_a_film() {
+        let _guard = lock(&CARD_TESTS);
+        let saved: [bool; 3] = std::array::from_fn(|i| REFUSED[i].load(Ordering::Relaxed));
         let Some(tool) = find(None) else { return };
         let dir = crate::stream::tests::Folder::new("hard");
         let tiny = dir.write("tiny.mp4", TINY);
@@ -1528,6 +1552,9 @@ At least one output file must be specified
                 assert!((begins + place - from).abs() < 0.25 && (2.8..3.3).contains(&bridge.made_until().unwrap()), "{codec} {pixels} from {from}: {begins} and {place}");
                 assert!(lock(&bridge.0.buffer).mender.pictures_from.is_some());
             }
+        }
+        for (i, was) in saved.into_iter().enumerate() {
+            REFUSED[i].store(was, Ordering::Relaxed);
         }
     }
 

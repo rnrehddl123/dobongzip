@@ -1086,7 +1086,7 @@ impl Window {
     /// smaller by hand in the meantime wants it like that.
     fn stretch(&self, wanted: Option<(f32, f32)>) {
         let is_free = unsafe { !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } && self.before_fullscreen.get().is_none();
-        if !self.small.get() || !is_free || wanted.is_some() == self.stretched.get().is_some() {
+        if !self.small.get() || !is_free {
             return;
         }
         let mut now = RECT::default();
@@ -1094,23 +1094,30 @@ impl Window {
             return;
         }
         let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
-        let ((w, h), (x, y)) = match (wanted, self.stretched.take()) {
-            (Some((width, height)), _) => unsafe {
+        let previous = self.stretched.get();
+        let ((w, h), (x, y), keep) = match (wanted, previous) {
+            (Some((width, height)), existing) => unsafe {
                 let dpi = GetDpiForWindow(self.hwnd);
                 let area = work_area(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
                 let ((frame_x, frame_y), scale) = (frame_size(dpi), dpi as f32 / 96.0);
                 let w = ((width * scale) as i32 + frame_x * 2).max(size(now).0).min((area.right - area.left).max(size(now).0));
                 let h = ((height * scale) as i32 + frame_y).max(size(now).1).min((area.bottom - area.top).max(size(now).1));
+                if existing.is_some() && (w, h) == size(now) {
+                    return;
+                }
+                let origin = existing.map_or(now, |(before, _)| before);
                 // It only moves as far as the screen makes it.
-                ((w, h), (now.left.min(area.right - w).max(area.left.min(now.left)), now.top.min(area.bottom - h).max(area.top.min(now.top))))
+                ((w, h), (now.left.min(area.right - w).max(area.left.min(now.left)), now.top.min(area.bottom - h).max(area.top.min(now.top))), Some(origin))
             },
             // Back to where it was, or by as much as it has been moved from there.
-            (None, Some((before, during))) if size(now) == size(during) => (size(before), (now.left + before.left - during.left, now.top + before.top - during.top)),
-            _ => return,
+            (None, Some((before, during))) if size(now) == size(during) => (size(before), (now.left + before.left - during.left, now.top + before.top - during.top), None),
+            (None, Some(_)) => {
+                self.stretched.set(None);
+                return;
+            }
+            (None, None) => return,
         };
-        if wanted.is_some() {
-            self.stretched.set(Some((now, RECT { left: x, top: y, right: x + w, bottom: y + h })));
-        }
+        self.stretched.set(keep.map(|before| (before, RECT { left: x, top: y, right: x + w, bottom: y + h })));
         let _ = unsafe { SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 

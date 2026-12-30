@@ -1126,7 +1126,7 @@ impl Shelf {
         if touch.double {
             if config.column_widths.0[column as usize] != 0 {
                 config.column_widths.0[column as usize] = 0;
-                config::save_columns(config.column_widths, config.hidden_columns);
+                config::save_column_widths(&[(column as usize, 0)]);
             }
         } else if touch.pressed && ui.s.input.down {
             let name = self.columns[0].1.w;
@@ -1152,7 +1152,15 @@ impl Shelf {
         }
         if !input.down {
             if config.column_widths != resizing.before {
-                config::save_columns(config.column_widths, config.hidden_columns);
+                let changed: Vec<(usize, u16)> = config
+                    .column_widths
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &width)| resizing.before.0[i] != width)
+                    .map(|(i, &width)| (i, width))
+                    .collect();
+                config::save_column_widths(&changed);
             }
             self.resizing = None;
         }
@@ -1180,20 +1188,28 @@ impl Shelf {
 
     /// What was chosen there. In a folder, whatever only an archive has stays as it is.
     fn change_columns(&mut self, command: u32, config: &mut Config) {
-        for column in own_columns(self.bundle().is_some()).skip(1) {
-            let bit = 1 << column as u32;
-            if command == command::RESET_COLUMNS {
-                config.hidden_columns &= !bit;
+        if command == command::RESET_COLUMNS {
+            let mut reset = Vec::new();
+            for column in own_columns(self.bundle().is_some()).skip(1) {
+                config.hidden_columns &= !(1 << column as u32);
                 config.column_widths.0[column as usize] = 0;
-            } else if command == command::COLUMN + column as u32 {
+                reset.push(column as usize);
+            }
+            config::reset_columns(&reset);
+            return;
+        }
+        for column in own_columns(self.bundle().is_some()).skip(1) {
+            if command == command::COLUMN + column as u32 {
+                let bit = 1 << column as u32;
                 config.hidden_columns ^= bit;
-                if is_hidden(column, config) && self.content.column == column {
+                let hidden = is_hidden(column, config);
+                if hidden && self.content.column == column {
                     // Nobody could see any more what the list is sorted by.
                     self.content.sort_by(Column::Name);
                 }
+                config::save_column_hidden(bit, hidden);
             }
         }
-        config::save_columns(config.column_widths, config.hidden_columns);
     }
 
     fn classic_row(&mut self, ui: &mut Ui, i: usize, rect: Rect, common: &mut Common) {

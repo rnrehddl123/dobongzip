@@ -527,6 +527,7 @@ pub struct Match {
 pub fn matching(film: &str, names: &[&str]) -> Vec<Match> {
     let stem = |name: &str| names::split_extension(name).0.to_lowercase();
     let own = stem(film);
+    let is_audio = kind_of(film) == Kind::Audio;
     let films: Vec<String> = names.iter().filter(|n| kind_of(n) == Kind::Video).map(|n| stem(n)).collect();
     let mut found = Vec::new();
     for (index, name) in names.iter().enumerate() {
@@ -545,7 +546,8 @@ pub fn matching(film: &str, names: &[&str]) -> Vec<Match> {
                 (if rest.contains("forced") { 2 } else { 1 }, language(rest))
             }
             // Next to a single film there are no others that it could belong to.
-            _ if films.len() <= 1 => (3, language(&whole)),
+            // Audio folders hold many tracks, so a song never picks up an unrelated subtitle.
+            _ if !is_audio && films.len() <= 1 => (3, language(&whole)),
             _ => continue,
         };
         found.push(((rank, names::sort_key(name)), Match { index, language }));
@@ -820,6 +822,9 @@ Dialogue: 0,0:00:06.00,0:00:07.00,Sign,,0,0,0,,{\an5\p2}m 0 0 l 1 1
         assert_eq!(find("10화.mp4", &names), []);
         // Next to a single film, everything belongs to it.
         assert_eq!(find("Movie.2024.mkv", &["Movie.2024.mkv", "Korean.srt", "movie.2024.srt", "a.txt"]), [found("movie.2024.srt", None), found("Korean.srt", Some(KOREAN))]);
+        // Songs never grab an unrelated subtitle from another track in the same folder.
+        assert_eq!(find("01.mp3", &["01.mp3", "02.mp3", "02.srt"]), []);
+        assert_eq!(find("01.mp3", &["01.mp3", "02.mp3", "01.ko.srt", "02.srt"]), [found("01.ko.srt", Some(KOREAN))]);
 
         assert_eq!([language("ko-KR"), language(".kor.sdh"), language("English (US)"), language("완전판"), language("")], [Some(KOREAN), Some(KOREAN), Some("영어"), None, None]);
         let track = |language| Track { name: String::new(), language, texts: Vec::new(), shown: Vec::new(), moments: Vec::new() };

@@ -32,7 +32,7 @@ use crate::store::Bytes;
 use crate::stream::{Source, HEARS_AFTER};
 
 /// Names of the files that ffmpeg may be asked about.
-const ENDINGS: [&str; 13] = ["psd", "tga", "exr", "hdr", "qoi", "jp2", "ppm", "pgm", "pbm", "avif", "heic", "heif", "hif"];
+pub const ENDINGS: [&str; 13] = ["psd", "tga", "exr", "hdr", "qoi", "jp2", "ppm", "pgm", "pbm", "avif", "heic", "heif", "hif"];
 /// Those of them that Windows may know as well, if somebody has installed what it needs for that.
 const PERHAPS_KNOWN: [&str; 4] = ["avif", "heic", "heif", "hif"];
 
@@ -105,6 +105,10 @@ pub fn size_at_start(name: &str, start: &[u8]) -> Option<(u32, u32)> {
 const MOST_AT_ONCE: u32 = 2;
 /// Whoever looks at a picture does not have to wait for all of the small ones.
 const MOST_THUMBS: u32 = 1;
+/// Large files that Windows probably does not know are read only a couple at a time for thumbnails,
+/// so waiting workers do not hold gigabytes of raw inputs in memory.
+const HEAVY_THUMB_BYTES: u64 = 16 << 20;
+const MOST_HEAVY_THUMBS: u32 = 2;
 
 #[derive(Default)]
 struct Queue {
@@ -114,18 +118,40 @@ struct Queue {
 }
 
 static QUEUE: Queue = Queue { busy: Mutex::new((0, 0)), left: Condvar::new() };
+static HEAVY_THUMBS: Queue = Queue { busy: Mutex::new((0, 0)), left: Condvar::new() };
 
 struct Turn<'a>(&'a Queue, bool);
+pub struct HeavyThumb(#[expect(dead_code)] Turn<'static>);
+
+/// Whether reading this whole thumbnail source should wait in a narrow queue first.
+/// Normal JPEG/PNG/WebP/GIF thumbnails and small files never wait here.
+pub fn is_heavy_thumb(name: &str, size: Option<u64>) -> bool {
+    is_helped(name) && size.is_none_or(|bytes| bytes >= HEAVY_THUMB_BYTES)
+}
+
+/// Waits before reading a large fallback-format thumbnail from disk or an archive.
+/// Returns `Ok(None)` immediately when no gating is needed, `Ok(Some(permit))` when admitted,
+/// and `Err(())` if cancelled while waiting.
+pub fn wait_heavy_thumb(name: &str, size: Option<u64>, stop: &Control) -> std::result::Result<Option<HeavyThumb>, ()> {
+    if !is_heavy_thumb(name, size) {
+        return Ok(None);
+    }
+    HEAVY_THUMBS.wait_with(MOST_HEAVY_THUMBS, false, stop).map(|turn| Some(HeavyThumb(turn))).ok_or(())
+}
 
 impl Queue {
     /// `None` if nobody needs it any more before it is its turn.
     fn wait(&self, is_thumb: bool, stop: &Control) -> Option<Turn<'_>> {
+        self.wait_with(MOST_AT_ONCE, is_thumb, stop)
+    }
+
+    fn wait_with(&self, limit: u32, is_thumb: bool, stop: &Control) -> Option<Turn<'_>> {
         let mut busy = lock(&self.busy);
         loop {
             if stop.is_cancelled() {
                 return None;
             }
-            if busy.0 < MOST_AT_ONCE && (!is_thumb || busy.1 < MOST_THUMBS) {
+            if busy.0 < limit && (!is_thumb || busy.1 < MOST_THUMBS) {
                 *busy = (busy.0 + 1, busy.1 + is_thumb as u32);
                 return Some(Turn(self, is_thumb));
             }
@@ -751,5 +777,25 @@ pub mod tests {
         if ffmpeg::find(Config::load().ffmpeg_path.as_deref()).is_some() {
             assert_eq!(size(pixels(&targa(30, 10, HALF_RED), "a.tga", Detail::Full).unwrap()), (30, 10));
         }
+    }
+
+    #[test]
+    fn heavy_fallback_thumbnails_wait_before_reading() {
+        let stop = Control::default();
+        // Normal pictures and small fallback files bypass the gate completely.
+        assert!(!is_heavy_thumb("photo.jpg", Some(200 << 20)));
+        assert!(!is_heavy_thumb("small.tga", Some(1 << 20)));
+        assert!(is_heavy_thumb("huge.tga", Some(32 << 20)));
+        assert!(is_heavy_thumb("unknown.psd", None));
+        assert!(wait_heavy_thumb("photo.jpg", Some(200 << 20), &stop).unwrap().is_none());
+
+        // Only MOST_HEAVY_THUMBS large fallback thumbnails are admitted at once, and cancelled waiters leave cleanly.
+        let one = wait_heavy_thumb("a.tga", Some(64 << 20), &stop).unwrap().expect("first permit");
+        let two = wait_heavy_thumb("b.psd", Some(64 << 20), &stop).unwrap().expect("second permit");
+        let cancelled = Control::default();
+        cancelled.cancel();
+        assert!(wait_heavy_thumb("c.tga", Some(64 << 20), &cancelled).is_err());
+        drop((one, two));
+        assert!(wait_heavy_thumb("c.tga", Some(64 << 20), &stop).unwrap().is_some());
     }
 }

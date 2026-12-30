@@ -682,10 +682,43 @@ pub fn save_design(design: Design) {
     }
 }
 
-/// Which columns there are in the classic list, and how wide they are.
-pub fn save_columns(widths: ColumnWidths, hidden: u32) {
+/// Merges only changed column widths into the latest saved settings so two windows do not overwrite each other.
+pub fn save_column_widths(changed: &[(usize, u16)]) {
+    if !is_apart() && !changed.is_empty() {
+        Config::update(|config| {
+            for &(column, width) in changed {
+                if let Some(slot) = config.column_widths.0.get_mut(column) {
+                    *slot = width;
+                }
+            }
+        });
+    }
+}
+
+/// Merges a single column's hidden bit into the latest saved settings.
+pub fn save_column_hidden(bit: u32, is_hidden: bool) {
     if !is_apart() {
-        Config::update(|config| (config.column_widths, config.hidden_columns) = (widths, hidden));
+        Config::update(|config| {
+            if is_hidden {
+                config.hidden_columns |= bit;
+            } else {
+                config.hidden_columns &= !bit;
+            }
+        });
+    }
+}
+
+/// Resets widths and visibility for the listed columns in the latest saved settings.
+pub fn reset_columns(columns: &[usize]) {
+    if !is_apart() && !columns.is_empty() {
+        Config::update(|config| {
+            for &column in columns {
+                if let Some(slot) = config.column_widths.0.get_mut(column) {
+                    *slot = 0;
+                }
+                config.hidden_columns &= !(1 << column as u32);
+            }
+        });
     }
 }
 

@@ -276,6 +276,7 @@ pub struct Playback {
     volume: f32,
     is_muted: bool,
     speed: f64,
+    speed_before: f64,
     /// Since when it has another speed, and where it was then. See [`Playback::watch_speed`].
     hurried: Option<(Instant, f64)>,
     failures: u32,
@@ -317,6 +318,7 @@ impl Playback {
             volume: 1.0,
             is_muted: false,
             speed: 1.0,
+            speed_before: 1.0,
             hurried: None,
             failures: 0,
             by_windows: Vec::new(),
@@ -577,13 +579,24 @@ impl Playback {
         }
     }
 
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
     pub fn set_speed(&mut self, speed: f64) {
+        let before = self.speed;
         self.speed = speed;
         for film in self.films() {
             film.set_speed(speed);
         }
         self.hurried = self.now.as_ref().filter(|now| now.bridge.is_none() && now.loaded.is_some() && !now.has_pictures()).map(|now| (Instant::now(), now.time()));
+        let was_direct = matches!(self.stage, Stage::Direct);
         self.keep_up();
+        if !was_direct || matches!(self.stage, Stage::Direct) {
+            self.speed_before = speed;
+        } else {
+            self.speed_before = before;
+        }
     }
 
     /// Where Windows cannot play music that fast, ffmpeg makes something out of it that it can.
@@ -628,7 +641,10 @@ impl Playback {
         if at >= self.count_sounds() || before == Some(at) && (!is_direct || self.is_known(at)) {
             return;
         }
-        if !matches!(self.stage, Stage::Asking) {
+        if matches!(self.stage, Stage::NeedsTool) && !(self.need == Need::Track && self.is_known(at)) {
+            return;
+        }
+        if !matches!(self.stage, Stage::Asking | Stage::NeedsTool) {
             self.unchosen = before;
         }
         self.chosen = Some(at);
@@ -640,7 +656,7 @@ impl Playback {
                 }
                 self.hire(Need::Track);
             }
-            Stage::Bridged | Stage::Asking if self.need == Need::Track && self.is_known(at) => self.go_back_to_windows(self.time()),
+            Stage::Bridged | Stage::Asking | Stage::NeedsTool if self.need == Need::Track && self.is_known(at) => self.go_back_to_windows(self.time()),
             Stage::Bridged => {
                 let from = self.time().min(self.last_place());
                 if let Some(bridge) = self.now.as_ref().and_then(|now| now.bridge.as_ref()) {
@@ -990,7 +1006,13 @@ impl Playback {
         let reason = match self.need {
             Need::Wish => tr("FFmpeg로 재생하지 못했습니다", "FFmpeg could not play it"),
             Need::Track => tr("이 오디오 트랙은 재생할 수 없습니다", "This audio track cannot be played"),
-            Need::Speed => tr("이 형식을 더 빠르게 재생하려면 FFmpeg가 필요합니다", "FFmpeg is needed to play this format faster"),
+            Need::Speed => {
+                self.speed = self.speed_before;
+                for film in self.films() {
+                    film.set_speed(self.speed);
+                }
+                tr("이 형식을 더 빠르게 재생하려면 FFmpeg가 필요합니다", "FFmpeg is needed to play this format faster")
+            }
             Need::Everything | Need::Sound => tr("이 동영상의 소리는 재생할 수 없습니다", "The sound of this video cannot be played"),
         };
         news.push(News::Says(reason.to_string()));

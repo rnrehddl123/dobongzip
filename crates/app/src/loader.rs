@@ -85,7 +85,14 @@ impl Source for Store {
     fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded> {
         match self.pdf() {
             Some(pdf) => pdf.draw(picture, detail, stop),
-            None => show(self, picture, &self.read_from(picture, reach, stop)?, detail, stop, decode),
+            None => {
+                let _heavy = if matches!(detail, Detail::Thumb(_)) {
+                    crate::stills::wait_heavy_thumb(&self.name(picture), self.byte_size(picture), stop).ok()?
+                } else {
+                    None
+                };
+                show(self, picture, &self.read_from(picture, reach, stop)?, detail, stop, decode)
+            }
         }
     }
 
@@ -97,6 +104,11 @@ impl Source for Store {
         if self.pdf().is_some() {
             return Some((self.load(picture, detail, reach, stop)?, false));
         }
+        let _heavy = if matches!(detail, Detail::Thumb(_)) {
+            crate::stills::wait_heavy_thumb(&self.name(picture), self.byte_size(picture), stop).ok()?
+        } else {
+            None
+        };
         let data = self.read_from(picture, reach, stop)?;
         let would_move = moves(&data);
         let decoded = show(self, picture, &data, detail, stop, if would_move { decode_still } else { decode })?;
