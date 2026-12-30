@@ -31,6 +31,7 @@ use crate::paper::opens_here;
 use crate::place::{Bundle, Place};
 use crate::player::plays_here;
 use crate::shell;
+use crate::stills;
 use crate::store::affordable;
 use crate::stream;
 use crate::task::Task;
@@ -1403,18 +1404,20 @@ impl Shelf {
         let tree = &self.content.tree;
         let count = self.content.rows.len();
         let ahead = (visible.end..(visible.end + visible.len()).min(count)).chain((visible.start.saturating_sub(visible.len())..visible.start).rev());
-        let mut thumb = |i: usize| {
+        let mut thumb = |i: usize, is_seen: bool| {
             let node = self.content.rows[i];
             let picture = match tree.get(node).kind {
                 Kind::Image => Some(node),
                 Kind::Folder if gallery => *self.covers.entry(node).or_insert_with(|| tree.cover(node)),
                 _ => None,
             };
-            let picture = self.place.picture_id(picture?)?;
+            // What takes a program of its own is only made for somebody who looks at it.
+            let picture = picture.filter(|node| is_seen || !stills::is_costly(&tree.get(*node).name))?;
+            let picture = self.place.picture_id(picture)?;
             (!self.place.store().is_in_cloud(picture)).then_some((picture, Detail::Thumb(side)))
         };
-        let seen: Vec<_> = visible.filter_map(&mut thumb).collect();
-        let ahead = ahead.filter_map(&mut thumb).filter(|key| !seen.contains(key)).collect();
+        let seen: Vec<_> = visible.filter_map(|i| thumb(i, true)).collect();
+        let ahead = ahead.filter_map(|i| thumb(i, false)).filter(|key| !seen.contains(key)).collect();
         let thumbs = self.thumbs.get_or_insert_with(|| loader(&self.place, self.waker));
         // In this order, so that nothing is taken over that has just been scrolled away.
         thumbs.want_near(seen, ahead, Vec::new());

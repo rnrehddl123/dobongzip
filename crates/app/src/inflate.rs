@@ -181,6 +181,11 @@ fn codes(bits: &mut Bits) -> Option<(Code, Code)> {
 pub mod tests {
     use super::*;
 
+    /// The same as below, as a file of "gzip".
+    pub fn gzipped(data: &[u8]) -> Vec<u8> {
+        [b"\x1F\x8B\x08\0\0\0\0\0\0\0", &stored(data)[2..]].concat()
+    }
+
     /// Without making anything smaller.
     pub fn stored(data: &[u8]) -> Vec<u8> {
         let mut packed = vec![0x78, 0x01];

@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 use dz_engine::streams::lock;
 use dz_engine::util::cpu_count;
 use dz_engine::Control;
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use crate::decode::{decode, decode_still, Decoded, ImagingThread};
+use crate::drawing::Drawing;
 use crate::gfx::{self, Canvas, Color, Image, Rect};
 use crate::polish::{Look, Polisher};
-use crate::store::{Listener, Reach, Store};
+use crate::stills;
+use crate::store::{Bytes, Listener, Reach, Store};
 use crate::window::Waker;
 
 /// Handing pictures over to the graphics card holds up the window, so the rest waits for the next frame after that.
@@ -82,7 +85,7 @@ impl Source for Store {
     fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded> {
         match self.pdf() {
             Some(pdf) => pdf.draw(picture, detail, stop),
-            None => self.read_from(picture, reach, stop).and_then(|data| decode(&data, detail).ok()),
+            None => show(self, picture, &self.read_from(picture, reach, stop)?, detail, stop, decode),
         }
     }
 
@@ -96,8 +99,21 @@ impl Source for Store {
         }
         let data = self.read_from(picture, reach, stop)?;
         let would_move = moves(&data);
-        let decoded = if would_move { decode_still(&data, detail) } else { decode(&data, detail) };
-        Some((decoded.ok()?, would_move))
+        let decoded = show(self, picture, &data, detail, stop, if would_move { decode_still } else { decode })?;
+        Some((decoded, would_move))
+    }
+}
+
+/// Windows comes first. It knows nothing of drawings, and with some others there may be somebody else who can help. Those that
+/// are only too large for the memory do not get any smaller by that.
+fn show(store: &Store, picture: u32, data: &Bytes, detail: Detail, stop: &Control, decode: fn(&[u8], Detail) -> windows::core::Result<Decoded>) -> Option<Decoded> {
+    if let Some(drawing) = Drawing::of_file(data) {
+        return drawing.show(detail, stop);
+    }
+    match decode(data, detail) {
+        Ok(decoded) => Some(decoded),
+        Err(e) if e.code() == E_OUTOFMEMORY => None,
+        Err(_) => store.help().decode(picture, &store.name(picture), data, detail, stop),
     }
 }
 
@@ -153,6 +169,8 @@ pub struct Picture {
     pub is_ink: bool,
     /// It would move, but only its beginning was asked for.
     pub is_stopped: bool,
+    /// Lines and areas, which can be had in more detail than their size says.
+    pub is_drawing: bool,
     /// With more memory it would have become larger.
     is_short: bool,
     frames: Vec<Frame>,
@@ -195,8 +213,8 @@ impl Picture {
         }
         let bytes = bytes_of(decoded);
         let reduced = decoded.frames.first().is_some_and(|(p, _)| p.width < decoded.width || p.height < decoded.height);
-        let Decoded { width, height, content, is_ink, is_short, .. } = *decoded;
-        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, is_short, frames, bytes, used: 0, look: 0 })
+        let Decoded { width, height, content, is_ink, is_short, is_drawing, .. } = *decoded;
+        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, is_drawing, is_short, frames, bytes, used: 0, look: 0 })
     }
 
     /// How many there really are, whatever was asked for.
@@ -226,8 +244,8 @@ impl Picture {
         let (at, left) = self.frame_at(time);
         for tile in &self.frames[at].tiles {
             let place = tile.place(c, rect);
-            // Those of a smaller version are not the ones that somebody wants to see.
-            let sharp = !self.reduced && place.w * c.scale > tile.image.width * sharp;
+            // Those of a smaller version are not the ones that somebody wants to see, and a drawing has none at all.
+            let sharp = !self.reduced && !self.is_drawing && place.w * c.scale > tile.image.width * sharp;
             c.image_part(&tile.image, place, 1.0, sharp);
         }
         left
@@ -286,6 +304,8 @@ struct Shelf {
     wanted: Vec<Wanted>,
     /// Being decoded, or waiting to be picked up by the window.
     in_work: HashSet<Key>,
+    /// Ends the work on those that are still being decoded.
+    running: HashMap<Key, Arc<Control>>,
     results: Vec<Done>,
     /// Bytes of the results.
     waiting: usize,
@@ -361,6 +381,8 @@ pub struct Loader {
     /// Pictures with another number are only shown until there are new ones.
     look_number: u32,
     wish: RefCell<Wish>,
+    /// See [`stills::helpers`].
+    helpers: u32,
 }
 
 impl Loader {
@@ -399,6 +421,7 @@ impl Loader {
             look: None,
             look_number: 0,
             wish: RefCell::default(),
+            helpers: stills::helpers(),
         }
     }
 
@@ -459,6 +482,10 @@ impl Loader {
     pub fn update(&mut self, c: &Canvas) {
         self.frame += 1;
         let mut has_changed = false;
+        if std::mem::replace(&mut self.helpers, stills::helpers()) != self.helpers {
+            self.forget_broken();
+            has_changed = true;
+        }
         if std::mem::replace(&mut self.generation, c.generation()) != c.generation() {
             // After a restart of the graphics driver everything has to be loaded again, also what could not be put
             // there while it was gone.
@@ -736,6 +763,8 @@ impl Loader {
         let mut shelf = lock(&self.shared.shelf);
         if shelf.wanted != missing {
             shelf.wanted = missing;
+            // Some take a program of their own, and others are waiting for it. Whoever has scrolled on needs it for something else.
+            shelf.running.iter().filter(|(key, _)| !shelf.wants(key)).for_each(|(_, stop)| stop.cancel());
             self.shared.wake_workers.notify_all();
         }
     }
@@ -749,6 +778,7 @@ impl Loader {
 impl Drop for Loader {
     fn drop(&mut self) {
         self.shared.control.cancel();
+        lock(&self.shared.shelf).running.values().for_each(|stop| stop.cancel());
         self.shared.wake();
     }
 }
@@ -758,6 +788,8 @@ struct Order {
     wanted: Wanted,
     look: Option<Look>,
     look_number: u32,
+    /// Nobody needs it any more, or the window is gone.
+    stop: Arc<Control>,
 }
 
 impl Shared {
@@ -774,13 +806,15 @@ impl Shared {
             if self.control.is_cancelled() {
                 return None;
             }
-            let Shelf { wanted, in_work, waiting, look, look_number, .. } = &mut *shelf;
+            let Shelf { wanted, in_work, running, waiting, look, look_number, .. } = &mut *shelf;
             let is_full = *waiting >= self.most_waiting;
             let open: Vec<Wanted> = wanted.iter().copied().filter(|wanted| !is_full && !in_work.contains(&wanted.key)).take(256).collect();
             // In solid archives, take what has come out already before waiting for something else.
             if let Some(wanted) = open.iter().copied().find(|wanted| self.source.is_ready(wanted.key.0)) {
                 in_work.insert(wanted.key);
-                return Some(Order { wanted, look: *look, look_number: *look_number });
+                let stop = Arc::<Control>::default();
+                running.insert(wanted.key, stop.clone());
+                return Some(Order { wanted, look: *look, look_number: *look_number, stop });
             }
             shelf = if let Some(wanted) = open.first() {
                 self.source.request(wanted.key.0);
@@ -795,12 +829,12 @@ impl Shared {
     fn work(&self) {
         step_back();
         let _imaging = ImagingThread::new();
-        while let Some(Order { wanted: Wanted { key, may_move, reach }, look, look_number }) = self.next() {
+        while let Some(Order { wanted: Wanted { key, may_move, reach }, look, look_number, stop }) = self.next() {
             let finished = || {
                 // Thumbnails never move.
                 let (mut decoded, is_stopped) = match may_move || matches!(key.1, Detail::Thumb(_)) {
-                    true => (self.source.load(key.0, key.1, reach, &self.control)?, false),
-                    false => self.source.load_still(key.0, key.1, reach, &self.control)?,
+                    true => (self.source.load(key.0, key.1, reach, &stop)?, false),
+                    false => self.source.load_still(key.0, key.1, reach, &stop)?,
                 };
                 // It has to look the same when it begins to move.
                 if let Some(look) = look.filter(|_| !is_stopped) {
@@ -812,6 +846,15 @@ impl Shared {
             };
             // A broken picture must not take the thread down with it.
             let (decoded, is_stopped) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(finished)).ok().flatten().unzip();
+            {
+                let mut shelf = lock(&self.shelf);
+                shelf.running.remove(&key);
+                if decoded.is_none() && stop.is_cancelled() {
+                    // Nothing is wrong with it. If somebody has come back in the meantime, it begins anew.
+                    shelf.in_work.remove(&key);
+                    continue;
+                }
+            }
             if decoded.is_none() && reach == Reach::Here && self.source.is_away(key.0) {
                 let mut shelf = lock(&self.shelf);
                 shelf.in_work.remove(&key);
@@ -851,7 +894,7 @@ mod tests {
             let data = (0..side * side).flat_map(|i| if i / side % 10 < 2 { [90, 90, 90, 255] } else { [210, 210, 210, 255] }).collect();
             let frame = (Pixels { width: side, height: side, data }, 0.1);
             let frames = vec![frame; if picture == 2 { 2 } else { 1 }];
-            (picture != 3).then_some(Decoded { width: 200, height: 200, frames, content: None, is_ink: false, is_short: false })
+            (picture != 3).then_some(Decoded { width: 200, height: 200, frames, content: None, is_ink: false, is_short: false, is_drawing: false })
         }
     }
 
@@ -1150,15 +1193,18 @@ mod tests {
     fn only_real_pixels_become_squares() {
         let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
         // Two columns, one black and one white, and how many different shades there are on the screen.
-        let shades = |width: u32, sharp: f32| {
+        let shades_of = |width: u32, sharp: f32, is_drawing: bool| {
             let pixels = Pixels { width: 2, height: 1, data: vec![0, 0, 0, 255, 255, 255, 255, 255] };
-            let decoded = Decoded { width, height: width / 2, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: width > 2 };
+            let decoded = Decoded { width, height: width / 2, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: width > 2, is_drawing };
             c.begin(Color::BLACK);
             Picture::upload(&c, &decoded).unwrap().draw(&c, Rect::new(0.0, 0.0, 100.0, 50.0), 0.0, sharp);
             c.end(false).unwrap();
             let all: HashSet<u8> = c.read_pixels().unwrap().data[25 * 400..26 * 400].as_chunks::<4>().0.iter().map(|p| p[0]).collect();
             all.len()
         };
+        let shades = |width: u32, sharp: f32| shades_of(width, sharp, false);
+        // A drawing has no pixels of its own.
+        assert!(shades_of(2, 3.0, true) > 2);
         assert_eq!(shades(2, 3.0), 2);
         assert!(shades(2, f32::INFINITY) > 2 && shades(3, 3.0) > 2 && shades(50, 3.0) > 2);
         drop(c);
@@ -1189,6 +1235,48 @@ mod tests {
         assert_eq!(lock(&loader.shared.shelf).waiting, 0);
         check(&loader);
         drop((loader, c));
+        gfx::shutdown();
+    }
+
+    /// Pictures that take for ever, except for the last ones, and how many of them were given up.
+    #[derive(Default)]
+    struct Slow(std::sync::atomic::AtomicUsize);
+
+    impl Source for Slow {
+        fn load(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<Decoded> {
+            if picture >= 100 {
+                return Pages.load(picture, detail, reach, stop);
+            }
+            while !stop.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[test]
+    fn work_ends_as_soon_as_somebody_has_scrolled_on() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let source = Arc::new(Slow::default());
+        let given_up = || source.0.load(std::sync::atomic::Ordering::Relaxed);
+        let mut loader = Loader::new(source.clone(), 2, 64 << 20, Waker::none());
+        let small = |id: u32| (id, Detail::Thumb(64));
+        let in_work = |loader: &Loader| lock(&loader.shared.shelf).running.len();
+        let wait = |what: &dyn Fn() -> bool| (0..2000).any(|_| what() || { std::thread::sleep(Duration::from_millis(1)); false });
+        loader.want([1, 2, 3].map(small).into_iter());
+        assert!(wait(&|| in_work(&loader) == 2) && given_up() == 0);
+        // One of them can still be seen, so only the other one makes room.
+        loader.want([small(100), small(2)].into_iter());
+        assert!(wait(&|| given_up() == 1 && lock(&loader.shared.shelf).results.len() == 1));
+        loader.update(&c);
+        // Nothing is wrong with what was given up.
+        assert!(loader.has(small(100)) && !loader.is_broken(1) && loader.is_loading());
+        loader.want([small(1), small(2)].into_iter());
+        assert!(wait(&|| in_work(&loader) == 2));
+        drop(loader);
+        assert!(wait(&|| given_up() == 3));
+        drop(c);
         gfx::shutdown();
     }
 

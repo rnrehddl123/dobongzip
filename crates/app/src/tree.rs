@@ -70,7 +70,7 @@ pub struct Tree {
 }
 
 const IMAGES: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "dib", "tif", "tiff", "avif", "heic", "heif", "jxl", "jxr", "wdp", "ico",
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp", "dib", "tif", "tiff", "avif", "heic", "heif", "hif", "jxl", "jxr", "wdp", "ico",
     "svg", "svgz", "psd", "psb", "tga", "dds", "exr", "hdr", "qoi", "jp2", "ppm", "pgm", "pbm", "xcf", "cr2", "cr3", "nef", "arw", "dng",
     "orf", "rw2", "raf",
 ];

@@ -1,6 +1,7 @@
 //! Drawings in SVG, as they are found in books. Windows can draw lines and areas itself, but it knows nothing of style
 //! sheets, of letters and of pictures in other files. So every drawing is written anew first, in words that Windows knows.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::fmt::Write;
@@ -15,13 +16,18 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Vector2;
 
-use crate::decode;
+use crate::decode::{self, Decoded};
 use crate::gfx::{self, has_family, with_fonts, Fonts, Pixels};
+use crate::inflate;
+use crate::loader::Detail;
 use crate::markup::{self, Element, Event, Markup, Node};
 use crate::store::Bytes;
 use crate::styles::{self, Rules, Traits};
 
 pub struct Drawing(Element);
+
+/// Longer drawings are not read.
+const LARGEST: usize = 32 << 20;
 
 // Windows draws whatever it is told, even if that takes minutes and all of the memory. These are more than any map or
 // diagram needs. A drawing with more elements, paths or gradients is not drawn at all. Of everything else, only what goes
@@ -81,13 +87,38 @@ pub fn has_only_pictures(svg: &str) -> bool {
     true
 }
 
+/// Drawings come packed as well, like everything that "gzip" makes. `None` if it is damaged, or longer than any drawing.
+pub fn unpacked(data: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if data.starts_with(&[0x1F, 0x8B]) { inflate::gzip(data, LARGEST).map(Cow::Owned) } else { Some(Cow::Borrowed(data)) }
+}
+
+/// Photos begin with something else, and it would take a while to read them as text.
+fn may_be_text(data: &[u8]) -> bool {
+    let is_marked = matches!(data, [0xEF, 0xBB, 0xBF, ..] | [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] | [0, b'<', ..]);
+    is_marked || data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
+}
+
+/// Whether the outermost element of a document is a drawing. What is inside of it is not looked at, however much that is.
+pub fn is_drawing(data: &[u8]) -> bool {
+    /// Nobody writes more in front of it.
+    const MOST: usize = 1 << 20;
+    if !may_be_text(data) {
+        return false;
+    }
+    let text = markup::text_of(&data[..data.len().min(MOST)]);
+    let first = Markup::xml(&text).find(|event| !matches!(event, Event::Text(text) if text.trim().is_empty()));
+    matches!(first, Some(Event::Open(tag)) if tag.name == "svg")
+}
+
 impl Drawing {
+    /// One that is a file by itself. `None` if this is something else.
+    pub fn of_file(data: &[u8]) -> Option<Drawing> {
+        Drawing::read(&unpacked(data)?)
+    }
+
     /// `None` if this is something else.
     pub fn read(data: &[u8]) -> Option<Drawing> {
-        const LARGEST: usize = 32 << 20;
-        // Photos begin with something else, and it would take a while to read them as text.
-        let is_text = matches!(data, [0xEF, 0xBB, 0xBF, ..] | [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] | [0, b'<', ..]);
-        if !is_text && data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'<') {
+        if !may_be_text(data) {
             return None;
         }
         // Every element takes far more room in the memory than in its file. This many could not be drawn anyway.
@@ -107,6 +138,39 @@ impl Drawing {
         let by = (LARGEST / width.max(height)).min(1.0);
         let length = |length: f64| (length * by).clamp(1.0, LARGEST) as f32;
         (length(width), length(height))
+    }
+
+    /// The same in whole pixels.
+    pub fn whole_size(&self) -> (u32, u32) {
+        let (width, height) = self.size();
+        (width.round() as u32, height.round() as u32)
+    }
+
+    /// Like a picture in a file of its own, but as sharp as it can be: it fills the room that there is, and is larger than its
+    /// size says where all of it is asked for. There is paper behind it, or nobody could see black lines on a dark window. It
+    /// does not get to see any other files.
+    pub fn show(&self, detail: Detail, stop: &Control) -> Option<Decoded> {
+        const MOST_PIXELS: f64 = (32u32 << 20) as f64;
+        const LONGEST: f64 = 16384.0;
+        let (width, height) = self.size();
+        let (w, h) = (width as f64, height as f64);
+        let most = (LONGEST / w.max(h)).min((MOST_PIXELS / (w * h)).sqrt());
+        let by = match detail {
+            Detail::Full => most,
+            Detail::Fit(right, bottom) => (right as f64 / w).min(bottom as f64 / h),
+            Detail::Width(right) => right as f64 / w,
+            Detail::Thumb(side) => side as f64 / w.min(h),
+        };
+        let by = by.min(most);
+        // While it is drawn, there are two of them.
+        let bytes = w * h * by * by * 8.0;
+        let (promise, room, is_all) = decode::reserve(bytes as u64);
+        let by = if is_all { by } else { by * (room as f64 / bytes).sqrt() };
+        let whole = |length: f64| (length * by).round().clamp(1.0, LONGEST) as u32;
+        let mut pixels = self.draw((whole(w), whole(h)), &|_| None, stop).ok()?;
+        drop(promise);
+        put_on_paper(&mut pixels);
+        Some(Decoded { is_short: !is_all, is_drawing: true, ..decode::drawn(pixels, self.whole_size(), detail) })
     }
 
     /// The same as it is written, however large or small that may be.
@@ -185,6 +249,24 @@ fn numbers(text: &str) -> Vec<f32> {
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c == ',' || c.is_whitespace()).filter(|word| !word.is_empty())
+}
+
+/// Fills what is empty with white, or with something dark if whatever is there is about as light as paper.
+fn put_on_paper(pixels: &mut Pixels) {
+    // The colors are as dark as they are transparent already, so together they say how light all of it is.
+    let (mut light, mut there) = (0, 0);
+    for p in pixels.data.as_chunks::<4>().0 {
+        light += (p[0] as u64 * 29 + p[1] as u64 * 150 + p[2] as u64 * 77) >> 8;
+        there += p[3] as u64;
+    }
+    if there == pixels.data.len() as u64 / 4 * 255 {
+        return;
+    }
+    let paper = if light * 5 > there * 4 { 0x20 } else { 0xFF };
+    for p in pixels.data.as_chunks_mut::<4>().0 {
+        let behind = ((255 - p[3]) as u32 * paper + 127) / 255;
+        *p = [p[0], p[1], p[2], 255].map(|n: u8| n.saturating_add(behind as u8));
+    }
 }
 
 /// Whether there is only black on nothing at all, as if someone had written it.
@@ -1704,6 +1786,44 @@ mod tests {
         let referred = |n: usize| shown(&format!("<defs><g id='a'>{}</g></defs>{}", image("2048"), "<use href='#a'/>".repeat(n)));
         assert_eq!([referred(0), referred(8), referred(9)], [1, 1, 0]);
         assert_eq!([shown(&image("9+8000000").repeat(2)), shown(&image("9+9999999"))], [1, 0]);
+        crate::gfx::shutdown();
+    }
+
+    /// As they are shown by themselves.
+    #[test]
+    fn drawings_are_as_sharp_as_the_room_allows() {
+        let _thread = ImagingThread::new();
+        let shown = |svg: &str, detail| Drawing::of_file(svg.as_bytes()).unwrap().show(detail, &Control::default()).unwrap();
+        let line = "<svg width='40' height='20'><rect x='19' width='2' height='20'/></svg>";
+        for (detail, size) in [(Detail::Fit(1000, 1000), (1000, 500)), (Detail::Fit(20, 20), (20, 10)), (Detail::Width(400), (400, 200)), (Detail::Thumb(64), (128, 64)), (Detail::Full, (8192, 4096))] {
+            let decoded = shown(line, detail);
+            let pixels = &decoded.frames[0].0;
+            assert_eq!((decoded.width, decoded.height, (pixels.width, pixels.height), decoded.is_drawing, decoded.is_short), (40, 20, size, true, false), "{detail:?}");
+            // Black lines on white paper, with hardly anything in between however large it is.
+            let row = pixels.data[..size.0 as usize * 4].as_chunks::<4>().0;
+            let black = row.iter().filter(|p| **p == [0, 0, 0, 255]).count();
+            assert!(row[0] == [255; 4] && black.abs_diff(size.0 as usize / 20) <= 1, "{detail:?}: {black}");
+            assert!(row.iter().filter(|p| p[0] != 0 && p[0] != 255).count() <= 2);
+        }
+        let corner = |svg: &str| <[u8; 4]>::try_from(&shown(svg, Detail::Fit(100, 100)).frames[0].0.data[..4]).unwrap();
+        // White signs could not be seen on white paper. What has a ground of its own keeps it.
+        assert_eq!(corner("<svg width='40' height='20'><circle cx='20' cy='10' r='9' fill='#fff'/></svg>"), [0x20, 0x20, 0x20, 255]);
+        assert_eq!(corner("<svg width='40' height='20'><rect width='40' height='20' fill='#fff'/></svg>"), [255; 4]);
+        assert_eq!(corner("<svg width='40' height='20'><rect width='40' height='20' fill='#00f' fill-opacity='.5'/></svg>").map(|n| n / 5), [255 / 5, 127 / 5, 127 / 5, 255 / 5]);
+        assert_eq!(corner("<svg width='40' height='20'/>"), [255; 4]);
+        // Very long ones keep their proportions as far as that is possible.
+        let long = shown("<svg width='10' height='20000'><rect width='10' height='20000'/></svg>", Detail::Width(1000));
+        assert!(long.frames[0].0.height <= 16384 && long.frames[0].0.width < 20);
+
+        let packed = crate::inflate::tests::gzipped(line.as_bytes());
+        assert_eq!(Drawing::of_file(&packed).unwrap().show(Detail::Fit(80, 80), &Control::default()).unwrap().frames[0].0.width, 80);
+        // One that unpacks to more than any drawing has is not unpacked to its end.
+        assert!(Drawing::of_file(&packed[..20]).is_none() && Drawing::of_file(&crate::inflate::tests::gzipped(&vec![b' '; LARGEST + 1])).is_none());
+        let stop = Control::default();
+        stop.cancel();
+        assert!(read(line).show(Detail::Full, &stop).is_none());
+        // Nothing outside of the file is looked at.
+        assert_eq!(corner("<svg width='40' height='20'><image href='C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg' width='40' height='20'/></svg>"), [255; 4]);
         crate::gfx::shutdown();
     }
 

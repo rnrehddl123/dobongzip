@@ -74,6 +74,7 @@ mod shell;
 mod shots;
 mod sidebar;
 mod start;
+mod stills;
 mod store;
 mod stream;
 mod subtitle;

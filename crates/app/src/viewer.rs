@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dz_engine::lang::{tr, Text};
@@ -34,8 +35,9 @@ use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, LIGHT, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{is_in_cloud, kind_of, Kind};
 use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Ui};
+use crate::update::{self, Progress};
 use crate::window::Waker;
-use crate::{keep, polish, prompts, shell};
+use crate::{keep, polish, prompts, shell, stills};
 
 const THUMB_GAP: f32 = 6.0;
 const WHOLE: Rect = Rect::new(0.0, 0.0, 1.0, 1.0);
@@ -164,9 +166,9 @@ impl Album {
 
     /// A picture that came without a file. There is nothing else to page to, and nothing is written anywhere for it.
     pub fn of_dropped(name: String, picture: Bytes) -> Album {
-        let entries = vec![Entry { id: 0, name, size: picture.len() as u64 }];
+        let entries = vec![Entry { id: 0, name: name.clone(), size: picture.len() as u64 }];
         let origin = Origin::Dropped(tr("끌어 온 사진", "Dropped picture").into());
-        Album { store: Arc::new(Store::memory(picture)), entries, origin, whole: true, is_book: false, right_to_left: false }
+        Album { store: Arc::new(Store::memory(picture, name)), entries, origin, whole: true, is_book: false, right_to_left: false }
     }
 
     /// All pictures of an opened folder or archive.
@@ -486,6 +488,12 @@ pub struct Show {
     turns: HashMap<u32, u8>,
     /// What would have to be installed for pictures that cannot be shown.
     missing: HashMap<u32, Option<Missing>>,
+    /// Ffmpeg is on its way, for pictures that nothing else is missing for.
+    bringing: Option<Bringing>,
+    /// Why it did not come.
+    regret: Option<String>,
+    /// Tests bring something else.
+    bring: fn(&Progress) -> Result<(), String>,
     was_active: bool,
 
     // ---- reading like a book ----
@@ -590,6 +598,15 @@ pub struct Show {
     waker: Waker,
 }
 
+/// Whoever leaves does not need it any more.
+struct Bringing(Task<Result<(), String>>, Arc<Progress>);
+
+impl Drop for Bringing {
+    fn drop(&mut self) {
+        self.1.stop.cancel();
+    }
+}
+
 /// A picture, whether somebody has looked into its file, and its size as far as that is known.
 type Seen = (u32, bool, Option<(u32, u32)>);
 
@@ -655,6 +672,9 @@ impl Show {
             sizes,
             turns: HashMap::new(),
             missing: HashMap::new(),
+            bringing: None,
+            regret: None,
+            bring: update::bring_ffmpeg,
             was_active: true,
             is_comic,
             is_known: plan.is_known,
@@ -1130,6 +1150,7 @@ impl Show {
             self.missing.clear();
         }
         self.was_active = ui.s.active_window;
+        self.look_after_help(ui);
         self.pictures.update(ui.c);
         self.thumbs.update(ui.c);
         if let Some(found) = self.finding.as_ref().and_then(Task::poll) {
@@ -1474,7 +1495,13 @@ impl Show {
         }
 
         let mut near = self.neighbours();
-        near.retain(|p| !current.contains(p));
+        // The next ones are worth it even if they take a program of their own, but not all of them.
+        let mut costly = 0;
+        near.retain(|p| {
+            let is_costly = !current.contains(p) && stills::is_costly(&self.album.entries[*p].name);
+            costly += is_costly as u32;
+            !current.contains(p) && (!is_costly || costly <= 2)
+        });
         let ids: Vec<u32> = current.iter().map(|p| self.id(*p)).collect();
         let sharp = if self.needs_full(&current, fit) { ids.as_slice() } else { &[] };
         let urgent = sharp.iter().map(|id| (*id, Detail::Full)).chain(ids.iter().map(|id| (*id, fit))).collect();
@@ -1516,6 +1543,8 @@ impl Show {
         if self.film_shown {
             let reach = (view.w / (self.thumb() + THUMB_GAP)) as usize + 4;
             wanted.extend(self.at.saturating_sub(reach)..(self.at + reach).min(count));
+            // What takes a program of its own is not made before it can be seen.
+            wanted.retain(|p| p.abs_diff(self.at) <= reach / 2 + 1 || !stills::is_costly(&self.album.entries[*p].name));
             wanted.sort_by_key(|p| p.abs_diff(self.at));
         }
         if self.pairs && self.is_handy && self.measured {
@@ -1531,7 +1560,7 @@ impl Show {
                         let size = (picture.width as f32, picture.height as f32);
                         self.learn_size(id, size);
                     }
-                    Ok(None) if idle => wanted.push(position),
+                    Ok(None) if idle && !stills::is_costly(&self.album.entries[position].name) => wanted.push(position),
                     _ => {}
                 }
             }
@@ -1545,8 +1574,8 @@ impl Show {
         let scale = self.camera.target;
         shown.iter().any(|p| {
             let id = self.id(*p);
-            // An animation is on its way as large as it is.
-            let is_whole = |picture: &Picture| !picture.reduced || self.config.animate && picture.is_stopped;
+            // An animation is on its way as large as it is. A drawing can always be had sharper.
+            let is_whole = |picture: &Picture| !picture.reduced && !picture.is_drawing || self.config.animate && picture.is_stopped;
             matches!(self.pictures.peek((id, fit)), Ok(Some(picture)) if !is_whole(picture) && {
                 let reduced_to = (w as f32 / picture.width as f32).min(h as f32 / picture.height as f32);
                 scale > reduced_to * 1.04
@@ -1641,7 +1670,9 @@ impl Show {
             let id = self.id(leaf.position);
             if self.pictures.is_broken(id) {
                 c.fill(area, 0.0, t.text.fade(0.05));
-                c.text(area, tr("볼 수 없는 사진입니다", "This picture cannot be shown"), BODY, Align::Center, t.dim);
+                let is_lacking = self.album.store.help().is_lacking(id);
+                let reason = if is_lacking { tr("FFmpeg가 있어야 볼 수 있습니다", "FFmpeg is needed to show this") } else { tr("볼 수 없는 사진입니다", "This picture cannot be shown") };
+                c.text(area, reason, BODY, Align::Center, t.dim);
                 continue;
             }
             let turn = self.turn(leaf.position);
@@ -2006,6 +2037,9 @@ impl Show {
             return;
         }
         let missing = *self.missing.entry(id).or_insert_with(|| codec::missing(&name));
+        if self.album.store.help().is_lacking(id) {
+            return self.offer_help(ui, area, position, missing);
+        }
         let reason = match missing {
             Some(m) if m.is_certain => trf!("{} 설치가 필요한 형식입니다", "This format needs {}", m.title),
             Some(m) => trf!("{} 설치가 필요한 형식입니다. 이미 있다면 파일이 손상된 것 같습니다", "This format needs {}. If you have it already, the file is probably damaged", m.title),
@@ -2026,6 +2060,105 @@ impl Show {
         if ui.button(("other-app", position), row, None, OTHER.get(), Look::Normal) {
             self.open_elsewhere(position);
         }
+    }
+
+    /// The same if ffmpeg could show it. Nothing is downloaded before somebody asks for it.
+    fn offer_help(&mut self, ui: &mut Ui, area: Rect, position: usize, missing: Option<Missing>) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Answer {
+            Bring,
+            Store,
+            Elsewhere,
+            Stop,
+        }
+        const SOURCE: Text = Text("공식 출처 ffmpeg.org", "Official source: ffmpeg.org");
+        let (c, t) = (ui.c, ui.t);
+        let mut rows = area.center(area.w.min(620.0), 174.0);
+        let progress = self.bringing.as_ref().map(|Bringing(_, progress)| (progress.done.load(Ordering::Relaxed), progress.whole.load(Ordering::Relaxed)));
+        let reason = match (progress, &self.regret) {
+            (Some((0, _)), _) => tr("FFmpeg를 받는 중입니다 · 연결하는 중…", "Downloading FFmpeg · Connecting…").to_string(),
+            (Some((done, whole)), _) if done < whole => trf!("FFmpeg를 받는 중입니다 · {} / {}", "Downloading FFmpeg · {} / {}", format_size(done), format_size(whole)),
+            (Some(_), _) => tr("FFmpeg의 압축을 푸는 중…", "Unpacking FFmpeg…").to_string(),
+            (None, Some(regret)) => regret.clone(),
+            (None, None) => tr("FFmpeg가 있으면 볼 수 있는 형식입니다. 한 번만 받으면 됩니다", "FFmpeg can show this format. It only has to be downloaded once").to_string(),
+        };
+        c.icon(rows.cut_top(40.0, 8.0), if progress.is_some() { icon::DOWNLOAD } else { icon::PICTURE }, 34.0, t.faint);
+        c.text(rows.cut_top(22.0, 2.0), &self.album.entries[position].name, STRONG, Align::Center, t.text);
+        c.text(rows.cut_top(20.0, 14.0), &reason, BODY, Align::Center, t.dim);
+
+        let mut answers = vec![(Answer::Elsewhere, tr("기본 앱으로 열기", "Open in default app"))];
+        if progress.is_some() {
+            answers.insert(0, (Answer::Stop, tr("취소", "Cancel")));
+        } else {
+            if missing.is_some() {
+                answers.insert(0, (Answer::Store, tr("Microsoft Store에서 받기", "Get it from Microsoft Store")));
+            }
+            answers.insert(0, (Answer::Bring, tr("받아서 바로 보기", "Download and view")));
+        }
+        let width = |ui: &Ui, answers: &[(Answer, &str)]| answers.iter().map(|(_, label)| ui.button_width(label, false) + 8.0).sum::<f32>() - 8.0;
+        // The strip may be narrow. What is most important comes first.
+        while answers.len() > 1 && width(ui, &answers) > rows.w {
+            answers.pop();
+        }
+        let mut row = rows.cut_top(36.0, 12.0);
+        row = row.center(width(ui, &answers), row.h);
+        let mut chosen = None;
+        for (answer, label) in answers {
+            let look = if answer == Answer::Bring { Look::Primary } else { Look::Normal };
+            if ui.button(("help", position, label), row.cut_left(ui.button_width(label, false), 8.0), None, label, look) {
+                chosen = Some(answer);
+            }
+        }
+        if let Some((done, whole)) = progress {
+            let line = rows.center(rows.w.min(280.0), 5.0);
+            c.fill(line, 2.5, t.text.fade(0.12));
+            let part = if whole > 0 { (done as f32 / whole as f32).min(1.0) } else { 0.0 };
+            c.fill(Rect { w: (line.w * part).max(5.0), ..line }, 2.5, t.accent);
+        } else {
+            // Whoever does not want to get it from here can do that there.
+            let (source, about) = (SOURCE.get(), format!("  ·  {}", update::about_ffmpeg()));
+            let (first, second) = (c.text_width(source, SMALL), c.text_width(&about, SMALL));
+            let mut line = rows.center((first + second).min(rows.w), 20.0);
+            if ui.link(("help-source", position), line.x, line.y, line.h, source, SMALL) {
+                ui.later(|_| shell::open_address(update::FFMPEG_PAGE));
+            }
+            line.cut_left(first, 0.0);
+            c.text(line, &about, SMALL, Align::Left, t.dim);
+        }
+        match chosen {
+            Some(Answer::Bring) => self.bring_help(),
+            Some(Answer::Store) => {
+                if let Some(missing) = missing {
+                    ui.later(move |_| shell::open_address(&missing.address()));
+                }
+            }
+            Some(Answer::Elsewhere) => self.open_elsewhere(position),
+            Some(Answer::Stop) => self.bringing = None,
+            None => return,
+        }
+        ui.s.animating = true;
+    }
+
+    fn bring_help(&mut self) {
+        self.regret = None;
+        let (bring, store, progress) = (self.bring, self.album.store.clone(), Arc::<Progress>::default());
+        let own = progress.clone();
+        // It may have come in the meantime.
+        let get = move || if store.help().has_tool() { Ok(()) } else { bring(&own) };
+        self.bringing = Some(Bringing(Task::start(self.waker, get), progress));
+    }
+
+    /// As soon as it is there, the pictures are tried again.
+    fn look_after_help(&mut self, ui: &mut Ui) {
+        let Some(Bringing(task, _)) = &self.bringing else { return };
+        match task.poll() {
+            None => return ui.wake_in(0.1),
+            Some(Ok(Ok(()))) => stills::helper_has_come(),
+            Some(Ok(Err(reason))) => self.regret = Some(reason.lines().next().unwrap_or_default().to_string()),
+            Some(Err(_)) => self.regret = Some(tr("FFmpeg를 받지 못했습니다", "Could not download FFmpeg").into()),
+        }
+        self.bringing = None;
+        ui.s.animating = true;
     }
 
     // ---- continuous scrolling ----
@@ -2561,7 +2694,7 @@ impl Show {
                     let _alive = alive;
                     let data = store.read(id, &Control::default()).ok_or(tr("사진을 읽지 못했습니다", "Could not read the picture"))?;
                     // Windows cuts off what does not fit, so the shorter side has to be long enough.
-                    keep::put_on_desktop(&data, quarters, w.max(h) * 2)?;
+                    keep::put_on_desktop(&data, &name, quarters, w.max(h) * 2)?;
                     Ok(tr("배경화면으로 바꿨습니다", "Set as wallpaper").to_string())
                 }));
             }
@@ -3991,6 +4124,80 @@ mod tests {
         assert!(show.menu.take().is_some());
         with_ui(|ui| show.command(ui, command::FACTS));
         assert_eq!((press(&mut show, None, 0.0), show.info.level), (400.0, factsview::Level::Full));
+    }
+
+    /// Nothing is downloaded unasked, and as soon as ffmpeg is there, the picture is as well.
+    #[test]
+    fn whoever_has_no_ffmpeg_is_asked_only_where_it_helps() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        static IS_THERE: AtomicBool = AtomicBool::new(false);
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        fn find() -> Option<PathBuf> {
+            crate::ffmpeg::find(None).filter(|_| IS_THERE.load(Ordering::Relaxed))
+        }
+        fn bring(progress: &Progress) -> Result<(), String> {
+            match ASKED.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    progress.whole.store(100, Ordering::Relaxed);
+                    progress.done.store(25, Ordering::Relaxed);
+                    while !progress.stop.is_cancelled() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    ASKED.fetch_add(10, Ordering::Relaxed);
+                    Err("취소".into())
+                }
+                11 => Err("연결 없음\n다시 해 보세요".into()),
+                _ => {
+                    IS_THERE.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+            }
+        }
+        let _imaging = crate::decode::ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-help");
+        let files = vec![folder.write("1.tga", crate::stills::tests::targa(40, 30, [0, 0, 255, 255])), folder.write("2.jpg", b"\xFF\xD8\xFF\xE0 broken")];
+        let entries = files.iter().enumerate().map(|(i, path)| Entry { id: i as u32, name: path.file_name().unwrap().to_string_lossy().into_owned(), size: 9 }).collect();
+        let store = Arc::new(Store::files(files).with_tool(find));
+        let album = Album { store: store.clone(), entries, origin: Origin::Folder(folder.0.clone()), whole: true, is_book: false, right_to_left: false };
+        let mut show = Show::new(album, Begin::First, None, &Config::default(), Waker::none());
+        show.bring = bring;
+        let c = Canvas::offscreen(900.0, 600.0, 1.0).unwrap();
+        let mut state = crate::ui::State::default();
+        let mut until = |show: &mut Show, what: &dyn Fn(&Show) -> bool| {
+            // Those who load pictures let everybody else go first, which can take a while on a computer that has a lot to do.
+            let began = std::time::Instant::now();
+            while began.elapsed().as_secs() < 60 {
+                (state.time, state.dt) = (state.time + 0.03, 0.03);
+                c.begin(Color::BLACK);
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                show.frame(&mut ui, Flight { shown: 1.0, cell: None }, false);
+                ui.end();
+                c.end(false).unwrap();
+                if what(show) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("it never came to that");
+        };
+        until(&mut show, &|show| show.pictures.is_broken(0) && show.pictures.is_broken(1));
+        assert_eq!((store.help().is_lacking(0), store.help().is_lacking(1), show.bringing.is_none(), ASKED.load(Ordering::Relaxed)), (true, false, true, 0));
+        // Somebody asks for it, and then does not want it any more.
+        show.bring_help();
+        until(&mut show, &|show| show.bringing.as_ref().is_some_and(|Bringing(_, progress)| progress.done.load(Ordering::Relaxed) == 25));
+        show.bringing = None;
+        until(&mut show, &|_| ASKED.load(Ordering::Relaxed) == 11);
+        show.bring_help();
+        until(&mut show, &|show| show.bringing.is_none());
+        assert_eq!(show.regret.as_deref(), Some("연결 없음"));
+        assert!(show.pictures.is_broken(0));
+        show.bring_help();
+        until(&mut show, &|show| show.bringing.is_none());
+        assert!(show.regret.is_none());
+        if crate::ffmpeg::find(None).is_some() {
+            until(&mut show, &|show| show.pixels(0) == Some((40, 30)) && show.pictures.is_broken(1));
+            assert!(!store.help().is_lacking(0) && !store.help().is_lacking(1));
+        }
     }
 
     /// OneDrive would download all of them, one after the other, for somebody who looks at a single one.

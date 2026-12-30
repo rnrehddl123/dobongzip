@@ -11,10 +11,10 @@ use dz_engine::util::{format_count, format_size};
 use dz_engine::Control;
 
 use crate::decode::{ImagingThread, LowestBits};
+use crate::drawing::{self, is_drawing};
 use crate::exif::{Exif, List, Value, COMMENT};
 use crate::filminfo::{Kind, Movie, Track};
 use crate::imageinfo::Found;
-use crate::markup::{self, Event, Markup};
 use crate::player::clock;
 use crate::recipe::{self, Recipe};
 use crate::store::{Reach, Store};
@@ -159,20 +159,28 @@ pub struct Known {
 const RAW: [&str; 8] = ["cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf"];
 
 /// Endings that go with what is in the file.
-const ENDINGS: [(&str, &str); 26] = [
+const ENDINGS: [(&str, &str); 34] = [
     ("PNG", "png"),
     ("JPEG", "jpg jpeg jpe jfif"),
     ("WebP", "webp"),
     ("GIF", "gif"),
     ("BMP", "bmp dib"),
     ("TIFF", "tif tiff"),
-    ("HEIC", "heic heif"),
+    ("HEIC", "heic heif hif"),
     ("AVIF", "avif"),
     ("JPEG XL", "jxl"),
     ("JPEG 2000", "jp2"),
     ("JPEG XR", "jxr wdp"),
     ("PSD", "psd"),
     ("PSB", "psb"),
+    ("TGA", "tga"),
+    ("OpenEXR", "exr"),
+    ("Radiance HDR", "hdr"),
+    ("QOI", "qoi"),
+    ("PPM", "ppm"),
+    ("PGM", "pgm"),
+    ("PBM", "pbm"),
+    ("SVG", "svg svgz"),
     ("CR3", "cr3"),
     ("MP4", "mp4 m4v mov 3gp"),
     ("QuickTime", "mov qt mp4 m4v"),
@@ -205,22 +213,16 @@ fn format_of(name: &str, format: &str) -> String {
 /// What HEIC files and their relatives say first about themselves. Films begin in the same way, but with other names.
 const HEIF: [&[u8]; 14] = [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"mif2", b"msf1", b"miaf", b"avci", b"avcs"];
 
-/// Whether the outermost element of a document is a drawing. What is inside of it is not looked at, however much that is.
-fn is_drawing(data: &[u8]) -> bool {
-    /// Nobody writes more in front of it.
-    const MOST: usize = 1 << 20;
-    let text = markup::text_of(&data[..data.len().min(MOST)]);
-    let first = Markup::xml(&text).find(|event| !matches!(event, Event::Text(text) if text.trim().is_empty()));
-    matches!(first, Some(Event::Open(tag)) if tag.name == "svg")
-}
-
 /// The name of a picture, with an ending that goes with what is in it, because everything else here goes by the ending. `None` if it is
 /// no picture.
 pub fn rightly_named(name: &str, data: &[u8]) -> Option<String> {
     let ending = ending_of(name);
     // All of them say at their beginning what they are.
     let head = &data[..data.len().min(4 << 10)];
+    let is_packed = data.starts_with(&[0x1F, 0x8B]);
     let endings = match Found::read(head).format {
+        // Of what is packed, a part says nothing.
+        _ if is_packed => drawing::unpacked(data).is_some_and(|data| is_drawing(&data)).then_some("svgz")?,
         // Everything that is made like a film and not known by its name is called that.
         "HEIC" if !head.get(8..12).is_some_and(|name| HEIF.contains(&name)) => return None,
         "" if ending == "ico" && head.starts_with(&[0, 0, 1, 0]) => "ico",
@@ -1007,7 +1009,7 @@ pub mod tests {
 
     #[test]
     fn formats_are_called_by_their_names() {
-        let names = [("a.jpg", "JPEG", "JPEG"), ("a.JFIF", "JPEG", "JPEG"), ("a.webp", "PNG", "PNG (확장자는 webp)"), ("a.NEF", "TIFF", "NEF (RAW)"), ("a.raf", "RAF", "RAF (RAW)"), ("그림", "PNG", "PNG"), ("a.svg", "", "SVG"), ("그림", "", "")];
+        let names = [("a.jpg", "JPEG", "JPEG"), ("a.JFIF", "JPEG", "JPEG"), ("a.webp", "PNG", "PNG (확장자는 webp)"), ("a.NEF", "TIFF", "NEF (RAW)"), ("a.raf", "RAF", "RAF (RAW)"), ("그림", "PNG", "PNG"), ("a.svg", "", "SVG"), ("그림", "", ""), ("a.svgz", "SVG", "SVG"), ("a.HIF", "HEIC", "HEIC"), ("a.exr", "OpenEXR", "OpenEXR"), ("a.png", "QOI", "QOI (확장자는 png)")];
         for (name, format, expected) in names {
             assert_eq!(format_of(name, format), expected, "{name}");
         }
@@ -1060,6 +1062,12 @@ pub mod tests {
             (&wide, "a.svg", "a.svg"),
             (long.as_bytes(), "a.svg", "a.svg"),
             (deep.as_bytes(), "a.svg", "a.svg"),
+            // Packed, and only as a whole.
+            (&crate::inflate::tests::gzipped(b"<svg/>"), "a", "a.svgz"),
+            (&crate::inflate::tests::gzipped(long.as_bytes()), "a.SVGZ", "a.SVGZ"),
+            (b"qoif\0\0\0\x01\0\0\0\x01\x04\0", "a.png", "a.qoi"),
+            (b"P6\n# x\n4 2\n255\n", "a", "a.ppm"),
+            (&atom(b"heic"), "DSC1.HIF", "DSC1.HIF"),
             (&[0, 0, 1, 0, 1, 0], "favicon.ico", "favicon.ico"),
             (b"GIF89a", "산/a.gif", "산/a.gif"),
             (b"GIF89a", "산/a.png", "산/a.gif"),
@@ -1088,6 +1096,8 @@ pub mod tests {
         }
         let others: &[(&[u8], &str)] = &[
             (b"<html>", "a.png"),
+            (&crate::inflate::tests::gzipped(b"<html>"), "a.svgz"),
+            (b"\x1F\x8B", "a.svgz"),
             (b"", "a.png"),
             (b"<html>", "a.svg"),
             (b"<html><body><svg/></body></html>", "a.svg"),

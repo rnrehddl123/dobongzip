@@ -23,13 +23,14 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use dz_engine::lang::tr;
 
-use crate::decode::{decode_exactly, ImagingThread};
+use crate::decode::ImagingThread;
 use crate::gfx::Pixels;
 use crate::icons::FAMILIES;
 use crate::loader::Detail;
 use crate::reach;
 use crate::session::{Session, StayAlive};
 use crate::setup::PICTURES;
+use crate::stills;
 use crate::subtitle;
 use crate::tree::{PAPERS, VIDEOS};
 
@@ -351,7 +352,7 @@ pub fn copy_picture(owner: Option<isize>, data: &[u8], path: Option<PathBuf>, na
         }
     };
     let _imaging = ImagingThread::new();
-    let pixels = decode_exactly(data, Detail::Full)?;
+    let pixels = stills::pixels(data, name, Detail::Full)?;
     set_clipboard(owner, vec![(CF_HDROP, file_list(&[path])?), (CF_DIB, bitmap(&pixels)?)])
 }
 
