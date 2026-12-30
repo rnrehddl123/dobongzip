@@ -171,11 +171,11 @@ fn large_archives_are_understood() {
 fn files_in_tar_archives_are_read_where_they_are() {
     let dir = TempDir::new("tar-spans");
     let film = noise(200_000, 5);
-    let long = format!("src/{}/아주 긴 이름의 영상.mp4", "깊은 폴더".repeat(12));
+    let long = format!("src/{}/a film with quite a long name.mp4", "deep folder ".repeat(12).trim_end());
     dir.write(&long, &film);
     dir.write("src/a.txt", "x".repeat(511));
     dir.write("src/b.txt", "y".repeat(512));
-    dir.write("src/c/끝.mp4", "the last one");
+    dir.write("src/c/end.mp4", "the last one");
     for (name, option) in [("plain.tar", ""), ("ustar.tar", "--format=ustar"), ("gnu.tar", "--format=gnutar"), ("pax.tar", "--format=pax"), ("small.tar.gz", "-z"), ("small.tar.xz", "-J")] {
         // The old format has no place for the long name.
         let names: &[&str] = if name == "ustar.tar" { &["a.txt", "b.txt", "c"] } else { &["."] };
@@ -201,13 +201,41 @@ fn files_in_tar_archives_are_read_where_they_are() {
     // One wrong letter in a header, and nobody knows any more where the next file begins.
     let mut damaged = fs::read(dir.path("ustar.tar")).unwrap();
     let whole = open(&dir.path("ustar.tar")).unwrap();
-    // By its number, because the old format writes Korean names in its own way.
-    let last = whole.info.items.iter().filter(|i| !i.is_dir).map(|i| i.index).max().unwrap();
-    assert!(whole.info.raw_span(last).is_some());
+    assert!(whole.info.raw_span(number_of(&whole, "end.mp4")).is_some());
     damaged[3] ^= 1;
     if let Ok(archive) = open(&dir.write("damaged.tar", damaged)) {
         assert!(archive.info.items.iter().all(|i| archive.info.raw_span(i.index).is_none()));
     }
+}
+
+/// bsdtar can only write such names in a Korean Windows, so these are made by hand.
+#[test]
+fn korean_names_in_tar_archives_change_nothing() {
+    let dir = TempDir::new("tar-spans-korean");
+    let film = noise(200_000, 5);
+    let long = format!("{}/아주 긴 이름의 영상.mp4", "깊은 폴더".repeat(12));
+    let end = || vec![0; 1024];
+    for way in [LongName::Pax, LongName::Gnu] {
+        let long_one = long_tar_entry(way, &long, &tar_entry("cut-off", b'0', "", &film));
+        let entries = [tar_entry("a.txt", b'0', "", &[b'x'; 511]), long_one, tar_entry("다/", b'5', "", b""), tar_entry("다/끝.mp4", b'0', "", b"the last one"), end()];
+        let archive = open(&dir.write(&format!("{way:?}.tar"), entries.concat())).unwrap();
+        let files: Vec<_> = archive.info.items.iter().filter(|i| !i.is_dir).collect();
+        assert_eq!(files.iter().map(|i| i.path.replace('\\', "/")).collect::<Vec<_>>(), ["a.txt", &long, "다/끝.mp4"], "{way:?}");
+        for (item, data) in files.iter().zip([&[b'x'; 511], &film[..], b"the last one"]) {
+            assert_eq!(contents(&archive.info.raw(item.index).unwrap()), data, "{way:?}: {}", item.path);
+            assert_eq!(archive.read(item.index, 1 << 20).unwrap(), data, "{way:?}: {}", item.path);
+        }
+        assert_list_agrees(&archive);
+    }
+    // "끝.mp4" as the old format has it from a Korean Windows. What it is called depends on who reads it, but not what is in it.
+    let old = [tar_entry(b"\xB3\xA1.mp4", b'0', "", &film), tar_entry("b.txt", b'0', "", b"behind it"), end()].concat();
+    let archive = open(&dir.write("old.tar", old)).unwrap();
+    assert_eq!(archive.info.items.len(), 2);
+    for (item, data) in archive.info.items.iter().zip([&film[..], b"behind it"]) {
+        assert_eq!(contents(&archive.info.raw(item.index).unwrap()), data);
+        assert_eq!(archive.read(item.index, 1 << 20).unwrap(), data);
+    }
+    assert_list_agrees(&archive);
 }
 
 /// The list of all files is in the last volume, and it is the only one that is there.

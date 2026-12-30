@@ -94,8 +94,12 @@ pub fn run(archive: &Archive, options: &ExtractOptions) -> Result<Outcome> {
     extract(archive, options, &Arc::<Progress>::default())
 }
 
-/// Windows' own bsdtar, an implementation unrelated to 7-Zip.
+/// Windows' own bsdtar, an implementation unrelated to 7-Zip. It turns all names into the code page of the user, and gives up or even
+/// crashes if one of them has no place there. Korean ones only work in a Korean Windows, so nobody may give it any. For those, there
+/// are `RawZip` and `long_tar_entry`.
 pub fn bsdtar(dir: &Path, args: &[&str]) {
+    let foreign: Vec<_> = args.iter().map(|arg| arg.to_string()).chain(list_files(dir)).filter(|name| !name.is_ascii()).collect();
+    assert!(foreign.is_empty(), "tar would not understand this in another Windows: {foreign:?}");
     let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("tar.exe");
     let output = Command::new(tar).current_dir(dir).args(args).output().unwrap();
     assert!(output.status.success(), "tar {args:?}: {}", String::from_utf8_lossy(&output.stderr));
@@ -239,10 +243,10 @@ impl RawCab<'_> {
 }
 
 /// One file, folder or link in a tar, with 512 bytes for the header and as many as needed for the contents.
-pub fn tar_entry(name: &str, kind: u8, target: &str, data: &[u8]) -> Vec<u8> {
+pub fn tar_entry(name: impl AsRef<[u8]>, kind: u8, target: &str, data: &[u8]) -> Vec<u8> {
     let mut block = vec![0u8; 512];
     let mut put = |at: usize, text: &[u8]| block[at..at + text.len()].copy_from_slice(text);
-    put(0, name.as_bytes());
+    put(0, name.as_ref());
     put(100, b"0000644\0");
     put(124, format!("{:011o}\0", data.len()).as_bytes());
     put(136, b"00000000000\0");
@@ -255,6 +259,28 @@ pub fn tar_entry(name: &str, kind: u8, target: &str, data: &[u8]) -> Vec<u8> {
     block.extend(data);
     block.resize(block.len().next_multiple_of(512), 0);
     block
+}
+
+/// What a pax header says about the next file, such as `path=a.txt`. It begins with its own length.
+pub fn pax_record(text: &str) -> String {
+    let len = (text.len() + 4..).find(|len| len.to_string().len() + text.len() + 2 == *len).unwrap_or(0);
+    format!("{len} {text}\n")
+}
+
+/// The two ways to give a file in a tar a name of any length and in any language.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LongName {
+    Pax,
+    Gnu,
+}
+
+/// What comes right before `entry`, so that it is called `name`.
+pub fn long_tar_entry(way: LongName, name: &str, entry: &[u8]) -> Vec<u8> {
+    let before = match way {
+        LongName::Pax => tar_entry("pax", b'x', "", pax_record(&format!("path={name}")).as_bytes()),
+        LongName::Gnu => tar_entry("././@LongLink", b'L', "", format!("{name}\0").as_bytes()),
+    };
+    [&before, entry].concat()
 }
 
 /// gzip without a stored name: header, stored deflate blocks, CRC and length.

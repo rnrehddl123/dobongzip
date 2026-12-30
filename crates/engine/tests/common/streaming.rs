@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{bsdtar, gzip, is_marked, list_files, mark_as_download, noise, run, tar_entry, TempDir};
+use common::{bsdtar, gzip, is_marked, list_files, long_tar_entry, mark_as_download, noise, pax_record, run, tar_entry, LongName, TempDir};
 use dz_engine::create::{test, test_and_count};
 use dz_engine::extract::{extract, Conflict, ExtractOptions, Layout, Marks, Outcome, Progress, Selection};
 use dz_engine::identity::Identity;
@@ -172,21 +172,56 @@ fn assert_streamed(path: &Path) {
     assert!(keep(path).unwrap().info.has_unpacked_inner());
 }
 
-/// A folder with all sorts of names, times and contents.
+/// A folder with all sorts of names, times and contents, for bsdtar. What has Korean names is in `korean_tar`.
 fn write_files(dir: &TempDir) {
     dir.write("in/film.mp4", film());
     let text: String = (0..200_000u64).map(|n| format!("{n}: 도봉산 {}\r\n", n * n % 977)).collect();
     dir.write("in/log.txt", text);
-    dir.write("in/빈 파일.txt", "");
-    dir.write("in/한글 폴더/보고서 (최종).hwp", "내용");
-    dir.write(&format!("in/{}/{}/{}.txt", "가".repeat(40), "b".repeat(90), "c".repeat(60)), "long");
+    dir.write("in/empty file.txt", "");
+    dir.write("in/a folder/report (final).hwp", "내용");
+    dir.write(&format!("in/{}/{}/{}.txt", "a".repeat(40), "b".repeat(90), "c".repeat(60)), "long");
     (0..50).for_each(|n| drop(dir.write(&format!("in/small/{n}.txt"), n.to_string().repeat(n * 40))));
     fs::create_dir_all(dir.path("in/empty")).unwrap();
-    for (n, name) in ["film.mp4", "log.txt", "small/7.txt", "한글 폴더/보고서 (최종).hwp"].iter().enumerate() {
+    for (n, name) in ["film.mp4", "log.txt", "small/7.txt", "a folder/report (final).hwp"].iter().enumerate() {
         let time = UNIX_EPOCH + Duration::from_secs(1_500_000_000 + n as u64 * 1_000_001);
         fs::File::options().write(true).open(dir.path("in").join(name)).unwrap().set_modified(time).unwrap();
     }
     common::write_protect(&dir.path("in/small/8.txt"));
+}
+
+/// The files with Korean names in `korean_tar`, and what is in them.
+fn korean_files() -> [(String, Vec<u8>); 4] {
+    let long = format!("in/{}/{}/{}.txt", "가".repeat(40), "b".repeat(90), "c".repeat(60));
+    [("in/빈 파일.txt".into(), Vec::new()), ("in/한글 폴더/보고서 (최종).hwp".into(), "내용".into()), (long, b"long".to_vec()), ("in/영상.mp4".into(), film().to_vec())]
+}
+
+/// bsdtar can only write such names in a Korean Windows, so this is made by hand. Without a way, they are in the header itself, as far
+/// as there is room for them.
+fn korean_tar(way: Option<LongName>) -> Vec<u8> {
+    let entry = |(name, data): &(String, Vec<u8>)| match way {
+        Some(way) => Some(long_tar_entry(way, name, &file("cut-off", data))),
+        None => (name.len() <= 100).then(|| file(name, data)),
+    };
+    let folders = ["in/", "in/한글 폴더/", "in/빈 폴더/"].map(|name| tar_entry(name, b'5', "", b""));
+    let entries: Vec<_> = folders.into_iter().chain(korean_files().iter().filter_map(entry)).chain([file("in/끝.txt", "the end")]).collect();
+    gzip(&tar(&entries))
+}
+
+#[test]
+fn korean_names_come_out_the_same() {
+    let dir = TempDir::new("stream-korean");
+    for way in [Some(LongName::Pax), Some(LongName::Gnu), None] {
+        let what = format!("{way:?}");
+        let path = dir.write("korean.tar.gz", korean_tar(way));
+        assert_streamed(&path);
+        let seen = same(&what, &path).unwrap();
+        for (name, data) in korean_files().iter().filter(|(name, _)| way.is_some() || name.len() <= 100) {
+            let end = name.trim_start_matches("in/").replace('/', "\\");
+            let found = seen.iter().find(|(path, _)| path.ends_with(&end)).unwrap_or_else(|| panic!("{what}: {name} in {seen:?}"));
+            assert!(found.1.contains(&sum(data)), "{what}: {found:?}");
+        }
+        assert!(seen.keys().any(|path| path.ends_with("빈 폴더")) && seen.keys().any(|path| path.ends_with("끝.txt")), "{what}: {seen:?}");
+    }
 }
 
 #[test]
@@ -219,10 +254,6 @@ fn archives_of_another_program_come_out_the_same() {
 /// One of everything that a tar can have in it, whether it is meant well or not.
 fn strange_entries() -> Vec<Vec<u8>> {
     let long = format!("long/{}/{}.txt", "d".repeat(120), "e".repeat(100));
-    let record = |text: &str| {
-        let len = (text.len() + 4..).find(|len| len.to_string().len() + text.len() + 2 == *len).unwrap_or(0);
-        format!("{len} {text}\n")
-    };
     // 512 bytes at 1024 and as many at the very end, with holes before them.
     let sparse = change(
         tar_entry("sparse.bin", b'S', "", &[[b'x'; 512], [b'y'; 512]].concat()),
@@ -255,9 +286,9 @@ fn strange_entries() -> Vec<Vec<u8>> {
         file("cut-off", "GNU"),
         tar_entry("././@LongLink", b'K', "", format!("{long}\0").as_bytes()),
         tar_entry("to-long.txt", b'2', "cut-off", b""),
-        tar_entry("pax", b'x', "", (record(&format!("path=pax/{}.txt", "한".repeat(60))) + &record("mtime=1600000000.25")).as_bytes()),
+        tar_entry("pax", b'x', "", (pax_record(&format!("path=pax/{}.txt", "한".repeat(60))) + &pax_record("mtime=1600000000.25")).as_bytes()),
         file("other", "PAX"),
-        tar_entry("global", b'g', "", record("comment=nothing").as_bytes()),
+        tar_entry("global", b'g', "", pax_record("comment=nothing").as_bytes()),
         sparse,
         tar_entry("fifo", b'6', "", b""),
         file("empty.txt", ""),
@@ -345,18 +376,19 @@ fn damage_is_found_in_the_same_places() {
     let dir = TempDir::new("stream-damage");
     write_files(&dir);
     bsdtar(&dir.0, &["-czf", "a.tar.gz", "in"]);
-    let good = fs::read(dir.path("a.tar.gz")).unwrap();
     let path = dir.path("damaged.tar.gz");
-    let len = good.len();
-    for at in [0, 2, 3, 12, 5000, len / 3, len / 2, len - 100, len - 7, len - 2] {
-        let mut bad = good.clone();
-        bad[at] ^= 0xE1;
-        fs::write(&path, bad).unwrap();
-        assert!(same(&format!("byte {at}"), &path).is_none());
-    }
-    for rest in [0, 1, 10, 11, 5000, len / 2, len - 9, len - 8, len - 1] {
-        fs::write(&path, &good[..rest]).unwrap();
-        assert!(same(&format!("only {rest}"), &path).is_none());
+    for (from, good) in [("bsdtar", fs::read(dir.path("a.tar.gz")).unwrap()), ("korean", korean_tar(Some(LongName::Pax)))] {
+        let len = good.len();
+        for at in [0, 2, 3, 12, 5000, len / 3, len / 2, len - 100, len - 7, len - 2] {
+            let mut bad = good.clone();
+            bad[at] ^= 0xE1;
+            fs::write(&path, bad).unwrap();
+            assert!(same(&format!("{from}, byte {at}"), &path).is_none(), "{from}, byte {at}");
+        }
+        for rest in [0, 1, 10, 11, 5000, len / 2, len - 9, len - 8, len - 1] {
+            fs::write(&path, &good[..rest]).unwrap();
+            assert!(same(&format!("{from}, only {rest}"), &path).is_none(), "{from}, only {rest}");
+        }
     }
     assert!(list_files(&dir.0).iter().all(|name| name.starts_with("in/") || name.ends_with(".tar.gz")));
 }
