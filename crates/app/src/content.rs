@@ -122,6 +122,7 @@ pub struct Totals {
     pub archives: usize,
     pub books: usize,
     pub videos: usize,
+    pub songs: usize,
 }
 
 impl Totals {
@@ -139,6 +140,7 @@ impl Totals {
                 sum.archives += (node.kind == Kind::Archive) as usize;
                 sum.books += matches!(node.kind, Kind::Book | Kind::Paper) as usize;
                 sum.videos += (node.kind == Kind::Video) as usize;
+                sum.songs += (node.kind == Kind::Audio) as usize;
             }
             sum
         })

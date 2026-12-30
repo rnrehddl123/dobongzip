@@ -56,7 +56,7 @@ use crate::ui::{id, Look, Ui};
 use crate::update::{self, Next, Release};
 use crate::updateform::UpdateForm;
 use crate::viewer::{self, Album, Begin, Flight, Leave, Origin, Show};
-use crate::window::{self, View, Waker};
+use crate::window::{self, Small, View, Waker};
 
 /// How long the viewer takes to come and to go.
 const SECONDS: f64 = 0.30;
@@ -210,7 +210,7 @@ enum Found {
     Archive(PathBuf),
 }
 
-const NO_FILMS: Text = Text("이 Windows에는 동영상을 재생하는 기능이 없습니다.\nWindows 설정의 선택적 기능에서 ‘미디어 기능 팩’을 설치하면 볼 수 있습니다.", "This copy of Windows cannot play videos.\nInstall the ‘Media Feature Pack’ under optional features in Windows Settings to watch them.");
+const NO_FILMS: Text = Text("이 Windows에는 동영상과 음악을 재생하는 기능이 없습니다.\nWindows 설정의 선택적 기능에서 ‘미디어 기능 팩’을 설치하면 재생할 수 있습니다.", "This copy of Windows cannot play videos or music.\nInstall the ‘Media Feature Pack’ under optional features in Windows Settings to play them.");
 
 fn find(path: &Path, config: &Config) -> std::result::Result<Found, String> {
     let failed = |e: std::io::Error| format!("{}\n{}", path.display(), os_message(&e));
@@ -220,8 +220,8 @@ fn find(path: &Path, config: &Config) -> std::result::Result<Found, String> {
     }
     match kind_of_file(&path.to_string_lossy(), there.len()) {
         Kind::Image => Album::around(path, config).map(|(album, start)| Found::Pictures(album, start)).map_err(failed),
-        Kind::Video if !media::is_there() => Err(NO_FILMS.get().into()),
-        Kind::Video => Films::around(path).map(|(films, at)| Found::Films(films, at)).map_err(failed),
+        Kind::Video | Kind::Audio if !media::is_there() => Err(NO_FILMS.get().into()),
+        Kind::Video | Kind::Audio => Films::around(path).map(|(films, at)| Found::Films(films, at)).map_err(failed),
         Kind::Paper => Ok(Found::Paper(path.to_path_buf())),
         _ => Ok(Found::Archive(path.to_path_buf())),
     }
@@ -346,6 +346,7 @@ impl Start {
         match self {
             _ if self.book().is_some() => Some(reader::backdrop(config)),
             Start::Path(path) | Start::Look(path) if kind_of(&path.to_string_lossy()) == Kind::Video => Some((Color::BLACK, DARK)),
+            Start::Path(path) | Start::Look(path) if kind_of(&path.to_string_lossy()) == Kind::Audio => Some((crate::player::DECK, DARK)),
             _ => self.is_for_pictures().then(|| (viewer::backdrop(config), DARK)),
         }
     }
@@ -382,7 +383,15 @@ impl Start {
         };
         size_for(&origin, config)
     }
+
+    /// Without a look at the disk either. If it is no song after all, the window grows.
+    fn small(&self) -> Option<Small> {
+        matches!(self, Start::Path(path) if kind_of(&path.to_string_lossy()) == Kind::Audio).then_some(FOR_MUSIC)
+    }
 }
+
+/// Whoever opens a song wants to hear it, and that does not take a large window.
+const FOR_MUSIC: Small = Small { width: 500.0, height: 165.0, min: (380.0, 148.0) };
 
 /// How large the window is for the pictures of one place.
 fn size_for(origin: &Origin, config: &Config) -> WindowSize {
@@ -541,6 +550,7 @@ pub fn open(start: Start) {
         on_place: Some(|rect, zoomed| config::save_place("Window", rect, zoomed)),
         size: start.window_size(&config),
         over: None,
+        small: start.small(),
     };
     let _ = window::open(options, |waker| Box::new(App::new(start, config, waker)));
 }
@@ -644,6 +654,18 @@ impl App {
     /// There is a page to return to from the viewer.
     fn has_page(&self) -> bool {
         self.shelf.is_some() || self.home.is_some()
+    }
+
+    /// There is more in the window than music, or about to be. A window that was only opened for that is too small then.
+    fn needs_room(&self) -> bool {
+        let is_more = match &self.front {
+            Some(Front::Player(player)) => !player.is_music(),
+            Some(_) => true,
+            None => false,
+        };
+        // An archive may ask for its password.
+        let is_coming = self.loading.as_ref().is_some_and(|loading| !matches!(loading.what, Coming::Path(_)));
+        is_more || is_coming || self.dialog.is_some() || self.has_page()
     }
 
     fn say(&mut self, ui: &mut Ui, text: impl Into<String>, action: Option<(String, Go)>) {
@@ -1405,7 +1427,7 @@ impl App {
                     return self.fail(tr("열지 못했습니다", "Could not open it"), NO_FILMS.get());
                 }
                 let Some((nodes, at)) = films_among(place.tree(), &nodes, at) else {
-                    return self.say(ui, tr("재생할 수 있는 동영상이 없습니다", "There are no videos to play"), None);
+                    return self.say(ui, tr("재생할 수 있는 동영상이나 음악이 없습니다", "There are no videos or music to play"), None);
                 };
                 if matches!(&place, Place::Archive(bundle) if bundle.is_locked()) {
                     return self.perform(ui, Go::Unlock(Some(Box::new(Go::Watch { nodes, at }))));
@@ -1819,7 +1841,7 @@ impl App {
             let (glyph, title, detail) = match zone {
                 Zone::Add => (icon::ADD, tr("이 압축파일에 넣기", "Add to this archive"), tr("지금 보고 있는 폴더에 들어갑니다", "Goes into the folder you are looking at")),
                 Zone::Open if is_film => (icon::FOLDER_OPEN, tr("열기", "Open"), tr("자막은 이 동영상에 보이고, 다른 파일은 새로 엽니다. 동영상과 자막을 함께 놓아도 됩니다", "Subtitles are shown with this video, and other files are opened. You can drop a video together with its subtitles")),
-                Zone::Open => (icon::FOLDER_OPEN, tr("열기", "Open"), tr("압축파일·사진·동영상·전자책·PDF·폴더는 열고, 다른 파일은 압축합니다", "Archives, pictures, videos, books, PDFs and folders are opened. Other files are compressed")),
+                Zone::Open => (icon::FOLDER_OPEN, tr("열기", "Open"), tr("압축파일·사진·동영상·음악·전자책·PDF·폴더는 열고, 다른 파일은 압축합니다", "Archives, pictures, videos, music, books, PDFs and folders are opened. Other files are compressed")),
             };
             let width = rect.w - 28.0;
             let height = 84.0 + c.paragraph_height(width, detail, SMALL, 18.0, 2);
@@ -2352,6 +2374,7 @@ impl View for App {
             }
             ui.s.lend = Some(false);
         }
+        ui.s.grow = self.needs_room();
         self.keep_title(ui);
     }
 
@@ -2491,7 +2514,7 @@ mod tests {
             // Tests and samples are never asked.
             assert!(!start.asks_design(&config, config::has_saved_design()));
         }
-        let others = ["a.jpg", "a.cbz", "a.pdf", "a.epub", "a.txt", "a.mp4"].map(path).into_iter();
+        let others = ["a.jpg", "a.cbz", "a.pdf", "a.epub", "a.txt", "a.mp4", "a.mp3"].map(path).into_iter();
         let places = [Start::Look("a.zip".into()), Start::Settings, Start::Install, Start::Welcome, Start::Update, Start::Updated, Start::Uninstall];
         assert!(others.chain(places).all(|start| !start.asks_design(&config, false)));
 
@@ -2525,6 +2548,39 @@ mod tests {
         busy.dialog = None;
         busy.ask_design(false);
         assert!(!is_asked(&busy) && !busy.asks_design);
+    }
+
+    #[test]
+    fn only_music_gets_by_with_a_small_window() {
+        let dir = Temp::new("small");
+        let song = dir.write("노래/1.mp3", "x");
+        let film = dir.write("노래/2.mp4", "x");
+        assert_eq!(Start::Path(song.clone()).small(), Some(FOR_MUSIC));
+        for start in [Start::Home, Start::Settings, Start::Path(film.clone()), Start::Path("a.zip".into()), Start::Look(song.clone())] {
+            assert_eq!(start.small(), None);
+        }
+
+        let mut app = App::new(Start::Path(song.clone()), Config::default(), Waker::none());
+        // Nothing is there yet, and it does not jump before the song comes.
+        assert!(!app.needs_room());
+        let player = |path: &Path| {
+            let (films, at) = Films::around(path).unwrap();
+            Some(Front::Player(Box::new(Player::new(films, at, &Config { video_volume: 0, ..Config::default() }, Waker::none()))))
+        };
+        app.front = player(&song);
+        assert!(!app.needs_room());
+        // Settings have no room in there, and neither has a film or a folder.
+        app.dialog = Some(Dialog::settings(Tab::Videos));
+        assert!(app.needs_room());
+        app.dialog = None;
+        app.front = player(&film);
+        assert!(app.needs_room());
+        app.front = player(&song);
+        app.home = Some(Home::new());
+        assert!(app.needs_room());
+        app.front = None;
+        crate::media::shutdown();
+        crate::gfx::shutdown();
     }
 
     #[test]

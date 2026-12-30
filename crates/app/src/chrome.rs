@@ -180,7 +180,13 @@ pub fn pin_entry(command: u32, is_pinned: bool) -> MenuItem {
 
 /// The same next to the buttons of the window, which are `taken` wide. Returns whether it was pressed, and how wide all of them are.
 pub fn pin_button(ui: &mut Ui, taken: f32) -> (bool, f32) {
-    let place = Rect::new(ui.window().right() - taken - 40.0, 6.0, 34.0, 34.0);
+    pin_button_in(ui, taken, 46.0)
+}
+
+/// The same inside a top bar of height `high`.
+pub fn pin_button_in(ui: &mut Ui, taken: f32, high: f32) -> (bool, f32) {
+    let side = 34.0_f32.min(high);
+    let place = Rect::new(ui.window().right() - taken - 40.0, (high - side) / 2.0, 34.0, side);
     ui.no_drag(place);
     let is_pinned = ui.s.topmost;
     let (glyph, tip) = if is_pinned { (icon::PINNED, tr("고정 해제 (Ctrl+T)", "Unpin (Ctrl+T)")) } else { (icon::PIN, tr("항상 위에 고정 (Ctrl+T)", "Always on top (Ctrl+T)")) };
@@ -220,6 +226,14 @@ impl Toast {
             *until = ui.s.time;
             ui.s.animating = true;
         }
+    }
+
+    /// The message itself, for a page that has a place of its own for it.
+    pub fn read(&mut self, ui: &mut Ui) -> Option<String> {
+        self.0.take_if(|(_, until)| *until <= ui.s.time);
+        let (text, until) = self.0.as_ref()?;
+        ui.wake_in(until - ui.s.time);
+        Some(text.clone())
     }
 
     /// What there is to read at that time.

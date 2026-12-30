@@ -189,6 +189,10 @@ pub struct State {
     pub set_topmost: Option<bool>,
     /// Asks the window to fill the screen for a while, or to go back to its own size.
     pub lend: Option<bool>,
+    /// Asks a window that has begun small to be as large as any other from now on.
+    pub grow: bool,
+    /// How much room a window that has begun small needs at the moment, if that is more than it has.
+    pub stretch: Option<(f32, f32)>,
     /// Size of the monitor in pixels.
     pub monitor: (u32, u32),
     /// The window has a new size since the last frame.

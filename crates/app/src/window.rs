@@ -70,6 +70,17 @@ pub struct Options {
     pub size: WindowSize,
     /// Centered over this window instead of the screen.
     pub over: Option<isize>,
+    /// It begins with less than that, because what it is opened for does not need more. Nobody writes down where it is as long as it
+    /// is so small, and [`State::grow`] ends that.
+    pub small: Option<Small>,
+}
+
+/// Size of the content of a window that begins small, and the least that it can have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Small {
+    pub width: f32,
+    pub height: f32,
+    pub min: (f32, f32),
 }
 
 /// What somebody does with the buttons of the mouse.
@@ -174,6 +185,10 @@ struct Window {
     lent: Cell<bool>,
     /// Somebody wants it above all others. That ends with the window, and is written down nowhere.
     pinned: Cell<bool>,
+    /// It has begun small and still is.
+    small: Cell<bool>,
+    /// What a small window was before it was stretched, and what came of that.
+    stretched: Cell<Option<(RECT, RECT)>>,
     grip: Grip,
     dark: Cell<Option<bool>>,
     /// What its frame was made for.
@@ -301,7 +316,7 @@ const CLASS: PCWSTR = w!("DobongZipWindow");
 
 /// Opens a window. `make` receives its handle, so that background work can wake it.
 pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result<HWND> {
-    let (size, was_zoomed) = (options.size, options.place.is_some_and(|p| p.1));
+    let (size, was_zoomed) = (options.size, options.small.is_none() && options.place.is_some_and(|p| p.1));
     let hwnd = create(options, make)?;
     unsafe {
         dragdrop::register(hwnd);
@@ -353,7 +368,7 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
         if options.resizable {
             style |= WS_MAXIMIZEBOX;
         }
-        let rect = initial_place(&options, style);
+        let rect = initial_place(&options, options.small, style);
         let over_topmost = options.over.is_some_and(|over| is_topmost(HWND(over as *mut c_void)));
         let title = HSTRING::from(options.title.as_str());
         let mut setup = Some((options, make));
@@ -372,7 +387,7 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
             None,
         )?;
         let (options, make) = setup.take().unwrap();
-        let now = Instant::now();
+        let (now, is_small) = (Instant::now(), options.small.is_some());
         let window = Rc::new(Window {
             hwnd,
             core: RefCell::new(Core { view: make(Waker::new(hwnd)), canvas: None, state: State::default(), started: now, last: now, pace: Pace::default() }),
@@ -388,6 +403,8 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
             before_fullscreen: Cell::new(None),
             lent: Cell::new(false),
             pinned: Cell::new(false),
+            small: Cell::new(is_small),
+            stretched: Cell::new(None),
             grip: Grip::default(),
             dark: Cell::new(None),
             design: Cell::new(None),
@@ -517,8 +534,9 @@ fn make_dark(set: impl Fn(DWMWINDOWATTRIBUTE) -> Result<()>) -> Result<()> {
     set(DWMWA_USE_IMMERSIVE_DARK_MODE).or_else(|_| set(BEFORE_20H1))
 }
 
-/// Centered on the monitor with the mouse, or where the window was last time if that is still visible.
-unsafe fn initial_place(options: &Options, style: WINDOW_STYLE) -> RECT {
+/// Centered on the monitor with the mouse, or where the window was last time if that is still visible. A small one is in the middle
+/// of the same monitor.
+unsafe fn initial_place(options: &Options, small: Option<Small>, style: WINDOW_STYLE) -> RECT {
     let mut mouse = POINT::default();
     let _ = GetCursorPos(&mut mouse);
     let mut monitor = match options.over {
@@ -531,7 +549,7 @@ unsafe fn initial_place(options: &Options, style: WINDOW_STYLE) -> RECT {
         if !there.is_invalid() && w > 0 && h > 0 {
             monitor = there;
             let area = work_area(monitor);
-            if x >= area.left - 16 && y >= area.top - 16 && x + w <= area.right + 16 && y + h <= area.bottom + 16 {
+            if small.is_none() && x >= area.left - 16 && y >= area.top - 16 && x + w <= area.right + 16 && y + h <= area.bottom + 16 {
                 return RECT { left: x, top: y, right: x + w, bottom: y + h };
             }
         }
@@ -542,8 +560,9 @@ unsafe fn initial_place(options: &Options, style: WINDOW_STYLE) -> RECT {
     let (frame_x, frame_y) = frame_size(dpi);
     let scale = dpi as f32 / 96.0;
     let border = if (style & WS_THICKFRAME).0 != 0 { (frame_x * 2, frame_y) } else { (0, 0) };
-    let w = ((options.width * scale) as i32 + border.0).min(area.right - area.left);
-    let h = ((options.height * scale) as i32 + border.1).min(area.bottom - area.top);
+    let (width, height) = small.map_or((options.width, options.height), |small| (small.width, small.height));
+    let w = ((width * scale) as i32 + border.0).min(area.right - area.left);
+    let h = ((height * scale) as i32 + border.1).min(area.bottom - area.top);
     let mut around = area;
     if let Some(over) = options.over.map(|o| HWND(o as *mut c_void)).filter(|o| !IsIconic(*o).as_bool()) {
         let _ = GetWindowRect(over, &mut around);
@@ -768,7 +787,12 @@ impl Window {
             let outgoing = core.view.take_drag();
             let close = std::mem::take(&mut core.state.close);
             let (lend, fullscreen, topmost) = (core.state.lend.take(), core.state.set_fullscreen.take(), core.state.set_topmost.take());
+            let (grow, stretch) = (std::mem::take(&mut core.state.grow), core.state.stretch.take());
             drop(core);
+            if grow {
+                self.grow();
+            }
+            self.stretch(stretch);
             if let Some(on) = lend {
                 self.lend(on);
             }
@@ -1011,6 +1035,90 @@ impl Window {
         }
     }
 
+    /// Makes a window that has begun small what it would have been otherwise: where it was the last time, and as large. A full or a
+    /// maximized one stays like that, and only goes back to another size later.
+    fn grow(&self) {
+        if !self.small.replace(false) {
+            return;
+        }
+        let zooms = self.options.place.is_some_and(|p| p.1);
+        let full = self.before_fullscreen.get();
+        unsafe {
+            let style = full.map_or_else(|| GetWindowLongPtrW(self.hwnd, GWL_STYLE), |(style, _)| style);
+            let place = initial_place(&self.options, None, WINDOW_STYLE(style as u32));
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromRect(&place, MONITOR_DEFAULTTONEAREST), &mut info);
+            let kept = as_kept(place, info.rcMonitor, info.rcWork);
+            if let Some((style, mut before)) = full {
+                before.rcNormalPosition = kept;
+                self.before_fullscreen.set(Some((style, before)));
+                if zooms {
+                    self.zoom_after_fullscreen(true);
+                }
+                return;
+            }
+            let is_minimized = IsIconic(self.hwnd).as_bool();
+            if is_minimized || IsZoomed(self.hwnd).as_bool() {
+                let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let _ = GetWindowPlacement(self.hwnd, &mut placement);
+                placement.rcNormalPosition = kept;
+                if is_minimized {
+                    // It stays down there until somebody wants to see it.
+                    placement.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+                    if zooms {
+                        placement.flags |= WPF_RESTORETOMAXIMIZED;
+                    }
+                }
+                let _ = SetWindowPlacement(self.hwnd, &placement);
+                return;
+            }
+            // The first time it may come to a monitor with another scale, and then Windows changes the size once more.
+            for _ in 0..2 {
+                let _ = SetWindowPos(self.hwnd, None, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if zooms {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    /// Gives a small window more room for as long as something needs that, and takes it back afterwards. Whoever makes it larger or
+    /// smaller by hand in the meantime wants it like that.
+    fn stretch(&self, wanted: Option<(f32, f32)>) {
+        let is_free = unsafe { !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } && self.before_fullscreen.get().is_none();
+        if !self.small.get() || !is_free || wanted.is_some() == self.stretched.get().is_some() {
+            return;
+        }
+        let mut now = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut now) }.is_err() {
+            return;
+        }
+        let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+        let ((w, h), (x, y)) = match (wanted, self.stretched.take()) {
+            (Some((width, height)), _) => unsafe {
+                let dpi = GetDpiForWindow(self.hwnd);
+                let area = work_area(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
+                let ((frame_x, frame_y), scale) = (frame_size(dpi), dpi as f32 / 96.0);
+                let w = ((width * scale) as i32 + frame_x * 2).max(size(now).0).min((area.right - area.left).max(size(now).0));
+                let h = ((height * scale) as i32 + frame_y).max(size(now).1).min((area.bottom - area.top).max(size(now).1));
+                // It only moves as far as the screen makes it.
+                ((w, h), (now.left.min(area.right - w).max(area.left.min(now.left)), now.top.min(area.bottom - h).max(area.top.min(now.top))))
+            },
+            // Back to where it was, or by as much as it has been moved from there.
+            (None, Some((before, during))) if size(now) == size(during) => (size(before), (now.left + before.left - during.left, now.top + before.top - during.top)),
+            _ => return,
+        };
+        if wanted.is_some() {
+            self.stretched.set(Some((now, RECT { left: x, top: y, right: x + w, bottom: y + h })));
+        }
+        let _ = unsafe { SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    /// The least size of the content.
+    fn least(&self) -> (f32, f32) {
+        self.options.small.filter(|_| self.small.get()).map_or(self.options.min, |small| small.min)
+    }
+
     /// Tells Windows about [`frame_for`] this window as it is now.
     fn apply_frame(&self) {
         let design = design();
@@ -1110,7 +1218,7 @@ impl Window {
 
 
     fn remember_place(&self) {
-        let Some(save) = self.options.on_place else { return };
+        let Some(save) = self.options.on_place.filter(|_| !self.small.get()) else { return };
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut rect = RECT::default();
         unsafe {
@@ -1255,8 +1363,9 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             let info = &mut *(lparam.0 as *mut MINMAXINFO);
             let scale = window.scale();
             let (frame_x, frame_y) = frame_size(GetDpiForWindow(hwnd));
-            info.ptMinTrackSize.x = (window.options.min.0 * scale) as i32 + frame_x * 2;
-            info.ptMinTrackSize.y = (window.options.min.1 * scale) as i32 + frame_y;
+            let least = window.least();
+            info.ptMinTrackSize.x = (least.0 * scale) as i32 + frame_x * 2;
+            info.ptMinTrackSize.y = (least.1 * scale) as i32 + frame_y;
             Some(0)
         }
         WM_SIZE => {
@@ -1685,6 +1794,8 @@ mod tests {
         drops: RefCell<Vec<(Dropped, (f32, f32))>>,
         /// Nothing may be dropped for now.
         refuses: Cell<bool>,
+        /// How much room it needs in every frame.
+        stretch: Cell<Option<(f32, f32)>>,
     }
 
     const BUTTON: Rect = Rect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 };
@@ -1694,6 +1805,7 @@ mod tests {
 
     impl View for Witness {
         fn frame(&mut self, ui: &mut Ui) {
+            ui.s.stretch = self.story.stretch.get();
             let clicked = ui.touch(1, BUTTON).clicked;
             self.story.clicks.set(self.story.clicks.get() + clicked as u32);
             let input = &ui.s.input;
@@ -1735,8 +1847,11 @@ mod tests {
 
     impl Hidden {
         fn new() -> Hidden {
-            let (seen, during, story) = (Rc::default(), Rc::default(), Rc::<Story>::default());
-            let options = Options {
+            Hidden::with(Hidden::options())
+        }
+
+        fn options() -> Options {
+            Options {
                 title: String::new(),
                 width: 640.0,
                 height: 400.0,
@@ -1746,7 +1861,12 @@ mod tests {
                 on_place: None,
                 size: WindowSize::AsBefore,
                 over: None,
-            };
+                small: None,
+            }
+        }
+
+        fn with(options: Options) -> Hidden {
+            let (seen, during, story) = (Rc::default(), Rc::default(), Rc::<Story>::default());
             let view = |waker: Waker| Witness { hwnd: HWND(waker.0 as *mut c_void), seen: Rc::clone(&seen), during: Rc::clone(&during), story: story.clone() };
             let hwnd = create(options, |waker| Box::new(view(waker))).unwrap();
             let window = unsafe { window_of(hwnd) }.unwrap();
@@ -1883,7 +2003,7 @@ mod tests {
         }));
         // Windows of this program that show how something goes on are not dialogs, and only lie over it.
         let over = |over: Option<isize>| {
-            let options = Options { title: String::new(), width: 300.0, height: 200.0, min: (100.0, 100.0), resizable: false, place: None, on_place: None, size: WindowSize::AsBefore, over };
+            let options = Options { title: String::new(), width: 300.0, height: 200.0, min: (100.0, 100.0), resizable: false, place: None, on_place: None, size: WindowSize::AsBefore, over, small: None };
             let view = |waker: Waker| Witness { hwnd: HWND(waker.0 as *mut c_void), seen: Rc::default(), during: Rc::default(), story: Rc::default() };
             let own = create(options, |waker| Box::new(view(waker))).unwrap();
             let is_so = (is_topmost(own), is_above(own, hwnd));
@@ -1917,6 +2037,89 @@ mod tests {
         // At any other time, there is one frame for it.
         make_larger(hidden.window.hwnd, 10);
         assert_eq!(hidden.seen.take(), [(hidden.window.pixels().unwrap(), true)]);
+    }
+
+    /// What it is opened for needs little, and nobody wants all other windows to be like that afterwards.
+    #[test]
+    fn a_small_window_grows_and_keeps_its_place_for_itself() {
+        thread_local!(static SAVED: RefCell<Vec<([i32; 4], bool)>> = const { RefCell::new(Vec::new()) });
+        let small = Small { width: 300.0, height: 160.0, min: (260.0, 140.0) };
+        let on_place: Option<fn([i32; 4], bool)> = Some(|rect, zoomed| SAVED.with_borrow_mut(|all| all.push((rect, zoomed))));
+        // Where the other windows are, on the monitor of whoever runs this.
+        let area = unsafe { work_area(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)) };
+        let usual = [area.left + 40, area.top + 30, 900, 640];
+        let begin = |place| Hidden::with(Options { place, on_place, small: Some(small), min: (400.0, 300.0), ..Hidden::options() });
+        let rect = |hidden: &Hidden| {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hidden.window.hwnd, &mut rect).unwrap() };
+            [rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top]
+        };
+        let least = |hidden: &Hidden| {
+            let mut info = MINMAXINFO::default();
+            tell(hidden.window.hwnd, WM_GETMINMAXINFO, 0, &mut info as *mut MINMAXINFO as isize);
+            (info.ptMinTrackSize.x, info.ptMinTrackSize.y)
+        };
+        let content = |hidden: &Hidden| {
+            let ((w, h), scale) = (hidden.window.pixels().unwrap(), hidden.window.scale());
+            ((w as f32 / scale).round(), (h as f32 / scale).round())
+        };
+        let grow = |hidden: &Hidden| {
+            hidden.window.core.borrow_mut().state.grow = true;
+            hidden.window.send(Event::Redraw);
+        };
+
+        let hidden = begin(Some((usual, false)));
+        assert_eq!(content(&hidden), (300.0, 160.0));
+        let least_before = least(&hidden);
+        // Whatever somebody does with it.
+        make_larger(hidden.window.hwnd, 30);
+        hidden.window.remember_place();
+        assert!(SAVED.take().is_empty());
+        grow(&hidden);
+        assert_eq!(rect(&hidden), usual);
+        let least_after = least(&hidden);
+        assert!(least_after.0 > least_before.0 && least_after.1 > least_before.1, "{least_before:?} {least_after:?}");
+        hidden.window.remember_place();
+        assert_eq!(SAVED.take(), [(usual, false)]);
+        // Only once, because from then on the size belongs to the user.
+        make_larger(hidden.window.hwnd, -50);
+        let own = rect(&hidden);
+        grow(&hidden);
+        assert_eq!((rect(&hidden), own[2]), (own, 850));
+        drop(hidden);
+
+        // There has never been another window.
+        let hidden = begin(None);
+        assert_eq!(content(&hidden), (300.0, 160.0));
+
+        // It has more room as long as that is needed, wherever it is moved meanwhile.
+        let stretch = |wanted| {
+            hidden.story.stretch.set(wanted);
+            hidden.window.send(Event::Redraw);
+        };
+        let before = rect(&hidden);
+        for _ in 0..2 {
+            stretch(Some((500.0, 350.0)));
+            assert_eq!(content(&hidden), (500.0, 350.0));
+        }
+        unsafe { SetWindowPos(hidden.window.hwnd, None, before[0] + 7, before[1] - 9, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap() };
+        stretch(None);
+        assert_eq!(rect(&hidden), [before[0] + 7, before[1] - 9, before[2], before[3]]);
+        // Somebody has chosen another size, and that is not taken away.
+        stretch(Some((500.0, 350.0)));
+        make_larger(hidden.window.hwnd, 20);
+        let own = rect(&hidden);
+        stretch(None);
+        assert_eq!(rect(&hidden), own);
+        // Nothing is made smaller for it.
+        stretch(Some((200.0, 100.0)));
+        stretch(None);
+        assert_eq!(rect(&hidden), own);
+        grow(&hidden);
+        assert_eq!(content(&hidden), (640.0, 400.0));
+        // Any other window has the size that the user gives it.
+        stretch(Some((900.0, 600.0)));
+        assert_eq!(content(&hidden), (640.0, 400.0));
     }
 
     #[test]

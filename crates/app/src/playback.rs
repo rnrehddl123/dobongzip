@@ -76,6 +76,8 @@ pub enum Need {
     Everything,
     /// Without it, nothing can be heard.
     Sound,
+    /// Windows plays it, but not as fast as somebody wants to hear it.
+    Speed,
     /// Nothing, but somebody wants it.
     Wish,
     /// Somebody wants to hear another track, and Windows does not know how that one is packed.
@@ -189,6 +191,8 @@ const SETTLES: Duration = Duration::from_millis(200);
 const SOON: Duration = Duration::from_millis(1500);
 /// When nothing at all has been heard for so long, nothing will come any more.
 const FOREVER: Duration = Duration::from_secs(20);
+/// Music that has not moved for so long after its speed was changed has come to a halt.
+const HALTED: Duration = Duration::from_millis(700);
 /// Whatever has been running for so long was not wrong from the beginning.
 const STEADY: Duration = Duration::from_secs(5);
 
@@ -272,6 +276,8 @@ pub struct Playback {
     volume: f32,
     is_muted: bool,
     speed: f64,
+    /// Since when it has another speed, and where it was then. See [`Playback::watch_speed`].
+    hurried: Option<(Instant, f64)>,
     failures: u32,
     /// The tracks with sound as Windows counts them, and whether it can play each of them.
     by_windows: Vec<(Track, bool)>,
@@ -311,6 +317,7 @@ impl Playback {
             volume: 1.0,
             is_muted: false,
             speed: 1.0,
+            hurried: None,
             failures: 0,
             by_windows: Vec::new(),
             chosen: None,
@@ -575,6 +582,38 @@ impl Playback {
         for film in self.films() {
             film.set_speed(speed);
         }
+        self.hurried = self.now.as_ref().filter(|now| now.bridge.is_none() && now.loaded.is_some() && !now.has_pictures()).map(|now| (Instant::now(), now.time()));
+        self.keep_up();
+    }
+
+    /// Where Windows cannot play music that fast, ffmpeg makes something out of it that it can.
+    fn keep_up(&mut self) {
+        let is_too_slow = |film: &Film| film.has_sound() && !film.has_pictures() && !film.keeps_up_with(self.speed);
+        if self.is_judged && matches!(self.stage, Stage::Direct) && self.films().any(is_too_slow) {
+            if matches!(self.answer, Some(Answer::Absent | Answer::Silent)) {
+                self.answer = None;
+            }
+            self.hire(Need::Speed);
+        }
+    }
+
+    /// When Windows has read some kinds of music to their end already, and somebody changes the speed then, it may come to a halt
+    /// without saying so. Neither a pause nor another place gets it going again, but a new player does.
+    fn watch_speed(&mut self) {
+        let (Some((since, place)), Some(now)) = (self.hurried, &self.now) else { return };
+        if !matches!(self.stage, Stage::Direct) || self.next.is_some() || now.is_dead {
+            self.hurried = None;
+        } else if !self.is_running() || now.film.as_ref().is_some_and(Film::is_seeking) || self.unpacked().is_some() {
+            // It has a reason to stand still, and gets its time when that is gone.
+            self.hurried = Some((Instant::now(), now.time()));
+        } else if since.elapsed() >= HALTED {
+            self.hurried = None;
+            // Even at half the speed it would be much further by now.
+            if now.time() - place < 0.1 {
+                self.next = Some(self.direct(place));
+                self.run();
+            }
+        }
     }
 
     /// Windows can play this one of [`Playback::sounds`].
@@ -699,18 +738,26 @@ impl Playback {
         if self.asking.is_some() {
             wake(1.0);
         }
+        if let Some((since, _)) = self.hurried.filter(|_| self.is_running()) {
+            wake(HALTED.saturating_sub(since.elapsed()).as_secs_f32().max(0.01));
+        }
         soonest
     }
 
     pub fn update(&mut self) -> Vec<News> {
         let mut news = Vec::new();
         self.begin();
+        let was_judged = self.is_judged;
         self.judge();
+        if self.is_judged && !was_judged {
+            self.keep_up();
+        }
         self.learn_length();
         self.hear_the_answer(&mut news);
         self.look_at_next(&mut news);
         self.look_at_now(&mut news);
         self.go_where_wanted();
+        self.watch_speed();
         news
     }
 
@@ -821,8 +868,15 @@ impl Playback {
         let Some(film) = self.next.iter().chain(&self.now).find(|reel| reel.loaded.is_some()).and_then(|reel| reel.film.as_ref()) else { return };
         let (has_pictures, has_sound) = (film.has_pictures(), film.has_sound());
         self.is_judged = true;
-        let Some(tracks) = declared else { return };
-        if tracks.video && !has_pictures {
+        // Whatever it is, Windows has found nothing in it.
+        let is_empty = !has_pictures && !has_sound && media::has_speakers();
+        let Some(tracks) = declared else {
+            if is_empty {
+                self.hire(Need::Everything);
+            }
+            return;
+        };
+        if tracks.video && !has_pictures || tracks.audio && is_empty {
             self.hire(Need::Everything);
         } else if tracks.audio && !has_sound && media::has_speakers() {
             self.hire(Need::Sound);
@@ -888,12 +942,14 @@ impl Playback {
             return;
         }
         let is_of_use = |about: &About| match self.need {
-            Need::Sound => about.audio.is_some(),
+            Need::Sound | Need::Speed => about.audio.is_some(),
             Need::Track => self.chosen.is_some_and(|at| at < about.audios.len()),
             Need::Everything | Need::Wish => true,
         };
         match &self.answer {
             None => {}
+            // It plays without it as well, and nobody has asked for more than a little haste.
+            Some(Answer::Absent) if self.need == Need::Speed => self.do_what_is_left(news),
             Some(Answer::Absent) => {
                 self.stage = Stage::NeedsTool;
                 if self.need == Need::Everything {
@@ -934,6 +990,7 @@ impl Playback {
         let reason = match self.need {
             Need::Wish => tr("FFmpeg로 재생하지 못했습니다", "FFmpeg could not play it"),
             Need::Track => tr("이 오디오 트랙은 재생할 수 없습니다", "This audio track cannot be played"),
+            Need::Speed => tr("이 형식을 더 빠르게 재생하려면 FFmpeg가 필요합니다", "FFmpeg is needed to play this format faster"),
             Need::Everything | Need::Sound => tr("이 동영상의 소리는 재생할 수 없습니다", "The sound of this video cannot be played"),
         };
         news.push(News::Says(reason.to_string()));
@@ -1186,7 +1243,7 @@ mod tests {
 
     use crate::ffmpeg::tests::{has_to_wait, is_still_made, is_stopped, made_with};
     use crate::gfx::{self, Color};
-    use crate::media::tests::{break_down, has_told_the_end, ready, tell_the_end, TINY};
+    use crate::media::tests::{break_down, has_told_the_end, ready, silent_ape, tell_the_end, tone, TINY};
     use crate::stream::tests::Folder;
 
     /// A film in front of somebody who hears everything.
@@ -1328,6 +1385,169 @@ mod tests {
             assert!(time < passed + 0.1, "{time} after {passed}");
             assert_eq!(show.news, [News::Ended]);
         }
+        end();
+    }
+
+    /// The same for music, in a file and in an archive. `is_helped` says whether ffmpeg has to help on every computer, or on none.
+    #[track_caller]
+    fn hear(origin: Origin, tool: Option<PathBuf>, codec: &str, is_helped: Option<bool>) {
+        let name = origin.name();
+        let mut show = Show::new(origin, tool, false);
+        show.until(|p| is_playing(p) && p.time() > 0.2);
+        assert!(!show.playback.has_pictures() && show.playback.picture_size().is_none(), "{name}");
+        assert!(is_helped.is_none_or(|is_helped| show.playback.is_helped() == is_helped), "{name}: {}", show.playback.is_helped());
+        let duration = show.playback.duration().unwrap();
+        assert!((duration - 3.0).abs() < 0.3, "{name}: {duration}");
+        let own = said(&mut show);
+        assert!(own.len() == 1 && own[0].0 == codec && own[0].2.is_some(), "{name}: {own:?}");
+        // To other places, and on from there until the end.
+        show.playback.pause();
+        for place in [1.75, 0.5] {
+            show.playback.seek(place);
+            assert!((show.rests_at() - place).abs() < 0.25 && show.playback.is_paused(), "{name}: {} instead of {place}", show.playback.time());
+        }
+        show.playback.play();
+        show.until(|p| is_playing(p) && p.time() > 0.7);
+        show.playback.set_speed(2.0);
+        show.until(Playback::is_over);
+        assert!(show.has_ended() && !show.news.iter().any(|news| matches!(news, News::Says(_))), "{name}: {:?}", show.news);
+        // And once more.
+        show.playback.play();
+        show.until(|p| is_playing(p) && (0.1..2.0).contains(&p.time()));
+    }
+
+    #[test]
+    fn music_is_heard_while_it_is_packed() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("music");
+        let wave = tone(3);
+        for origin in [packed(&dir, "하나.wav", &wave, Level::Fast), packed(&dir, "둘.wav", &wave, Level::Store), Origin::File(dir.write("셋.wav", &wave))] {
+            hear(origin, None, "PCM", Some(false));
+        }
+        end();
+    }
+
+    /// Only with ffmpeg on this computer, which makes most of them.
+    #[test]
+    fn every_kind_of_music_is_heard() {
+        let (true, true, Some(tool)) = (ready(), media::has_speakers(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("kinds-of-music");
+        let wave = dir.write("wave.wav", tone(3));
+        // Windows has learned all but the last ones by itself. Which of those it knows depends on what else is on the computer.
+        let kinds = [
+            ("a.mp3", "libmp3lame", "MP3", Some(false)),
+            ("a.m4a", "aac", "AAC", Some(false)),
+            ("a.aac", "aac", "AAC", Some(false)),
+            ("a.flac", "flac", "FLAC", Some(false)),
+            ("a.wma", "wmav2", "WMA", Some(false)),
+            ("a.opus", "libopus", "Opus", None),
+            ("a.ogg", "libvorbis", "Vorbis", None),
+        ];
+        for (i, (name, encoder, codec, is_helped)) in kinds.into_iter().enumerate() {
+            let Some(path) = made_with(&tool, &wave, &["-c:a", encoder, "-ar", "48000", "-ac", "2"], &dir.0.join(name)) else { continue };
+            let level = [Level::Fast, Level::Store][i % 2];
+            hear(packed(&dir, &format!("묶음-{name}"), &std::fs::read(path).unwrap(), level), Some(tool.clone()), codec, is_helped);
+        }
+        hear(packed(&dir, "묶음.ape", &silent_ape(), Level::Fast), Some(tool), "APE", None);
+        end();
+    }
+
+    /// Windows plays FLAC files at every speed, as it says, but none of them faster than usual.
+    #[test]
+    fn music_gets_as_fast_as_it_is_told() {
+        let (true, true, Some(tool)) = (ready(), media::has_speakers(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("fast-music");
+        let wave = dir.write("wave.wav", tone(12));
+        let flac = made_with(&tool, &wave, &["-c:a", "flac"], &dir.0.join("a.flac")).unwrap();
+        // How many seconds of it can be heard in one. Other tests may keep the computer busy at one moment, but not each time.
+        let runs_at = |show: &mut Show, expected: f64| {
+            let measure = |show: &mut Show| {
+                let (from, began) = (show.playback.time(), Instant::now());
+                show.wait(500);
+                (show.playback.time() - from) / began.elapsed().as_secs_f64()
+            };
+            (0..5).any(|_| (measure(show) - expected).abs() < 0.2)
+        };
+        for path in [&wave, &flac] {
+            // Either it is running already, or it is fast from the beginning, like the next song after a fast one.
+            for is_late in [true, false] {
+                let mut show = Show::new(Origin::File(path.clone()), Some(tool.clone()), false);
+                if is_late {
+                    show.until(|p| is_playing(p) && p.time() > 0.2);
+                }
+                show.playback.set_speed(2.0);
+                show.until(|p| p.is_judged && is_playing(p) && p.asking.is_none());
+                assert!(runs_at(&mut show, 2.0), "{path:?} {is_late}");
+                assert!(!show.news.iter().any(|news| matches!(news, News::Says(_))), "{:?}", show.news);
+                assert!(!show.playback.is_helped() || show.playback.need() == Need::Speed);
+            }
+        }
+        // Without ffmpeg it goes on as it was, and somebody is told why. That is no question, and it is said once.
+        let mut show = Show::new(Origin::File(flac), None, false);
+        show.until(|p| is_playing(p) && p.time() > 0.2);
+        let keeps_up = show.playback.films().all(|film| film.keeps_up_with(2.0));
+        show.playback.set_speed(2.0);
+        show.until(|p| is_playing(p) && matches!(p.stage, Stage::Direct) && p.asking.is_none());
+        show.wait(300);
+        let expected = if keeps_up { vec![] } else { vec![News::Says("이 형식을 더 빠르게 재생하려면 FFmpeg가 필요합니다".into())] };
+        assert!(show.news == expected && !show.playback.is_helped() && show.playback.is_running(), "{:?}", show.news);
+        // Slowly is no problem.
+        show.playback.set_speed(0.5);
+        assert!(matches!(show.playback.stage, Stage::Direct) && runs_at(&mut show, 0.5));
+        end();
+    }
+
+    /// As if Windows had come to a halt.
+    #[test]
+    fn music_that_comes_to_a_halt_goes_on() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("halted");
+        let mut show = Show::new(Origin::File(dir.write("a.wav", tone(5))), None, false);
+        show.until(|p| is_playing(p) && p.time() > 0.3);
+        let own = |show: &Show| show.playback.now.as_ref().unwrap().opened;
+        let first = own(&show);
+        // It is on its way, so nobody touches it.
+        show.playback.set_speed(1.5);
+        assert!(show.playback.hurried.is_some() && show.playback.wakes_in().unwrap() <= HALTED.as_secs_f32());
+        show.until(|p| p.hurried.is_none());
+        assert!(own(&show) == first && show.playback.next.is_none());
+        // Whoever stands still on purpose is left alone as well, for as long as that takes.
+        show.playback.pause();
+        show.playback.set_speed(1.0);
+        show.wait(HALTED.as_millis() as u64 + 200);
+        assert!(show.playback.hurried.is_some() && own(&show) == first && show.playback.next.is_none());
+        show.playback.play();
+        show.until(|p| p.hurried.is_none());
+        assert!(own(&show) == first && show.playback.next.is_none());
+        // Now it has not got any further since then.
+        let time = show.playback.time();
+        show.playback.hurried = Some((Instant::now().checked_sub(HALTED).unwrap(), time + 0.05));
+        show.playback.watch_speed();
+        assert!(show.playback.next.is_some());
+        show.until(|p| p.next.is_none() && is_playing(p) && p.time() > time + 0.3);
+        assert!(own(&show) != first && show.playback.time() < time + 1.5 && show.news.is_empty(), "{:?}", show.news);
+        end();
+    }
+
+    /// Without it, somebody is asked, and it plays as soon as it is there.
+    #[test]
+    fn music_that_windows_does_not_know_needs_ffmpeg() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("unknown-music");
+        let mut show = Show::new(packed(&dir, "노래.ape", &silent_ape(), Level::Fast), None, false);
+        show.until(|p| matches!(p.status(), Status::NeedsTool(Need::Everything)));
+        assert!(!show.playback.is_waiting() && show.news.is_empty());
+        let Some(tool) = ffmpeg::find(None).filter(|_| media::has_speakers()) else { return end() };
+        show.playback.find = Arc::new(move || Some(tool.clone()));
+        show.playback.try_again();
+        show.until(|p| is_playing(p) && p.time() > 0.2);
+        assert!(show.playback.is_helped() && !show.playback.has_pictures() && show.news == [News::Helped], "{:?}", show.news);
         end();
     }
 

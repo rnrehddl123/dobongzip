@@ -32,7 +32,7 @@ use crate::session::{Session, StayAlive};
 use crate::setup::PICTURES;
 use crate::stills;
 use crate::subtitle;
-use crate::tree::{PAPERS, VIDEOS};
+use crate::tree::{AUDIOS, PAPERS, VIDEOS};
 
 /// "*.zip;*.7z" and so on, for the file dialogs.
 fn patterns(extensions: &[&str]) -> HSTRING {
@@ -74,16 +74,17 @@ pub fn pick_files(owner: HWND, title: &str, ours: bool, folder: Option<&Path>) -
                 let archives: Vec<&str> = extensions(false).chain(["exe"]).collect();
                 let pictures: Vec<&str> = PICTURES.into_iter().chain(["ico"]).collect();
                 let books: Vec<&str> = extensions(true).chain(PAPERS).collect();
-                let all = patterns(&[archives.as_slice(), &pictures, &books, &VIDEOS].concat());
-                let (archives, pictures, books, films) = (patterns(&archives), patterns(&pictures), patterns(&books), patterns(&VIDEOS));
+                let all = patterns(&[archives.as_slice(), &pictures, &books, &VIDEOS, &AUDIOS].concat());
+                let (archives, pictures, books, films, songs) = (patterns(&archives), patterns(&pictures), patterns(&books), patterns(&VIDEOS), patterns(&AUDIOS));
                 let all_files = HSTRING::from(tr("모든 파일", "All files"));
                 let filter = |name: &HSTRING, patterns: &HSTRING| COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) };
                 let names = [
-                    tr("압축파일, 사진, 전자책, 동영상", "Archives, pictures, books, videos"),
+                    tr("압축파일, 사진, 전자책, 동영상, 음악", "Archives, pictures, books, videos, music"),
                     tr("압축파일", "Archives"),
                     tr("사진", "Pictures"),
                     tr("전자책, TXT, PDF", "E-books, TXT, PDF"),
                     tr("동영상", "Videos"),
+                    tr("음악", "Music"),
                 ]
                 .map(HSTRING::from);
                 dialog.SetFileTypes(&[
@@ -92,6 +93,7 @@ pub fn pick_files(owner: HWND, title: &str, ours: bool, folder: Option<&Path>) -
                     filter(&names[2], &pictures),
                     filter(&names[3], &books),
                     filter(&names[4], &films),
+                    filter(&names[5], &songs),
                     COMDLG_FILTERSPEC { pszName: PCWSTR(all_files.as_ptr()), pszSpec: w!("*.*") },
                 ])?;
             } else {

@@ -280,6 +280,7 @@ pub fn open(requests: Vec<Request>, over: Option<isize>, notify: Option<Notify>)
         on_place: None,
         size: WindowSize::AsBefore,
         over,
+        small: None,
     };
     let _ = window::open(options, |waker| Box::new(JobView::new(requests, config, waker, notify)));
 }

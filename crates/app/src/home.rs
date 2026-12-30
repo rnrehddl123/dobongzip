@@ -58,7 +58,7 @@ fn split(path: &Path) -> (String, String) {
 
 /// Everything that has no picture in it gets the symbol of its own kind.
 fn is_folder(name: &str) -> bool {
-    !matches!(kind_of(name), Kind::Archive | Kind::Book | Kind::Paper | Kind::Video)
+    !matches!(kind_of(name), Kind::Archive | Kind::Book | Kind::Paper | Kind::Video | Kind::Audio)
 }
 
 /// "C:". What a drive is called might be on a disk that sleeps, or at the other end of a network.

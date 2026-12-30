@@ -24,7 +24,7 @@ use crate::decode::ImagingThread;
 use crate::facts::{self, Facts};
 use crate::factsview::{self, FactsView};
 use crate::filminfo::{Movie, Track};
-use crate::gfx::{self, Align, Color, Rect};
+use crate::gfx::{self, Align, Color, Font, Rect};
 use crate::place::Place;
 use crate::playback::{Finder, Need, News, Origin, Playback, Status};
 use crate::prompts::HEADING;
@@ -55,6 +55,12 @@ const SETTLED: f64 = 0.6;
 const LONG: f64 = 60.0;
 const EDGE: f64 = 5.0;
 
+/// What music is played on.
+pub const DECK: Color = Color::hex(0x0E1110);
+/// Width of a button among the tools of a song.
+const TOOL: f32 = 34.0;
+/// Most of the time it is over before anybody has noticed that nothing goes on.
+const PATIENCE: f64 = 0.4;
 const CRASHED: Text = Text("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.");
 
 mod command {
@@ -123,19 +129,20 @@ impl Films {
         Films { entries: nodes.iter().filter_map(entry).collect(), archive, is_inside }
     }
 
-    /// All films next to this one, and its position among them.
+    /// All films next to this one, and its position among them. If it is music, that is all music instead.
     pub fn around(file: &Path) -> Around {
         const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
         let folder = file.parent().unwrap_or(Path::new("."));
         let opened = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         // Whoever opens it may have written the name differently than it is on the disk.
         let loosely = opened.to_lowercase();
+        let kind = if kind_of(&opened) == Kind::Audio { Kind::Audio } else { Kind::Video };
         let found = std::fs::read_dir(folder)?.flatten().filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let meta = entry.metadata().ok().filter(|m| m.is_file())?;
             let size = meta.len();
             // The listing of a folder does not show the others either.
-            let is_shown = meta.file_attributes() & HIDDEN_OR_SYSTEM == 0 && kind_of_file(&name, size) == Kind::Video;
+            let is_shown = meta.file_attributes() & HIDDEN_OR_SYSTEM == 0 && kind_of_file(&name, size) == kind;
             // A file that was opened on purpose is played whatever its name says.
             let is_wanted = is_shown || name.to_lowercase() == loosely;
             is_wanted.then(|| Entry { origin: Origin::File(folder.join(&name)), name, size, has_checksum: false, node: None })
@@ -265,6 +272,11 @@ enum Answer {
     Visit,
 }
 
+/// The same as [`clock`], but always with two digits for the minutes, so that nothing moves.
+fn deck_clock(seconds: f64, whole: f64) -> String {
+    format!("{:0>5}", clock(seconds, whole))
+}
+
 /// Something that has to be said in the middle of the film.
 struct Card {
     glyph: char,
@@ -290,7 +302,9 @@ impl Card {
         let bar = if self.progress.is_some() { 40.0 } else { 0.0 };
         let source = if self.has_source { 28.0 } else { 0.0 };
         let below = if self.buttons.is_empty() { 0.0 } else { 56.0 };
-        let card = c.snapped(area.center(width, 22.0 + 30.0 + lines.max(18.0) + source + bar + below + 22.0));
+        let card = area.center(width, 22.0 + 30.0 + lines.max(18.0) + source + bar + below + 22.0);
+        // In a low window, the buttons at the top stay free as long as all of it can be seen.
+        let card = c.snapped(Rect { y: card.y.max(HEAD + 4.0).min(area.bottom() - card.h - 4.0), ..card });
         let shown = ui.glide_from(id("card"), 0.0, 1.0, 0.18);
         // Clicks on it do not reach the film.
         ui.touch(id("card"), card);
@@ -345,6 +359,65 @@ impl Card {
             }
         });
         chosen
+    }
+}
+
+// ---- music ----
+
+/// Where everything goes that is said about something that can only be heard: its name with what is known about it below, and at the
+/// right the time with the whole length below.
+#[derive(Debug)]
+struct Deck {
+    name: Rect,
+    rest: Rect,
+    time: Rect,
+    whole: Rect,
+}
+
+impl Deck {
+    const LINES: (f32, f32) = (26.0, 20.0);
+    const CLOCK: Font = Font::new(24.0, 600);
+    /// Height of the tools below it, with the line that shows where it is.
+    const FOOT: f32 = 62.0;
+    /// Height of the bar at the top in a low window.
+    const HEAD: f32 = 36.0;
+    /// A window that is lower than that has no room for subtitles of their own.
+    const LOW: f32 = 300.0;
+
+    /// Lines do not get any longer than this, however large the window is.
+    fn column(area: Rect) -> Rect {
+        area.center((area.w - 32.0).min(620.0), area.h)
+    }
+
+    /// In the middle of `room`. `clock` is how much the time needs.
+    fn new(room: Rect, clock: f32) -> Deck {
+        let column = Deck::column(room);
+        let mut left = column.center(column.w, Deck::LINES.0 + Deck::LINES.1);
+        let mut right = left.cut_right(clock, 24.0);
+        let name = left.cut_top(Deck::LINES.0, 0.0);
+        let time = right.cut_top(Deck::LINES.0, 0.0);
+        Deck { name, rest: left, time, whole: right }
+    }
+}
+
+/// What has room next to the tools of a song.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spare {
+    slider: f32,
+    has_info: bool,
+    /// For the name of the next song, or nothing.
+    peek: f32,
+}
+
+impl Spare {
+    /// `room` is what the buttons leave that are always there.
+    fn new(room: f32, has_next: bool) -> Spare {
+        let slider = if room >= 40.0 { room.min(64.0) } else { 0.0 };
+        let left = room - slider;
+        // The name of the next song says more than a button that is in the menu as well.
+        let has_info = left >= if has_next { TOOL + 150.0 } else { TOOL };
+        let left = left - 12.0 - if has_info { TOOL } else { 0.0 };
+        Spare { slider, has_info, peek: if has_next && left >= 80.0 { left } else { 0.0 } }
     }
 }
 
@@ -482,6 +555,11 @@ impl Player {
         self.entry().name.clone()
     }
 
+    /// Whoever listens to something does not want to read about films.
+    pub fn is_music(&self) -> bool {
+        kind_of(&self.entry().name) == Kind::Audio
+    }
+
     /// The film itself, if it lies on the disk.
     pub fn path(&self) -> Option<&Path> {
         match &self.entry().origin {
@@ -570,7 +648,7 @@ impl Player {
     }
 
     fn remembers(&self) -> bool {
-        self.config.remember_video && !self.config.is_secret()
+        self.config.remember_video && !self.config.is_secret() && !self.is_song()
     }
 
     /// Writes down where to go on with this film the next time, or that there is no such place.
@@ -619,15 +697,28 @@ impl Player {
         (self.menu, self.facts) = (None, None);
         self.listed.clear();
         self.arrive();
-        let name = shorten(&self.entry().name, 40);
-        self.say(ui, &name);
+        if self.is_song() {
+            // Its name is there for as long as it is played.
+            ui.s.animating = true;
+        } else {
+            let name = shorten(&self.entry().name, 40);
+            self.say(ui, &name);
+        }
     }
 
     fn go_by(&mut self, ui: &mut Ui, forward: bool) {
         match (forward, self.at) {
             (true, at) if at + 1 < self.films.entries.len() => self.go(ui, at + 1),
             (false, at) if at > 0 => self.go(ui, at - 1),
-            _ => self.say(ui, if forward { tr("마지막 동영상입니다", "This is the last video") } else { tr("첫 동영상입니다", "This is the first video") }),
+            _ => {
+                let said = match (forward, self.is_music()) {
+                    (true, false) => tr("마지막 동영상입니다", "This is the last video"),
+                    (false, false) => tr("첫 동영상입니다", "This is the first video"),
+                    (true, true) => tr("마지막 곡입니다", "This is the last track"),
+                    (false, true) => tr("첫 곡입니다", "This is the first track"),
+                };
+                self.say(ui, said);
+            }
         }
     }
 
@@ -638,6 +729,25 @@ impl Player {
 
     fn is_open(&self) -> bool {
         matches!(self.playback.status(), Status::Running)
+    }
+
+    /// There is nothing to be seen, so the page is about the song. Until it is open, its name says that.
+    fn is_song(&self) -> bool {
+        if self.is_open() { !self.playback.has_pictures() } else { self.is_music() }
+    }
+
+    /// Nothing is behind the controls of a song that they would have to make way for.
+    fn controls(&self) -> Controls {
+        if self.is_song() { Controls::Always } else { self.config.video_controls }
+    }
+
+    /// Height of the bar at the top and of the tools.
+    fn edges(&self, stage: Rect) -> (f32, f32) {
+        match self.is_song() {
+            false => (HEAD, FOOT - 18.0),
+            true if stage.h < Deck::LOW => (Deck::HEAD, Deck::FOOT),
+            true => (HEAD, Deck::FOOT),
+        }
     }
 
     fn toggle(&mut self, ui: &mut Ui) {
@@ -654,8 +764,11 @@ impl Player {
         if self.is_open() {
             self.ending = None;
             self.playback.seek(time);
-            let position = self.position();
-            self.tell(ui, position);
+            ui.s.animating = true;
+            if !self.is_song() {
+                let position = self.position();
+                self.tell(ui, position);
+            }
         }
     }
 
@@ -748,7 +861,7 @@ impl Player {
         match others[..] {
             [] => self.bring(texts),
             // Another film, and what belongs to it.
-            [film] if kind_of(&film.to_string_lossy()) == Kind::Video && film.is_file() => {
+            [film] if matches!(kind_of(&film.to_string_lossy()), Kind::Video | Kind::Audio) && film.is_file() => {
                 let film = film.clone();
                 self.coming = Some((Task::start(self.waker, move || Films::around(&film)), texts));
             }
@@ -891,18 +1004,24 @@ impl Player {
         }
         let bring = (Answer::Bring, tr("받아서 바로 재생", "Download and play"));
         let elsewhere = (Answer::Elsewhere, tr("기본 앱으로 열기", "Open in default app"));
+        let glyph = if self.is_music() { icon::MUSIC } else { icon::FILM };
         let card = match need {
+            Need::Everything if self.is_music() => {
+                let text = tr("재생을 돕는 프로그램 FFmpeg를 받으면 여기서 바로 들을 수 있습니다. 한 번만 받으면 됩니다.", "With FFmpeg, a program that helps with playback, you can listen to it right here. It only has to be downloaded once.");
+                card(glyph, tr("Windows가 모르는 형식입니다", "Windows does not know this format"), text, &[bring, elsewhere])
+            }
             Need::Everything => {
                 let text = tr("재생을 돕는 프로그램 FFmpeg를 받으면 여기서 바로 볼 수 있습니다. 한 번만 받으면 됩니다.", "With FFmpeg, a program that helps with playback, you can watch it right here. It only has to be downloaded once.");
-                card(icon::FILM, tr("Windows가 모르는 형식입니다", "Windows does not know this format"), text, &[bring, elsewhere])
+                card(glyph, tr("Windows가 모르는 형식입니다", "Windows does not know this format"), text, &[bring, elsewhere])
             }
             Need::Sound => {
                 let text = tr("화면은 나오지만 소리가 나지 않습니다. 재생을 돕는 프로그램 FFmpeg를 받으면 소리도 들을 수 있습니다. 한 번만 받으면 됩니다.", "There is a picture but no sound. With FFmpeg, a program that helps with playback, you can hear it too. It only has to be downloaded once.");
                 card(icon::MUTED, tr("Windows가 모르는 소리 형식입니다", "Windows does not know this sound format"), text, &[bring, elsewhere, (Answer::Without, tr("소리 없이 보기", "Watch without sound"))])
             }
-            Need::Wish => {
-                let text = tr("재생을 돕는 프로그램 FFmpeg가 이 컴퓨터에 없습니다. 받으면 FFmpeg로 다시 엽니다. 한 번만 받으면 됩니다.", "FFmpeg, a program that helps with playback, is not on this computer. Download it to open the video again with it. It only has to be downloaded once.");
-                card(icon::FILM, tr("FFmpeg가 없습니다", "FFmpeg is missing"), text, &[bring, elsewhere, (Answer::Without, tr("그대로 보기", "Watch as it is"))])
+            Need::Wish | Need::Speed => {
+                let text = tr("재생을 돕는 프로그램 FFmpeg가 이 컴퓨터에 없습니다. 받으면 FFmpeg로 다시 엽니다. 한 번만 받으면 됩니다.", "FFmpeg, a program that helps with playback, is not on this computer. Download it to open the file again with it. It only has to be downloaded once.");
+                let as_it_is = if self.is_music() { tr("그대로 듣기", "Listen as it is") } else { tr("그대로 보기", "Watch as it is") };
+                card(glyph, tr("FFmpeg가 없습니다", "FFmpeg is missing"), text, &[bring, elsewhere, (Answer::Without, as_it_is)])
             }
             Need::Track => {
                 let text = tr("고른 오디오 트랙은 Windows가 모르는 소리 형식입니다. 재생을 돕는 프로그램 FFmpeg를 받으면 들을 수 있습니다. 한 번만 받으면 됩니다.", "Windows does not know the sound format of this audio track. With FFmpeg, a program that helps with playback, you can hear it. It only has to be downloaded once.");
@@ -935,13 +1054,15 @@ impl Player {
         }
         for news in self.playback.update() {
             match news {
+                News::Helped if self.playback.need() == Need::Speed => self.say(ui, tr("더 빠르게 재생하려고 FFmpeg로 다시 열었습니다", "Opened again with FFmpeg to play it faster")),
                 News::Helped if self.playback.need() == Need::Wish => self.say(ui, tr("FFmpeg로 다시 열었습니다", "Opened again with FFmpeg")),
                 News::Helped if std::mem::replace(&mut self.is_told, true) => {}
                 News::Helped if matches!(self.playback.need(), Need::Sound | Need::Track) => self.say(ui, tr("Windows가 모르는 소리 형식이라 FFmpeg로 재생합니다", "Windows does not know this sound format, so FFmpeg plays it")),
                 News::Helped => self.say(ui, tr("Windows가 모르는 형식이라 FFmpeg로 재생합니다", "Windows does not know this format, so FFmpeg plays it")),
                 News::Says(text) => self.say(ui, &text),
                 News::Ended if self.config.video_loop => self.playback.play(),
-                News::Ended => self.ending = (self.at + 1 < self.films.entries.len()).then(|| Ending::new(ui, true)),
+                // What comes after a song can be seen all the time.
+                News::Ended => self.ending = (self.at + 1 < self.films.entries.len() && !self.is_song()).then(|| Ending::new(ui, true)),
             }
         }
         if let Some(found) = self.coming.as_ref().and_then(|(task, _)| task.poll()) {
@@ -951,7 +1072,7 @@ impl Player {
                 self.go(ui, at);
                 self.bring(texts);
             } else {
-                self.say(ui, tr("동영상을 열지 못했습니다", "Could not open the video"));
+                self.say(ui, tr("파일을 열지 못했습니다", "Could not open the file"));
             }
         }
         while let Ok(path) = self.picked.1.try_recv() {
@@ -992,8 +1113,16 @@ impl Player {
         ui.block(blocked || self.menu.is_some() || flight < 1.0);
         self.info.begin(ui, flight);
         let (c, view, area) = (ui.c, ui.stage(), self.film_area(ui));
+        let is_song = self.is_song();
+        // Neither of them has room in a window that was opened for a song.
+        ui.s.stretch = match self.info.level {
+            factsview::Level::Full => Some((700.0, 400.0)),
+            _ => self.card().map(|_| (560.0, 310.0)),
+        };
+        if is_song {
+            c.fill(ui.window(), 0.0, DECK.fade(flight));
         // It is behind the window, and can be seen where nothing is drawn.
-        if flight >= 1.0 && self.playback.show(c, area) {
+        } else if flight >= 1.0 && self.playback.show(c, area) {
             c.fill(Rect { h: area.y - view.y, ..view }, 0.0, Color::BLACK);
             c.fill(Rect { y: area.bottom(), h: view.bottom() - area.bottom(), ..view }, 0.0, Color::BLACK);
         } else {
@@ -1002,18 +1131,26 @@ impl Player {
         self.mouse(ui, view);
         self.keys(ui);
 
-        let (when, seconds) = (self.config.video_controls, self.config.controls_time as f64 / 10.0);
+        let (when, seconds) = (self.controls(), self.config.controls_time as f64 / 10.0);
         // They stay as long as the mouse holds on to one of them.
         let shown = self.watch.follow(ui, when, seconds, FOOT, self.menu.is_some() || self.pulled.is_some());
         let (head, foot, out) = (shown.head * flight, shown.foot * flight, self.watch.out);
         if flight >= 1.0 {
-            if let Some(text) = self.captions.at(self.playback.time()).filter(|_| self.config.video_subtitles && self.is_open()) {
+            // A song says them itself where they have no room.
+            let has_room = !is_song || view.h >= Deck::LOW;
+            if let Some(text) = self.captions.at(self.playback.time()).filter(|_| self.config.video_subtitles && self.is_open() && has_room) {
                 let lift = if when == Controls::Always { 0.0 } else { (FOOT - 22.0) * foot };
                 subtitle::draw(c, area, lift, &text, self.config.subtitle_size);
             }
-            self.middle(ui, area, if when == Controls::Near { out.foot } else { !shown.at_rest });
+            if !is_song {
+                self.middle(ui, area, if when == Controls::Near { out.foot } else { !shown.at_rest });
+            }
         }
-        self.draw_note(ui, view);
+        if !is_song {
+            self.draw_note(ui, view);
+        } else if self.card().is_none() {
+            self.deck(ui, view, flight);
+        }
         self.show_facts(ui, flight);
         // Neither of them is clickable while it fades out.
         let is_blocked = ui.is_blocked();
@@ -1064,9 +1201,10 @@ impl Player {
     /// Where the film is. Controls that never go away do not cover it.
     fn film_area(&self, ui: &Ui) -> Rect {
         let mut area = ui.stage();
-        if self.config.video_controls == Controls::Always && area.h > 320.0 {
-            area.cut_top(HEAD, 0.0);
-            area.cut_bottom(FOOT - 18.0, 0.0);
+        if self.controls() == Controls::Always && area.h > 320.0 {
+            let (head, foot) = self.edges(area);
+            area.cut_top(head, 0.0);
+            area.cut_bottom(foot, 0.0);
         }
         ui.c.snapped(area)
     }
@@ -1101,7 +1239,8 @@ impl Player {
     }
 
     fn show_facts(&mut self, ui: &mut Ui, flight: f32) {
-        if !self.info.is_needed() {
+        // The few lines that a film may have in its corner are on the page of a song anyway.
+        if !self.info.is_needed() || self.is_song() && self.info.level == factsview::Level::Brief {
             return;
         }
         let (film, movie) = (self.outlines(), self.playback.study());
@@ -1188,7 +1327,10 @@ impl Player {
         }
         // The keyboard needs it to get to the buttons of a question.
         if self.card().is_none() && factsview::is_wanted(ui) {
-            if let Some(hint) = self.info.next(ui, self.config.tab_key) {
+            if self.is_song() {
+                // The most important of it is always there.
+                self.info.toggle(ui);
+            } else if let Some(hint) = self.info.next(ui, self.config.tab_key) {
                 self.say(ui, hint);
             }
         }
@@ -1255,17 +1397,29 @@ impl Player {
 
     fn open_menu(&mut self, anchor: Rect, is_pinned: bool) {
         let (is_open, is_helped) = (self.is_open(), self.playback.is_helped());
-        let can_change = is_open && (!is_helped || self.playback.need() == Need::Wish);
+        let can_change = is_open && (!is_helped || matches!(self.playback.need(), Need::Wish | Need::Speed));
+        let is_song = self.is_song();
         let mut items = vec![
             MenuItem::new(command::HELP, Some(icon::REFRESH), tr("FFmpeg로 다시 열기", "Open again with FFmpeg")).checked(is_helped).enabled(can_change),
             MenuItem::new(command::ELSEWHERE, Some(icon::EXPORT), tr("기본 앱으로 열기", "Open in default app")),
-            MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L").enabled(is_open && self.playback.has_pictures()),
         ];
+        if !is_song {
+            items.push(MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L").enabled(is_open && self.playback.has_pictures()));
+        }
         if !self.films.is_inside {
             let label = if self.films.archive.is_some() { tr("압축파일 위치 열기", "Show archive in Explorer") } else { tr("파일 위치 열기", "Show file in Explorer") };
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
         }
         items.push(self.info.entry(command::FACTS, self.config.tab_key));
+        if is_song {
+            // As few as possible, because the window may be very low. A button is there for everything else.
+            items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
+            if !self.captions.choices().is_empty() {
+                items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
+            }
+            items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
+            return self.menu = Some(Menu::below(anchor, items));
+        }
         items.push(MenuItem::separator());
         if self.playback.sounds().len() > 1 {
             items.push(MenuItem::new(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙…", "Audio track…")).hint("A"));
@@ -1353,6 +1507,8 @@ impl Player {
                 write_down(|c| c.video_loop = repeats);
                 self.say(ui, if repeats { tr("끝나면 처음부터 다시 재생합니다", "Starts over when it ends") } else { tr("끝나면 멈춥니다", "Stops when it ends") });
             }
+            // The tools of a song never go away.
+            command::NEAR if self.is_song() => {}
             command::NEAR => {
                 let before = self.config.video_controls;
                 let next = if before == Controls::Near { self.not_near } else { Controls::Near };
@@ -1448,35 +1604,87 @@ impl Player {
 
     // ---- in the middle, and on top of everything ----
 
-    /// Something that turns while nothing goes on, a large button while the film stands still, and what stands for a film
-    /// that can only be heard. `is_wanted` says whether anybody looks for the button.
-    fn middle(&mut self, ui: &mut Ui, area: Rect, is_wanted: bool) {
-        let (c, t, now) = (ui.c, ui.t, ui.s.time);
-        let (center, is_open) = ((area.cx(), area.cy()), self.is_open());
-        if is_open && !self.playback.has_pictures() {
-            let tile = Rect::new(center.0 - 44.0, center.1 - 142.0, 88.0, 88.0);
-            c.fill(tile, 22.0, Color::WHITE.alpha(0.06));
-            c.icon(tile, icon::MUSIC, 36.0, t.dim);
-            c.text(Rect::new(area.x + 24.0, center.1 + 48.0, area.w - 48.0, 24.0), &self.entry().name, STRONG, Align::Center, t.dim);
+    /// What can be said about something that is only heard, as soon as somebody has looked into it.
+    fn specs(&mut self, ui: &mut Ui) -> Option<String> {
+        let movie = self.playback.study();
+        if !self.playback.is_studied() {
+            ui.wake_in(0.3);
         }
+        facts::about_sound(movie.as_deref()?, self.entry().size, self.playback.duration())
+    }
 
+    /// What is to be read below the name of a song, and whether that is only there for a moment.
+    fn below_name(&mut self, ui: &mut Ui, waited: f64) -> (String, bool) {
+        if let Some((text, since)) = &self.note {
+            let left = 1.0 - (ui.s.time - since);
+            if left > 0.0 {
+                ui.wake_in(left);
+                return (text.clone(), true);
+            }
+            self.note = None;
+        }
+        if let Some(text) = self.toast.read(ui) {
+            return (text, true);
+        }
+        if let Some(part) = self.playback.unpacked().filter(|_| waited > 1.0) {
+            return (format!("{} · {}%", self.unpacking(), (part * 100.0) as u32), true);
+        }
+        let is_low = ui.stage().h < Deck::LOW && self.config.video_subtitles;
+        if let Some(text) = self.captions.at(self.playback.time()).filter(|_| is_low && self.is_open()) {
+            return (text.lines().map(str::trim).collect::<Vec<_>>().join("  "), true);
+        }
+        (self.specs(ui).unwrap_or_default(), false)
+    }
+
+    /// Everything about a song between the bar at the top and the tools.
+    fn deck(&mut self, ui: &mut Ui, view: Rect, flight: f32) {
+        let (c, t) = (ui.c, ui.t);
+        let waited = self.waits(ui);
+        let (text, is_message) = self.below_name(ui, waited);
+        let length = self.playback.duration().unwrap_or(0.0);
+        // It takes as much room as it will need in the end.
+        let whole = if length > 0.0 { format!("/ {}", deck_clock(length, length)) } else { String::new() };
+        let clock = c.text_width(&deck_clock(length, length), Deck::CLOCK.tabular()).max(c.text_width(&whole, SMALL.tabular())).ceil() + 1.0;
+        let (head, foot) = self.edges(view);
+        let deck = Deck::new(Rect { y: view.y + head, h: (view.h - head - foot).max(0.0), ..view }, clock);
+        c.text(c.snapped(deck.name), &self.entry().name, STRONG, Align::Left, t.text.fade(flight));
+        c.text(c.snapped(deck.rest), &text, SMALL, Align::Left, if is_message { t.text } else { t.dim }.fade(flight));
+        c.text(c.snapped(deck.time), &deck_clock(self.playback.time(), length), Deck::CLOCK.tabular(), Align::Right, t.text.fade(flight));
+        c.text(c.snapped(deck.whole), &whole, SMALL.tabular(), Align::Right, t.dim.fade(flight));
+        if waited >= PATIENCE {
+            ui.spinner((deck.time.x - 12.0, deck.time.cy()), 6.0);
+        }
+    }
+
+    /// Since how many seconds nothing goes on.
+    fn waits(&mut self, ui: &mut Ui) -> f64 {
+        let now = ui.s.time;
         self.waits_since = self.playback.is_waiting().then(|| self.waits_since.unwrap_or(now));
-        if let Some(waited) = self.waits_since.map(|since| now - since) {
-            // Most of the time it is over before anybody has noticed.
-            const PATIENCE: f64 = 0.4;
-            if waited < PATIENCE {
-                ui.wake_in(PATIENCE - waited);
-            } else {
-                c.circle(center, 30.0, BAR.alpha(0.72));
-                ui.spinner(center, 13.0);
-                if let Some(part) = self.playback.unpacked().filter(|_| waited > 1.0) {
-                    let what = if self.playback.is_on_disk() { tr("임시 파일에 푸는 중", "Extracting to a temporary file") } else { tr("압축을 푸는 중", "Extracting") };
-                    pill(ui, center.1 + 60.0, &format!("{what} · {}%", (part * 100.0) as u32), chrome::ON_PICTURES, 1.0);
-                }
+        let waited = self.waits_since.map_or(0.0, |since| now - since);
+        if self.waits_since.is_some() && waited < PATIENCE {
+            ui.wake_in(PATIENCE - waited);
+        }
+        waited
+    }
+
+    fn unpacking(&self) -> &'static str {
+        if self.playback.is_on_disk() { tr("임시 파일에 푸는 중", "Extracting to a temporary file") } else { tr("압축을 푸는 중", "Extracting") }
+    }
+
+    /// Something that turns while nothing goes on, and a large button while the film stands still. `is_wanted` says whether
+    /// anybody looks for the button.
+    fn middle(&mut self, ui: &mut Ui, area: Rect, is_wanted: bool) {
+        let (c, t, center) = (ui.c, ui.t, (area.cx(), area.cy()));
+        let waited = self.waits(ui);
+        if waited >= PATIENCE {
+            c.circle(center, 30.0, BAR.alpha(0.72));
+            ui.spinner(center, 13.0);
+            if let Some(part) = self.playback.unpacked().filter(|_| waited > 1.0) {
+                pill(ui, center.1 + 60.0, &format!("{} · {}%", self.unpacking(), (part * 100.0) as u32), chrome::ON_PICTURES, 1.0);
             }
         }
 
-        let is_still = is_open && self.playback.is_paused() && self.waits_since.is_none() && self.ending.is_none();
+        let is_still = self.is_open() && self.playback.is_paused() && self.waits_since.is_none() && self.ending.is_none();
         let is_out = is_still && is_wanted;
         let shown = ui.glide(id("middle"), is_out as u8 as f32, 0.16);
         if shown < 0.01 {
@@ -1534,15 +1742,17 @@ impl Player {
         }
         self.info.take_back(ui, &mut self.toast);
         // Subtitles are where they would be otherwise.
-        self.toast.frame_at(ui, ui.window().y + HEAD + 74.0, chrome::ON_PICTURES);
+        if !self.is_song() || self.card().is_some() {
+            self.toast.frame_at(ui, ui.window().y + HEAD + 74.0, chrome::ON_PICTURES);
+        }
     }
 
     // ---- controls ----
 
     /// Darkens the film behind the controls towards an edge of the window, or all of it where there is no film.
     fn shade(&self, ui: &Ui, area: Rect, upwards: bool, shown: f32) {
-        let (dark, stops) = match (self.config.video_controls, upwards) {
-            (Controls::Always, _) => (Color::hex(0x0E1110), [(0.0, 1.0), (0.5, 1.0), (1.0, 1.0)]),
+        let (dark, stops) = match (self.controls(), upwards) {
+            (Controls::Always, _) => (DECK, [(0.0, 1.0), (0.5, 1.0), (1.0, 1.0)]),
             (_, true) => (Color::BLACK, [(0.0, 0.62), (0.5, 0.31), (1.0, 0.0)]),
             (_, false) => (Color::BLACK, [(0.0, 0.72), (0.5, 0.36), (1.0, 0.0)]),
         };
@@ -1553,32 +1763,35 @@ impl Player {
     /// The way back, the name of the film and the buttons of the window.
     fn head(&mut self, ui: &mut Ui, view: Rect, shown: f32, below: bool) {
         let (c, t, window) = (ui.c, ui.t, ui.window());
-        let depth = if self.config.video_controls == Controls::Always { HEAD } else { 76.0 };
+        let high = self.edges(view).0;
+        let depth = if self.controls() == Controls::Always { high } else { 76.0 };
         self.shade(ui, Rect { h: depth, ..view }, true, shown);
-        ui.drag_area(Rect { h: HEAD, ..window });
-        c.layer(Rect { h: HEAD, ..window }, 0.0, shown, || {
-            // Exactly where the listing has its arrow.
-            let back = Rect::new(10.0, 6.0, 34.0, 34.0);
+        ui.drag_area(Rect { h: high, ..window });
+        c.layer(Rect { h: high, ..window }, 0.0, shown, || {
+            // Exactly where the listing has its arrow, unless the window is too low for a listing.
+            let back = Rect::new(10.0, (high - 34.0) / 2.0, 34.0, 34.0);
             ui.no_drag(back);
             let (glyph, tip) = if below { (icon::BACK, tr("목록으로 (Esc)", "Back to list (Esc)")) } else { (icon::FOLDER, tr("폴더에서 보기 (G)", "Show in folder (G)")) };
             if ui.icon_button("leave", back, glyph, tip, true) {
                 self.leave = Some(if below { Leave::Back } else { Leave::Overview });
             }
             let taken = if ui.s.fullscreen {
-                let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, HEAD);
+                let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, high);
                 let tip = if self.came_full { tr("전체 화면 끝내기 (F)", "Exit full screen (F)") } else { tr("전체 화면 끝내기 (Esc)", "Exit full screen (Esc)") };
                 if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, tip, true) {
                     self.toggle_fullscreen(ui);
                 }
                 ui.no_drag(exit);
-                ui.caption_buttons(HEAD, false, false) + 46.0
+                ui.caption_buttons(high, false, false) + 46.0
             } else {
-                ui.caption_buttons(HEAD, true, true)
+                ui.caption_buttons(high, true, true)
             };
-            let (is_pressed, taken) = chrome::pin_button(ui, taken);
+            let (is_pressed, taken) = chrome::pin_button_in(ui, taken, high);
             if is_pressed {
                 self.command(ui, command::PIN);
             }
+            // The name of a song and what is known about it are right below.
+            let has_deck = self.is_song() && self.card().is_none();
             let mut details = Vec::new();
             if self.films.entries.len() > 1 {
                 details.push(format!("{} / {}", self.at + 1, self.films.entries.len()));
@@ -1586,7 +1799,7 @@ impl Player {
             if let Some((w, h)) = self.playback.picture_size() {
                 details.push(format!("{w} × {h}"));
             }
-            if self.entry().size > 0 {
+            if self.entry().size > 0 && !has_deck {
                 details.push(format_size(self.entry().size));
             }
             if let Some(archive) = &self.films.archive {
@@ -1594,14 +1807,17 @@ impl Player {
             }
             // They may lie above a column at the side.
             let room = view.w - (taken - ui.s.aside).max(0.0) - 72.0;
-            let width = c.text(Rect::new(54.0, 0.0, room, HEAD), &self.entry().name, STRONG, Align::Left, t.text);
-            let mut rest = Rect::new(66.0 + width, 0.0, room - width - 12.0, HEAD);
+            let mut rest = Rect::new(54.0, 0.0, room, high);
+            if !has_deck {
+                let width = c.text(rest, &self.entry().name, STRONG, Align::Left, t.text);
+                rest.cut_left(width, 12.0);
+            }
             let width = c.text(rest, &details.join("  ·  "), SMALL, Align::Left, t.dim);
             rest.cut_left(width, 0.0);
             if self.is_unchecked() && rest.w > 24.0 {
                 const TIP: Text = Text("압축을 풀지 않고 바로 읽어서, 데이터가 온전한지는 확인하지 않았습니다.\n확인하려면 압축파일 목록에서 ‘이상 없는지 검사’를 고르세요.", "It is played straight from the archive, so whether the data is intact was not checked.\nTo check it, choose ‘Test for errors’ in the archive’s list.");
                 let width = c.text(rest, tr("  ·  바로 재생 · 무결성 미확인", "  ·  direct playback · integrity not checked"), SMALL, Align::Left, t.dim);
-                let place = Rect { y: 12.0, h: HEAD - 24.0, w: width, ..rest };
+                let place = Rect { y: high / 2.0 - 11.0, h: 22.0, w: width, ..rest };
                 ui.no_drag(place);
                 let touch = ui.touch(id("unchecked"), place);
                 ui.tip(id("unchecked"), place, touch.hovered, TIP.get());
@@ -1611,6 +1827,12 @@ impl Player {
 
     /// Tools, and below them the whole film as a line.
     fn lower_controls(&mut self, ui: &mut Ui, view: Rect, shown: f32) {
+        if self.is_song() {
+            let area = Rect::new(view.x, view.bottom() - Deck::FOOT, view.w, Deck::FOOT);
+            // Clicks between them do not reach the page.
+            ui.touch(id("tools"), area);
+            return ui.c.layer(Rect { y: area.y - 40.0, h: area.h + 40.0, ..area }, 0.0, shown, || self.deck_tools(ui, area));
+        }
         let area = Rect::new(view.x, view.bottom() - FOOT, view.w, FOOT).moved(0.0, (1.0 - shown) * 18.0);
         let is_always = self.config.video_controls == Controls::Always;
         self.shade(ui, if is_always { Rect { y: area.y + 18.0, h: FOOT - 18.0, ..area } } else { area }, false, shown);
@@ -1629,7 +1851,7 @@ impl Player {
         const SLIDER: f32 = 92.0;
         const SPEED: f32 = 50.0;
         let (c, t) = (ui.c, ui.t);
-        let (is_open, has_more) = (self.is_open(), self.films.entries.len() > 1);
+        let has_more = self.films.entries.len() > 1;
         // As wide as it will get.
         let widest = self.playback.duration().map_or("0:00 / 0:00".to_string(), |whole| format!("{0} / {0}", clock(whole, whole)));
         let counter = c.text_width(&widest, SMALL_STRONG.tabular()) + 18.0;
@@ -1639,47 +1861,14 @@ impl Player {
         let bar = area.center(width, area.h);
         chrome::tool_card(ui, bar);
         let mut row = bar.inset(4.0);
-
-        if has_more && ui.icon_button("previous", row.cut_left(S, 0.0), icon::LAST_TRACK, tr("이전 동영상 (PageUp)", "Previous video (PageUp)"), self.at > 0) {
-            self.go_by(ui, false);
-        }
-        let (glyph, tip) = match (self.playback.is_over(), self.playback.is_paused()) {
-            (true, _) => (icon::RETURN, tr("처음부터 다시 (Space)", "Play again (Space)")),
-            (false, true) => (icon::PLAY, tr("재생 (Space)", "Play (Space)")),
-            (false, false) => (icon::PAUSE, tr("잠깐 멈추기 (Space)", "Pause (Space)")),
-        };
-        if ui.icon_button("play", row.cut_left(S, 0.0), glyph, tip, is_open) {
-            self.toggle(ui);
-        }
-        if has_more {
-            let is_last = self.at + 1 == self.films.entries.len();
-            if ui.icon_button("next", row.cut_left(S, 0.0), icon::NEXT_TRACK, tr("다음 동영상 (PageDown)", "Next video (PageDown)"), !is_last) {
-                self.go_by(ui, true);
-            }
-        }
+        self.steps(ui, &mut row, S);
         c.text(row.cut_left(counter, 0.0), &self.position(), SMALL_STRONG.tabular(), Align::Center, t.text);
         chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
 
-        let is_silent = self.is_muted || self.volume == 0;
-        let (glyph, tip) = if is_silent { (icon::MUTED, tr("소리 켜기 (M)", "Unmute (M)")) } else { (icon::VOLUME, tr("소리 끄기 (M)", "Mute (M)")) };
-        if ui.icon_button("mute", row.cut_left(S, 0.0), glyph, tip, true) {
-            self.mute(ui);
-        }
-        self.volume_slider(ui, row.cut_left(SLIDER, 0.0));
+        self.loudness(ui, &mut row, S, SLIDER);
         chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
 
-        let place = row.cut_left(SPEED, 0.0);
-        let touch = ui.touch(id("speed"), place);
-        ui.tip(id("speed"), place, touch.hovered, tr("재생 속도", "Speed"));
-        c.fill(place.inset_xy(2.0, 5.0), ui.style.item, if touch.hovered { t.hover } else { Color::CLEAR });
-        let is_usual = self.speed == 1.0;
-        c.text(place, &format!("{}x", self.speed), if is_usual { SMALL.tabular() } else { SMALL_STRONG.tabular() }, Align::Center, if is_usual { t.text } else { t.accent });
-        if touch.clicked {
-            self.open_speeds(place);
-        }
-        if ui.toggle_button("repeat", row.cut_left(S, 0.0), icon::REPEAT, tr("반복 재생 (R)", "Repeat (R)"), true, self.config.video_loop) {
-            self.command(ui, command::REPEAT);
-        }
+        self.speed_and_repeat(ui, &mut row, S, SPEED);
         let place = row.cut_left(S, 0.0);
         let is_read = self.config.video_subtitles && self.captions.choices().iter().any(|choice| choice.is_chosen);
         if ui.toggle_button("subtitles", place, icon::SUBTITLES, tr("자막 (C)", "Subtitles (C)"), true, is_read) {
@@ -1697,7 +1886,117 @@ impl Player {
         if ui.icon_button("fullscreen", row.cut_left(S, 0.0), glyph, tip, true) {
             self.toggle_fullscreen(ui);
         }
-        let place = row.cut_left(S, 0.0);
+        self.more(ui, &mut row, S);
+    }
+
+    /// The whole song as a line from one side to the other, and its tools below that. They end where the lines above them do.
+    fn deck_tools(&mut self, ui: &mut Ui, area: Rect) {
+        const SPEED: f32 = 46.0;
+        const GAP: f32 = 8.0;
+        let mut rows = area;
+        let line = rows.cut_top(16.0, 3.0);
+        let mut row = Deck::column(rows.cut_top(TOOL, 0.0));
+        // The signs begin where the letters do, not the buttons around them.
+        (row.x, row.w) = (row.x - 9.0, row.w + 9.0);
+        let next = self.films.entries.get(self.at + 1).map(|entry| entry.name.clone());
+        let steps = if self.films.entries.len() > 1 { 3.0 } else { 1.0 };
+        let spare = Spare::new(row.w - TOOL * (steps + 3.0) - SPEED - GAP * 2.0, next.is_some());
+
+        self.steps(ui, &mut row, TOOL);
+        row.cut_left(GAP, 0.0);
+        self.loudness(ui, &mut row, TOOL, spare.slider);
+        row.cut_left(GAP, 0.0);
+        self.speed_and_repeat(ui, &mut row, TOOL, SPEED);
+        if spare.has_info && ui.toggle_button("info", row.cut_left(TOOL, 0.0), icon::INFO, tr("자세한 정보 (Tab)", "All details (Tab)"), true, self.info.level == factsview::Level::Full) {
+            self.command(ui, command::FACTS);
+        }
+        self.more(ui, &mut row, TOOL);
+        if let Some(next) = next.filter(|_| spare.peek > 0.0) {
+            self.peek(ui, row.cut_right(spare.peek, 0.0), &next);
+        }
+        // The time below the mouse lies on top of everything else.
+        self.seek_bar(ui, Rect::new(area.x + 16.0, line.y, area.w - 32.0, line.h));
+    }
+
+    /// Says what comes next, and goes there. It asks for that when the song is over.
+    fn peek(&mut self, ui: &mut Ui, room: Rect, next: &str) {
+        let text = trf!("다음: {}", "Next: {}", Path::new(next).file_stem().unwrap_or_default().to_string_lossy());
+        let font = if self.playback.is_over() { SMALL_STRONG } else { SMALL };
+        let mut row = room;
+        let place = row.cut_right((ui.c.text_width(&text, font).ceil() + 1.0).min(room.w), 0.0);
+        let touch = ui.touch(id("peek"), place);
+        if touch.hovered {
+            ui.s.cursor = Cursor::Hand;
+        }
+        ui.tip(id("peek"), place, touch.hovered, next);
+        let color = match (self.playback.is_over(), touch.hovered) {
+            (true, _) => ui.t.accent,
+            (false, true) => ui.t.text,
+            (false, false) => ui.t.dim,
+        };
+        ui.c.text(place, &text, font, Align::Right, color);
+        if touch.clicked {
+            self.go(ui, self.at + 1);
+        }
+    }
+
+    // ---- tools that films and songs have in common ----
+
+    /// To the last one and to the next one, and what starts and stops it between them.
+    fn steps(&mut self, ui: &mut Ui, row: &mut Rect, side: f32) {
+        let (is_open, has_more) = (self.is_open(), self.films.entries.len() > 1);
+        let (previous, next) = match self.is_music() {
+            false => (tr("이전 동영상 (PageUp)", "Previous video (PageUp)"), tr("다음 동영상 (PageDown)", "Next video (PageDown)")),
+            true => (tr("이전 곡 (PageUp)", "Previous track (PageUp)"), tr("다음 곡 (PageDown)", "Next track (PageDown)")),
+        };
+        if has_more && ui.icon_button("previous", row.cut_left(side, 0.0), icon::LAST_TRACK, previous, self.at > 0) {
+            self.go_by(ui, false);
+        }
+        let (glyph, tip) = match (self.playback.is_over(), self.playback.is_paused()) {
+            (true, _) => (icon::RETURN, tr("처음부터 다시 (Space)", "Play again (Space)")),
+            (false, true) => (icon::PLAY, tr("재생 (Space)", "Play (Space)")),
+            (false, false) => (icon::PAUSE, tr("잠깐 멈추기 (Space)", "Pause (Space)")),
+        };
+        if ui.icon_button("play", row.cut_left(side, 0.0), glyph, tip, is_open) {
+            self.toggle(ui);
+        }
+        if has_more {
+            let is_last = self.at + 1 == self.films.entries.len();
+            if ui.icon_button("next", row.cut_left(side, 0.0), icon::NEXT_TRACK, next, !is_last) {
+                self.go_by(ui, true);
+            }
+        }
+    }
+
+    fn loudness(&mut self, ui: &mut Ui, row: &mut Rect, side: f32, slider: f32) {
+        let is_silent = self.is_muted || self.volume == 0;
+        let (glyph, tip) = if is_silent { (icon::MUTED, tr("소리 켜기 (M)", "Unmute (M)")) } else { (icon::VOLUME, tr("소리 끄기 (M)", "Mute (M)")) };
+        if ui.icon_button("mute", row.cut_left(side, 0.0), glyph, tip, true) {
+            self.mute(ui);
+        }
+        if slider > 0.0 {
+            self.volume_slider(ui, row.cut_left(slider, 0.0));
+        }
+    }
+
+    fn speed_and_repeat(&mut self, ui: &mut Ui, row: &mut Rect, side: f32, speed: f32) {
+        let (c, t) = (ui.c, ui.t);
+        let place = row.cut_left(speed, 0.0);
+        let touch = ui.touch(id("speed"), place);
+        ui.tip(id("speed"), place, touch.hovered, tr("재생 속도", "Speed"));
+        c.fill(place.inset_xy(2.0, 5.0), ui.style.item, if touch.hovered { t.hover } else { Color::CLEAR });
+        let is_usual = self.speed == 1.0;
+        c.text(place, &format!("{}x", self.speed), if is_usual { SMALL.tabular() } else { SMALL_STRONG.tabular() }, Align::Center, if is_usual { t.text } else { t.accent });
+        if touch.clicked {
+            self.open_speeds(place);
+        }
+        if ui.toggle_button("repeat", row.cut_left(side, 0.0), icon::REPEAT, tr("반복 재생 (R)", "Repeat (R)"), true, self.config.video_loop) {
+            self.command(ui, command::REPEAT);
+        }
+    }
+
+    fn more(&mut self, ui: &mut Ui, row: &mut Rect, side: f32) {
+        let place = row.cut_left(side, 0.0);
         if ui.icon_button("more", place, icon::MORE, tr("더 보기", "More"), true) {
             self.open_menu(place, ui.s.topmost);
         }
@@ -1762,7 +2061,7 @@ mod tests {
 
     use crate::ffmpeg::tests::made_with;
     use crate::gfx::Canvas;
-    use crate::media::tests::{ready, TINY};
+    use crate::media::tests::{ready, silent_ape, tone, TINY};
     use crate::place::Bundle;
     use crate::store::Store;
     use crate::stream::tests::Folder;
@@ -1789,8 +2088,12 @@ mod tests {
 
     impl Stage {
         fn new(films: Films, at: usize, config: &Config, tools: Tools) -> Stage {
+            Stage::sized((700.0, 500.0), films, at, config, tools)
+        }
+
+        fn sized(size: (f32, f32), films: Films, at: usize, config: &Config, tools: Tools) -> Stage {
             let player = Player::with(films, at, config, tools, Waker::none());
-            Stage { player, canvas: Canvas::offscreen(700.0, 500.0, 1.0).unwrap(), state: State::default(), began: Instant::now(), left: None }
+            Stage { player, canvas: Canvas::offscreen(size.0, size.1, 1.0).unwrap(), state: State::default(), began: Instant::now(), left: None }
         }
 
         fn frame(&mut self) {
@@ -1858,7 +2161,9 @@ mod tests {
         let info = Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
         let (tree, store) = (Arc::new(Tree::build(&info)), Arc::new(Store::files(Vec::new())));
         let bundle = Bundle { info, tree: tree.clone(), store, password: None, code_page: None, way: Vec::new(), inside: None, book: None };
-        Films::of(&Place::Archive(Rc::new(bundle)), &tree.videos_below(0))
+        // Never both of them, and films come first.
+        let nodes = [tree.videos_below(0), tree.songs_below(0)].into_iter().find(|nodes| !nodes.is_empty()).unwrap_or_default();
+        Films::of(&Place::Archive(Rc::new(bundle)), &nodes)
     }
 
     /// The device of the thread has to be gone before the thread is.
@@ -1880,6 +2185,204 @@ mod tests {
         // What somebody opens on purpose is a film whatever it is called.
         assert_eq!(around("코드.ts").unwrap().1, 4);
         assert_eq!(around("없음.mp4").unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    /// Whoever goes to the next song does not want to end up in a film.
+    #[test]
+    fn music_and_films_are_played_apart() {
+        let dir = Folder::new("apart");
+        for name in ["1.mp3", "2.mp4", "3.FLAC", "4.mkv", "10.opus", "5.ape", "글.txt", "목록.m3u", "이름 없음"] {
+            dir.write(name, "x");
+        }
+        let around = |name: &str| Films::around(&dir.0.join(name)).map(|(films, at)| (films.entries.into_iter().map(|e| e.name).collect::<Vec<_>>(), at)).unwrap();
+        let (songs, films) = (["1.mp3", "3.FLAC", "5.ape", "10.opus"].map(String::from).to_vec(), ["2.mp4", "4.mkv"].map(String::from).to_vec());
+        for (at, name) in ["1.mp3", "3.flac", "5.ape", "10.opus"].iter().enumerate() {
+            assert_eq!(around(name), (songs.clone(), at), "{name}");
+        }
+        assert_eq!((around("2.mp4"), around("4.mkv")), ((films.clone(), 0), (films, 1)));
+        // Something that nobody knows is taken for a film, as ever.
+        assert!(!around("이름 없음").0.iter().any(|name| songs.contains(name)));
+    }
+
+    #[test]
+    fn music_can_be_played_like_films() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("songs");
+        for name in ["1곡.wav", "2곡.wav", "3곡.wav"] {
+            dir.write(&format!("앨범/{name}"), tone(3));
+        }
+        let files = Films::around(&dir.0.join("앨범/1곡.wav")).unwrap().0;
+        for films in [packed(&dir, "앨범"), files] {
+            let mut stage = Stage::new(films, 0, &quiet(), no_tools());
+            stage.until(is_playing);
+            assert!(stage.player.is_music() && !stage.player.playback.has_pictures() && stage.player.card().is_none());
+            // The screen may go dark, and somebody has looked into it for what stands in the middle.
+            assert!(stage.player.screen.is_none());
+            stage.until(|p| p.playback.is_studied());
+            let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+            assert_eq!(stage.player.specs(&mut ui).as_deref(), Some("PCM  ·  44.1 kHz  ·  706 kbps  ·  모노"));
+
+            stage.press(VK_SPACE);
+            assert!(stage.player.playback.is_paused());
+            stage.press(VK_RIGHT);
+            // The time is always there, so nobody has to say it.
+            assert!((stage.time() - 2.8).abs() < 0.2 && stage.note().is_empty(), "{} {}", stage.time(), stage.note());
+            stage.press(VK_HOME);
+            assert_eq!((stage.time(), stage.note()), (0.0, ""));
+            stage.press(VK_UP);
+            assert_eq!((stage.note(), stage.player.volume), ("소리 5%", 5));
+            stage.press(VK_M);
+            assert!(stage.player.is_muted);
+
+            // What is known about it stands at the side, as for films, but all of it at once.
+            stage.press(VK_TAB);
+            assert_eq!(stage.player.info.level, factsview::Level::Full);
+            stage.until(|p| p.facts.as_ref().is_some_and(|(_, known, _)| known.is_some()));
+            let brief = |stage: &Stage| stage.player.facts.as_ref().unwrap().2.brief.iter().map(|line| (line.label, line.text.clone())).collect::<Vec<_>>();
+            let said = brief(&stage);
+            assert!(said.len() == 2 && said[0].1.starts_with("WAV  ·  0:03") && said[1].0 == "음성" && said[1].1.starts_with("PCM  ·  모노  ·  44.1 kHz"), "{said:?}");
+
+            let toast = |stage: &Stage| stage.player.toast.says(stage.state.time).unwrap_or_default().to_string();
+            stage.press(VK_PRIOR);
+            assert_eq!((stage.player.title().as_str(), toast(&stage).as_str()), ("1곡.wav", "첫 곡입니다"));
+            for title in ["2곡.wav", "3곡.wav", "3곡.wav"] {
+                stage.press(VK_NEXT);
+                assert_eq!(stage.player.title(), title);
+            }
+            assert_eq!(toast(&stage), "마지막 곡입니다");
+            stage.press(VK_TAB);
+            assert_eq!(stage.player.info.level, factsview::Level::Off);
+            stage.press(VK_PRIOR);
+            stage.until(is_playing);
+            // The next one can be seen all the time, so nothing comes up for that in the end.
+            stage.press(VK_RIGHT);
+            stage.until(|p| p.playback.is_over());
+            assert!(stage.player.ending.is_none() && stage.player.title() == "2곡.wav");
+            stage.press(VK_R);
+            stage.press(VK_SPACE);
+            stage.until(is_playing);
+            stage.press(VK_RIGHT);
+            stage.until(|p| p.playback.time() > 2.5);
+            stage.until(|p| is_playing(p) && p.playback.time() < 1.5);
+            assert!(stage.player.ending.is_none() && stage.player.title() == "2곡.wav" && stage.left.is_none());
+        }
+        end();
+    }
+
+    /// From the smallest window there is up to a full screen.
+    #[test]
+    fn a_song_has_room_in_a_low_window() {
+        for h in (148..=1440).step_by(4).map(|h| h as f32) {
+            for w in [380.0, 500.0, 700.0, 1040.0, 2560.0] {
+                let (head, foot) = (if h < Deck::LOW { Deck::HEAD } else { HEAD }, Deck::FOOT);
+                let room = Rect::new(0.0, head, w, h - head - foot);
+                for clock in [60.0, 110.0] {
+                    let deck = Deck::new(room, clock);
+                    let about = format!("{w}x{h}: {deck:?}");
+                    let Deck { name, rest, time, whole } = deck;
+                    assert!(name.y >= room.y && whole.bottom() <= room.bottom() && rest.bottom() == whole.bottom() && name.y == time.y, "{about}");
+                    // Never on top of each other, nor any longer than somebody can read.
+                    assert!(name.bottom() <= rest.y && time.bottom() <= whole.y && time.x - name.right() >= 20.0, "{about}");
+                    assert!(name.x >= 16.0 && time.right() <= w - 16.0 && time.right() - name.x <= 620.0 && name.w >= 200.0 && time.w == clock, "{about}");
+                    assert!((name.y + whole.bottom() - room.y - room.bottom()).abs() < 0.01 && (name.x + time.right() - w).abs() < 0.01, "{about}");
+                }
+            }
+        }
+        assert_eq!((deck_clock(84.0, 230.0), deck_clock(5.0, 0.0), deck_clock(3723.0, 7200.0)), ("01:24".into(), "00:05".into(), "1:02:03".into()));
+    }
+
+    #[test]
+    fn the_name_of_the_next_song_needs_room() {
+        let all = Spare { slider: 64.0, has_info: true, peek: 0.0 };
+        // Nothing at all next to the buttons, then only the slider, and what comes next before what is in the menu.
+        assert_eq!(Spare::new(20.0, true), Spare { slider: 0.0, has_info: false, peek: 0.0 });
+        assert_eq!(Spare::new(90.0, true), Spare { has_info: false, ..all });
+        assert_eq!(Spare::new(215.0, true), Spare { has_info: false, peek: 139.0, ..all });
+        assert_eq!(Spare::new(330.0, true), Spare { peek: 220.0, ..all });
+        assert_eq!(Spare::new(330.0, false), all);
+        for room in 0..700 {
+            let spare = Spare::new(room as f32, true);
+            assert!(spare.slider + spare.peek + if spare.has_info { TOOL } else { 0.0 } <= room as f32, "{room}: {spare:?}");
+        }
+    }
+
+    #[test]
+    fn a_song_is_played_in_a_low_window() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("deck");
+        let songs = ["1 노래.wav", "2 다른 노래.wav", "3 마지막 노래.wav"].map(|name| dir.write(name, tone(3)));
+        // The controls are there, whatever is set for films.
+        let config = Config { video_controls: Controls::Near, ..quiet() };
+        for size in [(500.0, 165.0), (380.0, 148.0), (1040.0, 700.0)] {
+            let mut stage = Stage::sized(size, Films::around(&songs[0]).unwrap().0, 0, &config, no_tools());
+            stage.until(|p| is_playing(p) && p.playback.is_studied());
+            assert!(stage.player.watch.out.head && stage.player.watch.out.foot && stage.player.controls() == Controls::Always);
+            // A click on the song itself does nothing, and the buttons are right below it.
+            stage.click(size.0 / 2.0, size.1 / 2.0);
+            assert!(!stage.player.playback.is_paused());
+            let left = (size.0 - (size.0 - 32.0_f32).min(620.0)) / 2.0 - 9.0;
+            let row = size.1 - Deck::FOOT + 19.0 + TOOL / 2.0;
+            stage.click(left + TOOL * 1.5, row);
+            assert!(stage.player.playback.is_paused(), "{size:?}");
+
+            // What a key does can be read below the name for a moment.
+            stage.press(VK_UP);
+            stage.canvas.begin(Color::CLEAR);
+            let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+            assert_eq!(stage.player.below_name(&mut ui, 0.0), ("소리 5%".to_string(), true));
+            stage.player.note = None;
+            assert_eq!(stage.player.below_name(&mut ui, 0.0), ("PCM  ·  44.1 kHz  ·  706 kbps  ·  모노".to_string(), false));
+            ui.end();
+            stage.canvas.end(false).unwrap();
+
+            // The next one, by its name where that has room.
+            let has_peek = size.0 >= 500.0;
+            stage.click(size.0 - left - 9.0 - 12.0, row);
+            assert_eq!(stage.player.title(), if has_peek { "2 다른 노래.wav" } else { "1 노래.wav" }, "{size:?}");
+            stage.press(VK_NEXT);
+            stage.press(VK_NEXT);
+            stage.click(size.0 - left - 9.0 - 12.0, row);
+            assert_eq!(stage.player.title(), "3 마지막 노래.wav");
+
+            // Nothing goes wrong with a column or a menu that hardly has room, and the window is asked for more of it.
+            assert_eq!(stage.state.stretch, None);
+            stage.press(VK_TAB);
+            for _ in 0..40 {
+                stage.frame();
+            }
+            assert_eq!(stage.state.stretch, Some((700.0, 400.0)));
+            stage.press(VK_TAB);
+            for _ in 0..40 {
+                stage.frame();
+            }
+            assert_eq!(stage.state.stretch, None);
+            (stage.state.input.mouse, stage.state.input.right) = ((60.0, 80.0), true);
+            stage.frame();
+            assert!(stage.player.menu.is_some());
+            stage.press(VK_ESCAPE);
+            assert!(stage.player.menu.is_none() && stage.left.is_none());
+        }
+        end();
+    }
+
+    #[test]
+    fn music_that_windows_does_not_know_can_be_asked_about() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("asked-music");
+        let song = dir.write("노래.ape", silent_ape());
+        let mut stage = Stage::new(Films::around(&song).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(|p| p.card().is_some());
+        let card = stage.player.card().unwrap();
+        assert!(card.glyph == icon::MUSIC && card.text.contains("들을 수 있습니다") && !card.text.contains("볼 수"), "{}", card.text);
+        assert_eq!(card.buttons.iter().map(|(answer, _)| *answer).collect::<Vec<_>>(), [Answer::Bring, Answer::Elsewhere]);
+        drop(stage);
+        end();
     }
 
     #[test]
@@ -2371,11 +2874,15 @@ mod tests {
         stage.until(|p| p.captions.at(0.1).is_some());
         assert_eq!(stage.player.title(), "1.mp4");
 
-        assert_eq!(stage.player.take(vec![text, other]), None);
+        assert_eq!(stage.player.take(vec![text.clone(), other]), None);
         stage.until(|p| p.title() == "2.mp4" && p.captions.choices().len() == 2 && p.captions.at(0.1).is_some());
         // What somebody has brought is shown, and not what lay next to it.
         assert_eq!(stage.player.captions.at(0.1).as_deref(), Some("Brought"));
         stage.until(is_playing);
+        // A song may come with its words as well.
+        let song = dir.write("넷/노래.wav", tone(3));
+        assert_eq!(stage.player.take(vec![text, song]), None);
+        stage.until(|p| p.title() == "노래.wav" && p.captions.choices().len() == 1);
         drop(stage);
         end();
     }

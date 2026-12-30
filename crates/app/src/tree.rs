@@ -20,6 +20,8 @@ pub enum Kind {
     Paper,
     /// To be watched.
     Video,
+    /// To be heard. Whoever goes from one film to the next does not want to come across these, and the other way round.
+    Audio,
     Program,
     Other,
 }
@@ -85,7 +87,12 @@ const PROGRAMS: &[&str] = &[
 
 /// Not every one of them can be played by Windows, but something can be done about that.
 /// `is_compressed` in the engine's `create.rs` knows the same ones, because there is no point in compressing them again.
-pub const VIDEOS: [&str; 14] = ["mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "ts", "m2ts", "flv", "mpg", "mpeg", "3gp", "ogv"];
+pub const VIDEOS: [&str; 21] = [
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "ts", "m2ts", "flv", "mpg", "mpeg", "3gp", "ogv", "mts", "vob", "asf", "rm", "rmvb", "f4v", "3g2",
+];
+
+/// Windows does not play the last three on every computer. All but `wav` are in `is_compressed` as well.
+pub const AUDIOS: [&str; 9] = ["mp3", "m4a", "aac", "flac", "wav", "wma", "opus", "ape", "ogg"];
 
 /// Files that are read here without being archives.
 pub const PAPERS: [&str; 2] = ["txt", "pdf"];
@@ -101,6 +108,8 @@ pub fn kind_of(name: &str) -> Kind {
         Kind::Paper
     } else if is(&VIDEOS) {
         Kind::Video
+    } else if is(&AUDIOS) {
+        Kind::Audio
     } else if is(PROGRAMS) {
         Kind::Program
     } else {
@@ -302,6 +311,11 @@ impl Tree {
         self.below(id, |node| node.kind == Kind::Video)
     }
 
+    /// The same for music.
+    pub fn songs_below(&self, id: u32) -> Vec<u32> {
+        self.below(id, |node| node.kind == Kind::Audio)
+    }
+
     /// Whatever is wanted below a folder, folder by folder.
     fn below(&self, id: u32, is_wanted: impl Fn(&Node) -> bool) -> Vec<u32> {
         let mut found = Vec::new();
@@ -319,13 +333,9 @@ impl Tree {
         self.first(folder, Kind::Image)
     }
 
-    /// The film that comes first when a folder is watched.
-    pub fn first_video(&self, folder: u32) -> Option<u32> {
-        self.first(folder, Kind::Video)
-    }
-
-    /// The first one of these below a folder, without looking for all of them.
-    fn first(&self, folder: u32, kind: Kind) -> Option<u32> {
+    /// The first one of these below a folder, without looking for all of them. It is the one that comes first when all of them
+    /// are played.
+    pub fn first(&self, folder: u32, kind: Kind) -> Option<u32> {
         let mut stack = vec![folder];
         while let Some(folder) = stack.pop() {
             let children = &self.get(folder).children;
@@ -513,12 +523,13 @@ pub mod tests {
 
     #[test]
     fn the_first_film_of_a_folder_is_the_one_that_comes_first() {
-        let tree = tree_of(&[("b/2.mp4", 1), ("b/10.mp4", 1), ("b/a/1.mkv", 1), ("a/x/c.avi", 1), ("a/1.jpg", 1), ("c/1.txt", 1)]);
+        let tree = tree_of(&[("b/2.mp4", 1), ("b/10.mp4", 1), ("b/a/1.mkv", 1), ("b/1.mp3", 1), ("a/x/c.avi", 1), ("a/1.jpg", 1), ("c/1.txt", 1)]);
         for folder in ["", "a", "b", "b/a", "c"] {
             let folder = tree.find(folder).unwrap();
-            assert_eq!(tree.first_video(folder), tree.videos_below(folder).first().copied());
+            assert_eq!(tree.first(folder, Kind::Video), tree.videos_below(folder).first().copied());
+            assert_eq!(tree.first(folder, Kind::Audio), tree.songs_below(folder).first().copied());
         }
-        let first = |folder: &str| tree.first_video(tree.find(folder).unwrap()).map(|film| tree.path(film));
+        let first = |folder: &str| tree.first(tree.find(folder).unwrap(), Kind::Video).map(|film| tree.path(film));
         assert_eq!((first("b").as_deref(), first("a").as_deref(), first("c")), (Some("b/2.mp4"), Some("a/x/c.avi"), None));
     }
 
@@ -535,7 +546,7 @@ pub mod tests {
         for name in ["setup.EXE", "a.url", "b.pdf.lnk", "c.wsf", "d.application", "e.settingcontent-ms"] {
             assert_eq!(kind_of(name), Kind::Program, "{name}");
         }
-        for name in ["a.log", "c.docx", "d.mp3", "url", "ts"] {
+        for name in ["a.log", "c.docx", "d.mid", "e.m3u", "url", "ts"] {
             assert_eq!(kind_of(name), Kind::Other, "{name}");
         }
         assert_eq!((kind_of("a.jpg"), kind_of("b.CBZ"), kind_of("c.Epub")), (Kind::Image, Kind::Archive, Kind::Book));
@@ -543,8 +554,29 @@ pub mod tests {
         assert_eq!((kind_of("a.mp4"), kind_of("도봉산.MKV"), kind_of("c.mp4.exe")), (Kind::Video, Kind::Video, Kind::Program));
         assert!(VIDEOS.iter().all(|e| kind_of(&format!("a.{e}")) == Kind::Video));
         assert_eq!((kind_of_file("main.TS", (1 << 20) - 1), kind_of_file("film.ts", 1 << 20), kind_of_file("a.m2ts", 1)), (Kind::Other, Kind::Video, Kind::Video));
+        assert_eq!((kind_of("a.mp3"), kind_of("도봉산.FLAC"), kind_of("c.mp3.exe")), (Kind::Audio, Kind::Audio, Kind::Program));
+        assert!(AUDIOS.iter().all(|e| kind_of(&format!("a.{e}")) == Kind::Audio && !VIDEOS.contains(e)));
         // Whatever Windows opens with this program has to be known here.
         assert!(crate::setup::PICTURES.iter().all(|e| kind_of(&format!("a.{e}")) == Kind::Image));
+    }
+
+    /// What was packed once does not get any smaller. The engine has a list of its own, and knows nothing about this one.
+    #[test]
+    fn the_engine_knows_the_same_films_and_songs() {
+        let source = include_str!("../../engine/src/create.rs");
+        let own = source.split("fn is_compressed(").nth(1).unwrap().split("\n}").next().unwrap();
+        for extension in VIDEOS.iter().chain(&AUDIOS) {
+            // Nobody has packed what is in these.
+            assert_eq!(own.contains(&format!("\"{extension}\"")), *extension != "wav", "{extension}");
+        }
+    }
+
+    #[test]
+    fn films_and_music_are_not_mixed() {
+        let tree = tree_of(&[("a/1.mp3", 1), ("a/2.mp4", 1), ("a/3.flac", 1), ("a/4.mkv", 1), ("b/5.opus", 1)]);
+        let names = |nodes: Vec<u32>| nodes.into_iter().map(|n| tree.path(n)).collect::<Vec<_>>();
+        assert_eq!(names(tree.videos_below(0)), ["a/2.mp4", "a/4.mkv"]);
+        assert_eq!(names(tree.songs_below(0)), ["a/1.mp3", "a/3.flac", "b/5.opus"]);
     }
 
     #[test]

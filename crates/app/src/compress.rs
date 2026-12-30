@@ -593,6 +593,7 @@ pub fn open(sources: Vec<PathBuf>) {
         on_place: None,
         size: WindowSize::AsBefore,
         over: None,
+        small: None,
     };
     let _ = window::open(options, |_: Waker| Box::new(CompressWindow { form, expert }));
 }

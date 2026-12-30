@@ -578,7 +578,7 @@ fn reader(page: &mut Page) {
 
 fn videos(page: &mut Page, picked: &Picked) {
     page.heading(tr("동영상을 열 때", "Opening videos"));
-    page.switch(All, tr("동영상도 여기서 보기", "Play videos here"), tr("압축을 풀지 않고 재생합니다 · 끄면 기본 앱으로 엽니다", "Plays them without extracting · if off, in the default app"), |c| &mut c.open_videos);
+    page.switch(All, tr("동영상과 음악도 여기서 재생", "Play videos and music here"), tr("압축을 풀지 않고 재생합니다 · 끄면 기본 앱으로 엽니다", "Plays them without extracting · if off, in the default app"), |c| &mut c.open_videos);
     page.switch(All, tr("반복해서 보기", "Repeat"), tr("끝까지 보면 처음부터 다시 재생합니다", "Starts over when the video ends"), |c| &mut c.video_loop);
     page.switch(All, tr("보던 곳 기억하기", "Remember where I stopped"), tr("다음에 열면 그곳부터 이어서 재생합니다 · 1분이 넘는 동영상만", "Continues from there next time · only for videos longer than a minute"), |c| &mut c.remember_video);
     let percent = |n| format!("{n}%");
