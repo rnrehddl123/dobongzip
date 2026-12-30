@@ -3,13 +3,17 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::crc::Crc;
 use crate::lang::tr;
-use crate::platform::file::{self, Rename, Stamp, DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FOR_ALL};
+use crate::platform::file::{
+    self, Rename, Stamp, DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FOR_ALL,
+};
 use crate::platform::path::plain_path;
+use crate::platform::volume;
 use crate::util;
 
 /// The same for all names of a file, as long as it exists.
@@ -59,6 +63,18 @@ impl Seen {
     pub fn of_file(file: &File) -> io::Result<Seen> {
         let meta = file.metadata()?;
         Ok(Seen { id: id_of(file).ok(), size: meta.len(), modified: Stamp::of(&meta).modified })
+    }
+
+    /// Of what is at the path itself, even if that is a link.
+    pub fn at(path: &Path) -> io::Result<Seen> {
+        Seen::of_file(&grip(path, FILE_READ_ATTRIBUTES, FOR_ALL)?)
+    }
+
+    /// Whether a file that has been there all along is still the same, so that it may be replaced as the user wants it. Nobody has closed it
+    /// in between, so there is no reason for another time, not even for a rounded one. Where files have no numbers, or none that last, length
+    /// and time have to do: otherwise, nothing could be replaced there at all.
+    pub fn is_still(&self, now: &Seen) -> bool {
+        self.number() == now.number() && (self.size, self.modified) == (now.size, now.modified)
     }
 
     pub fn is(&self, file: &File) -> io::Result<bool> {
@@ -128,18 +144,42 @@ fn are_same(file: &File, other: &File) -> io::Result<Option<Seen>> {
 
 /// Creates a file that nobody else can write to as long as it is open here, and that [`delete_open`] can remove.
 pub(crate) fn create_own(path: &Path) -> io::Result<File> {
+    create_for(path, FILE_SHARE_READ | FILE_SHARE_DELETE)
+}
+
+/// The same for [`Own::keep`]: until it is closed, nobody else can move or delete it either.
+pub(crate) fn create_kept(path: &Path) -> io::Result<File> {
+    create_for(path, FILE_SHARE_READ)
+}
+
+fn create_for(path: &Path, share: u32) -> io::Result<File> {
     // Some folders let everybody put something in and take nothing out.
-    create_movable(path).or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { file::create(path, 0) } else { Err(e) })
+    file::create(path, DELETE, share).or_else(|e| if e.kind() == io::ErrorKind::PermissionDenied { file::create(path, 0, share) } else { Err(e) })
 }
 
-/// The same, but it is an error in a folder where nobody could give it another name later.
+/// Like [`create_own`], but it is an error in a folder where nobody could give it another name later.
 pub(crate) fn create_movable(path: &Path) -> io::Result<File> {
-    file::create(path, DELETE)
+    file::create(path, DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE)
 }
 
-/// A finished file from here that is still to get its real name, or to be deleted again. As soon as it is closed, others can move it,
-/// delete it or put another one in its place. That is why it is found by its number from then on, or never let go where numbers do not
-/// last, and it is always this very file that gets the name or goes away.
+/// Whether what is in a file is still what was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    /// The hand that has written it still holds it, so nobody else has had a chance to write to it.
+    Written,
+    /// The same, but it does not get its name by that hand. See [`Own::step_back`].
+    Refused,
+    /// It has been read again, and has been held ever since.
+    Proven,
+    /// It was closed. Even if it is held by now, somebody could have written to it before that.
+    Open,
+    /// Somebody else has written something else into it, so it is not from here any more.
+    Lost,
+}
+
+/// A finished file from here that is still to get its real name, or to be deleted again. As soon as it is closed, others can write to it, move
+/// it, delete it or put another one in its place. That is why it is found by its number from then on, or never let go where numbers do not
+/// last, and it is always this very file that gets the name or goes away. Best of all is not to close it before that, see [`Own::keep`].
 pub(crate) struct Own {
     pub path: PathBuf,
     /// How to recognize it. `None` if nobody can tell.
@@ -148,21 +188,61 @@ pub(crate) struct Own {
     link: Option<File>,
     /// As long as this is there, nobody else can write to the file, move it or delete it.
     held: Option<File>,
+    /// The checksum of what was written, for [`Own::prove`]. `None` if nobody has added it up.
+    pub sum: Option<u32>,
+    trust: Trust,
 }
 
 impl Own {
+    /// Whether the number of a file leads back to it after it was closed, so that [`Own::let_go`] would work.
+    pub fn can_be_found(file: &File) -> bool {
+        has_way_back(Seen::of_file(file).ok())
+    }
+
     /// Closes a file that has just been written. Some servers only get all of it then, and not every one lets anybody rename it before.
     pub fn close(file: File, path: PathBuf) -> Own {
-        let seen = Seen::of_file(&file).ok();
-        // To open it once more takes longer than anything else here, and there may be many thousands of files.
-        let has_number = can(Ability::Reopen) && seen.is_some_and(|seen| seen.number().is_some());
-        let link = if has_number { None } else { again(&file, &path, FILE_READ_ATTRIBUTES, FOR_ALL).ok() };
-        drop(file);
-        meanwhile(&path);
-        let mut own = Own { path, seen, link, held: None };
-        // Somebody may be looking at it right now. Whoever needs it tries again.
-        let _ = own.hold();
+        let mut own = Own { path, seen: Seen::of_file(&file).ok(), link: None, held: Some(file), sum: None, trust: Trust::Written };
+        own.shut();
         own
+    }
+
+    /// Goes on holding a file from [`create_kept`] by the hand that has written it. No other hand could take over from that one: whoever keeps
+    /// others from writing cannot open it as long as it is there, and somebody could be faster after that. So nobody has a chance to change it
+    /// before it has its name, and nothing has to be read again. For `sum`, see [`Own::sum`].
+    pub fn keep(file: File, path: PathBuf, sum: Option<u32>) -> Own {
+        // A server may still be waiting for some of it, and then it could be too late for the file that has to make room.
+        let is_there = !(file::is_remote(&file) || volume::is_remote(&path)) || file.sync_all().is_ok();
+        let mut own = Own { path, seen: Seen::of_file(&file).ok(), link: None, held: Some(file), sum, trust: Trust::Written };
+        if !is_there {
+            own.shut();
+        }
+        own
+    }
+
+    /// Closes the hand that has written it, and tries to hold it by another one. In between, others can do anything to it.
+    fn shut(&mut self) {
+        let Some(file) = self.held.take() else { return };
+        // To open it once more takes longer than anything else here, and there may be many thousands of files.
+        self.link = if has_way_back(self.seen) { None } else { again(&file, &self.path, FILE_READ_ATTRIBUTES, FOR_ALL).ok() };
+        self.trust = Trust::Open;
+        drop(file);
+        meanwhile(&self.path);
+        // Somebody may be looking at it right now. Whoever needs it tries again.
+        let _ = self.hold();
+    }
+
+    fn is_written(&self) -> bool {
+        matches!(self.trust, Trust::Written | Trust::Refused)
+    }
+
+    /// Not every drive gives a file its name before the hand that has written it is closed. If that is why [`Own::rename`] has not worked, this
+    /// closes it, and it is worth trying again after [`Own::prove`]. Otherwise it is false.
+    pub fn step_back(&mut self) -> bool {
+        let is_refused = self.trust == Trust::Refused;
+        if is_refused {
+            self.shut();
+        }
+        is_refused
     }
 
     /// For another name that Windows has just given to the `original`. An error if something else has that name by now.
@@ -170,10 +250,11 @@ impl Own {
         meanwhile(&path);
         let link = grip(&path, FILE_READ_ATTRIBUTES, FOR_ALL)?;
         let seen = are_same(original, &link)?.ok_or_else(another_one)?;
-        Ok(Own { path, seen: Some(seen), link: Some(link), held: None })
+        Ok(Own { path, seen: Some(seen), link: Some(link), held: None, sum: None, trust: Trust::Open })
     }
 
-    /// From here on, nobody else can do anything to it but read. Whatever has happened to it before is an error.
+    /// From here on, nobody else can do anything to it but read. It is an error if it is not the same file any more, or has another length.
+    /// What else may have happened to it before, only [`Own::prove`] can tell.
     pub fn hold(&mut self) -> io::Result<&File> {
         let held = match self.held.take() {
             Some(held) => held,
@@ -186,6 +267,41 @@ impl Own {
         };
         self.link = None;
         Ok(self.held.insert(held))
+    }
+
+    /// Closes it until somebody wants to have it again. False if only an open hand leads back to it, and then it stays open.
+    pub fn let_go(&mut self) -> bool {
+        if has_way_back(self.seen) {
+            (self.held, self.link) = (None, None);
+            if self.trust != Trust::Lost {
+                self.trust = Trust::Open;
+            }
+        }
+        !self.is_open()
+    }
+
+    /// Whether there is anything open for it here.
+    pub fn is_open(&self) -> bool {
+        self.held.is_some() || self.link.is_some()
+    }
+
+    /// Makes sure that there is still in it what was written, and that it stays so. It only has to be read for that if it was closed, because
+    /// length and time can look the same after somebody else has written to it. If there is something else in it, it belongs to them.
+    pub fn prove(&mut self, proceed: impl Fn() -> bool) -> io::Result<()> {
+        let sum = match (self.trust, self.sum) {
+            (Trust::Lost, _) => return Err(another_one()),
+            (Trust::Open, Some(sum)) => sum,
+            _ => return self.hold().map(drop),
+        };
+        let path = self.path.clone();
+        if sum_of(self.hold()?, &path, proceed)? != sum {
+            // As soon as it is let go, maybe nothing else leads to it any more.
+            self.path = self.place();
+            (self.held, self.trust) = (None, Trust::Lost);
+            return Err(another_one());
+        }
+        self.trust = Trust::Proven;
+        Ok(())
     }
 
     fn open(&self) -> io::Result<(File, Seen)> {
@@ -221,8 +337,22 @@ impl Own {
 
     /// See [`rename_open`].
     pub fn rename(&mut self, target: &Path, way: Option<Way>) -> io::Result<()> {
+        let is_written = self.is_written();
         let file = self.hold()?;
-        rename_open(file, target, way)?;
+        let result = if is_written && !can(Ability::NameOpen) { Err(io::ErrorKind::Unsupported.into()) } else { rename_open(file, target, way) };
+        if let Err(e) = result {
+            // To close it and read it again only helps if it is not about the other file.
+            let is_about_other = match way {
+                Some(Way::Newer) => true,
+                Some(Way::Older) => grip(target, DELETE | FILE_READ_ATTRIBUTES, 0).is_err_and(|e| util::is_in_use(&e)),
+                None => e.kind() == io::ErrorKind::AlreadyExists,
+            };
+            if is_written && !is_about_other {
+                self.trust = Trust::Refused;
+            }
+            return Err(e);
+        }
+        let file = self.hold()?;
         // On memory cards, a new name makes another file of it.
         let now = Seen::of_file(file).ok();
         self.seen = now.or(self.seen);
@@ -230,14 +360,26 @@ impl Own {
         Ok(())
     }
 
-    /// Deletes it again. If somebody else has done so already, that is no problem.
+    /// Deletes it again. If somebody else has done so already, that is no problem. What others have written into it stays, and so does what
+    /// nobody can read: if it was closed, it is only from here for certain if there is still in it what was written.
     pub fn remove(&mut self) -> io::Result<()> {
         let path = self.path.clone();
-        match self.hold() {
-            Ok(file) => delete_protected(file, &path),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
+        if self.trust == Trust::Lost {
+            return Err(another_one());
         }
+        match self.hold() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        self.prove(|| true)?;
+        let result = delete_protected(self.hold()?, &path);
+        if result.is_err() && self.is_written() {
+            // Maybe another hand may do that.
+            self.shut();
+            return self.remove();
+        }
+        result
     }
 
     /// Where to look for it. Somebody may have moved it.
@@ -249,6 +391,31 @@ impl Own {
         let found = if self.held.is_none() && self.link.is_none() { self.find(FILE_READ_ATTRIBUTES, FOR_ALL).ok() } else { None };
         let moved = self.held.as_ref().or(self.link.as_ref()).or(found.as_ref()).filter(|hand| !is_there(hand));
         moved.and_then(path_of).unwrap_or_else(|| self.path.clone())
+    }
+}
+
+/// See [`Own::can_be_found`].
+fn has_way_back(seen: Option<Seen>) -> bool {
+    can(Ability::Reopen) && seen.is_some_and(|seen| seen.number().is_some())
+}
+
+/// The checksum of what is in a file that is held here, from its beginning.
+fn sum_of(held: &File, path: &Path, proceed: impl Fn() -> bool) -> io::Result<u32> {
+    #[cfg(test)]
+    tests::READ_AGAIN.set(tests::READ_AGAIN.get() + 1);
+    // The hand that holds it may not read.
+    let mut file = again(held, path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE)?;
+    let size = held.metadata()?.len();
+    let mut buffer = util::try_vec(size.clamp(1, 1 << 20) as usize).ok_or(io::ErrorKind::OutOfMemory)?;
+    let mut crc = Crc::default();
+    loop {
+        if !proceed() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match file.read(&mut buffer)? {
+            0 => return Ok(crc.value()),
+            count => crc.update(&buffer[..count]),
+        }
     }
 }
 
@@ -515,6 +682,8 @@ pub(crate) mod tests {
     thread_local! {
         static INTRUDER: RefCell<Option<Intruder>> = const { RefCell::new(None) };
         static MISSING: Cell<&'static [Ability]> = const { Cell::new(&[]) };
+        /// How often this thread has read a finished file again. For a large one on a slow disk, that takes as long as writing it.
+        pub static READ_AGAIN: Cell<u32> = const { Cell::new(0) };
     }
 
     pub fn meanwhile(path: &Path) {
@@ -955,7 +1124,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("dz-by-name-{}", util::unique_id()));
         fs::create_dir_all(&dir).unwrap();
         let [path, target, moved] = ["1.tmp", "a.txt", "moved.bin"].map(|name| dir.join(name));
-        let caught = |seen: Option<Seen>| Own { path: path.clone(), seen, link: None, held: None };
+        let caught = |seen: Option<Seen>| Own { path: path.clone(), seen, link: None, held: None, sum: None, trust: Trust::Open };
         fs::write(&path, "mine").unwrap();
         let seen = Seen::of(&path).unwrap();
         // Nobody could tell whether it is the one.
@@ -1007,6 +1176,80 @@ pub(crate) mod tests {
             assert!(!known(Some(5), 3, day, false).is_another(&other) && !at(Some(5), 3, day).is_another(&other));
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Between two hands, there is always a moment for others. So there is only one, as long as the drive goes along with that.
+    #[test]
+    fn a_kept_file_is_in_nobody_elses_hands() {
+        let dir = std::env::temp_dir().join(format!("dz-kept-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let [path, target, moved] = ["1.tmp", "a.txt", "moved.bin"].map(|name| dir.join(name));
+        let keep = || {
+            let mut file = create_kept(&path).unwrap();
+            file.write_all(b"mine").unwrap();
+            let mut crc = Crc::default();
+            crc.update(b"mine");
+            Own::keep(file, path.clone(), Some(crc.value()))
+        };
+        let is_untouched = |own: &Own| {
+            let is_open_to_others = File::options().write(true).open(&own.path).is_ok() || fs::rename(&own.path, &moved).is_ok() || fs::remove_file(&own.path).is_ok();
+            !is_open_to_others && fs::read(&own.path).unwrap() == b"mine"
+        };
+        for missing in [&[][..], &[Ability::FreeNames], &[Ability::Numbers], &[Ability::Reopen]] {
+            without(missing, || {
+                READ_AGAIN.set(0);
+                fs::write(&target, "old").unwrap();
+                let mut own = with_intruder(|path| panic!("{path:?} was closed"), keep);
+                assert!(is_untouched(&own));
+                own.prove(|| false).unwrap();
+                // Somebody is still using the old one. To read the new one again would not change that.
+                let reader = hold(&target).unwrap();
+                assert!([Way::Newer, Way::Older].iter().all(|way| own.rename(&target, Some(*way)).is_err()) && !own.step_back() && is_untouched(&own));
+                drop(reader);
+                assert!(own.rename(&target, None).is_err() && !own.step_back());
+                own.rename(&target, Some(Way::Older)).unwrap();
+                assert!(is_untouched(&own) && own.seen.unwrap().is(&look_at(&target).unwrap()).unwrap());
+                own.remove().unwrap();
+                drop(own);
+                let mut own = keep();
+                own.remove().unwrap();
+                drop(own);
+                assert_eq!((path.exists(), target.exists(), READ_AGAIN.get()), (false, false, 0), "{missing:?}");
+            });
+        }
+
+        // Where it has to be closed first, it is read again, once.
+        without(&[Ability::NameOpen], || {
+            READ_AGAIN.set(0);
+            let mut own = keep();
+            assert!(own.rename(&target, None).is_err() && own.step_back() && !own.step_back());
+            own.prove(|| true).unwrap();
+            own.rename(&target, None).unwrap();
+            own.remove().unwrap();
+            drop(own);
+            assert_eq!((path.exists(), target.exists(), READ_AGAIN.get()), (false, false, 1));
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What was there before is only replaced if it is exactly what it was. That is not about a drive that rounds the time of a new file.
+    #[test]
+    fn what_makes_room_has_to_be_exactly_the_same() {
+        let known = |number: Option<(u128, bool)>, size, modified| Seen { id: number.map(|(number, lasts)| FileId { volume: 1, number, lasts }), size, modified };
+        let second = 10_000_000;
+        // With a number that lasts, all three count.
+        let old = known(Some((5, true)), 3, 5 * second);
+        assert!(old.is_still(&old));
+        for other in [known(Some((6, true)), 3, 5 * second), known(None, 3, 5 * second), known(Some((5, true)), 4, 5 * second), known(Some((5, true)), 3, 6 * second)] {
+            assert!(!old.is_still(&other) && !other.is_still(&old), "{other:?}");
+        }
+        assert!(old.looks_like(&known(None, 3, 6 * second)));
+        // Without one, it is still replaced as the user wants it, as long as length and time are the same.
+        for number in [None, Some((5, false))] {
+            let old = known(number, 3, 5 * second);
+            assert!(old.is_still(&old) && old.is_still(&known(Some((6, false)), 3, 5 * second)));
+            assert!([(4, 5 * second), (3, 6 * second), (3, 5 * second + 1)].iter().all(|(size, modified)| !old.is_still(&known(number, *size, *modified))));
+        }
     }
 
     #[test]

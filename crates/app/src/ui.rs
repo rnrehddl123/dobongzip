@@ -37,6 +37,8 @@ pub struct Input {
     pub down: bool,
     pub pressed: bool,
     pub released: bool,
+    /// Nobody has let go of the button. Something else has taken the mouse away, so whatever was held is let go, but not clicked.
+    pub cancelled: bool,
     pub double: bool,
     pub right: bool,
     pub middle: bool,
@@ -66,6 +68,7 @@ impl Default for Input {
             down: false,
             pressed: false,
             released: false,
+            cancelled: false,
             double: false,
             right: false,
             middle: false,
@@ -90,8 +93,13 @@ impl Input {
         self.mouse = OUTSIDE;
     }
 
+    /// Somebody has let go of the button, and means what lies under the mouse.
+    fn is_let_go(&self) -> bool {
+        self.released && !self.cancelled
+    }
+
     /// Whether there is anything that [`Input::finish`] is going to forget.
-    fn is_event(&self) -> bool {
+    pub fn is_event(&self) -> bool {
         let clicked = self.pressed || self.released || self.right || self.middle || self.back || self.forward;
         clicked || self.wheel != 0.0 || !self.keys.is_empty() || !self.text.is_empty()
     }
@@ -100,6 +108,7 @@ impl Input {
     pub fn finish(&mut self) {
         self.pressed = false;
         self.released = false;
+        self.cancelled = false;
         self.double = false;
         self.right = false;
         self.middle = false;
@@ -355,14 +364,12 @@ impl<'a> Ui<'a> {
 
     /// Like [`Ui::glide`], starting at `first` when it is new.
     pub fn glide_from(&mut self, id: Id, first: f32, target: f32, seconds: f32) -> f32 {
+        if self.style.static_mode {
+            return self.put(id, target);
+        }
         let frames = self.s.frames;
         let anim = self.s.anims.entry(id).or_insert(Anim { value: first, speed: 0.0, used: frames });
         anim.used = frames;
-        if self.style.static_mode {
-            // Kept up to date for whoever changes the design meanwhile.
-            (anim.value, anim.speed) = (target, 0.0);
-            return target;
-        }
         let rest = target - anim.value;
         if rest.abs() < 0.001 * target.abs().max(1.0) {
             anim.value = target;
@@ -373,15 +380,20 @@ impl<'a> Ui<'a> {
         anim.value
     }
 
+    /// Brings such a value to `target` at once, and asks for no other frame. It is kept up to date for whoever lets it glide again.
+    pub fn put(&mut self, id: Id, target: f32) -> f32 {
+        self.s.anims.insert(id, Anim { value: target, speed: 0.0, used: self.s.frames });
+        target
+    }
+
     /// Springy variant that overshoots a little.
     pub fn spring_from(&mut self, id: Id, first: f32, target: f32) -> f32 {
+        if self.style.static_mode {
+            return self.put(id, target);
+        }
         let frames = self.s.frames;
         let anim = self.s.anims.entry(id).or_insert(Anim { value: first, speed: 0.0, used: frames });
         anim.used = frames;
-        if self.style.static_mode {
-            (anim.value, anim.speed) = (target, 0.0);
-            return target;
-        }
         // Small steps keep the spring stable when a frame takes long.
         let mut left = self.s.dt.min(0.1);
         while left > 0.0 {
@@ -453,7 +465,7 @@ impl<'a> Ui<'a> {
         Touch {
             hovered: over && free,
             held: mine && self.s.input.down,
-            clicked: mine && over && self.s.input.released,
+            clicked: mine && over && self.s.input.is_let_go(),
             double: pressed && self.s.input.double,
             right: over && self.s.input.right,
             pressed,
@@ -1230,7 +1242,7 @@ impl Menu {
                     if touch.hovered && has_moved && item.enabled {
                         current = Some(i);
                     }
-                    if item.enabled && (touch.clicked || row.contains(ui.s.input.mouse) && ui.s.input.released) {
+                    if item.enabled && (touch.clicked || row.contains(ui.s.input.mouse) && ui.s.input.is_let_go()) {
                         result = MenuResult::Chosen(item.id);
                     }
                     if current == Some(i) {
@@ -1360,6 +1372,41 @@ mod tests {
         // The next click counts.
         assert_eq!(frame(true, false).0, None);
         assert!(matches!(frame(false, true), (Some(0..=3), true)));
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    /// Another window may take the mouse away while it lies on something.
+    #[test]
+    fn whatever_is_taken_away_is_not_clicked() {
+        let c = Canvas::offscreen(400.0, 300.0, 1.0).unwrap();
+        let mut state = State::default();
+        state.input.mouse = (20.0, 20.0);
+        let mut frame = |pressed, released, cancelled| {
+            (state.input.pressed, state.input.released, state.input.cancelled) = (pressed, released, cancelled);
+            state.input.down = pressed;
+            let mut ui = Ui::begin(&c, DARK, &mut state);
+            let touch = ui.touch(id("button"), Rect::new(10.0, 10.0, 50.0, 50.0));
+            ui.end();
+            assert!(!state.input.released && !state.input.cancelled);
+            (touch.held, touch.clicked, state.captured.is_some())
+        };
+        frame(false, false, false);
+        assert_eq!(frame(true, false, false), (true, false, true));
+        // Nothing holds on to it any more, and the next click counts again.
+        assert_eq!(frame(false, true, true), (false, false, false));
+        assert_eq!([frame(true, false, false), frame(false, true, false)], [(true, false, true), (false, true, false)]);
+
+        // Menus also listen to a button that went down before they were there.
+        let mut menu = Menu::at((10.0, 10.0), (0..3).map(|i| MenuItem::new(i, None, "항목")).collect());
+        let mut choose = |released, cancelled| {
+            (state.input.mouse, state.input.released, state.input.cancelled) = ((60.0, 30.0), released, cancelled);
+            let mut ui = Ui::begin(&c, DARK, &mut state);
+            let result = menu.frame(&mut ui);
+            ui.end();
+            matches!(result, MenuResult::Chosen(_))
+        };
+        assert_eq!([choose(false, false), choose(true, true), choose(true, false)], [false, false, true]);
         drop(c);
         crate::gfx::shutdown();
     }

@@ -647,6 +647,11 @@ fn with_shared<T>(work: impl FnOnce(&mut Shared) -> Result<T>) -> Result<T> {
     })
 }
 
+/// Microsoft Basic Render Driver on Windows 10 without a GPU driver can report `Flags == 0`, so check its PCI ID as well.
+fn is_software_adapter(about: &DXGI_ADAPTER_DESC1) -> bool {
+    about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (about.VendorId, about.DeviceId) == (0x1414, 0x8c)
+}
+
 /// The first of these drivers that works, and whether it leaves all of the work to the processor.
 unsafe fn new_device(drivers: &[D3D_DRIVER_TYPE]) -> Result<(IDXGIDevice1, bool)> {
     let mut d3d: Option<ID3D11Device> = None;
@@ -661,17 +666,22 @@ unsafe fn new_device(drivers: &[D3D_DRIVER_TYPE]) -> Result<(IDXGIDevice1, bool)
     let device: IDXGIDevice1 = d3d.ok_or(E_FAIL)?.cast()?;
     // Without a driver for the graphics card, Windows offers the same renderer as if it were hardware.
     let about = device.GetAdapter().and_then(|adapter| adapter.cast::<IDXGIAdapter1>()?.GetDesc1());
-    is_software |= about.is_ok_and(|about| about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+    is_software |= about.is_ok_and(|about| is_software_adapter(&about));
     Ok((device, is_software))
 }
 
 fn gpu() -> Result<Rc<Gpu>> {
+    gpu_by(&[D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP])
+}
+
+/// The one that this thread has already, or else a new one by the first of these drivers that works.
+fn gpu_by(drivers: &[D3D_DRIVER_TYPE]) -> Result<Rc<Gpu>> {
     with_shared(|shared| {
         if let Some(gpu) = &shared.gpu {
             return Ok(gpu.clone());
         }
         unsafe {
-            let (dxgi_device, is_software) = new_device(&[D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP])?;
+            let (dxgi_device, is_software) = new_device(drivers)?;
             dxgi_device.SetMaximumFrameLatency(1)?;
             let dxgi_factory: IDXGIFactory2 = dxgi_device.GetAdapter()?.GetParent()?;
             let device = shared.factory.CreateDevice(&dxgi_device)?;
@@ -693,6 +703,13 @@ pub fn forget_device(lost: Option<&Canvas>) {
         }
         Ok(())
     });
+}
+
+/// From here on, this thread draws as if the computer had no graphics card.
+#[cfg(test)]
+pub fn go_without_card() {
+    forget_device(None);
+    assert!(gpu_by(&[D3D_DRIVER_TYPE_WARP]).unwrap().is_software);
 }
 
 /// Releases everything while the graphics libraries are still loaded. Leaving it to the end of the process crashes them.
@@ -897,6 +914,7 @@ pub struct Canvas {
     pub scale: f32,
     /// Size in DIPs.
     pub size: (f32, f32),
+    pixels: (u32, u32),
     texts: RefCell<HashMap<u64, Rc<CachedText>>>,
     shadows: RefCell<HashMap<(u32, u32), Image>>,
     glows: RefCell<HashMap<u32, Image>>,
@@ -985,6 +1003,7 @@ impl Canvas {
                 round,
                 scale,
                 size: (width as f32 / scale, height as f32 / scale),
+                pixels: (width, height),
                 texts: RefCell::default(),
                 shadows: RefCell::default(),
                 glows: RefCell::default(),
@@ -1019,7 +1038,13 @@ impl Canvas {
         }
         self.scale = scale;
         self.size = (width as f32 / scale, height as f32 / scale);
+        self.pixels = (width, height);
         self.attach()
+    }
+
+    /// Whether it has this many pixels and this scale already.
+    pub fn fits(&self, (width, height): (u32, u32), scale: f32) -> bool {
+        (self.pixels, self.scale) == ((width, height), scale)
     }
 
     fn stopwatch(&self) -> Option<&Stopwatch> {
@@ -1369,6 +1394,12 @@ impl Canvas {
     /// GPU cannot keep up with expensive effects. Whatever moves should be simpler then.
     pub fn is_software(&self) -> bool {
         self.gpu.is_software || self.fast_draw.get()
+    }
+
+    /// Whether there is no graphics card at all, so that every frame takes time away from whatever else the processor does. A
+    /// graphics card that is slow for a while does not count, unlike for [`Canvas::is_software`].
+    pub fn has_no_card(&self) -> bool {
+        self.gpu.is_software
     }
 
     /// Switches to simpler scaling for frames that move when consecutive ones cannot keep up on a slow GPU.
@@ -2112,6 +2143,22 @@ pub mod tests {
     }
 
     #[test]
+    fn a_slow_graphics_card_is_still_one() {
+        go_without_card();
+        let c = Canvas::offscreen(40.0, 40.0, 1.0).unwrap();
+        assert!(c.has_no_card() && c.is_software());
+        drop(c);
+        // The next one is what this computer really has.
+        forget_device(None);
+        let c = Canvas::offscreen(40.0, 40.0, 1.0).unwrap();
+        let has_no_card = c.has_no_card();
+        c.set_fast_draw(true, true);
+        assert_eq!((c.has_no_card(), c.is_software()), (has_no_card, true));
+        drop(c);
+        shutdown();
+    }
+
+    #[test]
     fn letters_are_those_of_the_reader() {
         // Whoever has set a language that shares its letters with others gets those of that one.
         for user in ["ko-KR", "ja-JP", "zh-TW", "zh-Hans-CN", "ko", "JA-jp"] {
@@ -2235,5 +2282,15 @@ pub mod tests {
         })
         .unwrap();
         shutdown();
+    }
+
+    #[test]
+    fn basic_render_driver_without_flag_is_still_software() {
+        let basic = DXGI_ADAPTER_DESC1 { VendorId: 0x1414, DeviceId: 0x8c, Flags: 0, ..Default::default() };
+        let flagged = DXGI_ADAPTER_DESC1 { Flags: DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, ..Default::default() };
+        let hardware = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x2704, Flags: 0, ..Default::default() };
+        assert!(is_software_adapter(&basic));
+        assert!(is_software_adapter(&flagged));
+        assert!(!is_software_adapter(&hardware));
     }
 }

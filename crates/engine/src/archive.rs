@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 use crate::extract::Problem;
+use crate::forward::{End, Forward, Measure, Packed, Report};
 use crate::identity::Identity;
 use crate::lang::tr;
 use crate::trf;
@@ -16,7 +17,7 @@ use crate::names::{self, VolumeKind, VolumeSet};
 use crate::platform;
 use crate::sevenzip::*;
 use crate::streams::*;
-use crate::{util, zipnames};
+use crate::{codec, util, zipnames};
 
 #[derive(Debug, Clone)]
 pub enum Link {
@@ -76,12 +77,27 @@ pub struct ArchiveInfo {
     pub comment: String,
     /// Only the names say that the volumes belong together. One of them may be something else, or not be read at all.
     pub volumes_unsure: bool,
+    /// Something follows the end of the tar, or that of the compressed file it is in, and it is more than zeros. It can be another tar, but
+    /// nobody reads it, so nothing of it is in the list. For a compressed file without a tar, nobody knows before it is decompressed.
+    pub has_more: bool,
     /// How far into the file 7-Zip had to look for the archive.
     search_limit: Option<u64>,
     handler: String,
     /// The volumes form one continuous stream (.001, .002, ...).
     joined: bool,
     inner: Option<Arc<Spill>>,
+    streamed: Option<Streamed>,
+}
+
+/// A tar that is still in the gzip file, see [`OpenOptions::streaming`].
+#[derive(Clone, Copy)]
+struct Streamed {
+    /// How far into the file 7-Zip had to look for the gzip archive.
+    limit: Option<u64>,
+    /// What the tar was like when it was listed.
+    measure: Measure,
+    /// The codec had nothing to complain about.
+    with_codec: bool,
 }
 
 impl ArchiveInfo {
@@ -120,8 +136,15 @@ impl ArchiveInfo {
         match &self.missing_volume {
             Some(name) => vec![problem(trf!("분할 압축의 다음 파일이 없음: {name}", "The next volume is missing: {name}"))],
             None if self.damaged => vec![problem(tr("압축파일이 잘렸거나 손상되어 목록에 없는 파일이 더 있을 수 있음", "The archive is cut off or damaged, so there may be more files than the list shows").into())],
+            None if self.has_more => vec![self.more_behind()],
             None => Vec::new(),
         }
+    }
+
+    /// What to say about [`ArchiveInfo::has_more`], or if that only turns out later, see [`crate::extract::Outcome::has_more`].
+    pub fn more_behind(&self) -> Problem {
+        let reason = tr("압축파일이 끝난 뒤에 다른 데이터가 더 있는데, 목록에 없고 풀 수도 없음", "More data follows after the end of the archive. It is not in the list and cannot be extracted");
+        Problem { path: self.file_name(), reason: reason.into() }
     }
 
     pub fn unpacked_size(&self) -> u64 {
@@ -130,11 +153,11 @@ impl ArchiveInfo {
 
     /// The files of this archive only have to be put together to be one, so that a position in it leads somewhere.
     pub(crate) fn is_one_stream(&self) -> bool {
-        self.inner.is_some() || self.joined || !self.is_split()
+        self.streamed.is_none() && (self.inner.is_some() || self.joined || !self.is_split())
     }
 
-    /// Opens what the items are in, and says which file that is. There is [`Error::Changed`] if it is not the same one any
-    /// more.
+    /// Opens what the items are in, or what that is compressed in, and says which file that is. There is [`Error::Changed`]
+    /// if it is not the same one any more.
     pub(crate) fn open_source(&self) -> Result<(Arc<dyn ReadAt>, Option<Identity>)> {
         if let Some(spill) = &self.inner {
             return Ok((spill.clone(), None));
@@ -155,7 +178,9 @@ impl ArchiveInfo {
     pub fn random_access(&self) -> bool {
         self.inner.is_some()
             || match self.handler.as_str() {
-                "zip" | "tar" | "Iso" | "Udf" => true,
+                // Everything before it has to be decompressed first.
+                "tar" => self.streamed.is_none(),
+                "zip" | "Iso" | "Udf" => true,
                 "Rar" | "Rar5" => !self.solid,
                 _ => false,
             }
@@ -194,6 +219,11 @@ pub struct OpenOptions {
     pub control: Arc<Control>,
     /// Called with (done, total) while a compressed tar is being unpacked for listing.
     pub on_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    /// The archive is opened to go through it once, and not to look around in it. The tar in a `.tar.gz` is not kept
+    /// anywhere then, unless it is a small one. It is decompressed for the list, and again for the files. That is slower as
+    /// soon as somebody wants to have single files, but nothing has to be written that is not one of them. Everything else
+    /// is opened as always.
+    pub streaming: bool,
 }
 
 pub struct Archive {
@@ -205,6 +235,10 @@ pub struct Archive {
     /// The first file as it is open here. It cannot be written to until this is dropped, but another file can take its
     /// place.
     pub(crate) identity: Option<Identity>,
+    /// Where the handler reads from, if that is a tar which is being decompressed.
+    stream: Option<Arc<Forward>>,
+    /// The files that the archive is in, or what has been unpacked of them already.
+    source: Arc<dyn ReadAt>,
 }
 
 /// Formats that would "open" ordinary programs or data files without being useful to anyone here.
@@ -214,8 +248,8 @@ const IGNORED_FORMATS: [&str; 11] =
 /// How far into a self-extracting .exe to look for the archive.
 const SFX_SEARCH_LIMIT: u64 = 8 << 20;
 
-struct Opened {
-    handler: IInArchive,
+pub(crate) struct Opened {
+    pub handler: IInArchive,
     format: String,
     limit: Option<u64>,
     state: Arc<OpenState>,
@@ -266,7 +300,7 @@ impl Archive {
         let mut handler = opened.handler;
         let mut handler_name = opened.format;
         let mut search_limit = opened.limit;
-        let mut inner = None;
+        let (mut inner, mut stream, mut streamed, mut has_more) = (None, None, None, false);
 
         // A first volume that is complete without the others has nothing to do with them.
         let is_complete = |path: &PathBuf| {
@@ -281,12 +315,25 @@ impl Archive {
             && items.len() == 1
             && (names::is_compressed_tar(&inner_name) || items[0].path.to_lowercase().ends_with(".tar"));
         if wrapped_tar {
-            let spill = Arc::new(unpack_stream(&handler, items[0].index, packed_size, options)?);
+            // Other formats take much longer to decompress than a disk needs to write what comes out.
+            let unpacked = if options.streaming && !joined && handler_name == "gzip" {
+                stream_tar(&source, &set.first, search_limit, options)?
+            } else {
+                let (spill, packed_end) = unpack_stream(&handler, items[0].index, source.size(), packed_size, options)?;
+                Unpacked::kept(spill, packed_end, &source, &set.first, options)?
+            };
             // Only now it is clear where the compressed data ends.
             volumes_unsure = joined && !fills(&handler, source.size());
-            let source: Arc<dyn ReadAt> = spill.clone();
+            has_more = unpacked.has_more;
             // A mislabelled file is still useful as the plain decompressed file.
-            if let Ok(tar) = open_format(&source, &set.first, "tar", None, options.code_page, options) {
+            if let Some((tar, place)) = unpacked.tar {
+                match place {
+                    Place::Kept(spill) => inner = Some(spill),
+                    Place::Streamed(forward, measure) => {
+                        streamed = Some(Streamed { limit: search_limit, measure, with_codec: forward.is_with_codec() });
+                        stream = Some(forward);
+                    }
+                }
                 let listing = read_items(&tar.handler, &tar.format, &inner_name)?;
                 items = listing.items;
                 error_flags |= listing.error_flags;
@@ -294,8 +341,9 @@ impl Archive {
                 handler_name = tar.format;
                 format = format!("tar.{}", short_name(&format));
                 search_limit = None;
-                inner = Some(spill);
             }
+        } else if handler_name == "tar" {
+            has_more = is_followed(&source, &set.first, physical_size(&handler), &options.control)?;
         }
 
         let missing_volume = match (lock(&opened.state.missing).take(), items.last()) {
@@ -321,13 +369,15 @@ impl Archive {
             comment,
             format,
             volumes_unsure,
+            has_more,
             search_limit,
             handler: handler_name,
             joined,
             items,
             inner,
+            streamed,
         };
-        Ok(Archive { handler, info: Arc::new(info), password: options.password.clone(), password_proven: headers_encrypted, identity })
+        Ok(Archive { handler, info: Arc::new(info), password: options.password.clone(), password_proven: headers_encrypted, identity, stream, source })
     }
 
     /// Opens the same archive again without listing it, e.g. for a worker thread. The numbers of its items mean nothing in
@@ -335,14 +385,32 @@ impl Archive {
     pub fn reopen(info: &Arc<ArchiveInfo>, password: Option<String>, control: &Arc<Control>) -> Result<Archive> {
         let options = OpenOptions { password: password.clone(), control: control.clone(), ..Default::default() };
         let (source, identity) = info.open_source()?;
-        let opened = open_format(&source, &info.path, &info.handler, info.search_limit, info.code_page, &options)?;
+        let (mut stream, failure) = (None, Arc::new(Failure::default()));
+        let mut inner = source.clone();
+        if let Some(Streamed { limit, measure, with_codec }) = info.streamed {
+            let packed = Packed { source: source.clone(), path: info.path.clone(), limit, codec: codec::get().filter(|_| with_codec) };
+            let forward = Arc::new(Forward::again(packed, measure, control.clone(), failure.clone()));
+            stream = Some(forward.clone());
+            inner = forward;
+        }
+        let opened = open_format(&inner, &info.path, &info.handler, info.search_limit, info.code_page, &options);
+        // 7-Zip only knows that something could not be read, and not always even that.
+        let opened = failure.take().map_or(opened, Err)?;
+        if let Some(stream) = &stream {
+            // Almost all of it has gone by for that. Now is the time to find out that it is not the same any more. What is behind it is no
+            // part of that, but there may be more by now than whoever has seen the list knows about.
+            let end = stream.finish()?;
+            if has_more(Some(&opened), &end, &source, &info.path, control)? != info.has_more {
+                return Err(Error::Changed);
+            }
+        }
         for (path, now) in opened.state.volumes_in_use() {
             if info.volumes.iter().position(|v| *v == path).is_some_and(|at| differs(info.identities[at], now)) {
                 return Err(Error::Changed);
             }
         }
         // Hidden names could only be read with the right password.
-        Ok(Archive { handler: opened.handler, info: info.clone(), password, password_proven: info.headers_encrypted, identity })
+        Ok(Archive { handler: opened.handler, info: info.clone(), password, password_proven: info.headers_encrypted, identity, stream, source })
     }
 
     /// Makes sure that the path still leads to the file that is open here. Without knowing which one it is, nothing can be
@@ -369,9 +437,38 @@ impl Archive {
         &self.handler
     }
 
-    /// Runs one extraction pass. `indices` must be sorted.
+    /// Runs one extraction pass. `indices` must be sorted. Nothing is read that is not needed for these items. Where an archive has only one
+    /// checksum for all of them, it is not looked at, see [`Archive::run_to_end`].
     pub fn run(&self, indices: &[u32], test: bool, sink: Arc<dyn Sink>) -> Result<()> {
-        run(&self.handler, indices, test, sink, self.password.clone())
+        self.run_until(indices, test, sink, false)
+    }
+
+    /// The same for whoever has to rely on what comes out, because it is written to the disk or because this is a test. Everything that is
+    /// decompressed on the way is read to its end, whatever the items are and however much still follows them.
+    pub(crate) fn run_to_end(&self, indices: &[u32], test: bool, sink: Arc<dyn Sink>) -> Result<()> {
+        self.run_until(indices, test, sink, true)
+    }
+
+    fn run_until(&self, indices: &[u32], test: bool, sink: Arc<dyn Sink>, to_end: bool) -> Result<()> {
+        let failure = Arc::new(Failure::default());
+        let _lent = self.stream.as_ref().map(|stream| stream.lend(sink.clone(), failure.clone()));
+        run(&self.handler, indices, test, sink, self.password.clone(), failure)?;
+        match &self.stream {
+            Some(stream) if to_end => stream.finish().map(drop),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether more than zeros follows where the data has ended that has just been decompressed from here with the result `DATA_AFTER_END`.
+    /// That is only for formats with a single file, see [`ArchiveInfo::is_single_stream`]. If nobody can tell, something does.
+    pub(crate) fn is_followed(&self, control: &Control) -> bool {
+        let end = end_of_packed(&self.handler, op_result::DATA_AFTER_END, self.source.size());
+        end.and_then(|end| is_followed(&self.source, &self.info.path, Some(end), control)).unwrap_or(true)
+    }
+
+    /// Only the end of all data says whether the files that came out before are right. See [`Archive::run_to_end`].
+    pub(crate) fn is_streamed(&self) -> bool {
+        self.stream.is_some()
     }
 
     /// Checks a password and keeps it for extracting if it is right.
@@ -406,7 +503,7 @@ impl Archive {
         }
         let Some((_, index)) = best else { return Ok(true) };
         let sink = Arc::new(PasswordProbe { control: control.clone(), failed: AtomicBool::new(false), enough: AtomicBool::new(false) });
-        match run(&self.handler, &[index], true, sink.clone(), Some(password.to_string())) {
+        match run(&self.handler, &[index], true, sink.clone(), Some(password.to_string()), Arc::default()) {
             // Stopped early after plenty of data decompressed without complaint.
             Err(Error::Cancelled) if sink.enough.load(Ordering::Relaxed) && !control.is_cancelled() => Ok(true),
             Err(e) => Err(e),
@@ -454,7 +551,8 @@ impl Drop for Archive {
     }
 }
 
-fn run(handler: &IInArchive, indices: &[u32], test: bool, sink: Arc<dyn Sink>, password: Option<String>) -> Result<()> {
+/// What goes wrong with the source can be put into `failure` as well, because 7-Zip would not say much about it.
+pub(crate) fn run(handler: &IInArchive, indices: &[u32], test: bool, sink: Arc<dyn Sink>, password: Option<String>, failure: Arc<Failure>) -> Result<()> {
     debug_assert!(indices.is_sorted());
     let Some(last) = indices.last() else { return Ok(()) };
     // 7-Zip trusts its caller and would read beyond its list of items.
@@ -463,7 +561,6 @@ fn run(handler: &IInArchive, indices: &[u32], test: bool, sink: Arc<dyn Sink>, p
     if hr != S_OK || *last >= count {
         return Err(Error::Corrupt);
     }
-    let failure = Arc::new(Failure::default());
     let callback = IArchiveExtractCallback::from(ExtractCallback::new(sink, password, failure.clone()));
     let hr = unsafe { handler.Extract(indices.as_ptr(), indices.len() as u32, test as i32, callback.as_raw()) };
     match failure.take() {
@@ -638,7 +735,7 @@ fn open_any(
     Err(if recognized { Error::Corrupt } else { Error::NotArchive })
 }
 
-fn open_format(
+pub(crate) fn open_format(
     source: &Arc<dyn ReadAt>,
     path: &Path,
     name: &str,
@@ -698,9 +795,51 @@ fn try_open(
     Ok(Opened { handler, format: format.name.clone(), limit: limit_used, state })
 }
 
+fn physical_size(handler: &IInArchive) -> Option<u64> {
+    archive_property(handler, pid::PHYSICAL_SIZE).as_u64()
+}
+
+/// Where compressed data ends that has just been decompressed with this result from a file of this size.
+pub(crate) fn end_of_packed(handler: &IInArchive, result: i32, size: u64) -> Result<u64> {
+    match result {
+        op_result::OK => Ok(size),
+        // If nobody knows where, all of it could be something else.
+        op_result::DATA_AFTER_END => Ok(physical_size(handler).filter(|end| *end < size).unwrap_or(0)),
+        _ => Err(Error::Corrupt),
+    }
+}
+
+/// Whether there is anything but zeros from here on. Many programs fill up their files with those.
+fn is_followed(source: &Arc<dyn ReadAt>, path: &Path, end: Option<u64>, control: &Control) -> Result<bool> {
+    let mut at = end.unwrap_or(0);
+    if at >= source.size() {
+        return Ok(false);
+    }
+    let mut buffer = util::try_vec((source.size() - at).min(1 << 20) as usize).ok_or(Error::OutOfMemory)?;
+    loop {
+        if !control.proceed() {
+            return Err(Error::Cancelled);
+        }
+        let count = source.read_at(&mut buffer, at).map_err(|e| Error::io(tr("파일을 읽지", "read the file"), path, &e))?;
+        if buffer[..count].iter().any(|byte| *byte != 0) {
+            return Ok(true);
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        at += count as u64;
+    }
+}
+
+/// See [`ArchiveInfo::has_more`]. This is for a tar that has been decompressed from the source up to its `end`.
+fn has_more(tar: Option<&Opened>, end: &End, source: &Arc<dyn ReadAt>, path: &Path, control: &Control) -> Result<bool> {
+    let is_behind = tar.is_some_and(|tar| end.zeros_from > physical_size(&tar.handler).unwrap_or(0));
+    Ok(is_behind || is_followed(source, path, Some(end.packed_end), control)?)
+}
+
 /// Whether the archive takes up everything that it was read from. If the format does not say so, it does not count.
 fn fills(handler: &IInArchive, size: u64) -> bool {
-    archive_property(handler, pid::PHYSICAL_SIZE).as_u64() == Some(size) && archive_property(handler, pid::OFFSET).as_u64().unwrap_or(0) == 0
+    physical_size(handler) == Some(size) && archive_property(handler, pid::OFFSET).as_u64().unwrap_or(0) == 0
 }
 
 /// The files that certainly make up an archive of its own kind of volumes. Names inside of an archive can point to
@@ -961,7 +1100,8 @@ impl Sink for SpillSink {
     }
 }
 
-fn unpack_stream(handler: &IInArchive, index: u32, packed_size: u64, options: &OpenOptions) -> Result<Spill> {
+/// Also returns where the compressed data ends in its file, which has this size.
+fn unpack_stream(handler: &IInArchive, index: u32, size: u64, packed_size: u64, options: &OpenOptions) -> Result<(Spill, u64)> {
     let writer = Arc::new(SpillWriter::new(spill_limit(), SPILL_RESERVE));
     let sink = Arc::new(SpillSink {
         writer: writer.clone(),
@@ -969,11 +1109,81 @@ fn unpack_stream(handler: &IInArchive, index: u32, packed_size: u64, options: &O
         packed_size,
         result: AtomicU64::new(op_result::DATA_ERROR as u64),
     });
-    run(handler, &[index], false, sink.clone(), options.password.clone())?;
-    if !matches!(sink.result.load(Ordering::Relaxed) as i32, op_result::OK | op_result::DATA_AFTER_END) {
-        return Err(Error::Corrupt);
+    run(handler, &[index], false, sink.clone(), options.password.clone(), Arc::default())?;
+    let packed_end = end_of_packed(handler, sink.result.load(Ordering::Relaxed) as i32, size)?;
+    Ok((writer.finish(), packed_end))
+}
+
+/// A tar up to this size stays in memory also when it is only gone through once. Reading it again would cost more than that.
+const SMALL_TAR: usize = 4 << 20;
+
+/// Where a tar is read from.
+enum Place {
+    Kept(Arc<Spill>),
+    /// It is not kept anywhere.
+    Streamed(Arc<Forward>, Measure),
+}
+
+/// What came out of a compressed file.
+struct Unpacked {
+    /// `None` if it is something else.
+    tar: Option<(Opened, Place)>,
+    /// See [`ArchiveInfo::has_more`].
+    has_more: bool,
+}
+
+impl Unpacked {
+    /// Looks into something that has come out of the source, where the compressed data ends at `packed_end`.
+    fn kept(spill: Spill, packed_end: u64, source: &Arc<dyn ReadAt>, path: &Path, options: &OpenOptions) -> Result<Unpacked> {
+        let mut has_more = is_followed(source, path, Some(packed_end), &options.control)?;
+        let spill = Arc::new(spill);
+        let source: Arc<dyn ReadAt> = spill.clone();
+        let tar = open_tar(&source, path, options, &Failure::default())?;
+        if let Some(tar) = &tar {
+            has_more |= is_followed(&source, path, physical_size(&tar.handler), &options.control)?;
+        }
+        Ok(Unpacked { tar: tar.map(|tar| (tar, Place::Kept(spill))), has_more })
     }
-    Ok(writer.finish())
+}
+
+/// `None` if it is no tar. The source puts what goes wrong into `failure`.
+pub(crate) fn open_tar(source: &Arc<dyn ReadAt>, path: &Path, options: &OpenOptions, failure: &Failure) -> Result<Option<Opened>> {
+    let tar = open_format(source, path, "tar", None, options.code_page, options);
+    match failure.take().map_or(tar, Err) {
+        Ok(tar) => Ok(Some(tar)),
+        Err(Error::Corrupt | Error::NotArchive) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Lists the tar in a gzip file while that is decompressed for the first time.
+fn stream_tar(source: &Arc<dyn ReadAt>, path: &Path, limit: Option<u64>, options: &OpenOptions) -> Result<Unpacked> {
+    // Whoever has to begin again does not take back what is done.
+    let most = AtomicU64::new(0);
+    let on_progress = options.on_progress.clone();
+    let report: Option<Report> = on_progress.map(|report| Arc::new(move |done, total| report(most.fetch_max(done, Ordering::Relaxed).max(done), total)) as Report);
+    let list = |codec| {
+        let packed = Packed { source: source.clone(), path: path.to_path_buf(), limit, codec };
+        let failure = Arc::new(Failure::default());
+        let forward = Arc::new(Forward::new(packed, SMALL_TAR, options.control.clone(), failure.clone(), report.clone()));
+        let inner: Arc<dyn ReadAt> = forward.clone();
+        let tar = open_tar(&inner, path, options, &failure)?;
+        // If something is wrong with the compressed data, it is not because of the tar.
+        let end = forward.finish()?;
+        if let Some(pieces) = end.kept {
+            return Unpacked::kept(Spill::Memory(pieces), end.packed_end, source, path, options);
+        }
+        let has_more = has_more(tar.as_ref(), &end, source, path, &options.control)?;
+        Ok(Unpacked { tar: tar.map(|tar| (tar, Place::Streamed(forward, end.measure))), has_more })
+    };
+    match codec::get() {
+        // 7-Zip has the last word on whatever is unusual.
+        Some(codec) => match list(Some(codec)) {
+            Err(Error::Corrupt) => list(None),
+            result => result,
+        },
+        None => list(None),
+    }
 }
 
 /// `Read + Seek` view of a source.
@@ -1005,6 +1215,13 @@ impl Seek for SourceReader {
         };
         self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.position)
+    }
+}
+
+#[cfg(test)]
+impl Archive {
+    pub(crate) fn stream(&self) -> Option<&Arc<Forward>> {
+        self.stream.as_ref()
     }
 }
 
@@ -1043,10 +1260,12 @@ impl ArchiveInfo {
             damaged: false,
             comment: String::new(),
             volumes_unsure: false,
+            has_more: false,
             search_limit: None,
             handler: handler.into(),
             joined: false,
             inner: None,
+            streamed: None,
         }
     }
 }

@@ -768,7 +768,7 @@ pub fn verify_and_hold(created: &Created, password: Option<String>, progress: &A
     let options = ArchiveOptions { password, control: progress.control.clone(), ..Default::default() };
     let archive = Archive::open(&created.output, &options)?;
     let sums = Arc::new(Mutex::new(HashMap::new()));
-    let mut problems = run_test(&archive, progress, Some(sums.clone()))?;
+    let mut problems = run_test(&archive, progress, Some(sums.clone()))?.problems;
     let sums = std::mem::take(&mut *lock(&sums));
 
     let mut there: HashMap<(&str, bool), Vec<Measure>> = HashMap::new();
@@ -807,14 +807,31 @@ pub fn verify_and_hold(created: &Created, password: Option<String>, progress: &A
 }
 /// Decompresses everything without writing it and lists damaged files, and what is wrong with the archive as a whole.
 pub fn test(archive: &Archive, progress: &Arc<Progress>) -> Result<Vec<Problem>> {
+    test_and_count(archive, progress).map(|tested| tested.problems)
+}
+
+/// What [`test_and_count`] has found out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tested {
+    pub problems: Vec<Problem>,
+    /// Only the intact ones.
+    pub files: u64,
+    /// How much came out of those. Some lists cannot say that.
+    pub bytes: u64,
+}
+
+/// The same as [`test`], for whoever also wants to know how much could be read.
+pub fn test_and_count(archive: &Archive, progress: &Arc<Progress>) -> Result<Tested> {
     run_test(archive, progress, None)
 }
 
 /// Length and checksum of what really came out, by the number of the item.
 type Sums = Arc<Mutex<HashMap<u32, (u64, u32)>>>;
 
-fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> Result<Vec<Problem>> {
+fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> Result<Tested> {
     let info = &archive.info;
+    // The end of a gzip file only says how long the last part is, if it is the end.
+    let sums = sums.or_else(|| info.is_single_stream().then(Sums::default));
     let mut files: Vec<&Item> = info.items.iter().filter(|i| !i.is_dir).collect();
     progress.start(info.unpacked_size(), files.len() as u64);
 
@@ -829,6 +846,8 @@ fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> 
         sums,
         fatal: Mutex::default(),
         whole: passes.len() == 1 && quick.is_none(),
+        is_single_stream: info.is_single_stream(),
+        is_followed: AtomicBool::new(false),
     });
     if let Some(index) = &quick {
         let left = test_quickly(index, codec, &passes, workers, &shared)?;
@@ -841,7 +860,7 @@ fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> 
         while let Some(pass) = passes.get(next.fetch_add(1, Ordering::Relaxed)) {
             let sink = Arc::new(TestSink { shared: shared.clone(), completed: AtomicU64::new(0), current: Mutex::default() });
             // When only testing, 7-Zip keeps the contents to itself.
-            if let Err(error) = archive.run(pass, shared.sums.is_none(), sink) {
+            if let Err(error) = archive.run_to_end(pass, shared.sums.is_none(), sink) {
                 // The others only stop because of this one.
                 lock(&shared.fatal).get_or_insert(error);
             }
@@ -867,10 +886,26 @@ fn run_test(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> 
     }
     // What came out right of a list that ends too early does not make the archive a good one.
     let mut problems = info.defects();
+    // Many programs fill up their files with zeros. Those are no problem.
+    if !info.has_more && shared.is_followed.load(Ordering::Relaxed) && archive.is_followed(&progress.control) {
+        // Nobody has looked to the end then.
+        if progress.control.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        problems.push(info.more_behind());
+    }
     let mut found = std::mem::take(&mut *lock(&shared.problems));
     found.sort_by_key(|(index, _)| *index);
+    let bad: HashSet<u32> = found.iter().map(|(index, _)| *index).collect();
     problems.extend(found.into_iter().map(|(_, problem)| problem));
-    Ok(problems)
+    let sums = shared.sums.as_ref().map(|sums| lock(sums));
+    let size = |item: &Item| sums.as_ref().and_then(|sums| Some(sums.get(&item.index)?.0)).or(item.size).unwrap_or(0);
+    let (mut files, mut bytes) = (0, 0u64);
+    for item in info.items.iter().filter(|item| !item.is_dir && !bad.contains(&item.index)) {
+        files += 1;
+        bytes = bytes.saturating_add(size(item));
+    }
+    Ok(Tested { problems, files, bytes })
 }
 
 /// Tests the ordinary files of a ZIP archive without 7-Zip. Returns those that somebody still has to look at.
@@ -963,6 +998,10 @@ struct TestShared {
     fatal: Mutex<Option<Error>>,
     /// There is only one pass, so 7-Zip's own total is the right one.
     whole: bool,
+    /// See [`ArchiveInfo::is_single_stream`].
+    is_single_stream: bool,
+    /// Something follows the only file. Nobody has looked yet what that is.
+    is_followed: AtomicBool,
 }
 
 impl TestShared {
@@ -1006,7 +1045,9 @@ impl Sink for TestSink {
             let (size, crc) = *lock(&sum.0);
             lock(sums).insert(index, (size, crc.value()));
         }
-        if result != op_result::OK {
+        if result == op_result::DATA_AFTER_END && self.shared.is_single_stream {
+            self.shared.is_followed.store(true, Ordering::Relaxed);
+        } else if result != op_result::OK {
             let path = self.shared.names.get(&index).cloned().unwrap_or_default();
             lock(&self.shared.problems).push((index, Problem { path, reason: crate::error::describe_result(result).into() }));
         }
@@ -1738,6 +1779,10 @@ mod tests {
     use std::time::Instant;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::LockFile;
+
+    fn problems_of(archive: &Archive, progress: &Arc<Progress>, sums: Option<Sums>) -> Result<Vec<Problem>> {
+        run_test(archive, progress, sums).map(|tested| tested.problems)
+    }
 
     fn volumes(limit: u64) -> (PathBuf, Volumes) {
         let dir = std::env::temp_dir().join(format!("dz-parts-{}", util::unique_id()));
@@ -2666,7 +2711,7 @@ mod tests {
             assert_eq!(created.volumes.len(), if limit == 1 << 30 { 5 } else { 2 });
             assert_eq!(verify_created(&created, None, &Arc::default()), Ok(vec![]));
             let archive = Archive::open(&created.output, &ArchiveOptions::default()).unwrap();
-            assert_eq!(only_7_zip(|| run_test(&archive, &Arc::default(), None)), Ok(vec![]));
+            assert_eq!(only_7_zip(|| problems_of(&archive, &Arc::default(), None)), Ok(vec![]));
             let files: Vec<&Item> = archive.info.items.iter().filter(|i| !i.is_dir).collect();
             assert_eq!(files.iter().map(|i| (i.size, i.packed)).collect::<Vec<_>>(), [(Some(size), Some(size)), (Some(4), Some(4))]);
             assert_eq!(archive.read(files[1].index, 100).unwrap(), b"last");
@@ -2825,7 +2870,7 @@ mod tests {
             let archive = Archive::open(&created.output, &ArchiveOptions::default()).unwrap();
             let sums = || {
                 let sums = Sums::default();
-                assert_eq!(run_test(&archive, &Arc::default(), Some(sums.clone())), Ok(vec![]));
+                assert_eq!(problems_of(&archive, &Arc::default(), Some(sums.clone())), Ok(vec![]));
                 let sums = std::mem::take(&mut *lock(&sums));
                 sums
             };
@@ -2860,13 +2905,22 @@ mod tests {
         let info = &archive.info;
         let passes: Vec<Vec<u32>> = info.items.iter().filter(|i| !i.is_dir).map(|i| vec![i.index]).collect();
         let sums = Sums::default();
-        let shared = TestShared { progress: Arc::default(), names: HashMap::new(), problems: Mutex::default(), sums: Some(sums.clone()), fatal: Mutex::default(), whole: false };
+        let shared = TestShared {
+            progress: Arc::default(),
+            names: HashMap::new(),
+            problems: Mutex::default(),
+            sums: Some(sums.clone()),
+            fatal: Mutex::default(),
+            whole: false,
+            is_single_stream: false,
+            is_followed: AtomicBool::new(false),
+        };
         let index = ZipIndex::for_job(info, None, |_| true).unwrap();
         assert_eq!(test_quickly(&index, None, &passes, 2, &shared), Ok(HashSet::new()));
         let progress = &shared.progress;
         assert_eq!((progress.done.load(Ordering::Relaxed), progress.files_done.load(Ordering::Relaxed)), (3_000_003, 3));
         let theirs = Sums::default();
-        assert_eq!(only_7_zip(|| run_test(&archive, &Arc::default(), Some(theirs.clone()))), Ok(vec![]));
+        assert_eq!(only_7_zip(|| problems_of(&archive, &Arc::default(), Some(theirs.clone()))), Ok(vec![]));
         assert_eq!(*lock(&sums), *lock(&theirs));
     }
 
@@ -2898,13 +2952,13 @@ mod tests {
                 assert!(test_workers(&archive.info, &items) > 1);
             }
             for sums in [None, Some(Sums::default())] {
-                let problems = run_test(&archive, &Arc::default(), sums.clone()).unwrap();
+                let problems = problems_of(&archive, &Arc::default(), sums.clone()).unwrap();
                 assert!(problems.len() == 3 && problems.is_sorted_by_key(|p| p.path.clone()), "{kind:?}: {problems:?}");
                 assert!(sums.is_none_or(|sums| lock(&sums).len() == 300));
             }
             let stopped = Arc::<Progress>::default();
             stopped.control.cancel();
-            assert_eq!(run_test(&archive, &stopped, None), Err(Error::Cancelled));
+            assert_eq!(problems_of(&archive, &stopped, None), Err(Error::Cancelled));
         }
     }
 }

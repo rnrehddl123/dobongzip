@@ -11,11 +11,12 @@ use std::path::Path;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    ExtendedFileIdType, FileAllocationInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileRenameInfoEx,
-    FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MoveFileExW, OpenFileById, ReOpenFile,
-    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALLOCATION_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO,
-    FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED, FILE_RENAME_INFO, FILE_SHARE_MODE, FILE_STANDARD_INFO, MOVE_FILE_FLAGS,
+    ExtendedFileIdType, FileAllocationInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRemoteProtocolInfo,
+    FileRenameInfo, FileRenameInfoEx, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    MoveFileExW, OpenFileById, ReOpenFile, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALLOCATION_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_128, FILE_ID_DESCRIPTOR,
+    FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED, FILE_REMOTE_PROTOCOL_INFO, FILE_RENAME_INFO,
+    FILE_SHARE_MODE, FILE_STANDARD_INFO, MOVE_FILE_FLAGS,
 };
 use windows_core::PCWSTR;
 
@@ -29,6 +30,7 @@ pub const FILE_SHARE_DELETE: u32 = 4;
 pub const FOR_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 /// What it is opened for.
+pub const FILE_READ_DATA: u32 = 0x1;
 pub const FILE_READ_ATTRIBUTES: u32 = 0x80;
 pub const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 /// Also for giving it another name.
@@ -65,11 +67,11 @@ pub fn open_target(path: &Path, access: u32, share: u32) -> io::Result<File> {
     OpenOptions::new().access_mode(access).share_mode(share).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
 }
 
-/// A new file for writing, and for whatever else is in `access`. Others can read it and take it away, but not write to it.
+/// A new file for writing, and for whatever else is in `access`.
 #[inline]
-pub fn create(path: &Path, access: u32) -> io::Result<File> {
+pub fn create(path: &Path, access: u32, share: u32) -> io::Result<File> {
     const GENERIC_WRITE: u32 = 0x4000_0000;
-    OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE | access).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)
+    OpenOptions::new().write(true).create_new(true).access_mode(GENERIC_WRITE | access).share_mode(share).open(path)
 }
 
 /// A new file for nobody else. It is gone as soon as it is closed, and only gets to the disk if it does not fit into the memory.
@@ -167,6 +169,11 @@ pub fn path_of(file: &File) -> io::Result<Vec<u16>> {
     }
     room.truncate(length);
     Ok(room)
+}
+
+/// Whether the file is on a server. Local disks do not know this question.
+pub fn is_remote(file: &File) -> bool {
+    get(file, FileRemoteProtocolInfo, &mut FILE_REMOTE_PROTOCOL_INFO::default()).is_ok()
 }
 
 /// Whether somebody has deleted the file, and it is only still there because somebody has it open.

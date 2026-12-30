@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dz_engine::archive::{Archive, OpenOptions};
-use dz_engine::create::{create, test, verify_and_hold, Changed, CreateOptions};
+use dz_engine::create::{create, test_and_count, verify_and_hold, Changed, CreateOptions, Tested};
 use dz_engine::error::{Error, Result};
 use dz_engine::extract::{check_conflicts, extract, Conflict, ExtractOptions, Layout, Problem, Progress, Selection};
 use dz_engine::identity::{FileId, Identity, Protected};
@@ -408,14 +408,12 @@ impl Job {
                 inputs.check(number, path)?;
                 let archive = self.open(path, None, None, passwords, |i| i.encrypted)?;
                 self.phase(Phase::Checking);
-                let problems = test(&archive, &self.progress)?;
-                // Only what can be read. The rest is among the problems.
-                let bad: HashSet<&str> = problems.iter().map(|p| p.path.as_str()).collect();
-                let good = || archive.info.items.iter().filter(|i| !i.is_dir && !bad.contains(i.path.as_str()));
+                // Only what can be read is counted. The rest is among the problems.
+                let Tested { problems, files, bytes } = test_and_count(&archive, &self.progress)?;
                 Ok(Finished {
                     output: path.clone(),
-                    files: good().count() as u64,
-                    bytes: good().filter_map(|i| i.size).fold(0, u64::saturating_add),
+                    files,
+                    bytes,
                     had_failures: !problems.is_empty(),
                     problems,
                     // That is among the problems already.
@@ -445,7 +443,10 @@ impl Job {
         };
         // The same names have to come out of it as in that list.
         let code_page = request.code_page.or(bound.and_then(|seen| seen.code_page));
-        let archive = match request.seen.as_ref().and_then(|seen| self.unpacked_before(request, seen)) {
+        // What was unpacked for the list says nothing about the file as it is now, not even if it looks the same from outside. Something may
+        // have been added behind the end since then, so whoever wants to delete it has to read it again.
+        let seen_before = request.seen.as_ref().filter(|_| !request.delete);
+        let archive = match seen_before.and_then(|seen| self.unpacked_before(request, seen)) {
             Some(archive) => archive,
             None => self.open(&request.archive, code_page, request.password.as_deref(), passwords, selected)?,
         };
@@ -495,6 +496,9 @@ impl Job {
         } else if info.damaged || info.missing_volume.is_some() {
             // Everything that is listed came out, but more may have been in there.
             kept(tr("압축파일이 손상되어 있어서", "the archive is damaged"))
+        } else if outcome.has_more {
+            // Nobody can say what it is. It may be another archive with more files.
+            kept(tr("압축파일 끝에 풀지 않은 데이터가 더 있어서", "more data that was not extracted follows after the end of the archive"))
         } else if info.volumes_unsure {
             kept(tr("분할 파일이 모두 이 압축파일의 것인지 확실하지 않아서", "it is not certain that all volumes belong to this archive"))
         } else {
@@ -516,7 +520,8 @@ impl Job {
             }
         };
         let picture = first_picture(&outcome.output, outcome.placed.values());
-        let warning = info.defects().into_iter().next().map(|defect| Warning::Damaged(defect.reason));
+        let defect = info.defects().into_iter().next().or_else(|| outcome.has_more.then(|| info.more_behind()));
+        let warning = defect.map(|defect| Warning::Damaged(defect.reason));
         Ok(Finished { output: outcome.output, files: outcome.files, bytes: outcome.bytes, problems, had_failures: !outcome.failures.is_empty(), warning, original, picture })
     }
 
@@ -635,6 +640,7 @@ impl Job {
                 progress.total.store(total.max(1) * 3, Relaxed);
                 progress.done.store(done, Relaxed);
             })),
+            streaming: true,
             ..Default::default()
         };
         let archive = open_with(path, &options, password, passwords, &needs_password, &mut |wrong| {
@@ -777,7 +783,7 @@ impl Drop for Turn {
 #[cfg(all(test, debug_assertions))]
 pub mod tests {
     use super::*;
-    use dz_engine::create::Kind as Format;
+    use dz_engine::create::{test, Kind as Format};
     use std::fs;
 
     struct Folder(PathBuf);
@@ -1127,6 +1133,147 @@ pub mod tests {
         assert_eq!(keep("whole.tar", &whole).warning, None);
         let (good, exists) = extract("good.tar", &whole);
         assert_eq!((good.files, good.original, exists), (2, Original::Erased, false));
+    }
+
+    /// Puts this into a file from this place on, and nobody can see that from outside.
+    fn change_secretly(path: &Path, at: usize, data: &[u8]) {
+        let before = Identity::of(path).unwrap();
+        let time = path.metadata().unwrap().modified().unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        assert_eq!(std::os::windows::fs::FileExt::seek_write(&file, data, at as u64).unwrap(), data.len());
+        file.set_modified(time).unwrap();
+        drop(file);
+        assert_eq!(Identity::of(path).unwrap(), before);
+    }
+
+    /// Since somebody has looked at the list, something can have come behind the end of the archive.
+    #[test]
+    fn what_was_seen_before_says_nothing_about_deleting() {
+        let dir = Folder::new();
+        let (large, config) = (vec![b'a'; 5 << 20], Config { delete_for_good: true, ..Config::default() });
+        let path = dir.0.join("x.tar.gz");
+        let extract = |seen: &Arc<ArchiveInfo>, delete: bool| {
+            let _ = fs::remove_dir_all(dir.0.join("out"));
+            let request = ExtractRequest { seen: Some(seen.clone()), destination: Some(dir.0.join("out")), ..ExtractRequest::new(path.clone(), delete) };
+            run(Request::Extract(request), &config, None).0
+        };
+        // A small one stays in memory while it is extracted, and a large one does not.
+        for data in [&large[..100], &large] {
+            let whole = [tar_entry("a", b'0', "", data), vec![0; 1024]].concat();
+            let (one, two) = (gzip(&whole), gzip(&[tar_entry("b", b'0', "", b"b"), vec![0; 1024]].concat()));
+            let parts = [gzip(&whole[..1000]), gzip(&whole[1000..])].concat();
+            fs::write(&path, [&one[..], &vec![0; two.len()]].concat()).unwrap();
+            let seen = Archive::open(&path, &OpenOptions::default()).unwrap().info.clone();
+            assert!(seen.has_unpacked_inner() && !seen.has_more);
+            change_secretly(&path, one.len(), &two);
+            let packed = fs::read(&path).unwrap();
+            let done = extract(&seen, true);
+            assert!(matches!(&done.original, Original::Kept(why) if why.contains("데이터가 더")), "{done:?}");
+            assert!(matches!(&done.warning, Some(Warning::Damaged(why)) if why.contains("데이터가 더")), "{done:?}");
+            assert_eq!((done.files, done.problems.len(), dir.names("out/x")), (1, 0, vec!["a".to_string()]), "{done:?}");
+            assert!(fs::read(&path).unwrap() == packed && fs::read(dir.0.join("out/x/a")).unwrap() == *data);
+            // Whoever keeps it does not have to wait for all of that again.
+            assert_eq!(extract(&seen, false).original, Original::Untouched);
+
+            // The same for something else in the list. The numbers would mean something else then.
+            let other = gzip(&[tar_entry("c", b'0', "", data), vec![0; 1024]].concat());
+            assert_eq!(other.len(), one.len());
+            change_secretly(&path, 0, &other);
+            let request = ExtractRequest { seen: Some(seen.clone()), destination: Some(dir.0.join("out")), ..ExtractRequest::new(path.clone(), true) };
+            let job = Job::start(vec![Request::Extract(request)], config.clone(), Waker::none(), None);
+            while !job.state().finished {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(matches!(first_report(&job).result, Err(Error::Changed)) && path.exists());
+
+            // Nothing has happened to these.
+            for good in [[&one[..], &[0; 512]].concat(), parts] {
+                fs::write(&path, good).unwrap();
+                let seen = Archive::open(&path, &OpenOptions::default()).unwrap().info.clone();
+                let done = extract(&seen, true);
+                assert_eq!((done.files, &done.original, &done.warning, path.exists()), (1, &Original::Erased, &None, false), "{done:?}");
+                assert!(fs::read(dir.0.join("out/x/a")).unwrap() == *data);
+            }
+        }
+    }
+
+    /// Nobody knows what follows a compressed file before it has been decompressed.
+    #[test]
+    fn a_single_file_with_something_behind_its_end_is_never_deleted() {
+        let dir = Folder::new();
+        let config = Config { delete_for_good: true, ..Config::default() };
+        let (one, path) = (gzip(b"abc"), dir.0.join("one.gz"));
+        let cases: [(&str, Vec<u8>, bool); 5] = [
+            ("nothing", one.clone(), false),
+            ("garbage", [&one[..], b"garbage"].concat(), true),
+            ("zeros", [&one[..], &[0; 512]].concat(), false),
+            ("a header that is cut off", [&one[..], &one[..7]].concat(), true),
+            ("another part", [gzip(b"a"), gzip(b"bc")].concat(), false),
+        ];
+        for (what, packed, has_more) in cases {
+            for was_seen in [false, true] {
+                fs::write(&path, &packed).unwrap();
+                let tested = run(Request::Test(path.clone()), &config, None).0;
+                assert_eq!((tested.problems.len(), tested.had_failures, tested.files, tested.bytes), (has_more as usize, has_more, 1, 3), "{what}: {tested:?}");
+                let seen = was_seen.then(|| Archive::open(&path, &OpenOptions::default()).unwrap().info.clone());
+                let request = ExtractRequest { seen, destination: Some(dir.0.join("out")), ..ExtractRequest::new(path.clone(), true) };
+                let done = run(Request::Extract(request), &config, None).0;
+                assert_eq!((done.files, done.bytes, done.problems.len(), done.had_failures), (1, 3, 0, false), "{what}: {done:?}");
+                assert_eq!((fs::read(&done.output).unwrap(), dir.names("out").len()), (b"abc".to_vec(), 1), "{what}: {done:?}");
+                assert_eq!(done.warning.is_some(), has_more, "{what}: {done:?}");
+                if has_more {
+                    assert!(matches!(&done.original, Original::Kept(why) if why.contains("데이터가 더")), "{what}: {done:?}");
+                    assert_eq!(fs::read(&path).unwrap(), packed, "{what}");
+                } else {
+                    assert_eq!((&done.original, path.exists()), (&Original::Erased, false), "{what}: {done:?}");
+                }
+                fs::remove_dir_all(dir.0.join("out")).unwrap();
+            }
+        }
+    }
+
+    /// Another archive can follow the one that everybody sees. Whether it was looked at before or not, it does not go away with that.
+    #[test]
+    fn an_archive_with_something_behind_its_end_is_never_deleted() {
+        let dir = Folder::new();
+        let (large, small) = (vec![b'b'; 5 << 20], vec![b'a'; 2 << 20]);
+        let tar = |files: &[(&str, &[u8])]| {
+            let entries: Vec<u8> = files.iter().flat_map(|(name, data)| tar_entry(name, b'0', "", data)).collect();
+            [entries, vec![0; 1024]].concat()
+        };
+        let whole = tar(&[("b", &large), ("a", &small)]);
+        let (start, rest) = whole.split_at(512 + large.len());
+        let one = gzip(&whole);
+        let cases: [(&str, Vec<u8>, &[&str], bool); 6] = [
+            ("two tars", [gzip(&tar(&[("b", &large)])), gzip(&tar(&[("a", &small)]))].concat(), &["b"], true),
+            ("one tar in two parts", [gzip(start), gzip(rest)].concat(), &["a", "b"], false),
+            ("garbage behind it", [&one[..], b"garbage"].concat(), &["a", "b"], true),
+            ("a header that is cut off", [&one[..], &one[..7]].concat(), &["a", "b"], true),
+            ("zeros behind it", [&one[..], &[0; 5000]].concat(), &["a", "b"], false),
+            ("nothing behind it", one.clone(), &["a", "b"], false),
+        ];
+        let config = Config { delete_for_good: true, ..Config::default() };
+        let path = dir.0.join("x.tar.gz");
+        for (what, data, names, has_more) in cases {
+            for was_seen in [false, true] {
+                let what = format!("{what}, seen before: {was_seen}");
+                fs::write(&path, &data).unwrap();
+                let tested = run(Request::Test(path.clone()), &config, None).0;
+                assert_eq!((tested.had_failures, tested.problems.len(), tested.files), (has_more, has_more as usize, names.len() as u64), "{what}: {tested:?}");
+                let seen = was_seen.then(|| Archive::open(&path, &OpenOptions::default()).unwrap().info.clone());
+                assert!(seen.as_ref().is_none_or(|seen| seen.has_unpacked_inner()));
+                let request = ExtractRequest { seen, destination: Some(dir.0.join("out")), ..ExtractRequest::new(path.clone(), true) };
+                let done = run(Request::Extract(request), &config, None).0;
+                assert_eq!((done.files, done.problems.len(), dir.names("out/x").as_slice()), (names.len() as u64, 0, names.iter().map(|name| name.to_string()).collect::<Vec<_>>().as_slice()), "{what}: {done:?}");
+                assert!(fs::read(dir.0.join("out/x/b")).unwrap() == large && (names.len() < 2 || fs::read(dir.0.join("out/x/a")).unwrap() == small), "{what}");
+                assert_eq!((path.exists(), done.warning.is_some()), (has_more, has_more), "{what}: {done:?}");
+                match &done.original {
+                    Original::Kept(why) => assert!(has_more && why.contains("데이터가 더"), "{what}: {why}"),
+                    original => assert!(!has_more && *original == Original::Erased, "{what}: {original:?}"),
+                }
+                fs::remove_dir_all(dir.0.join("out")).unwrap();
+            }
+        }
     }
 
     /// Only existing files are left out on purpose. Links that lead nowhere are a problem, whatever is set.

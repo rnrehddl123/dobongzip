@@ -556,6 +556,9 @@ impl View for JobView {
         let question = self.job.desk.question();
         let asking = question.is_some() || self.password.is_some() && state.phase == Phase::Opening && !state.finished;
         let blocked = ui.block(asking);
+        // The work needs the processor more than the climb does.
+        let is_spared = ui.c.has_no_card() && !state.finished;
+        let is_touched = ui.s.input.is_event();
 
         // The number never runs backwards, whatever the steps report.
         #[allow(unused_mut)]
@@ -565,7 +568,8 @@ impl View for JobView {
             fraction = pretended.fraction;
         }
         self.shown = self.shown.max(fraction.min(1.0));
-        let done = ui.glide_from(id("done"), 0.0, self.shown, if state.finished { 0.35 } else { 0.55 });
+        // There is always some progress, so gliding there would never come to rest and draw as often as the screen can show it.
+        let done = if is_spared { ui.put(id("done"), self.shown) } else { ui.glide_from(id("done"), 0.0, self.shown, if state.finished { 0.35 } else { 0.55 }) };
         let finish = if good && done > 0.985 { ui.spring_from(id("finish"), 0.0, 1.0) } else { 0.0 };
         let trouble = ui.glide(id("trouble"), !problems.is_empty() as u8 as f32, 0.4);
 
@@ -578,10 +582,10 @@ impl View for JobView {
         if !state.finished {
             self.questions(ui, &state);
             // Smooth enough for the climb without redrawing at the full refresh rate for minutes. Numbers alone need less, and
-            // none at all while they stay what they are.
-            if !ui.style.static_mode {
+            // none at all while they stay what they are. What somebody has just done may only be seen in the next frame.
+            if !ui.style.static_mode && !is_spared {
                 ui.wake_in(1.0 / 60.0);
-            } else if !self.stands_still(asking) {
+            } else if is_touched || !self.stands_still(asking) {
                 ui.wake_in(0.1);
             }
         }
@@ -930,7 +934,59 @@ mod tests {
             (state.animating, state.wake_at.map(|at| ((at - state.time) * 1000.0).round()))
         };
         // The climb goes on all the time, and otherwise only the numbers do.
-        assert_eq!((next(&UiStyle::DEFAULT), next(&UiStyle::STILL)), ((true, Some(17.0)), (false, Some(100.0))));
+        let climb = if c.has_no_card() { (false, Some(100.0)) } else { (true, Some(17.0)) };
+        assert_eq!((next(&UiStyle::DEFAULT), next(&UiStyle::STILL)), (climb, (false, Some(100.0))));
+    }
+
+    /// Without a graphics card, every frame of the climb is time that the work does not get.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_climb_leaves_the_processor_to_the_work() {
+        window::set_design(Design::Default);
+        // What twenty frames of a job ask for that has got a little further before each of them, and what they ask for around a pause.
+        let climb = |c: &Canvas| {
+            let mut view = JobView::new(vec![Request::Test(r"Q:\nowhere\a.zip".into())], Config::default(), Waker::none(), None);
+            let mut state = State::default();
+            let next = |view: &mut JobView, state: &mut State| {
+                (state.time, state.dt) = (state.time + 0.1, 0.1);
+                let mut ui = Ui::begin(c, LIGHT, state);
+                view.frame(&mut ui);
+                ui.end();
+                (state.animating, state.wake_at.map(|at| ((at - state.time) * 1000.0).round()))
+            };
+            view.pretend(Some(Pretended::default()));
+            let asked: Vec<_> = (0..20)
+                .map(|i| {
+                    view.pretended.as_mut().unwrap().fraction = 0.3 + 0.01 * i as f32;
+                    next(&mut view, &mut state)
+                })
+                .collect();
+            // A click may only be seen in the next frame. After that, nothing changes any more.
+            view.pause();
+            state.input.pressed = true;
+            let paused = [next(&mut view, &mut state), next(&mut view, &mut state)];
+            view.job.control().set_paused(false);
+            (asked, paused, next(&mut view, &mut state))
+        };
+
+        crate::gfx::go_without_card();
+        let c = Canvas::offscreen(SIZE.0, SIZE.1, 1.0).unwrap();
+        let slow = (false, Some(100.0));
+        let (asked, paused, goes_on) = climb(&c);
+        assert_eq!((asked, paused, goes_on), (vec![slow; 20], [slow, (false, None)], slow));
+        drop(c);
+
+        crate::gfx::forget_device(None);
+        let c = Canvas::offscreen(SIZE.0, SIZE.1, 1.0).unwrap();
+        // One that is only busy goes on as before.
+        c.set_fast_draw(true, true);
+        if !c.has_no_card() {
+            let (asked, paused, goes_on) = climb(&c);
+            assert_eq!(asked, vec![(true, Some(17.0)); 20]);
+            assert!(paused.iter().chain([&goes_on]).all(|(_, wait)| *wait == Some(17.0)));
+        }
+        drop(c);
+        crate::gfx::shutdown();
     }
 
     /// A window that has been left paused over night must not keep the processor busy.
@@ -980,9 +1036,10 @@ mod tests {
 
         // Somebody climbs a mountain there.
         let (mut view, mut state) = start(Design::Default, Pretended::default());
-        assert_eq!(wait(&mut view, &mut state), Some(17.0));
+        let (climbing, paused) = if c.has_no_card() { (Some(100.0), None) } else { (Some(17.0), Some(17.0)) };
+        assert_eq!(wait(&mut view, &mut state), climbing);
         view.pause();
-        assert_eq!(wait(&mut view, &mut state), Some(17.0));
+        assert_eq!(wait(&mut view, &mut state), paused);
         window::set_design(Design::Default);
     }
 

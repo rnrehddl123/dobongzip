@@ -18,9 +18,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::archive::{Archive, ArchiveInfo, Item, Link};
 use crate::codec::{self, Codec};
+use crate::crc::Crc;
 use crate::error::{describe_result, os_message, Error, Result};
 use crate::identity::{self, Own, Protected, Seen, Way};
-use crate::lang::tr;
+use crate::lang::{tr, Text};
 use crate::trf;
 use crate::names::{self, safe_components, unique_path};
 use crate::sevenzip::op_result;
@@ -177,6 +178,7 @@ pub struct Outcome {
     pub output: PathBuf,
     /// Only the intact ones.
     pub files: u64,
+    /// How much was written for those, without links. The list of an archive can say anything.
     pub bytes: u64,
     /// Files that are missing or damaged. What could be read of a damaged one is there, unless it would have
     /// replaced another file.
@@ -189,6 +191,9 @@ pub struct Outcome {
     pub kept: Vec<Problem>,
     /// Something stayed in the archive that was in a folder with the name of junk, but does not look like junk itself.
     pub left_out: bool,
+    /// See [`ArchiveInfo::has_more`]. For a compressed file without a tar, that only turns out here. [`ArchiveInfo::more_behind`] says what
+    /// to tell about it.
+    pub has_more: bool,
     /// Where the files are that came out right, by the number of their item. The names can differ from those in the
     /// archive.
     pub placed: HashMap<u32, PathBuf>,
@@ -199,7 +204,8 @@ pub struct Outcome {
 const MOST_HELD: usize = 50_000;
 
 impl Outcome {
-    /// Only then is it safe to delete the archive, as long as [`Outcome::hold`] agrees.
+    /// Only then is it safe to delete the archive, as long as [`Outcome::hold`] agrees and nothing is wrong with the archive itself, see
+    /// [`ArchiveInfo::defects`] and [`Outcome::has_more`].
     pub fn is_complete(&self) -> bool {
         self.failures.is_empty() && self.skipped.is_empty() && self.unsure.is_empty() && self.kept.is_empty() && !self.left_out
     }
@@ -301,6 +307,8 @@ struct Entry {
     replace: bool,
     /// But only if what is there is older than this. See [`Conflict::OverwriteOlder`].
     only_over: Option<u64>,
+    /// What was there when that was decided. Nobody has agreed to lose anything else. `None` if nobody has looked.
+    over: Option<Seen>,
     size: Option<u64>,
     times: Times,
     attributes: u32,
@@ -334,9 +342,10 @@ struct PendingLink {
     index: u32,
     name: String,
     path: PathBuf,
-    /// These two are the same as for an [`Entry`].
+    /// These three are the same as for an [`Entry`].
     replace: bool,
     only_over: Option<u64>,
+    over: Option<Seen>,
     link: Link,
 }
 
@@ -617,7 +626,6 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
             return Err(Error::Cancelled);
         }
         let mut path = single_file.clone().unwrap_or_else(|| locate(parts));
-        let mut replace = false;
         let key = |p: &Path| p.to_string_lossy().to_lowercase();
         let fresh = plan.new_folder.is_some();
         let on_disk = !fresh && single_file.is_none() && disk.is_occupied(&path);
@@ -629,9 +637,11 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
             plan.kept.push(Problem { path: item.path.clone(), reason: tr("같은 이름의 파일이 이미 있음", "A file with this name already exists").into() });
             continue;
         }
-        if on_disk && overwrite && !is_input && path.is_file() && !taken.contains(&key(&path)) {
-            replace = true;
-        } else if on_disk || is_input || taken.contains(&key(&path)) {
+        let is_replaceable = on_disk && overwrite && !is_input && path.is_file() && !taken.contains(&key(&path));
+        // Without knowing what that is, nobody could tell later whether it is still the same.
+        let over = if is_replaceable { Seen::at(&path).ok() } else { None };
+        let replace = over.is_some();
+        if !replace && (on_disk || is_input || taken.contains(&key(&path))) {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let number = numbers.entry(key(&path)).or_insert(2);
             let mut is_free = |p: &Path| !taken.contains(&key(p)) && (fresh || !disk.is_occupied(p) && !plan.protected.is_place(p));
@@ -655,10 +665,11 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
         }
         taken.insert(key(&path));
         if let Some(link) = &item.link {
-            plan.links.push(PendingLink { index: item.index, name: item.path.clone(), path, replace, only_over, link: link.clone() });
+            plan.links.push(PendingLink { index: item.index, name: item.path.clone(), path, replace, only_over, over, link: link.clone() });
             continue;
         }
-        plan.bytes = plan.bytes.saturating_add(item.size.unwrap_or(0));
+        let size = possible_size(info, item);
+        plan.bytes = plan.bytes.saturating_add(size.unwrap_or(0));
         let harmless = !risky_link && is_harmless(&names::extension(&path.to_string_lossy()));
         plan.entries.insert(
             item.index,
@@ -667,7 +678,8 @@ fn make_plan(info: &ArchiveInfo, options: &ExtractOptions, mark: bool, control: 
                 path,
                 replace,
                 only_over,
-                size: item.size,
+                over,
+                size,
                 times: Times::of(item, options),
                 attributes: if options.temporary { 0 } else { item.attributes },
                 mark: mark && (options.marks == Marks::All || !harmless),
@@ -700,6 +712,14 @@ impl Plan {
         }
         too_large
     }
+}
+
+/// How large the file is as far as anybody knows. A gzip file says that in its last bytes, and if something else follows it, those can say
+/// anything.
+fn possible_size(info: &ArchiveInfo, item: &Item) -> Option<u64> {
+    /// Nothing can be compressed better than that.
+    const MOST: u64 = 1032;
+    item.size.filter(|size| info.handler_name() != "gzip" || size / MOST <= info.packed_size)
 }
 
 /// Whether an existing file is older than the one in the archive, which is from `modified`. Some formats only count every other second.
@@ -738,6 +758,9 @@ const PIPE_CHUNKS: usize = 3;
 /// For files that are known to be smaller, a thread of their own is not worth it.
 const PIPE_FROM: u64 = 4 << 20;
 
+/// Why an existing file is still there.
+const NOT_REPLACED: Text = Text("압축파일이 손상되어 이미 있는 파일을 바꾸지 않았음", "The existing file was not replaced because the archive is damaged");
+
 struct Task {
     index: u32,
     /// The verdict of 7-Zip. Damaged files are written as well.
@@ -747,7 +770,30 @@ struct Task {
 
 enum Finished {
     Small(Vec<u8>),
-    Large(File, PathBuf),
+    Large(File, PathBuf, Written),
+}
+
+/// What was written into a file.
+#[derive(Clone, Copy)]
+struct Written {
+    size: u64,
+    /// Its checksum, if it is to replace another file. It is only needed if that one has to be closed before, see [`Own::prove`].
+    sum: Option<u32>,
+}
+
+impl Written {
+    fn of(data: &[u8], entry: &Entry) -> Written {
+        let mut sum = entry.replace.then(Crc::default);
+        sum.iter_mut().for_each(|sum| sum.update(data));
+        Written { size: data.len() as u64, sum: sum.map(Crc::value) }
+    }
+}
+
+/// A finished file that waits until it may replace another one.
+struct Waiting {
+    index: u32,
+    own: Own,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -776,12 +822,19 @@ struct Shared {
     failures: Mutex<BTreeMap<u32, Problem>>,
     /// Complete and intact files.
     written: AtomicU64,
+    /// How much is in those.
+    bytes: AtomicU64,
     /// The same files by item.
     succeeded: Mutex<HashSet<u32>>,
     /// Every file and link that is there now, also the damaged ones.
     made: Mutex<HashMap<u32, Made>>,
     /// Files that will not be finished, and that could not be deleted right away.
     unfinished: Mutex<Vec<Own>>,
+    /// Finished files that are to replace others. If this is there, they have to wait until everything has been read, because only then it
+    /// is known whether any of it is right. See [`Shared::replace_all`].
+    waiting: Option<Mutex<Vec<Waiting>>>,
+    /// So many of them stay open here meanwhile. All others have to be found again after that, or they do not replace anything.
+    most_held: usize,
     /// How often somebody has waited for a file in vain since that was worth it the last time.
     in_vain: AtomicU32,
     /// Of the files that are only left out if they are junk: how they begin.
@@ -796,6 +849,8 @@ struct Shared {
     write_failure: Mutex<Option<Error>>,
     /// Something could not be read.
     misread: AtomicBool,
+    /// Something follows the only file. Nobody has looked yet what that is.
+    is_followed: AtomicBool,
     /// Damaged files of which something is left.
     salvaged: AtomicU64,
     /// At least one encrypted file came out right.
@@ -820,9 +875,12 @@ impl Shared {
             fatal: Mutex::new(None),
             failures: Mutex::default(),
             written: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
             succeeded: Mutex::default(),
             made: Mutex::default(),
             unfinished: Mutex::default(),
+            waiting: None,
+            most_held: MOST_HELD,
             in_vain: AtomicU32::new(0),
             starts: HashMap::new(),
             protected: Protected::default(),
@@ -830,6 +888,7 @@ impl Shared {
             most: None,
             write_failure: Mutex::default(),
             misread: AtomicBool::new(false),
+            is_followed: AtomicBool::new(false),
             salvaged: AtomicU64::new(0),
             password_proven: AtomicBool::new(false),
             garbled: AtomicBool::new(false),
@@ -948,17 +1007,21 @@ impl Shared {
         let result = match task.data {
             Finished::Small(_) if is_given_up => Ok(()),
             Finished::Small(data) => self.create(entry, false).and_then(|(mut file, path)| match file.write_all(&data) {
-                Ok(()) => self.finish(entry, file, path, task.good),
+                Ok(()) => self.finish(entry, file, path, Written::of(&data, entry), task.good),
                 Err(e) => {
                     self.discard(file, path);
                     Err(e)
                 }
             }),
-            Finished::Large(file, path) if is_given_up => {
-                self.discard(file, path);
+            Finished::Large(file, path, written) if is_given_up => {
+                if written.sum.is_some() {
+                    self.throw_away(Own::keep(file, path, written.sum));
+                } else {
+                    self.discard(file, path);
+                }
                 Ok(())
             }
-            Finished::Large(file, path) => self.finish(entry, file, path, task.good),
+            Finished::Large(file, path, written) => self.finish(entry, file, path, written, task.good),
         };
         if let Err(e) = result {
             self.write_error(entry, &e);
@@ -986,7 +1049,7 @@ impl Shared {
                 return Ok(begun);
             }
         }
-        begin(entry.first_path(), identity::create_own)
+        begin(entry.first_path(), if entry.replace { identity::create_kept } else { identity::create_own })
     }
 
     /// Removes a file that will not be finished.
@@ -1010,45 +1073,110 @@ impl Shared {
         take_back(unfinished)
     }
 
-    fn finish(&self, entry: &Entry, file: File, path: PathBuf, good: bool) -> io::Result<()> {
-        let made = self.complete(entry, file, path)?;
-        lock(&self.made).insert(entry.index, made);
-        if good {
-            self.written.fetch_add(1, Ordering::Relaxed);
-            lock(&self.succeeded).insert(entry.index);
+    fn finish(&self, entry: &Entry, file: File, path: PathBuf, written: Written, good: bool) -> io::Result<()> {
+        if let Some(waiting) = self.waiting.as_ref().filter(|_| entry.replace) {
+            // As long as it was not closed, nobody else can keep it from going away again.
+            if lock(waiting).len() >= self.most_held && !Own::can_be_found(&file) {
+                self.throw_away(Own::keep(file, path, written.sum));
+                self.too_many(entry);
+                self.progress.files_done.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            self.put_mark(entry, &file, &path);
+            put_times(entry, &file);
+            let mut own = Own::keep(file, path, written.sum);
+            let mut waiting = lock(waiting);
+            // Others may have finished some in the meantime.
+            if waiting.len() < self.most_held || own.let_go() {
+                waiting.push(Waiting { index: entry.index, own, size: written.size });
+            } else {
+                drop(waiting);
+                self.throw_away(own);
+                self.too_many(entry);
+            }
         } else {
-            self.salvaged.fetch_add(1, Ordering::Relaxed);
+            let made = self.complete(entry, file, path, written.sum)?;
+            self.count(entry, made, written.size, good);
         }
         self.progress.files_done.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Everything that is still to be done once the contents are there.
-    fn complete(&self, entry: &Entry, file: File, path: PathBuf) -> io::Result<Made> {
-        let has_name = path == entry.path;
-        // Writing the mark touches the modification time, so it comes first.
+    /// It would have to stay open until everything has been read, and there is no end to how many of them there can be.
+    fn too_many(&self, entry: &Entry) {
+        let most = util::format_count(self.most_held as u64);
+        let reason = trf!("덮어쓸 파일이 {most}개보다 많은데, 이 드라이브에서는 그보다 많이 붙잡아 둘 수 없어서 이미 있는 파일을 바꾸지 않았음", "The existing file was not replaced because there are more than {most} files to replace, and no more can be held on to on this drive");
+        lock(&self.write_failure).get_or_insert_with(|| Error::Other(reason.clone()));
+        self.fail(entry, &reason);
+    }
+
+    fn count(&self, entry: &Entry, made: Made, size: u64, good: bool) {
+        lock(&self.made).insert(entry.index, made);
+        if good {
+            self.written.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(size, Ordering::Relaxed);
+            lock(&self.succeeded).insert(entry.index);
+        } else {
+            self.salvaged.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Puts all files that have been waiting for it in the place of the existing ones, now that everything has been read. If something was
+    /// wrong with it, the existing ones stay, and the others go away again.
+    fn replace_all(&self) {
+        let waiting = self.waiting.as_ref().map(|waiting| std::mem::take(&mut *lock(waiting)));
+        for Waiting { index, own, size } in waiting.into_iter().flatten() {
+            let entry = &self.entries[&index];
+            if !self.progress.control.proceed() {
+                self.stop(Error::Cancelled);
+            }
+            if self.stopped().is_some() {
+                self.throw_away(own);
+                self.fail(entry, NOT_REPLACED.get());
+                continue;
+            }
+            match self.settle(entry, own) {
+                Ok(made) => self.count(entry, made, size, true),
+                Err(e) => self.write_error(entry, &e),
+            }
+        }
+    }
+
+    /// Writing it touches the modification time, so it comes before that.
+    fn put_mark(&self, entry: &Entry, file: &File, path: &Path) {
         if let (true, Some(mark)) = (entry.mark, &self.mark) {
             // If somebody has moved the file or deleted it meanwhile, there would be a second one with nothing but the mark.
-            let place = if has_name { Some(path.clone()) } else { identity::path_of(&file).or_else(|| path.exists().then(|| path.clone())) };
+            let place = if path == entry.path { Some(path.to_path_buf()) } else { identity::path_of(file).or_else(|| path.exists().then(|| path.to_path_buf())) };
             let _ = place.map(|place| fs::write(mark_of(&place), mark));
         }
+    }
+
+    /// Everything that is still to be done once the contents are there. For `sum`, see [`Written`].
+    fn complete(&self, entry: &Entry, file: File, path: PathBuf, sum: Option<u32>) -> io::Result<Made> {
+        let has_name = path == entry.path;
+        self.put_mark(entry, &file, &path);
         let name = match has_name {
             true => Some(path.clone()),
             false if entry.replace => None,
             false => self.name(&entry.path, |name| identity::name_open(&file, name)).ok(),
         };
         // If another file had this name a moment ago, Windows has given its time of creation to this one, so all of that comes after the name.
-        // Left to itself, Windows would still change the other time when the file is closed.
-        let modified = Some(entry.times.modified.filter(|t| (1..i64::MAX as u64).contains(t)).unwrap_or_else(now));
-        apply_metadata(&file, Times { modified, ..entry.times }, entry.attributes);
-        let Some(path) = name else { return self.settle(entry, Own::close(file, path)) };
+        put_times(entry, &file);
+        let Some(path) = name else {
+            if entry.replace {
+                return self.settle(entry, Own::keep(file, path, sum));
+            }
+            let mut own = Own::close(file, path);
+            own.sum = sum;
+            return self.settle(entry, own);
+        };
         let seen = Seen::of_file(&file).ok();
         drop(file);
         Ok(Made { path, seen, replaced: false })
     }
 
-    /// Puts a finished file in the place of an existing one, unless that has turned out to be another archive of this job
-    /// in the meantime. Then it gets a name of its own, and so does one that is new. If neither works, it goes away again.
+    /// Puts a finished file in the place of an existing one, unless there is another archive of this job by now, or anything else that was
+    /// not there before. Then it gets a name of its own, and so does one that is new. If neither works, it goes away again.
     fn settle(&self, entry: &Entry, mut finished: Own) -> io::Result<Made> {
         match self.place(entry, &mut finished) {
             Ok(replaced) => Ok(Made { path: finished.path, seen: finished.seen, replaced }),
@@ -1077,10 +1205,16 @@ impl Shared {
 
     /// Whether it has replaced a file.
     fn place(&self, entry: &Entry, finished: &mut Own) -> io::Result<bool> {
+        let result = self.place_as_it_is(entry, finished);
+        // After that, others may have got at both files, so everything is looked at once more.
+        if result.is_err() && !self.is_given_up() && finished.step_back() { self.place_as_it_is(entry, finished) } else { result }
+    }
+
+    fn place_as_it_is(&self, entry: &Entry, finished: &mut Own) -> io::Result<bool> {
         let path = &entry.path;
         self.when_free(|| {
             identity::meanwhile(path);
-            finished.hold().map(drop)
+            finished.prove(|| self.progress.control.proceed() && !self.is_given_up())
         })?;
         for way in [Way::Newer, Way::Older].into_iter().filter(|_| entry.replace) {
             identity::meanwhile(path);
@@ -1094,6 +1228,10 @@ impl Shared {
             }
             if entry.only_over.is_some_and(|modified| !is_older(path, modified)) && !matches!(names::is_occupied(path), Ok(false)) {
                 return Err(io::Error::other(tr("푸는 동안 다른 곳에서 새로 저장해서 덮어쓰지 않았음", "Not replaced because something else saved it again during extraction")));
+            }
+            // If it is gone, there is nothing left to replace either.
+            if entry.over.is_some_and(|over| !Seen::at(path).is_ok_and(|now| over.is_still(&now))) {
+                break;
             }
             // If that one is a link, only the link goes.
             util::clear_read_only(path);
@@ -1150,7 +1288,7 @@ impl Shared {
             let _ = file::preallocate(&file, meta.len());
         }
         match self.copy_all(&mut source, &mut file) {
-            Ok(()) => self.complete(&entry, file, path),
+            Ok(sum) => self.complete(&entry, file, path, Some(sum)),
             Err(e) => {
                 self.discard(file, path);
                 Err(e)
@@ -1158,15 +1296,20 @@ impl Shared {
         }
     }
 
-    fn copy_all(&self, source: &mut File, file: &mut File) -> io::Result<()> {
+    /// Returns the checksum of all of it.
+    fn copy_all(&self, source: &mut File, file: &mut File) -> io::Result<u32> {
         let mut chunk = util::try_vec(WRITE_CHUNK).ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut sum = Crc::default();
         loop {
             if !self.progress.control.proceed() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             match source.read(&mut chunk)? {
-                0 => return Ok(()),
-                count => file.write_all(&chunk[..count])?,
+                0 => return Ok(sum.value()),
+                count => {
+                    file.write_all(&chunk[..count])?;
+                    sum.update(&chunk[..count]);
+                }
             }
         }
     }
@@ -1229,6 +1372,12 @@ fn now() -> u64 {
     const FROM_1601_TO_1970: u64 = 116_444_736_000_000_000;
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     FROM_1601_TO_1970 + (since.as_nanos() / 100) as u64
+}
+
+fn put_times(entry: &Entry, file: &File) {
+    // Left to itself, Windows would still change the other time when the file is closed.
+    let modified = Some(entry.times.modified.filter(|t| (1..i64::MAX as u64).contains(t)).unwrap_or_else(now));
+    apply_metadata(file, Times { modified, ..entry.times }, entry.attributes);
 }
 
 /// Best effort: a file system without these attributes still gets the data.
@@ -1323,12 +1472,15 @@ struct LargeFile {
     pipe: Option<Pipe>,
     /// How much there is of it so far, together with what is pending.
     length: u64,
+    /// The same for [`Written::sum`].
+    sum: Option<Crc>,
 }
 
 impl LargeFile {
     /// False if the job was given up in the meantime. After that or an error, the file has to be discarded.
     fn write(&mut self, shared: &Arc<Shared>, size: Option<u64>, mut data: &[u8]) -> io::Result<bool> {
         self.length += data.len() as u64;
+        self.sum.iter_mut().for_each(|sum| sum.update(data));
         // Not every archive tells the right size, or any at all.
         if shared.most.is_some_and(|most| self.length > most) {
             return Err(io::ErrorKind::FileTooLarge.into());
@@ -1423,7 +1575,8 @@ impl FileTarget {
                 if let Some(size) = entry.size.filter(|s| *s > start.len() as u64) {
                     let _ = file::preallocate(&file, size);
                 }
-                Output::Large(LargeFile { file, path, length: start.len() as u64, pending: start, pipe: None })
+                let written = Written::of(&start, entry);
+                Output::Large(LargeFile { file, path, length: written.size, sum: written.sum.map(Crc::from_value), pending: start, pipe: None })
             }
             Err(e) => {
                 self.shared.write_error(entry, &e);
@@ -1536,6 +1689,9 @@ impl Sink for DiskSink {
 
     fn end(&self, index: u32, result: i32) -> Result<()> {
         let good = matches!(result, op_result::OK | op_result::DATA_AFTER_END);
+        if result == op_result::DATA_AFTER_END {
+            self.shared.is_followed.store(true, Ordering::Relaxed);
+        }
         let Some(target) = lock(&self.current).take() else {
             if let Some(start) = self.shared.starts.get(&index) {
                 start.good.store(good, Ordering::Relaxed);
@@ -1570,7 +1726,10 @@ impl Sink for DiskSink {
                 self.shared.push(Task { index, good, data: Finished::Small(data) });
             }
             Output::Large(mut large) => match large.flush() {
-                Ok(true) => self.shared.push(Task { index, good, data: Finished::Large(large.file, large.path) }),
+                Ok(true) => {
+                    let written = Written { size: large.length, sum: large.sum.map(Crc::value) };
+                    self.shared.push(Task { index, good, data: Finished::Large(large.file, large.path, written) });
+                }
                 result => target.give_up(large, result),
             },
             Output::Small(_) | Output::Broken => {}
@@ -1697,7 +1856,7 @@ fn run_pass(archive: &Archive, pass: &[u32], shared: &Arc<Shared>, encrypted: &A
         completed: AtomicU64::new(0),
         current: Mutex::new(None),
     });
-    archive.run(pass, false, sink)
+    archive.run_to_end(pass, false, sink)
 }
 
 /// Extracts the ordinary files of a ZIP archive without 7-Zip. Returns what is still to be done.
@@ -1766,6 +1925,7 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
         starts: plan.doubtful.iter().map(|index| (*index, Arc::default())).collect(),
         protected: std::mem::take(&mut plan.protected),
         names_first: util::is_remote(&options.destination),
+        waiting: archive.is_streamed().then(Mutex::default),
         most,
         ..Shared::new(std::mem::take(&mut plan.entries), progress.clone())
     });
@@ -1819,6 +1979,7 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
             work(archive, passes);
         });
     });
+    shared.replace_all();
 
     let clean_up = |error: Error| {
         let unfinished = shared.clear_away();
@@ -1849,6 +2010,8 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
             apply_metadata(&folder, *times, 0);
         }
     }
+    // The format itself does not tell zeros from anything else.
+    let has_more = info.has_more || info.is_single_stream() && shared.is_followed.load(Ordering::Relaxed) && archive.is_followed(&progress.control);
     if progress.control.is_cancelled() {
         return clean_up(Error::Cancelled);
     }
@@ -1888,7 +2051,8 @@ pub fn extract(archive: &Archive, options: &ExtractOptions, progress: &Arc<Progr
     let left_out = plan.left_out || shared.starts.values().any(|start| !start.is_junk());
     progress.leave(shared.clear_away());
     let made = std::mem::take(&mut *lock(&shared.made)).into_values().collect();
-    Ok(Outcome { output, files: written + linked, bytes: plan.bytes, failures, skipped, unsure, kept, left_out, placed, made })
+    let bytes = shared.bytes.load(Ordering::Relaxed);
+    Ok(Outcome { output, files: written + linked, bytes, failures, skipped, unsure, kept, left_out, has_more, placed, made })
 }
 
 /// Creates the output folders and returns those that did not exist before.
@@ -2025,6 +2189,11 @@ fn make_links(archive: &Archive, plan: &Plan, shared: &Shared) -> Result<Links> 
             Link::Symbolic(None) => written_targets.get(&link.index).and_then(|target| resolve_link(&link.name, target)),
         };
         let problem = |reason: String| Problem { path: link.name.clone(), reason };
+        // What it leads to may be wrong as well.
+        if link.replace && shared.waiting.is_some() && shared.stopped().is_some() {
+            links.skipped.push(problem(NOT_REPLACED.get().into()));
+            continue;
+        }
         let found = target.map_or(Found::Nothing, |target| names.find(&target, link.index, matches!(link.link, Link::Hard(_))));
         let (index, is_sure) = match found {
             Found::One(index) => (Some(index), true),
@@ -2082,7 +2251,8 @@ impl PendingLink {
     /// Makes it another name for a file that is there already, or a copy of that.
     fn place(&self, source: &Made, shared: &Shared) -> io::Result<Made> {
         let plain = Times { created: None, accessed: None, modified: None };
-        let entry = Entry { index: self.index, path: self.path.clone(), replace: self.replace, only_over: self.only_over, size: None, times: plain, attributes: 0, mark: false };
+        let (path, replace, only_over, over) = (self.path.clone(), self.replace, self.only_over, self.over);
+        let entry = Entry { index: self.index, path, replace, only_over, over, size: None, times: plain, attributes: 0, mark: false };
         let path = entry.first_path();
         let original = identity::find(&source.path, source.seen)?;
         let made = if matches!(self.link, Link::Hard(_)) && fs::hard_link(&source.path, &path).is_ok() {
@@ -2129,7 +2299,8 @@ mod tests {
     use crate::codec::tests::both_ways;
     use crate::create::{create, CreateOptions, Kind, Level};
     use crate::identity::tests::{
-        delete, disk_has, has_lasting_numbers, move_away, put_another, with_intruder, without, OneWay, FREE_NAMES, HARD_LINKS, PERMISSIONS, STREAMS,
+        delete, disk_has, has_lasting_numbers, move_away, put_another, with_intruder, without, OneWay, FREE_NAMES, HARD_LINKS, PERMISSIONS, READ_AGAIN,
+        STREAMS,
     };
     use crate::identity::Ability;
     use crate::platform::volume::tests::with_file_limit;
@@ -2193,6 +2364,7 @@ mod tests {
             unsure: Vec::new(),
             kept: Vec::new(),
             left_out: false,
+            has_more: false,
             placed: HashMap::new(),
             made: made.collect(),
         };
@@ -2232,7 +2404,13 @@ mod tests {
 
     fn plain_entry(index: u32, path: PathBuf, replace: bool) -> Entry {
         let times = Times { created: None, accessed: None, modified: None };
-        Entry { index, path, replace, only_over: None, size: None, times, attributes: 0, mark: false }
+        Entry { index, path, replace, only_over: None, over: None, size: None, times, attributes: 0, mark: false }
+    }
+
+    /// Finishes a file with this in it, as if it had just been written.
+    fn finish(shared: &Shared, index: u32, file: File, path: PathBuf, data: &[u8]) -> io::Result<()> {
+        let entry = &shared.entries[&index];
+        shared.finish(entry, file, path, Written::of(data, entry), true)
     }
 
     /// Finished files may still wait for their turn when the job is given up.
@@ -2245,7 +2423,8 @@ mod tests {
             let shared = Shared::new(HashMap::from([(0, plain_entry(0, dir.join("a.mp4"), true))]), Arc::default());
             let (mut file, path) = shared.create(&shared.entries[&0], true).unwrap();
             file.write_all(b"new").unwrap();
-            shared.push(Task { index: 0, good: true, data: Finished::Large(file, path) });
+            let written = Written::of(b"new", &shared.entries[&0]);
+            shared.push(Task { index: 0, good: true, data: Finished::Large(file, path, written) });
             shared.stop(error);
             drop(CloseQueue(&shared));
             shared.writer_loop();
@@ -2478,7 +2657,7 @@ mod tests {
                     fs::rename(path.with_file_name("next.zip"), path).unwrap();
                 }
             };
-            with_intruder(intruder, || without(&[Ability::FreeNames], || shared.finish(&shared.entries[&7], file, path, true))).unwrap();
+            with_intruder(intruder, || without(&[Ability::FreeNames], || finish(&shared, 7, file, path, b"new"))).unwrap();
             assert_eq!(shared.place_of(7), Some(dir.join("a (2).zip")));
             assert_eq!((fs::read(dir.join("a.zip")).unwrap(), fs::read(dir.join("a (2).zip")).unwrap()), (b"precious".to_vec(), b"new".to_vec()));
             util::remove_tree(&dir).unwrap();
@@ -2492,7 +2671,7 @@ mod tests {
         let (mut file, path) = shared.create(&shared.entries[&0], true).unwrap();
         file.write_all(b"new").unwrap();
         let (watched, mut intruder) = (shared.clone(), intruder);
-        let result = with_intruder(move |path| intruder(path, &watched), || shared.finish(&shared.entries[&0], file, path, true));
+        let result = with_intruder(move |path| intruder(path, &watched), || finish(&shared, 0, file, path, b"new"));
         // Then it is this one that has to stay as it is until the archive is gone.
         let made = std::mem::take(&mut *lock(&shared.made)).into_values().next();
         assert!(result.is_err() && made.is_none() || made.is_some_and(|made| made.replaced && made.seen.unwrap().hold(&made.path).unwrap().is_some()));
@@ -2524,7 +2703,7 @@ mod tests {
             (error.is_none(), [vec![text], others].concat().concat(), told)
         };
         let has_free_names = disk_has(&dir, FREE_NAMES);
-        for missing in [&[][..], &[Ability::FreeNames], &[Ability::Reopen]] {
+        for missing in [&[Ability::NameOpen][..], &[Ability::NameOpen, Ability::FreeNames], &[Ability::NameOpen, Ability::Reopen]] {
             without(missing, || {
                 for attributes in [0, 1] {
                     assert_eq!(finish(attributes, |_| ()), (true, "new".into(), 0));
@@ -2539,7 +2718,7 @@ mod tests {
         }
 
         // The old one cannot make room. Not every disk deletes a new one that is read-only.
-        for missing in [&[][..], &[Ability::FreeNames]] {
+        for missing in [&[][..], &[Ability::FreeNames], &[Ability::NameOpen]] {
             for attributes in [0, 1] {
                 fs::write(dir.join("a.txt"), "old").unwrap();
                 let entry = Entry { attributes, ..plain_entry(0, dir.join("a.txt"), true) };
@@ -2561,7 +2740,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // First, it is made sure that nobody else has the new file, as often as it takes, and then it takes the place of the old one.
         const OLD_DRIVE: &[Ability] = &[Ability::FreeNames];
-        for (missing, cancel_at, is_read, lets_go) in [(&[][..], 1, false, true), (&[], 2, false, true), (OLD_DRIVE, 3, false, true), (&[], 3, true, true), (&[], 3, true, false)] {
+        // Where the new one has to be closed first, all of that comes again.
+        const CLOSING: &[Ability] = &[Ability::NameOpen];
+        let cases = [(&[][..], 1, false, true), (&[], 2, false, true), (OLD_DRIVE, 3, false, true), (CLOSING, 4, false, true), (CLOSING, 5, false, true)];
+        for (missing, cancel_at, is_read, lets_go) in cases.into_iter().chain([(CLOSING, 5, true, true), (CLOSING, 5, true, false)]) {
             fs::write(dir.join("a.txt"), "old").unwrap();
             let (mut readers, mut attempts) = (Vec::new(), 0);
             let intruder = move |path: &Path, shared: &Shared| {
@@ -2604,6 +2786,452 @@ mod tests {
             assert!(error.unwrap().contains("새로 저장") && text == "my document", "{missing:?} {time}");
         }
         util::remove_tree(&dir).unwrap();
+    }
+
+    /// Finishes a file for each of the entries, which are to replace others as soon as everything has been read.
+    fn finish_all(shared: &Shared, data: &[u8]) {
+        for index in 0..shared.entries.len() as u32 {
+            let (mut file, path) = shared.create(&shared.entries[&index], true).unwrap();
+            file.write_all(data).unwrap();
+            finish(shared, index, file, path, data).unwrap();
+        }
+    }
+
+    /// An odd one, so that the next one could come from a memory card that rounds the time.
+    const SECOND: u64 = 1_699_999_999;
+
+    /// Writes into a file, and sets its time to this second since 1970.
+    fn write_at(path: &Path, text: &str, second: u64) {
+        fs::write(path, text).unwrap();
+        File::options().write(true).open(path).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(second)).unwrap();
+    }
+
+    /// When somebody else has a chance to write to a finished file.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Gap {
+        /// There are too many of them to hold all.
+        LetGo,
+        /// It has to be closed, because it does not get its name before that. This is right before it is held again.
+        First,
+        /// The same, but somebody is reading it by then, so nobody can hold it for a while.
+        Reader,
+        /// The same as the first one, but a server wanted it to be closed long before it is its turn.
+        Early,
+        EarlyReader,
+    }
+
+    /// Finishes a file with "fresh" in it that is to replace "a.txt". As soon as there is a chance, `intrude` does something to it, and `stop`
+    /// is what happens to the job at the same time. Returns what is left in the end.
+    fn disturb(dir: &Path, gap: Gap, waits: bool, intrude: impl Fn(&Path) + Clone + 'static, stop: impl Fn(&Shared) + Clone + 'static) -> (Arc<Shared>, Vec<Problem>) {
+        let ticks = (SECOND + 11_644_473_600) * 10_000_000;
+        let times = Times { created: None, accessed: None, modified: Some(ticks) };
+        let entries = HashMap::from([(0, Entry { times, ..plain_entry(0, dir.join("a.txt"), true) })]);
+        let most_held = if gap == Gap::LetGo { 0 } else { MOST_HELD };
+        let shared = Arc::new(Shared { waiting: waits.then(Mutex::default), most_held, ..Shared::new(entries, Arc::default()) });
+        let is_early = matches!(gap, Gap::Early | Gap::EarlyReader);
+        let reader = Rc::<RefCell<Option<(File, PathBuf)>>>::default();
+        let let_go = {
+            let (reader, intrude) = (reader.clone(), intrude.clone());
+            move || {
+                let theirs = reader.borrow_mut().take();
+                let is_there = theirs.is_some();
+                if let Some((file, path)) = theirs {
+                    drop(file);
+                    intrude(&path);
+                }
+                is_there
+            }
+        };
+        let intruder = {
+            let (shared, reader, intrude, stop, let_go) = (shared.clone(), reader.clone(), intrude.clone(), stop.clone(), let_go.clone());
+            move |path: &Path| match gap {
+                Gap::LetGo => {}
+                _ if !is_temporary(path) => if let_go() && !is_early {
+                    stop(&shared);
+                },
+                _ if !path.exists() => {}
+                Gap::Reader | Gap::EarlyReader => *reader.borrow_mut() = Some((identity::hold(path).unwrap(), path.to_path_buf())),
+                Gap::First | Gap::Early => {
+                    intrude(path);
+                    if !is_early {
+                        stop(&shared);
+                    }
+                }
+            }
+        };
+        let left = with_intruder(intruder, || {
+            let entry = &shared.entries[&0];
+            let (mut file, path) = shared.create(entry, true).unwrap();
+            file.write_all(b"fresh").unwrap();
+            if is_early {
+                put_times(entry, &file);
+                let mut own = Own::close(file, path);
+                own.sum = Written::of(b"fresh", entry).sum;
+                lock(shared.waiting.as_ref().unwrap()).push(Waiting { index: 0, own, size: 5 });
+            } else if let Err(e) = finish(&shared, 0, file, path, b"fresh") {
+                shared.write_error(entry, &e);
+            }
+            if gap == Gap::LetGo {
+                let name = names_in(dir).into_iter().find(|name| is_temporary(Path::new(name))).unwrap();
+                intrude(&dir.join(name));
+            }
+            if is_early || gap == Gap::LetGo {
+                stop(&shared);
+            }
+            if waits {
+                shared.replace_all();
+            }
+            // Whoever is still reading it by now is done with it before everything is cleared away.
+            let_go();
+            shared.clear_away()
+        });
+        (shared, left)
+    }
+
+    /// What there is to test for each kind of drive, and whether it has to wait until everything has been read.
+    fn gaps(has_numbers: bool) -> Vec<(&'static [Ability], Gap, bool)> {
+        let mut gaps = Vec::new();
+        for missing in [&[Ability::NameOpen][..], &[Ability::NameOpen, Ability::Reopen], &[Ability::NameOpen, Ability::Numbers], &[Ability::NameOpen, Ability::FreeNames]] {
+            for gap in [Gap::First, Gap::Reader] {
+                gaps.extend([(missing, gap, false), (missing, gap, true)]);
+            }
+            gaps.extend([(missing, Gap::Early, true), (missing, Gap::EarlyReader, true)]);
+        }
+        if has_numbers {
+            gaps.push((&[], Gap::LetGo, true));
+        }
+        gaps
+    }
+
+    /// Somebody can write to a finished file while it is not held. From outside, that does not always show.
+    #[test]
+    fn what_others_have_written_does_not_replace_anything() {
+        let dir = std::env::temp_dir().join(format!("dz-waiting-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "prior").unwrap();
+        for (missing, gap, waits) in gaps(has_lasting_numbers(&dir.join("a.txt"))) {
+            for (text, second) in [("other", SECOND), ("other", SECOND + 1), ("other", SECOND - 60), ("fresh", SECOND), ("fresh", SECOND + 1), ("", 0)] {
+                let what = format!("{missing:?} {gap:?} {waits} {text} {second}");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("a.txt"), "prior").unwrap();
+                let intrude = move |path: &Path| if !text.is_empty() { write_at(path, text, second) };
+                let (shared, left) = without(missing, || disturb(&dir, gap, waits, intrude, |_| ()));
+                let is_right = text != "other";
+                assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), if is_right { "fresh" } else { "prior" }, "{what}");
+                let (succeeded, failures) = (lock(&shared.succeeded).len(), lock(&shared.failures).len());
+                assert_eq!((succeeded, failures, shared.bytes.load(Ordering::Relaxed)), if is_right { (1, 0, 5) } else { (0, 1, 0) }, "{what}");
+                // It is theirs now, so it stays, but not without telling anybody.
+                assert_eq!((left.len(), names_in(&dir).len()), if is_right { (0, 1) } else { (1, 2) }, "{what}: {left:?}");
+                assert!(left.iter().all(|problem| fs::read(&problem.path).unwrap() == b"other"), "{what}: {left:?}");
+                util::remove_tree(&dir).unwrap();
+            }
+        }
+    }
+
+    /// Somebody can also have saved something of their own in it when it is no longer wanted.
+    #[test]
+    fn what_others_have_written_does_not_go_away() {
+        let dir = std::env::temp_dir().join(format!("dz-given-up-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "prior").unwrap();
+        for (missing, gap, waits) in gaps(has_lasting_numbers(&dir.join("a.txt"))) {
+            for is_cancelled in [true, false] {
+                for (is_moved, change) in [(true, Some(SECOND)), (true, Some(SECOND + 1)), (true, Some(SECOND - 60)), (false, Some(SECOND)), (true, None), (false, None)] {
+                    let what = format!("{missing:?} {gap:?} {waits} {is_cancelled} {is_moved} {change:?}");
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("a.txt"), "prior").unwrap();
+                    let intrude = move |path: &Path| {
+                        let saved = path.with_file_name("saved.txt");
+                        if is_moved {
+                            fs::rename(path, &saved).unwrap();
+                        }
+                        if let Some(second) = change {
+                            write_at(if is_moved { &saved } else { path }, "other", second);
+                        }
+                    };
+                    let stop = move |shared: &Shared| if is_cancelled { shared.progress.control.cancel() } else { shared.stop(Error::Corrupt) };
+                    let (shared, left) = without(missing, || disturb(&dir, gap, waits, intrude, stop));
+                    // If it was its turn already, damage somewhere else does not matter any more.
+                    let is_replaced = !is_cancelled && change.is_none() && matches!(gap, Gap::First | Gap::Reader);
+                    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), if is_replaced { "fresh" } else { "prior" }, "{what}");
+                    assert_eq!((lock(&shared.succeeded).len(), lock(&shared.failures).len()), if is_replaced { (1, 0) } else { (0, 1) }, "{what}");
+                    // What is still the same goes away, wherever it is.
+                    assert_eq!((left.len(), names_in(&dir).len()), if change.is_some() { (1, 2) } else { (0, 1) }, "{what}: {left:?}");
+                    assert!(left.iter().all(|problem| fs::read(&problem.path).unwrap() == b"other" && problem.path.ends_with("saved.txt") == is_moved), "{what}: {left:?}");
+                    util::remove_tree(&dir).unwrap();
+                }
+            }
+        }
+    }
+
+    /// The same if the work was given up while a finished file was still waiting in the write queue.
+    #[test]
+    fn what_was_waiting_in_the_queue_does_not_go_away_either() {
+        let dir = std::env::temp_dir().join(format!("dz-queued-{}", util::unique_id()));
+        for is_cancelled in [true, false] {
+            for (no_delete, read_only, intrude_change) in [
+                (false, false, false),
+                (false, true, false),
+                (true, false, false),
+                (true, false, true),
+            ] {
+                let what = format!("{is_cancelled} {no_delete} {read_only} {intrude_change}");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("a.txt"), "prior").unwrap();
+                let entry = plain_entry(0, dir.join("a.txt"), true);
+                let shared = Arc::new(Shared {
+                    waiting: Some(Mutex::default()),
+                    ..Shared::new(HashMap::from([(0, entry)]), Arc::default())
+                });
+                let missing: &[Ability] = if read_only { &[Ability::FreeNames] } else { &[] };
+                READ_AGAIN.set(0);
+                let left = without(missing, || {
+                    let (mut file, path) = if no_delete {
+                        let path = shared.entries[&0].first_path();
+                        let file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+                        (file, path)
+                    } else {
+                        shared.create(&shared.entries[&0], true).unwrap()
+                    };
+                    file.write_all(b"fresh").unwrap();
+                    let stamp = SECOND;
+                    file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(stamp))).unwrap();
+                    if read_only {
+                        let mut perms = fs::metadata(&path).unwrap().permissions();
+                        perms.set_readonly(true);
+                        fs::set_permissions(&path, perms).unwrap();
+                    }
+                    let written = Written::of(b"fresh", &shared.entries[&0]);
+                    assert!(written.sum.is_some(), "{what}");
+                    shared.push(Task { index: 0, data: Finished::Large(file, path.clone(), written), good: true });
+                    if is_cancelled {
+                        shared.progress.control.cancel();
+                    } else {
+                        shared.stop(Error::Changed);
+                    }
+                    let done = CloseQueue(&shared);
+                    let run = || {
+                        drop(done);
+                        shared.writer_loop();
+                        shared.clear_away()
+                    };
+                    if intrude_change {
+                        let target = path.clone();
+                        let mut done_once = false;
+                        with_intruder(
+                            move |at: &Path| {
+                                if at != target || done_once {
+                                    return;
+                                }
+                                done_once = true;
+                                let saved = at.with_file_name("saved.txt");
+                                fs::rename(at, &saved).unwrap();
+                                write_at(&saved, "other", stamp);
+                            },
+                            run,
+                        )
+                    } else {
+                        run()
+                    }
+                });
+                assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "prior", "{what}");
+                if intrude_change {
+                    assert_eq!((left.len(), names_in(&dir).len()), (1, 2), "{what}: {left:?}");
+                    assert!(left[0].path.ends_with("saved.txt") && fs::read(&left[0].path).unwrap() == b"other", "{what}: {left:?}");
+                } else {
+                    assert_eq!((left, names_in(&dir)), (vec![], vec!["a.txt".to_string()]), "{what}");
+                    if !no_delete {
+                        assert_eq!(READ_AGAIN.get(), 0, "{what}");
+                    }
+                }
+                util::remove_tree(&dir).unwrap();
+            }
+        }
+    }
+
+    /// As long as nobody has to close it, nobody else gets at it either. So it does not have to be read again, which would take as long as
+    /// writing it.
+    #[test]
+    fn a_file_is_not_read_again_without_a_reason() {
+        let dir = std::env::temp_dir().join(format!("dz-once-{}", util::unique_id()));
+        for missing in [&[][..], &[Ability::FreeNames], &[Ability::Reopen], &[Ability::Numbers]] {
+            for waits in [false, true] {
+                // Whether it works, it is given up before that, or somebody is using the old one.
+                for end in 0..3 {
+                    let what = format!("{missing:?} {waits} {end}");
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("a.txt"), "prior").unwrap();
+                    let shared = Shared::new(HashMap::from([(0, plain_entry(0, dir.join("a.txt"), true))]), Arc::default());
+                    let shared = Shared { waiting: waits.then(Mutex::default), ..shared };
+                    let reader = (end == 2).then(|| identity::hold(&dir.join("a.txt")).unwrap());
+                    READ_AGAIN.set(0);
+                    without(missing, || {
+                        let (mut file, path) = shared.create(&shared.entries[&0], true).unwrap();
+                        file.write_all(b"fresh").unwrap();
+                        let is_reachable = |path: &Path| OpenOptions::new().write(true).open(path).is_ok() || fs::rename(path, dir.join("saved.txt")).is_ok() || fs::remove_file(path).is_ok();
+                        assert!(!is_reachable(&path), "{what}");
+                        if end == 1 && !waits {
+                            shared.progress.control.cancel();
+                        }
+                        let result = finish(&shared, 0, file, path.clone(), b"fresh");
+                        assert_eq!(result.is_ok(), waits || end == 0, "{what}");
+                        if waits {
+                            assert!(path.exists() && !is_reachable(&path), "{what}");
+                            if end == 1 {
+                                shared.progress.control.cancel();
+                            }
+                            shared.replace_all();
+                        }
+                        assert_eq!((shared.clear_away(), READ_AGAIN.get()), (vec![], 0), "{what}");
+                    });
+                    drop(reader);
+                    assert_eq!((names_in(&dir), fs::read(dir.join("a.txt")).unwrap()), (vec!["a.txt".to_string()], if end == 0 { b"fresh" } else { b"prior" }.to_vec()), "{what}");
+                    util::remove_tree(&dir).unwrap();
+                }
+            }
+        }
+    }
+    /// Where a file cannot be found again, it has to stay open, and there is a limit to that.
+    #[test]
+    fn no_more_files_wait_than_can_be_held() {
+        let dir = std::env::temp_dir().join(format!("dz-too-many-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        for missing in [&[][..], &[Ability::Reopen], &[Ability::Numbers]] {
+            let path = |index: u32| dir.join(format!("{index}.txt"));
+            (0..5).for_each(|index| fs::write(path(index), "prior").unwrap());
+            let is_found = missing.is_empty() && has_lasting_numbers(&path(0));
+            let entries = (0..5).map(|index| (index, plain_entry(index, path(index), true))).collect();
+            let shared = Shared { waiting: Some(Mutex::default()), most_held: 2, ..Shared::new(entries, Arc::default()) };
+            READ_AGAIN.set(0);
+            without(missing, || {
+                finish_all(&shared, b"fresh");
+                let (count, open) = {
+                    let waiting = lock(shared.waiting.as_ref().unwrap());
+                    (waiting.len(), waiting.iter().filter(|waiting| waiting.own.is_open()).count())
+                };
+                assert_eq!((count, open), (if is_found { 5 } else { 2 }, 2), "{missing:?}");
+                // All others are gone already, so nothing is open for them either.
+                assert_eq!((lock(&shared.unfinished).len(), names_in(&dir).len()), (0, 5 + count), "{missing:?}");
+                shared.replace_all();
+                // Only what was let go is read again.
+                assert_eq!((shared.clear_away(), READ_AGAIN.get() as usize), (vec![], count - open), "{missing:?}");
+                let texts: Vec<String> = (0..5).map(|index| fs::read_to_string(path(index)).unwrap()).collect();
+                assert_eq!(texts, if is_found { ["fresh"; 5] } else { ["fresh", "fresh", "prior", "prior", "prior"] }, "{missing:?}");
+                let failures = lock(&shared.failures);
+                assert!(failures.len() == 5 - count && failures.values().all(|problem| problem.reason.contains("2개보다 많은데")), "{missing:?}: {failures:?}");
+                assert_eq!((names_in(&dir).len(), shared.written.load(Ordering::Relaxed), shared.progress.files_done.load(Ordering::Relaxed)), (5, count as u64, 5), "{missing:?}");
+            });
+        }
+        util::remove_tree(&dir).unwrap();
+    }
+
+    /// Between the decision and the very end, something else can come to where the old file was.
+    #[test]
+    fn nothing_but_the_old_file_makes_room() {
+        let dir = std::env::temp_dir().join(format!("dz-over-{}", util::unique_id()));
+        const OLD_DRIVE: &[Ability] = &[Ability::FreeNames];
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Change {
+            Nothing,
+            Moved,
+            Protected,
+            Written,
+            Rounded,
+            Twin,
+            Deleted,
+        }
+        // The third time is after the newer way to replace a file has not worked.
+        const NO_NUMBERS: &[Ability] = &[Ability::Numbers];
+        const NOTHING_NEW: &[Ability] = &[Ability::Numbers, Ability::FreeNames];
+        const CLOSING: &[Ability] = &[Ability::NameOpen];
+        let cases = [(&[][..], 1), (&[], 2), (OLD_DRIVE, 2), (OLD_DRIVE, 3), (NO_NUMBERS, 1), (NO_NUMBERS, 2), (NOTHING_NEW, 3), (CLOSING, 5)];
+        let changes = [Change::Nothing, Change::Moved, Change::Protected, Change::Written, Change::Rounded, Change::Twin, Change::Deleted];
+        for (missing, time) in cases {
+            for change in changes {
+                // An ordinary file, a second name, and a copy.
+                for kind in 0..3 {
+                    // A second name was never open for writing.
+                    let time = if missing == CLOSING && kind == 1 { 2 } else { time };
+                    let what = format!("{missing:?} {time} {change:?} {kind}");
+                    fs::create_dir_all(&dir).unwrap();
+                    let path = dir.join("a.txt");
+                    for (name, text) in [("a.txt", "prior"), ("saved", "saved!"), ("twin", "twin!"), ("source", "fresh")] {
+                        write_at(&dir.join(name), text, SECOND);
+                    }
+                    // Where files have numbers, even one that looks the same is known as another one. Everywhere else, the user has to get what was
+                    // asked for, so there only length and time count.
+                    let has_numbers = !missing.contains(&Ability::Numbers) && has_lasting_numbers(&path);
+                    // Some disks only keep every other second, and on those, nobody can tell this one from the next.
+                    let is_exact = path.metadata().unwrap().modified().unwrap() == SystemTime::UNIX_EPOCH + Duration::from_secs(SECOND);
+                    let later = SECOND + if is_exact { 1 } else { 60 };
+                    without(missing, || {
+                        let entry = Entry { over: Seen::at(&path).ok(), ..plain_entry(0, path.clone(), true) };
+                        assert!(entry.over.is_some());
+                        let over = entry.over;
+                        let mut shared = Shared::new(HashMap::from([(0, entry)]), Arc::default());
+                        if change == Change::Protected {
+                            shared.protected.add(&dir.join("saved"));
+                        }
+                        let (mut times, target) = (0, path.clone());
+                        let intruder = move |path: &Path| {
+                            times += (path == target) as u32;
+                            if path == target && times == time {
+                                match change {
+                                    Change::Nothing => {}
+                                    Change::Moved | Change::Protected => fs::rename(path.with_file_name("saved"), path).unwrap(),
+                                    Change::Written => fs::write(path, "saved!").unwrap(),
+                                    // From an odd second to the next even one, as if it had only been rounded.
+                                    Change::Rounded => write_at(path, "PRIOR", later),
+                                    Change::Twin => fs::rename(path.with_file_name("twin"), path).unwrap(),
+                                    Change::Deleted => delete(path),
+                                }
+                            }
+                        };
+                        let source = dir.join("source");
+                        let made = with_intruder(intruder, || match kind {
+                            0 => {
+                                let (mut file, name) = shared.create(&shared.entries[&0], true).unwrap();
+                                file.write_all(b"fresh").unwrap();
+                                finish(&shared, 0, file, name, b"fresh").unwrap();
+                                lock(&shared.made).remove(&0).unwrap()
+                            }
+                            _ => {
+                                let link = if kind == 1 { Link::Hard("source".into()) } else { Link::Symbolic(Some("source".into())) };
+                                let link = PendingLink { index: 1, name: "a.txt".into(), path: path.clone(), replace: true, only_over: None, over, link };
+                                link.place(&Made { path: source.clone(), seen: Seen::of(&source).ok(), replaced: false }, &shared).unwrap()
+                            }
+                        });
+                        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+                        let theirs = match change {
+                            Change::Moved | Change::Protected | Change::Written => Some("saved!"),
+                            Change::Rounded => Some("PRIOR"),
+                            Change::Twin if has_numbers => Some("twin!"),
+                            _ => None,
+                        };
+                        let expected = theirs.map_or(("fresh", ""), |text| (text, "fresh"));
+                        assert_eq!((read("a.txt").as_str(), read("a (2).txt").as_str()), expected, "{what}");
+                        let is_replaced = theirs.is_none() && change != Change::Deleted;
+                        assert_eq!((made.path, made.replaced), (dir.join(if theirs.is_some() { "a (2).txt" } else { "a.txt" }), is_replaced), "{what}");
+                        assert!(names_in(&dir).iter().all(|name| !name.ends_with(".tmp")) && shared.clear_away().is_empty(), "{what}");
+                    });
+                    util::remove_tree(&dir).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Whatever has been put behind a gzip file is where its size would be.
+    #[test]
+    fn a_gzip_file_cannot_hold_more_than_is_possible() {
+        let plan = |handler: &str, packed_size: u64| {
+            let mut info = ArchiveInfo::pretend(handler, &[1_701_273_954]);
+            info.packed_size = packed_size;
+            let plan = make_plan(&info, &ExtractOptions::smart(Path::new(r"Q:\nowhere")), false, None).unwrap();
+            (plan.bytes, plan.entries[&0].size)
+        };
+        assert_eq!([plan("gzip", 30), plan("gzip", 1 << 20)], [(0, None); 2]);
+        let known = (1_701_273_954, Some(1_701_273_954));
+        assert_eq!([plan("gzip", 2 << 20), plan("xz", 30)], [known; 2]);
     }
 
     /// Nobody would look for something that was never finished.
@@ -2750,7 +3378,7 @@ mod tests {
         let shared = || Arc::new(Shared { mark: Some(mark.clone()), ..Shared::new(HashMap::new(), Arc::default()) });
         let link = |is_hard: bool, replace: bool| {
             let link = if is_hard { Link::Hard("a.bin".into()) } else { Link::Symbolic(Some("a.bin".into())) };
-            PendingLink { index: 1, name: "b.bin".into(), path: path.clone(), replace, only_over: None, link }
+            PendingLink { index: 1, name: "b.bin".into(), path: path.clone(), replace, only_over: None, over: None, link }
         };
         let original = || Made { path: source.clone(), seen: Seen::of(&source).ok(), replaced: false };
         let has_hard_links = disk_has(&dir, HARD_LINKS);
@@ -2785,7 +3413,9 @@ mod tests {
                     put_another(path, if is_link { delete } else { move_away });
                 }
             };
-            let result = with_intruder(intruder, || link(is_hard, replace).place(&original(), &shared));
+            // What replaces another file is only closed before that where nothing else works.
+            let missing = if replace { &[Ability::NameOpen][..] } else { &[] };
+            let result = without(missing, || with_intruder(intruder, || link(is_hard, replace).place(&original(), &shared)));
             assert_eq!(result.is_ok(), !is_link, "{is_hard} {replace}");
             let is_theirs = |name: &&String| fs::read(dir.join(name)).unwrap().iter().all(|byte| *byte == b'x');
             let (names, theirs) = (names_in(&dir), (is_link || replace) as usize);
@@ -2957,7 +3587,7 @@ mod tests {
             assert_eq!((names_in(&dir).len(), is_temporary(&name)), (1, !shared.names_first));
             before(&name);
             let intruder = move |path: &Path| if !is_temporary(path) { at_the_end(path) };
-            let result = without(missing, || with_intruder(intruder, || shared.finish(&shared.entries[&0], file, name, true)));
+            let result = without(missing, || with_intruder(intruder, || finish(&shared, 0, file, name, b"mine")));
             let made = lock(&shared.made).remove(&0);
             assert!(made.is_some() == result.is_ok() && shared.clear_away().is_empty());
             if let Some(made) = made {
@@ -3010,7 +3640,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let timed = shared(Entry { times: Times { created: Some(YEAR_2020), accessed: None, modified: Some(YEAR_2020) }, ..new() });
         let (file, name) = timed.create(&timed.entries[&0], true).unwrap();
-        timed.finish(&timed.entries[&0], file, name, true).unwrap();
+        finish(&timed, 0, file, name, b"").unwrap();
         let meta = path.metadata().unwrap();
         assert_eq!((meta.creation_time(), meta.last_write_time()), (YEAR_2020, YEAR_2020));
         fs::remove_file(&path).unwrap();
@@ -3031,7 +3661,7 @@ mod tests {
             let _one_way = OneWay::new(&dir);
             let shared = shared(new());
             let (file, name) = shared.create(&shared.entries[&0], true).unwrap();
-            shared.finish(&shared.entries[&0], file, name, true).unwrap();
+            finish(&shared, 0, file, name, b"").unwrap();
             assert_eq!((names_in(&dir), shared.place_of(0)), (vec!["a.bin".to_string()], Some(path.clone())));
         }
         util::remove_tree(&dir).unwrap();

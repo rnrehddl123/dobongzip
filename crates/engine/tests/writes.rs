@@ -108,4 +108,16 @@ fn nothing_is_written_twice() {
     let (extracted, written) = extract(&archive);
     assert_eq!(extracted, film.len() as u64);
     assert_once("extracting tar.gz", written, extracted);
+    drop(archive);
+
+    // Whoever only wants to have the files does not need the tar at all.
+    let (archive, written) = count(|| Archive::open(&path, &OpenOptions { streaming: true, ..Default::default() }).unwrap());
+    assert!(!archive.info.has_unpacked_inner());
+    assert_nothing("opening tar.gz once", written);
+    let (problems, written) = count(|| test(&archive, &Arc::default()).unwrap());
+    assert!(problems.is_empty());
+    assert_nothing("testing tar.gz once", written);
+    let (extracted, written) = extract(&archive);
+    assert_eq!(extracted, film.len() as u64);
+    assert_once("extracting tar.gz once", written, extracted);
 }

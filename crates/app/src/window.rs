@@ -73,20 +73,46 @@ pub struct Options {
     pub over: Option<isize>,
 }
 
-enum Event {
-    MouseDown { double: bool },
-    MouseUp,
+/// What somebody does with the buttons of the mouse.
+enum Press {
+    Down { double: bool },
+    Up,
     Right,
     Middle,
     Back,
     Forward,
+}
+
+enum Event {
+    /// And where that was. The mouse may be somewhere else by the time that it is looked at.
+    Mouse(Press, (f32, f32)),
+    /// Something else has taken the mouse away while a button was down. This is no [`Press::Up`], because nobody has clicked.
+    Lost,
     Key(Key),
     Text(String),
     Composing(String),
     CaptionUp(Caption),
     Dropped(Vec<PathBuf>, (f32, f32)),
+    /// The window has another size or scale. Which one is up to [`Window::fit`].
+    Resized,
+    /// See [`Window::change`].
+    Change(Box<dyn FnOnce(&mut State)>),
     /// Only redraw.
     Redraw,
+}
+
+/// Which of these keys were down when something happened.
+#[derive(Clone, Copy)]
+struct Held {
+    ctrl: bool,
+    shift: bool,
+}
+
+impl Held {
+    fn now() -> Held {
+        let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) } < 0;
+        Held { ctrl: is_down(VK_CONTROL), shift: is_down(VK_SHIFT) }
+    }
 }
 
 struct Core {
@@ -132,8 +158,8 @@ impl Pace {
 struct Window {
     hwnd: HWND,
     core: RefCell<Core>,
-    /// Input that arrived while a frame was being drawn.
-    events: RefCell<VecDeque<Event>>,
+    /// What has happened and is not part of any frame yet, the oldest first. Nothing may get past it.
+    events: RefCell<VecDeque<(Held, Event)>>,
     frame: RefCell<Frame>,
     cursor: Cell<Cursor>,
     options: Options,
@@ -274,6 +300,31 @@ const CLASS: PCWSTR = w!("DobongZipWindow");
 
 /// Opens a window. `make` receives its handle, so that background work can wake it.
 pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result<HWND> {
+    let (size, was_zoomed) = (options.size, options.place.is_some_and(|p| p.1));
+    let hwnd = create(options, make)?;
+    unsafe {
+        dragdrop::register(hwnd);
+        let is_full = size == WindowSize::FullScreen;
+        if let Some(window) = window_of(hwnd) {
+            if is_full {
+                window.set_fullscreen(true);
+                if was_zoomed {
+                    window.zoom_after_fullscreen(true);
+                }
+            }
+            window.resize();
+            // Not any earlier: while the frame was calculated, Windows has reported a size as if it were not maximized.
+            window.lent.set(size == WindowSize::Maximized && !was_zoomed);
+        }
+        let zoomed = !is_full && (was_zoomed || size == WindowSize::Maximized);
+        let _ = ShowWindow(hwnd, if zoomed { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        let _ = SetForegroundWindow(hwnd);
+    }
+    Ok(hwnd)
+}
+
+/// A window that nobody can see yet.
+fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result<HWND> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         thread_local!(static REGISTERED: Cell<bool> = const { Cell::new(false) });
@@ -303,7 +354,6 @@ pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Resu
         }
         let rect = initial_place(&options, style);
         let title = HSTRING::from(options.title.as_str());
-        let (size, was_zoomed) = (options.size, options.place.is_some_and(|p| p.1));
         let mut setup = Some((options, make));
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
@@ -348,22 +398,6 @@ pub fn open(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Resu
         }
         // Recalculate the frame now that the window procedure knows the window.
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
-        dragdrop::register(hwnd);
-        let is_full = size == WindowSize::FullScreen;
-        if let Some(window) = window_of(hwnd) {
-            if is_full {
-                window.set_fullscreen(true);
-                if was_zoomed {
-                    window.zoom_after_fullscreen(true);
-                }
-            }
-            window.resize();
-            // Not any earlier: while the frame was calculated, Windows has reported a size as if it were not maximized.
-            window.lent.set(size == WindowSize::Maximized && !was_zoomed);
-        }
-        let zoomed = !is_full && (was_zoomed || size == WindowSize::Maximized);
-        let _ = ShowWindow(hwnd, if zoomed { SW_SHOWMAXIMIZED } else { SW_SHOW });
-        let _ = SetForegroundWindow(hwnd);
         Ok(hwnd)
     }
 }
@@ -576,19 +610,19 @@ unsafe fn window_of(hwnd: HWND) -> Option<Rc<Window>> {
 /// Reports files hovering over or dropped on a window. Used by the drop target.
 pub fn drag_event(hwnd: HWND, screen: Option<POINT>, files: Option<Vec<PathBuf>>) -> bool {
     let Some(window) = (unsafe { window_of(hwnd) }) else { return false };
-    let mut accepts = false;
     let at = screen.map(|p| window.to_dips(p));
-    if let Ok(mut core) = window.core.try_borrow_mut() {
-        accepts = core.view.accepts_drop();
-        core.state.input.dragging = accepts && screen.is_some() && files.is_none();
+    let accepts = window.core.try_borrow().is_ok_and(|core| core.view.accepts_drop());
+    let dragging = accepts && at.is_some() && files.is_none();
+    // Nobody reports twice that the files are gone again.
+    window.change(move |state| {
+        state.input.dragging = dragging;
         match at {
-            Some(at) => core.state.input.mouse = at,
-            None => core.state.input.leave(),
+            Some(at) => state.input.mouse = at,
+            None => state.input.leave(),
         }
-    }
-    match (files, at) {
-        (Some(files), Some(at)) if accepts => window.send(Event::Dropped(files, at)),
-        _ => window.invalidate(),
+    });
+    if let (Some(files), Some(at), true) = (files, at, accepts) {
+        window.send(Event::Dropped(files, at));
     }
     accepts
 }
@@ -614,42 +648,81 @@ impl Window {
     }
 
     /// Touching and other programs press buttons where the mouse has not been reported before.
-    fn mouse_at(&self, lparam: LPARAM) {
-        let scale = self.scale();
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            let (x, y) = mouse_in(lparam);
-            core.state.input.mouse = (x / scale, y / scale);
-            core.state.input.on_bar = false;
-        }
+    fn press(&self, press: Press, lparam: LPARAM) {
+        self.send(Event::Mouse(press, self.mouse_at(lparam)));
     }
 
-    fn resize(&self) {
+    /// Position of the mouse in a message, in DIPs.
+    fn mouse_at(&self, lparam: LPARAM) -> (f32, f32) {
+        let (scale, (x, y)) = (self.scale(), mouse_in(lparam));
+        (x / scale, y / scale)
+    }
+
+    /// Size of the content in pixels. A minimized window has none.
+    fn pixels(&self) -> Option<(u32, u32)> {
         let mut rect = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut rect) };
-        if rect.right <= 0 || rect.bottom <= 0 {
-            return;
-        }
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            core.state.resized = true;
-            let scale = self.scale();
-            if let Some(mut canvas) = core.canvas.take() {
-                match canvas.resize(rect.right as u32, rect.bottom as u32, scale) {
-                    Ok(()) => core.canvas = Some(canvas),
-                    Err(_) => forget_device(Some(&canvas)),
-                }
-            }
-        }
-        self.send(Event::Redraw);
+        (rect.right > 0 && rect.bottom > 0).then_some((rect.right as u32, rect.bottom as u32))
     }
 
-    /// Queues an event and handles everything that is waiting, one frame per event.
+    /// The window has another size or scale. Windows says so only once, and maybe in the middle of a frame.
+    fn resize(&self) {
+        if self.pixels().is_some() {
+            self.send(Event::Resized);
+        }
+    }
+
+    /// Makes the canvas as large as the window is right now, whatever has been reported until here. Every frame begins with that, so none
+    /// can stay behind.
+    fn fit(&self, core: &mut Core) {
+        let (Some(size), scale) = (self.pixels(), self.scale()) else { return };
+        let Some(mut canvas) = core.canvas.take_if(|canvas| !canvas.fits(size, scale)) else { return };
+        core.state.resized = true;
+        match canvas.resize(size.0, size.1, scale) {
+            Ok(()) => core.canvas = Some(canvas),
+            Err(_) => forget_device(Some(&canvas)),
+        }
+    }
+
+    /// Something has happened that the next frame has to know, and that Windows does not say again. It may come from within a frame,
+    /// because Windows hands over what other programs send whenever it is asked for something. Then it waits for the end of that frame, and
+    /// so does whatever comes after it. The last word has whoever was the last to speak.
+    fn change(&self, change: impl FnOnce(&mut State) + 'static) {
+        let is_next = self.events.borrow().is_empty();
+        match self.core.try_borrow_mut() {
+            Ok(mut core) if is_next => change(&mut core.state),
+            _ => return self.postpone(Event::Change(Box::new(change))),
+        }
+        self.invalidate();
+    }
+
+    /// The same, but never before the next frame begins. Nothing is drawn here, because the window may be about to go away.
+    fn postpone(&self, event: Event) {
+        self.queue(event);
+        // Nobody asks a minimized window to paint itself.
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME, 10, None) };
+        } else {
+            self.invalidate();
+        }
+    }
+
+    fn queue(&self, event: Event) {
+        self.events.borrow_mut().push_back((Held::now(), event));
+    }
+
+    /// Queues an event and handles everything that is waiting, one frame per event. Changes in a row share one.
     fn send(&self, event: Event) {
-        self.events.borrow_mut().push_back(event);
+        self.queue(event);
         loop {
             // Called from within a frame: the outer call picks the event up.
             let Ok(mut core) = self.core.try_borrow_mut() else { return };
-            let Some(event) = self.events.borrow_mut().pop_front() else { break };
-            self.apply(&mut core, event);
+            let Some((held, event)) = self.events.borrow_mut().pop_front() else { break };
+            let is_change = matches!(event, Event::Change(_));
+            self.apply(&mut core, held, event);
+            if is_change && matches!(self.events.borrow().front(), Some((_, Event::Change(_)))) {
+                continue;
+            }
             self.draw(&mut core);
             let later = std::mem::take(&mut core.state.later);
             let outgoing = core.view.take_drag();
@@ -685,49 +758,53 @@ impl Window {
     fn button_lost(&self) {
         self.pressed.set(false);
         self.grip.let_go();
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            core.state.input.down = false;
-            core.state.input.released = true;
-            core.state.input.leave();
-        }
-        self.invalidate();
+        // In a frame of its own. The mouse may come back or a button may go down again right after that, and neither belongs to it.
+        self.postpone(Event::Lost);
     }
 
-    fn apply(&self, core: &mut Core, event: Event) {
+    fn apply(&self, core: &mut Core, held: Held, event: Event) {
         let input = &mut core.state.input;
-        input.ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        input.shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        (input.ctrl, input.shift) = (held.ctrl, held.shift);
         match event {
-            Event::MouseDown { double } => {
-                input.down = true;
-                input.pressed = true;
-                input.double = double;
+            Event::Mouse(press, at) => {
+                (input.mouse, input.on_bar) = (at, false);
+                match press {
+                    Press::Down { double } => (input.down, input.pressed, input.double) = (true, true, double),
+                    Press::Up => (input.released, input.down) = (input.down, false),
+                    Press::Right => input.right = true,
+                    Press::Middle => input.middle = true,
+                    Press::Back => input.back = true,
+                    Press::Forward => input.forward = true,
+                }
             }
-            Event::MouseUp => {
-                input.released = input.down;
-                input.down = false;
+            Event::Lost => {
+                (input.down, input.released, input.cancelled) = (false, true, true);
+                input.leave();
             }
-            Event::Right => input.right = true,
-            Event::Middle => input.middle = true,
-            Event::Back => input.back = true,
-            Event::Forward => input.forward = true,
             Event::Key(key) => input.keys.push(key),
             Event::Text(text) => {
                 input.composing.clear();
                 input.text.push_str(&text);
             }
             Event::Composing(text) => input.composing = text,
-            Event::CaptionUp(kind) => self.caption_clicked(kind),
+            Event::CaptionUp(kind) => {
+                input.caption = Some(kind);
+                if input.caption_down.take() == Some(kind) {
+                    self.caption_clicked(kind);
+                }
+            }
             Event::Dropped(files, at) => core.view.dropped(files, at),
+            Event::Resized => core.state.resized = true,
+            Event::Change(change) => change(&mut core.state),
             Event::Redraw => {}
         }
     }
 
     fn draw(&self, core: &mut Core) {
+        self.fit(core);
         if core.canvas.is_none() {
-            let mut rect = RECT::default();
-            let _ = unsafe { GetClientRect(self.hwnd, &mut rect) };
-            match Canvas::for_window(self.hwnd, rect.right.max(1) as u32, rect.bottom.max(1) as u32, self.scale()) {
+            let (width, height) = self.pixels().unwrap_or((1, 1));
+            match Canvas::for_window(self.hwnd, width, height, self.scale()) {
                 Ok(canvas) => core.canvas = Some(canvas),
                 Err(_) => {
                     forget_device(None);
@@ -975,15 +1052,6 @@ impl Window {
         self.before_fullscreen.get().is_some() && self.frame.borrow().is_bar((at.x as f32 / scale, at.y as f32 / scale))
     }
 
-    fn set_caption(&self, hover: Option<Caption>, down: Option<Option<Caption>>) {
-        if let Ok(mut core) = self.core.try_borrow_mut() {
-            core.state.input.caption = hover;
-            if let Some(down) = down {
-                core.state.input.caption_down = down;
-            }
-        }
-        self.invalidate();
-    }
 
     fn remember_place(&self) {
         let Some(save) = self.options.on_place else { return };
@@ -1105,32 +1173,26 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 };
                 let _ = TrackMouseEvent(&mut track);
             }
-            if let Ok(mut core) = window.core.try_borrow_mut() {
-                core.state.input.leave();
-                core.state.input.on_bar = caption.is_some() || matches!(wparam.0 as u32, HTCAPTION | HTTOP | HTTOPLEFT | HTTOPRIGHT);
-            }
-            window.set_caption(caption, None);
+            let on_bar = caption.is_some() || matches!(wparam.0 as u32, HTCAPTION | HTTOP | HTTOPLEFT | HTTOPRIGHT);
+            window.change(move |state| {
+                state.input.leave();
+                (state.input.on_bar, state.input.caption) = (on_bar, caption);
+            });
             None
         }
         WM_NCMOUSELEAVE => {
             window.tracking_caption.set(false);
-            if let Ok(mut core) = window.core.try_borrow_mut() {
-                core.state.input.on_bar = false;
-            }
-            window.set_caption(None, Some(None));
+            window.change(|state| (state.input.on_bar, state.input.caption, state.input.caption_down) = (false, None, None));
             None
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption_of(wparam.0).is_some() => {
-            window.set_caption(caption_of(wparam.0), Some(caption_of(wparam.0)));
+            let caption = caption_of(wparam.0);
+            window.change(move |state| (state.input.caption, state.input.caption_down) = (caption, caption));
             Some(0)
         }
         WM_NCLBUTTONUP if caption_of(wparam.0).is_some() => {
-            let up = caption_of(wparam.0);
-            let down = window.core.try_borrow().ok().and_then(|c| c.state.input.caption_down);
-            window.set_caption(up, Some(None));
-            if let (Some(kind), true) = (up, up == down) {
-                window.send(Event::CaptionUp(kind));
-            }
+            // Whether it went down there as well is known when everything before that has been looked at.
+            caption_of(wparam.0).into_iter().for_each(|kind| window.send(Event::CaptionUp(kind)));
             Some(0)
         }
         WM_GETMINMAXINFO => {
@@ -1182,13 +1244,10 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
         }
         WM_ACTIVATE => {
             let is_active = wparam.0 & 0xFFFF != WA_INACTIVE as usize;
-            if let Ok(mut core) = window.core.try_borrow_mut() {
-                core.state.active_window = is_active;
-            }
+            window.change(move |state| state.active_window = is_active);
             if is_active {
                 look_up_design();
             }
-            window.invalidate();
             None
         }
         WM_SETTINGCHANGE => {
@@ -1220,19 +1279,18 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 window.pull_out(grip, at);
                 return Some(0);
             }
-            window.mouse_at(lparam);
-            window.invalidate();
+            let at = window.mouse_at(lparam);
+            window.change(move |state| (state.input.mouse, state.input.on_bar) = (at, false));
             Some(0)
         }
         WM_MOUSELEAVE => {
             window.tracking.set(false);
-            if let Ok(mut core) = window.core.try_borrow_mut() {
+            window.change(|state| {
                 // Something that is being pulled stays in the hand.
-                if !core.state.input.down {
-                    core.state.input.leave();
+                if !state.input.down {
+                    state.input.leave();
                 }
-            }
-            window.invalidate();
+            });
             Some(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -1241,8 +1299,7 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             // As it was drawn when somebody pressed there. The second click of two is not the beginning of anything.
             let at = point_in(lparam);
             window.grip.press(at, message == WM_LBUTTONDOWN && window.is_grip(at));
-            window.mouse_at(lparam);
-            window.send(Event::MouseDown { double: message == WM_LBUTTONDBLCLK });
+            window.press(Press::Down { double: message == WM_LBUTTONDBLCLK }, lparam);
             Some(0)
         }
         WM_LBUTTONUP => {
@@ -1250,8 +1307,7 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             window.pressed.set(false);
             window.grip.let_go();
             let _ = ReleaseCapture();
-            window.mouse_at(lparam);
-            window.send(Event::MouseUp);
+            window.press(Press::Up, lparam);
             Some(0)
         }
         WM_CAPTURECHANGED => {
@@ -1262,28 +1318,22 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             Some(0)
         }
         WM_RBUTTONUP => {
-            window.mouse_at(lparam);
-            window.send(Event::Right);
+            window.press(Press::Right, lparam);
             Some(0)
         }
         WM_MBUTTONUP => {
-            window.mouse_at(lparam);
-            window.send(Event::Middle);
+            window.press(Press::Middle, lparam);
             Some(0)
         }
         WM_XBUTTONUP => {
-            window.mouse_at(lparam);
-            window.send(if (wparam.0 >> 16) as u16 == 1 { Event::Back } else { Event::Forward });
+            window.press(if (wparam.0 >> 16) as u16 == 1 { Press::Back } else { Press::Forward }, lparam);
             Some(1)
         }
         WM_MOUSEWHEEL => {
             // A fast wheel reports more often than the screen refreshes, so these add up until the next frame.
             let at = window.to_dips(POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 });
-            if let Ok(mut core) = window.core.try_borrow_mut() {
-                core.state.input.wheel -= (wparam.0 >> 16) as i16 as f32 / 120.0;
-                core.state.input.mouse = at;
-            }
-            window.invalidate();
+            let by = (wparam.0 >> 16) as i16 as f32 / 120.0;
+            window.change(move |state| (state.input.wheel, state.input.mouse) = (state.input.wheel - by, at));
             Some(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1330,12 +1380,16 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             Some(0)
         }
         WM_CLOSE => {
-            let close = window.core.try_borrow_mut().is_ok_and(|mut core| core.view.closing());
-            if close {
-                window.remember_place();
-                let _ = DestroyWindow(hwnd);
-            } else {
-                window.invalidate();
+            let answer = window.core.try_borrow_mut().map(|mut core| core.view.closing());
+            match answer {
+                Ok(true) => {
+                    window.remember_place();
+                    let _ = DestroyWindow(hwnd);
+                }
+                // Something may have happened while the content was asked.
+                Ok(false) => window.send(Event::Redraw),
+                // Nobody has refused. The content could not be asked in the middle of a frame, so it is asked after that.
+                Err(_) => window.postpone(Event::Change(Box::new(|state| state.close = true))),
             }
             Some(0)
         }
@@ -1369,6 +1423,7 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gfx::Rect;
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
@@ -1545,6 +1600,341 @@ mod tests {
         for work in [rect(0, 0, 2000, 1152), rect(0, 48, 2000, 1200), rect(62, 0, 2000, 1200)] {
             assert_eq!(on_screen(as_kept(kept, monitor, work), monitor, work), kept);
         }
+    }
+
+    /// How many pixels a frame had, and whether that was new.
+    type Seen = ((u32, u32), bool);
+    type During = Box<dyn FnOnce(HWND)>;
+
+    /// Writes that down for every frame. Something may happen while it is drawn.
+    struct Witness {
+        hwnd: HWND,
+        seen: Rc<RefCell<Vec<Seen>>>,
+        during: Rc<RefCell<Option<During>>>,
+        story: Rc<Story>,
+    }
+
+    /// What else becomes of a window.
+    #[derive(Default)]
+    struct Story {
+        /// Happens when a frame is over, and before anything that is still waiting.
+        later: RefCell<Option<During>>,
+        /// Every frame in which somebody did something with the mouse.
+        inputs: RefCell<Vec<Did>>,
+        /// How often somebody has clicked at [`BUTTON`].
+        clicks: Cell<u32>,
+        /// How often it was asked whether the window may close. It never may.
+        closings: Cell<u32>,
+    }
+
+    const BUTTON: Rect = Rect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 };
+
+    /// What it was, and where the mouse was then.
+    type Did = (&'static str, (f32, f32));
+
+    impl View for Witness {
+        fn frame(&mut self, ui: &mut Ui) {
+            let clicked = ui.touch(1, BUTTON).clicked;
+            self.story.clicks.set(self.story.clicks.get() + clicked as u32);
+            let input = &ui.s.input;
+            let up = if input.cancelled { "lost" } else { "up" };
+            let all = [(input.pressed, "down"), (input.released, up), (input.right, "right"), (input.middle, "middle"), (input.back, "back")];
+            let did = all.into_iter().chain([(input.forward, "forward"), (input.wheel != 0.0, "wheel")]);
+            self.story.inputs.borrow_mut().extend(did.filter(|(is_it, _)| *is_it).map(|(_, name)| (name, input.mouse)));
+            let during = self.during.take();
+            if let Some(during) = during {
+                during(self.hwnd);
+            }
+            if let Some(later) = self.story.later.take() {
+                ui.later(later);
+            }
+            self.seen.borrow_mut().push((ui.c.pixels_in(ui.window()), ui.s.resized));
+        }
+
+        fn closing(&mut self) -> bool {
+            self.story.closings.set(self.story.closings.get() + 1);
+            false
+        }
+
+        fn accepts_drop(&self) -> bool {
+            true
+        }
+    }
+
+    /// A real window that nobody gets to see.
+    struct Hidden {
+        window: Rc<Window>,
+        seen: Rc<RefCell<Vec<Seen>>>,
+        during: Rc<RefCell<Option<During>>>,
+        story: Rc<Story>,
+    }
+
+    impl Hidden {
+        fn new() -> Hidden {
+            let (seen, during, story) = (Rc::default(), Rc::default(), Rc::<Story>::default());
+            let options = Options {
+                title: String::new(),
+                width: 640.0,
+                height: 400.0,
+                min: (100.0, 100.0),
+                resizable: true,
+                place: None,
+                on_place: None,
+                size: WindowSize::AsBefore,
+                over: None,
+            };
+            let view = |waker: Waker| Witness { hwnd: HWND(waker.0 as *mut c_void), seen: Rc::clone(&seen), during: Rc::clone(&during), story: story.clone() };
+            let hwnd = create(options, |waker| Box::new(view(waker))).unwrap();
+            let window = unsafe { window_of(hwnd) }.unwrap();
+            window.resize();
+            seen.borrow_mut().clear();
+            Hidden { window, seen, during, story }
+        }
+
+        /// Draws a frame, and everything that comes of it, while `during` happens.
+        fn draw(&self, during: impl FnOnce(HWND) + 'static) -> Vec<Seen> {
+            *self.during.borrow_mut() = Some(Box::new(during));
+            self.window.send(Event::Redraw);
+            self.seen.take()
+        }
+
+        /// The same if something else happens right after that frame.
+        fn draw_then(&self, during: impl FnOnce(HWND) + 'static, later: impl FnOnce(HWND) + 'static) {
+            *self.story.later.borrow_mut() = Some(Box::new(later));
+            self.draw(during);
+            assert!(self.window.events.borrow().is_empty());
+        }
+
+        fn state<T>(&self, look: impl FnOnce(&State) -> T) -> T {
+            look(&self.window.core.borrow().state)
+        }
+    }
+
+    /// As Windows says it, but without what Windows itself does about it, such as moving the focus of whoever sits at this computer.
+    fn tell(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
+        unsafe { handle(hwnd, message, WPARAM(wparam), LPARAM(lparam)) };
+    }
+
+    /// The place of the mouse in a message, in pixels.
+    fn spot(x: i16, y: i16) -> isize {
+        (x as u16 as u32 | (y as u16 as u32) << 16) as i32 as isize
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            self.window.core.borrow_mut().canvas = None;
+            let _ = unsafe { DestroyWindow(self.window.hwnd) };
+            crate::gfx::shutdown();
+        }
+    }
+
+    fn make_larger(hwnd: HWND, by: i32) {
+        let mut old = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut old).unwrap();
+            let (w, h) = (old.right - old.left + by, old.bottom - old.top + by);
+            SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_size_in_the_middle_of_a_frame_is_not_lost() {
+        let hidden = Hidden::new();
+        let before = hidden.window.pixels().unwrap();
+        for by in [60, -90, 1] {
+            let old = hidden.window.pixels().unwrap();
+            // Windows calls the window from within that function, as it does when another program has changed the size.
+            let seen = hidden.draw(move |hwnd| make_larger(hwnd, by));
+            let new = hidden.window.pixels().unwrap();
+            assert_ne!(new, old);
+            assert_eq!(seen, [(old, false), (new, true)]);
+        }
+        // The last one counts if there are several.
+        let seen = hidden.draw(|hwnd| [5, 5, 19].into_iter().for_each(|by| make_larger(hwnd, by)));
+        assert_eq!(seen.last(), Some(&(before, true)));
+        assert_eq!(hidden.draw(|_| {}), [(before, false)]);
+        // At any other time, there is one frame for it.
+        make_larger(hidden.window.hwnd, 10);
+        assert_eq!(hidden.seen.take(), [(hidden.window.pixels().unwrap(), true)]);
+    }
+
+    #[test]
+    fn every_frame_is_as_large_as_the_window() {
+        let hidden = Hidden::new();
+        let (size, scale) = (hidden.window.pixels().unwrap(), hidden.window.scale());
+        // However it came to that, and although nobody says anything about it.
+        for (width, height, wrong) in [(size.0 + 400, size.1 + 200, scale), (size.0, size.1, scale * 2.0), (30, 20, scale)] {
+            hidden.window.core.borrow_mut().canvas.as_mut().unwrap().resize(width, height, wrong).unwrap();
+            assert_eq!(hidden.draw(|_| {}), [(size, true)]);
+            assert!(hidden.window.core.borrow().canvas.as_ref().unwrap().fits(size, scale));
+            assert_eq!(hidden.draw(|_| {}), [(size, false)]);
+        }
+    }
+
+    #[test]
+    fn what_happens_in_the_middle_of_a_frame_is_not_forgotten() {
+        let hidden = Hidden::new();
+        let state = |look: fn(&State) -> bool| hidden.state(look);
+        hidden.window.change(|state| (state.active_window, state.input.down, state.input.dragging) = (true, true, true));
+        assert!(state(|s| s.active_window && s.input.down && s.input.dragging));
+
+        let seen = hidden.draw(|hwnd| {
+            unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None) };
+        });
+        assert_eq!((seen.len(), state(|s| s.active_window)), (2, false));
+        hidden.draw(|hwnd| unsafe { window_of(hwnd) }.unwrap().button_lost());
+        assert!(state(|s| !s.input.down));
+        // The files were taken somewhere else.
+        hidden.draw(|hwnd| assert!(!drag_event(hwnd, None, None)));
+        assert!(state(|s| !s.input.dragging));
+    }
+
+    /// The first of two comes in the middle of a frame, and the other one when that is over but the first one still waits.
+    #[test]
+    fn the_last_word_counts() {
+        let hidden = Hidden::new();
+        for (first, last) in [(WA_INACTIVE, WA_ACTIVE), (WA_ACTIVE, WA_INACTIVE)] {
+            // Whatever it was before.
+            for before in [false, true] {
+                hidden.window.change(move |state| state.active_window = before);
+                hidden.draw_then(move |hwnd| tell(hwnd, WM_ACTIVATE, first as usize, 0), move |hwnd| tell(hwnd, WM_ACTIVATE, last as usize, 0));
+                assert_eq!(hidden.state(|s| s.active_window), last == WA_ACTIVE, "{first} and then {last}, from {before}");
+            }
+        }
+
+        // Files leave and come back.
+        assert!(drag_event(hidden.window.hwnd, Some(POINT { x: 5, y: 5 }), None));
+        assert!(hidden.state(|s| s.input.dragging));
+        let back = POINT { x: 70, y: 90 };
+        hidden.draw_then(|hwnd| assert!(!drag_event(hwnd, None, None)), move |hwnd| assert!(drag_event(hwnd, Some(back), None)));
+        assert_eq!(hidden.state(|s| (s.input.dragging, s.input.mouse)), (true, hidden.window.to_dips(back)));
+
+        // Something else takes the mouse away, and then a button goes down again. That is not let go in the same frame.
+        let at = |x, y| hidden.window.mouse_at(LPARAM(spot(x, y)));
+        tell(hidden.window.hwnd, WM_LBUTTONDOWN, 0, spot(20, 30));
+        hidden.story.inputs.take();
+        hidden.draw_then(|hwnd| tell(hwnd, WM_CAPTURECHANGED, 0, 0), |hwnd| tell(hwnd, WM_LBUTTONDOWN, 0, spot(50, 60)));
+        assert_eq!(hidden.state(|s| (s.input.down, s.input.mouse)), (true, at(50, 60)));
+        assert!(hidden.window.pressed.get());
+        let frames = |inputs: Vec<Did>| inputs.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(frames(hidden.story.inputs.take()), ["lost", "down"]);
+        // Neither does that happen if no frame has been drawn in between.
+        tell(hidden.window.hwnd, WM_CAPTURECHANGED, 0, 0);
+        tell(hidden.window.hwnd, WM_LBUTTONDOWN, 0, spot(7, 8));
+        assert_eq!((frames(hidden.story.inputs.take()), hidden.state(|s| s.input.down)), (vec!["lost", "down"], true));
+        tell(hidden.window.hwnd, WM_LBUTTONUP, 0, spot(7, 8));
+    }
+
+    #[test]
+    fn nobody_clicks_by_losing_the_mouse() {
+        let hidden = Hidden::new();
+        let (hwnd, clicks) = (hidden.window.hwnd, || hidden.story.clicks.take());
+        let lose = |hwnd| {
+            tell(hwnd, WM_LBUTTONDOWN, 0, spot(20, 30));
+            tell(hwnd, WM_CAPTURECHANGED, 0, 0);
+            // The mouse is still there, and has not even moved.
+            tell(hwnd, WM_MOUSEMOVE, 0, spot(20, 30));
+        };
+        let click = || {
+            tell(hwnd, WM_LBUTTONDOWN, 0, spot(20, 30));
+            tell(hwnd, WM_LBUTTONUP, 0, spot(20, 30));
+        };
+        lose(hwnd);
+        hidden.draw(|_| {});
+        assert_eq!((clicks(), hidden.state(|s| (s.input.down, s.input.mouse))), (0, (false, hidden.window.mouse_at(LPARAM(spot(20, 30))))));
+        // The button does come up some time, but nobody was waiting for that any more.
+        tell(hwnd, WM_LBUTTONUP, 0, spot(20, 30));
+        assert_eq!(clicks(), 0);
+        click();
+        assert_eq!(clicks(), 1);
+
+        // All of it in the middle of a frame.
+        hidden.draw(lose);
+        assert_eq!(clicks(), 0);
+        click();
+        assert_eq!(clicks(), 1);
+    }
+
+    #[test]
+    fn every_click_is_where_the_mouse_was() {
+        let hidden = Hidden::new();
+        let at = |x, y| hidden.window.mouse_at(LPARAM(spot(x, y)));
+        hidden.draw(|hwnd| {
+            tell(hwnd, WM_RBUTTONUP, 0, spot(100, 200));
+            tell(hwnd, WM_MOUSEMOVE, 0, spot(1, 1));
+            tell(hwnd, WM_RBUTTONUP, 0, spot(30, 40));
+            tell(hwnd, WM_LBUTTONDOWN, 0, spot(50, 60));
+            tell(hwnd, WM_LBUTTONUP, 0, spot(70, 80));
+            tell(hwnd, WM_MBUTTONUP, 0, spot(90, 10));
+            tell(hwnd, WM_XBUTTONUP, 1 << 16, spot(11, 12));
+            tell(hwnd, WM_XBUTTONUP, 2 << 16, spot(13, 14));
+            tell(hwnd, WM_MOUSELEAVE, 0, 0);
+        });
+        let clicks = [("right", at(100, 200)), ("right", at(30, 40)), ("down", at(50, 60)), ("up", at(70, 80)), ("middle", at(90, 10))];
+        assert_eq!(hidden.story.inputs.take(), [clicks.as_slice(), &[("back", at(11, 12)), ("forward", at(13, 14))]].concat());
+        // In the end, the mouse has left.
+        assert_eq!(hidden.state(|s| s.input.mouse), State::default().input.mouse);
+
+        // Keys count as they were at the time as well.
+        let (held, window) = (Held { ctrl: true, shift: true }, &hidden.window);
+        window.events.borrow_mut().push_back((held, Event::Mouse(Press::Right, at(2, 3))));
+        let mut core = window.core.borrow_mut();
+        let (held, event) = window.events.borrow_mut().pop_front().unwrap();
+        window.apply(&mut core, held, event);
+        assert_eq!((core.state.input.ctrl, core.state.input.shift, core.state.input.mouse), (true, true, at(2, 3)));
+    }
+
+    #[test]
+    fn the_wheel_and_the_buttons_of_the_window_wait_for_their_turn() {
+        let hidden = Hidden::new();
+        let turn = |notches: i16| ((notches * 120) as u16 as usize) << 16;
+        // Several notches add up, in the place of the last one.
+        let place = POINT { x: 33, y: 44 };
+        let frames = hidden.draw(move |hwnd| {
+            tell(hwnd, WM_MOUSEWHEEL, turn(1), spot(9, 9));
+            tell(hwnd, WM_MOUSEWHEEL, turn(2), spot(33, 44));
+        });
+        assert_eq!((frames.len(), hidden.story.inputs.take()), (2, vec![("wheel", hidden.window.to_dips(place))]));
+
+        let posted = || {
+            let mut message = MSG::default();
+            let is_there = unsafe { PeekMessageW(&mut message, Some(hidden.window.hwnd), WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE) };
+            is_there.as_bool().then_some(message.wParam.0 as u32)
+        };
+        let caption = |hidden: &Hidden| hidden.state(|s| (s.input.caption, s.input.caption_down, s.input.on_bar));
+        // All of a click in the middle of one frame.
+        hidden.draw(|hwnd| {
+            tell(hwnd, WM_NCLBUTTONDOWN, HTMINBUTTON as usize, 0);
+            tell(hwnd, WM_NCLBUTTONUP, HTMINBUTTON as usize, 0);
+        });
+        assert_eq!((posted(), posted(), caption(&hidden)), (Some(SC_MINIMIZE), None, (Some(Caption::Minimize), None, false)));
+        // It went down on another button, or the mouse was gone in between.
+        hidden.draw(|hwnd| {
+            tell(hwnd, WM_NCLBUTTONDOWN, HTMINBUTTON as usize, 0);
+            tell(hwnd, WM_NCLBUTTONUP, HTCLOSE as usize, 0);
+            tell(hwnd, WM_NCLBUTTONDOWN, HTCLOSE as usize, 0);
+            tell(hwnd, WM_NCMOUSELEAVE, 0, 0);
+            tell(hwnd, WM_NCLBUTTONUP, HTCLOSE as usize, 0);
+            tell(hwnd, WM_NCMOUSELEAVE, 0, 0);
+        });
+        assert_eq!((posted(), caption(&hidden)), (None, (None, None, false)));
+    }
+
+    #[test]
+    fn whoever_cannot_be_asked_has_not_refused_to_close() {
+        let hidden = Hidden::new();
+        let posted = || {
+            let mut message = MSG::default();
+            unsafe { PeekMessageW(&mut message, Some(hidden.window.hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool()
+        };
+        hidden.draw(|hwnd| tell(hwnd, WM_CLOSE, 0, 0));
+        // Once more, as soon as the frame is over.
+        assert_eq!((hidden.story.closings.get(), posted(), posted()), (0, true, false));
+        // That is the answer, and nobody asks again.
+        tell(hidden.window.hwnd, WM_CLOSE, 0, 0);
+        assert_eq!((hidden.story.closings.get(), posted()), (1, false));
+        hidden.draw(|_| {});
+        assert_eq!((hidden.story.closings.get(), posted()), (1, false));
     }
 
     #[test]

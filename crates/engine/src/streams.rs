@@ -102,6 +102,10 @@ impl Control {
 pub trait ReadAt: Send + Sync {
     fn size(&self) -> u64;
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
+    /// Whatever was read while this was another number must not be used any more. Everything has to be read again then.
+    fn round(&self) -> u64 {
+        0
+    }
 }
 
 /// One or more files read as a single stream (name.zip.001, name.zip.002, ...).
@@ -253,6 +257,8 @@ struct Cursor {
     buffer_start: u64,
     /// Grows while access stays sequential, so header parsing does not read megabytes per seek.
     ahead: usize,
+    /// When the buffer was filled, see [`ReadAt::round`].
+    round: u64,
 }
 
 /// Input stream with adaptive read-ahead.
@@ -266,7 +272,7 @@ pub struct InStream {
 impl InStream {
     pub fn new(source: Arc<dyn ReadAt>, max_ahead: usize) -> InStream {
         // Nothing begins where this ends, so the first read does not count as sequential.
-        let cursor = Cursor { position: 0, buffer: Vec::new(), buffer_start: u64::MAX, ahead: MIN_AHEAD };
+        let cursor = Cursor { position: 0, buffer: Vec::new(), buffer_start: u64::MAX, ahead: MIN_AHEAD, round: source.round() };
         InStream { source, max_ahead: max_ahead.max(MIN_AHEAD), cursor: Mutex::new(cursor) }
     }
 
@@ -275,6 +281,12 @@ impl InStream {
         let cursor = &mut *cursor;
         if out.is_empty() || cursor.position >= self.source.size() {
             return Ok(0);
+        }
+        let round = self.source.round();
+        if cursor.round != round {
+            cursor.round = round;
+            cursor.buffer.clear();
+            cursor.buffer_start = u64::MAX;
         }
         let buffer_end = cursor.buffer_start + cursor.buffer.len() as u64;
         if !(cursor.buffer_start..buffer_end).contains(&cursor.position) {
