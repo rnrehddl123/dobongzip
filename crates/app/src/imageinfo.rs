@@ -7,6 +7,7 @@ use dz_engine::lang::tr;
 use dz_engine::trf;
 
 use crate::containers::{boxes, Data};
+use crate::drawing::{self, Drawing};
 use crate::exif::{self, Exif, List, Value};
 use crate::inflate;
 use crate::markup::{self, Event, Markup};
@@ -17,6 +18,8 @@ pub struct Found {
     pub format: &'static str,
     /// As it is stored, which may be lying on its side.
     size: Option<(u32, u32)>,
+    /// Whether it says by itself, apart from what the camera has noted, that it lies on its side.
+    is_sideways: Option<bool>,
     /// "RGB", "8비트"
     pub colors: Vec<String>,
     /// Name of the color space.
@@ -100,16 +103,30 @@ impl Found {
                 found.format = "JPEG XL";
                 Some(())
             }
+            [0xFF, 0x4F, 0xFF, 0x51, ..] => found.jpeg_2000(data),
+            [0x76, 0x2F, 0x31, 0x01, rest @ ..] => found.exr(rest),
+            [b'q', b'o', b'i', b'f', rest @ ..] => found.qoi(rest),
+            [b'P', b'1'..=b'6', b, ..] if b.is_ascii_whitespace() || *b == b'#' => found.portable(data),
             _ if data.starts_with(b"FUJIFILMCCD-RAW") => found.fuji(data),
-            _ => found.tiff(data),
+            _ if data.starts_with(b"#?RADIANCE") || data.starts_with(b"#?RGBE") => found.radiance(data),
+            _ => found.tiff(data).or_else(|| found.drawing(data)).or_else(|| found.targa(data)),
         };
         found
     }
 
     /// The size of the picture when it stands upright.
     pub fn size(&self) -> Option<(u32, u32)> {
-        let turn = self.exif.as_ref().and_then(|exif| exif.turn()).unwrap_or(1);
-        self.size.map(|(w, h)| if turn >= 5 { (h, w) } else { (w, h) }).filter(|(w, h)| *w > 0 && *h > 0)
+        let is_noted = || self.exif.as_ref().and_then(|exif| exif.turn()).is_some_and(|turn| turn >= 5);
+        self.size_if(self.is_sideways.unwrap_or_else(is_noted))
+    }
+
+    /// The same for somebody who does not go by the notes of the camera.
+    pub fn shown_size(&self) -> Option<(u32, u32)> {
+        self.size_if(self.is_sideways == Some(true))
+    }
+
+    fn size_if(&self, is_sideways: bool) -> Option<(u32, u32)> {
+        self.size.map(|(w, h)| if is_sideways { (h, w) } else { (w, h) }).filter(|(w, h)| *w > 0 && *h > 0)
     }
 
     /// One of the things that programs of Adobe write.
@@ -518,6 +535,131 @@ impl Found {
         Some(())
     }
 
+    /// What renderers write. A list of names, kinds and lengths comes first, and an empty name ends it.
+    fn exr(&mut self, data: &[u8]) -> Option<()> {
+        self.format = "OpenEXR";
+        let mut rest = data.get(4..)?;
+        loop {
+            let (name, after) = ended(rest).filter(|(name, _)| !name.is_empty())?;
+            let (kind, after) = ended(after)?;
+            let length = small(after, 0, 4)?;
+            let value = part(after, 4, length)?;
+            match name {
+                b"displayWindow" => {
+                    // The first and the last pixel, both of which belong to it.
+                    let [left, top, right, bottom] = [0, 4, 8, 12].map(|at| small(value, at, 4).map(|n| n as u32 as i32 as i64));
+                    let length = |first: i64, last: i64| u32::try_from(last - first + 1).ok();
+                    self.size = Some((length(left?, right?)?, length(top?, bottom?)?));
+                }
+                b"channels" => self.exr_channels(value),
+                _ if kind == b"string" => self.add_text(letters(name), letters(value)),
+                _ => {}
+            }
+            rest = after.get(length.checked_add(4)?..)?;
+        }
+    }
+
+    fn exr_channels(&mut self, mut data: &[u8]) {
+        let (mut names, mut depth) = (Vec::new(), 0);
+        while let Some((name, after)) = ended(data).filter(|(name, _)| !name.is_empty() && names.len() < MOST) {
+            names.push(name);
+            // The others are half as long as those of most programs.
+            depth = depth.max(if small(after, 0, 4) == Some(1) { 16 } else { 32 });
+            data = after.get(16..).unwrap_or_default();
+        }
+        let has = |name: &[u8]| names.contains(&name);
+        let kind = match (has(b"R") && has(b"G") && has(b"B"), has(b"A")) {
+            (true, true) => "RGBA".to_string(),
+            (true, false) => "RGB".to_string(),
+            _ if has(b"Y") => gray(),
+            _ => String::new(),
+        };
+        self.colors = vec![kind, if depth > 0 { bits(depth) } else { String::new() }];
+        self.colors.retain(|name| !name.is_empty());
+    }
+
+    /// Some lines of text, an empty one, and one like "-Y 480 +X 640".
+    fn radiance(&mut self, data: &[u8]) -> Option<()> {
+        self.format = "Radiance HDR";
+        self.colors = vec!["RGBE".into(), bits(32)];
+        let text = letters(&data[..data.len().min(64 << 10)]);
+        let (notes, rest) = text.split_once("\n\n")?;
+        for (name, value) in notes.lines().filter_map(|line| line.split_once('=')) {
+            self.add_text(name.trim().to_string(), value.trim().to_string());
+        }
+        let words: Vec<&str> = rest.lines().next()?.split_whitespace().collect();
+        let length = |axis: char| words.chunks(2).find(|two| two[0].ends_with(axis))?.get(1)?.parse().ok();
+        self.size = Some((length('X')?, length('Y')?));
+        Some(())
+    }
+
+    fn qoi(&mut self, data: &[u8]) -> Option<()> {
+        self.format = "QOI";
+        self.size = Some((large(data, 0, 4)? as u32, large(data, 4, 4)? as u32));
+        self.colors = vec![if large(data, 8, 1)? == 4 { "RGBA" } else { "RGB" }.into(), bits(8)];
+        self.profile = (data.get(9) == Some(&0)).then(|| "sRGB".to_string());
+        Some(())
+    }
+
+    /// Numbers as text come first: how wide and how high it is, and the largest one for a color. Remarks may stand between them.
+    fn portable(&mut self, data: &[u8]) -> Option<()> {
+        let head = letters(&data[2..data.len().min(4 << 10)]);
+        let mut numbers = head.lines().flat_map(|line| line.split('#').next().unwrap_or_default().split_whitespace()).map_while(|word| word.parse::<u32>().ok());
+        let size = (numbers.next()?, numbers.next()?);
+        let (format, kind) = match data[1] {
+            b'1' | b'4' => ("PBM", tr("비트맵", "Bitmap").to_string()),
+            b'2' | b'5' => ("PGM", gray()),
+            _ => ("PPM", "RGB".to_string()),
+        };
+        self.format = format;
+        self.size = Some(size);
+        self.colors = vec![kind, bits(if format == "PBM" { 1 } else if numbers.next()? > 255 { 16 } else { 8 })];
+        Some(())
+    }
+
+    /// The picture alone, without the boxes that are mostly around it.
+    fn jpeg_2000(&mut self, data: &[u8]) -> Option<()> {
+        self.format = "JPEG 2000";
+        let length = |at: usize| Some((large(data, at, 4)?.checked_sub(large(data, at + 8, 4)?)?) as u32);
+        self.size = Some((length(8)?, length(12)?));
+        Some(())
+    }
+
+    /// Lines and areas as text, which may be packed.
+    fn drawing(&mut self, data: &[u8]) -> Option<()> {
+        let data = drawing::unpacked(data)?;
+        if !drawing::is_drawing(&data) {
+            return None;
+        }
+        self.format = "SVG";
+        self.colors = vec![tr("벡터", "Vector").into()];
+        self.size = Some(Drawing::read(&data)?.whole_size());
+        Some(())
+    }
+
+    /// These say only at their end what they are, and older ones not at all. But then their length has to be right.
+    fn targa(&mut self, data: &[u8]) -> Option<()> {
+        let (width, height) = targa_size(data)?;
+        let (kind, depth) = (data[2] & 7, data[16] as usize);
+        let map = if data[1] == 1 { small(data, 5, 2)? * (data[7] as usize).div_ceil(8) } else { 0 };
+        let whole = 18 + data[0] as u64 + map as u64 + width as u64 * height as u64 * depth.div_ceil(8) as u64;
+        let is_whole = data[2] < 8 && (whole..=whole + (64 << 10)).contains(&(data.len() as u64));
+        if !is_whole && !data.ends_with(b"TRUEVISION-XFILE.\0") {
+            return None;
+        }
+        self.format = "TGA";
+        self.size = Some((width, height));
+        let name = match (kind, depth) {
+            (1, _) => tr("팔레트", "Palette").to_string(),
+            (3, _) => gray(),
+            // Some say how many bits are for that, and most do not.
+            (_, 32) => "RGBA".to_string(),
+            _ => "RGB".to_string(),
+        };
+        self.colors = vec![name, trf!("픽셀당 {depth}비트", "{depth} bits per pixel")];
+        Some(())
+    }
+
     /// Pictures that are made like films: HEIC, AVIF, JPEG XL, and the raw data of Canon.
     fn boxes(&mut self, data: &[u8]) -> Option<()> {
         const CANON: [u8; 16] = [0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0, 0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48];
@@ -541,6 +683,28 @@ impl Found {
                     }
                 }
                 b"meta" => _ = self.items(data, body),
+                // Of a JPEG 2000 file, first the height and then the width.
+                b"jp2h" => boxes(&Data(body), 0, body.len() as u64, |kind, from, to| {
+                    let inner = &body[from as usize..to as usize];
+                    match &kind {
+                        b"ihdr" => {
+                            self.size = large(inner, 4, 4).zip(large(inner, 0, 4)).map(|(w, h)| (w as u32, h as u32));
+                            let kind = match large(inner, 8, 2) {
+                                Some(1 | 2) => gray(),
+                                Some(4) => "RGBA".into(),
+                                _ => "RGB".into(),
+                            };
+                            self.colors = [kind].into_iter().chain(large(inner, 10, 1).filter(|depth| *depth != 0xFF).map(|depth| bits((depth & 0x7F) + 1))).collect();
+                        }
+                        b"colr" => match (inner.first(), large(inner, 3, 4)) {
+                            (Some(1), Some(16)) => self.profile = self.profile.take().or(Some("sRGB".into())),
+                            (Some(2), _) => self.read_profile(&inner[3.min(inner.len())..]),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    true
+                }),
                 b"moov" => {
                     boxes(&Data(body), 0, body.len() as u64, |kind, from, to| {
                         let inner = &body[from as usize..to as usize];
@@ -574,7 +738,7 @@ impl Found {
 
     /// Several things lie in such a file, and a list says what they are and where.
     fn items(&mut self, data: &[u8], meta: &[u8]) -> Option<()> {
-        let (mut items, mut list) = (Vec::new(), &[][..]);
+        let (mut items, mut list, mut main) = (Vec::new(), &[][..], None);
         boxes(&Data(meta), 4, meta.len() as u64, |kind, from, to| {
             let body = &meta[from as usize..to as usize];
             match &kind {
@@ -588,12 +752,23 @@ impl Found {
                     });
                 }
                 b"iloc" => list = body,
-                b"iprp" => boxes(&Data(body), 0, body.len() as u64, |kind, from, to| {
-                    if &kind == b"ipco" {
-                        self.item_properties(&body[from as usize..to as usize]);
+                b"pitm" => main = large(body, 4, if body.first() == Some(&0) { 2 } else { 4 }),
+                b"iprp" => {
+                    let (mut all, mut owners) = (&[][..], &[][..]);
+                    boxes(&Data(body), 0, body.len() as u64, |kind, from, to| {
+                        let inner = &body[from as usize..to as usize];
+                        match &kind {
+                            b"ipco" => all = inner,
+                            b"ipma" if owners.is_empty() => owners = inner,
+                            _ => {}
+                        }
+                        true
+                    });
+                    self.item_properties(all);
+                    if let Some(own) = main.and_then(|main| own_properties(owners, main)) {
+                        self.main_properties(all, &own);
                     }
-                    true
-                }),
+                }
                 _ => {}
             }
             true
@@ -609,6 +784,23 @@ impl Found {
             }
         }
         Some(())
+    }
+
+    /// Of those above, only the ones that belong to the picture that is shown. They are counted from 1.
+    fn main_properties(&mut self, data: &[u8], own: &[usize]) {
+        let mut number = 0;
+        boxes(&Data(data), 0, data.len() as u64, |kind, from, to| {
+            let body = &data[from as usize..to as usize];
+            number += 1;
+            match &kind {
+                _ if !own.contains(&number) => {}
+                b"ispe" => self.size = large(body, 4, 4).zip(large(body, 8, 4)).map(|(w, h)| (w as u32, h as u32)).or(self.size),
+                // Quarter turns to the left.
+                b"irot" => self.is_sideways = body.first().map(|turn| turn & 1 == 1),
+                _ => {}
+            }
+            true
+        });
     }
 
     fn item_properties(&mut self, data: &[u8]) {
@@ -640,6 +832,19 @@ impl Found {
     }
 }
 
+/// How large a picture is that does not say what it is, if it can be one.
+pub fn targa_size(data: &[u8]) -> Option<(u32, u32)> {
+    let (has_map, kind, map_depth, depth) = (*data.get(1)?, *data.get(2)?, *data.get(7)?, *data.get(16)?);
+    let is_right = match kind {
+        1 | 9 => has_map == 1 && matches!(map_depth, 15 | 16 | 24 | 32) && matches!(depth, 8 | 16),
+        2 | 10 => has_map <= 1 && matches!(depth, 15 | 16 | 24 | 32),
+        3 | 11 => has_map <= 1 && matches!(depth, 8 | 16),
+        _ => false,
+    };
+    let size = (small(data, 12, 2)? as u32, small(data, 14, 2)? as u32);
+    (is_right && size.0 > 0 && size.1 > 0).then_some(size)
+}
+
 /// Films and pictures say with numbers what their colors mean. `None` if they do not say it.
 pub fn color_space(primaries: usize, transfer: usize) -> Option<String> {
     let name = match primaries {
@@ -656,6 +861,22 @@ pub fn color_space(primaries: usize, transfer: usize) -> Option<String> {
         _ => "",
     };
     Some(format!("{name}{bright}"))
+}
+
+/// The numbers of the properties that belong to one of the things in a file.
+fn own_properties(data: &[u8], wanted: usize) -> Option<Vec<usize>> {
+    let (id_width, width) = (if data.first()? == &0 { 2 } else { 4 }, 1 + (data.get(3)? & 1) as usize);
+    let mut at = 8;
+    for _ in 0..large(data, 4, 4)? {
+        let (number, count) = (large(data, at, id_width)?, large(data, at + id_width, 1)?);
+        at += id_width + 1;
+        if number == wanted {
+            // The highest bit says that nobody may show it who does not know this property.
+            return (0..count).map(|i| Some(large(data, at + i * width, width)? & if width == 1 { 0x7F } else { 0x7FFF })).collect();
+        }
+        at += count * width;
+    }
+    None
 }
 
 /// Where these things in the file begin, and how long they are. Of those in several pieces only the first one.
@@ -1038,6 +1259,72 @@ pub mod tests {
         assert_eq!((found.format, model(&found).as_deref(), found.exif.unwrap().sensitivity().as_deref()), ("CR3", Some("Canon EOS R5"), Some("400")));
     }
 
+    /// A picture of a renderer with four channels, 640 pixels wide and 480 high.
+    fn exr() -> Vec<u8> {
+        let entry = |name: &str, kind: &str, value: &[u8]| [name.as_bytes(), b"\0", kind.as_bytes(), b"\0", &(value.len() as u32).to_le_bytes(), value].concat();
+        let channels: Vec<u8> = ["A", "B", "G", "R"].iter().flat_map(|name| [name.as_bytes(), b"\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0"].concat()).chain([0]).collect();
+        let window: Vec<u8> = [-10i32, 0, 629, 479].iter().flat_map(|n| n.to_le_bytes()).collect();
+        [b"\x76\x2F\x31\x01\x02\0\0\0".to_vec(), entry("channels", "chlist", &channels), entry("displayWindow", "box2i", &window), entry("owner", "string", b"me"), vec![0]].concat()
+    }
+
+    /// The same in the way of older programs, with blue first.
+    fn targa(depth: u8, end: &[u8]) -> Vec<u8> {
+        [&[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 3, 0, depth, 0][..], &vec![7; 12 * depth as usize / 8], end].concat()
+    }
+
+    fn jp2() -> Vec<u8> {
+        let header = atom(b"jp2h", &[&atom(b"ihdr", &[&number(480, 4), &number(640, 4), &number(3, 2), &[7, 7, 0, 0]]), &atom(b"colr", &[&[2, 0, 0], &profile("Display P3", true)])]);
+        [atom(b"jP  ", &[b"\r\n\x87\n"]), atom(b"ftyp", &[b"jp2 \0\0\0\0jp2 "]), header, atom(b"jp2c", &[&[0; 9]])].concat()
+    }
+
+    /// Lying on its side, with a small version that does not, and with a note of the camera that says the same once more.
+    fn turned_heic(own: &[u8], is_long: bool) -> Vec<u8> {
+        let size = |w: usize, h: usize| atom(b"ispe", &[&[0; 4], &number(w, 4), &number(h, 4)]);
+        let list = atom(b"ipco", &[&size(9000, 9000), &size(640, 480), &atom(b"irot", &[&[1]]), &atom(b"irot", &[&[0]])]);
+        let numbers = |all: &[u8]| all.iter().flat_map(|n| if is_long { vec![0x80, *n] } else { vec![0x80 | n] }).collect::<Vec<u8>>();
+        let owners = atom(b"ipma", &[&[0, 0, 0, is_long as u8], &number(2, 4), &number(1, 2), &[2], &numbers(&[1, 4]), &number(2, 2), &[own.len() as u8], &numbers(own)]);
+        let meta = atom(b"meta", &[&[0; 4], &atom(b"pitm", &[&[0; 4], &number(2, 2)]), &atom(b"iprp", &[&list, &owners])]);
+        [atom(b"ftyp", &[b"heic\0\0\0\0mif1heic"]), meta].concat()
+    }
+
+    #[test]
+    fn pictures_of_editors_and_renderers_tell_about_themselves() {
+        let ppm = b"P6\n# made by hand 9 9\n640 # wide\n480\n65535\n";
+        let j2k = [b"\xFF\x4F\xFF\x51\0\x2F\0\0", &number(650, 4)[..], &number(480, 4), &number(10, 4), &number(0, 4)].concat();
+        let hdr = b"#?RADIANCE\nSOFTWARE=Blender\nFORMAT=32-bit_rle_rgbe\n\n-Y 480 +X 640\n\x02\x02";
+        let qoi = [b"qoif", &number(640, 4)[..], &number(480, 4), &[4, 0]].concat();
+        type Told<'a> = (&'a [u8], &'a str, &'a str, (u32, u32));
+        let files: [Told; 13] = [
+            (&exr(), "OpenEXR", "RGBA, 16비트", (640, 480)),
+            (hdr, "Radiance HDR", "RGBE, 32비트", (640, 480)),
+            (&qoi, "QOI", "RGBA, 8비트", (640, 480)),
+            (ppm, "PPM", "RGB, 16비트", (640, 480)),
+            (b"P5 640 480 255 ", "PGM", "흑백, 8비트", (640, 480)),
+            (b"P4\n640 480\n", "PBM", "비트맵, 1비트", (640, 480)),
+            (&jp2(), "JPEG 2000", "RGB, 8비트", (640, 480)),
+            (&j2k, "JPEG 2000", "", (640, 480)),
+            (&targa(24, b""), "TGA", "RGB, 픽셀당 24비트", (4, 3)),
+            (&targa(32, b"\0\0\0\0\0\0\0\0TRUEVISION-XFILE.\0"), "TGA", "RGBA, 픽셀당 32비트", (4, 3)),
+            (b"<svg width='640' height='479.6'/>", "SVG", "벡터", (640, 480)),
+            (&crate::inflate::tests::gzipped(b"<?xml version='1.0'?><svg viewBox='0 0 4 3' width='640'/>"), "SVG", "벡터", (640, 480)),
+            (&turned_heic(&[2, 3], false), "HEIC", "", (480, 640)),
+        ];
+        for (data, format, colors, size) in files {
+            let found = Found::read(data);
+            assert_eq!((found.format, found.colors.join(", ").as_str(), found.size(), found.shown_size()), (format, colors, Some(size), Some(size)));
+        }
+        let text = |data: &[u8]| Found::read(data).texts;
+        assert_eq!(text(&exr()), [("owner".to_string(), "me".to_string())]);
+        assert_eq!(text(hdr)[0], ("SOFTWARE".to_string(), "Blender".to_string()));
+        assert_eq!((Found::read(&jp2()).profile.as_deref(), Found::read(&qoi).profile.as_deref()), (Some("Display P3"), Some("sRGB")));
+        // Only what belongs to the picture itself counts.
+        assert_eq!([&[2, 3][..], &[2, 4], &[2]].map(|own| Found::read(&turned_heic(own, true)).size()), [Some((480, 640)), Some((640, 480)), Some((640, 480))]);
+        // One that does not end where it should can be anything.
+        for other in [&targa(24, b"")[..50], b"P7 640 480 255", b"P6 wide", b"\x1F\x8B\x08", b"<html/>", &targa(17, b"")] {
+            assert_eq!(Found::read(other).format, "", "{}", other.escape_ascii());
+        }
+    }
+
     #[test]
     fn other_pictures_tell_what_they_can() {
         let bmp = [b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0", &640u32.to_le_bytes()[..], &(-480i32).to_le_bytes(), &[1, 0, 24, 0]].concat();
@@ -1110,6 +1397,16 @@ pub mod tests {
             [&b"RIFF\0\0\0\0WEBPANMF\x18\0\0\0"[..], &[7; 24], b"EXIF", &(camera().len() as u32).to_le_bytes(), &camera()].concat(),
             b"GIF89a\x40\x01\xF0\0\x80\0\0\0\0\0\0\0\0\x21\xFE\x02hi\0\x2C\0\0\0\0\x04\0\x04\0\0\x02\x02\x01\x02\0\x21\xFF\x0BXMP DataXMP\x02<>\0\x3B".to_vec(),
             heic,
+            exr(),
+            targa(32, b"TRUEVISION-XFILE.\0"),
+            jp2(),
+            turned_heic(&[2, 3], false),
+            turned_heic(&[2, 3], true),
+            b"#?RGBE\nA=b\n\n-Y 3 +X 4\n".to_vec(),
+            b"qoif\0\0\0\x01\0\0\0\x01\x04\0".to_vec(),
+            b"P5 #\n1 2 255 ".to_vec(),
+            b"\xFF\x4F\xFF\x51\0\x2F\0\0\0\0\0\x09\0\0\0\x09\0\0\0\0\0\0\0\0".to_vec(),
+            crate::inflate::tests::gzipped(b"<svg width='4' height='3'/>"),
         ];
         for whole in &files {
             for at in 0..whole.len() {

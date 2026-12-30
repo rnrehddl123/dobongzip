@@ -415,7 +415,7 @@ pub(crate) fn is_compressed(name: &str, size: u64) -> bool {
     }
     matches!(
         extension.as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "heic" | "mp4" | "mkv" | "mov" | "webm" | "wmv" | "avi" | "m4v"
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "heic" | "heif" | "hif" | "jxl" | "jp2" | "qoi" | "mp4" | "mkv" | "mov" | "webm" | "wmv" | "avi" | "m4v"
             | "m2ts" | "flv" | "mpg" | "mpeg" | "3gp" | "ogv" | "mp3" | "m4a" | "aac" | "ogg" | "opus" | "flac" | "zip" | "7z" | "rar" | "gz" | "xz" | "zst" | "bz2" | "cab"
             | "docx" | "xlsx" | "pptx" | "epub" | "apk" | "jar" | "cbz" | "cbr" | "hwpx"
     )
@@ -2790,7 +2790,7 @@ mod tests {
 
     #[test]
     fn some_files_are_compressed_already() {
-        for (name, size, expected) in [("a.JPG", 1, true), ("b\\clip.m2ts", 1, true), ("c.3gp", 1, true), ("c.txt", 1 << 30, false), ("main.ts", 5000, false), ("film.ts", 1 << 20, true), ("ts", 1 << 30, false)] {
+        for (name, size, expected) in [("a.JPG", 1, true), ("b\\clip.m2ts", 1, true), ("c.3gp", 1, true), ("c.txt", 1 << 30, false), ("main.ts", 5000, false), ("film.ts", 1 << 20, true), ("ts", 1 << 30, false), ("a.HIF", 1, true), ("a.heif", 1, true), ("a.jxl", 1, true), ("a.jp2", 1, true), ("a.qoi", 1, true), ("a.tga", 1, false), ("a.svg", 1, false)] {
             assert_eq!(is_compressed(name, size), expected, "{name}");
         }
     }

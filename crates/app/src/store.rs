@@ -14,6 +14,7 @@ use dz_engine::streams::lock;
 use dz_engine::{util, Archive, ArchiveInfo, Control};
 
 use crate::pdf::Pdf;
+use crate::stills::Help;
 use crate::tree;
 
 /// Larger files are not treated as pictures.
@@ -42,7 +43,8 @@ fn part_of(free: u64, share: u64, least: usize, most: usize) -> usize {
     (free.saturating_sub(1 << 30) / share).clamp(least as u64, most as u64) as usize
 }
 
-pub struct Store(Arc<Inner>, #[cfg(test)] AtomicUsize);
+/// With what helps where Windows does not know a picture.
+pub struct Store(Arc<Inner>, Help, #[cfg(test)] AtomicUsize);
 
 enum Inner {
     /// Pictures are numbered by their position in this list. The last ones are only in the cloud so far.
@@ -51,8 +53,8 @@ enum Inner {
     Archive(Box<Shelf>),
     /// The pages of a PDF file, which only become pictures when they are needed.
     Pages(Pdf),
-    /// A single picture that is in no file. Its number is 0.
-    Memory(Bytes),
+    /// A single picture that is in no file, and its name. Its number is 0.
+    Memory(Bytes, String),
 }
 
 struct Shelf {
@@ -134,6 +136,7 @@ impl Store {
     fn new(inner: Inner) -> Store {
         Store(
             Arc::new(inner),
+            Help::default(),
             #[cfg(test)]
             Default::default(),
         )
@@ -142,7 +145,7 @@ impl Store {
     /// How many pictures have been read as a whole. One that was left in the cloud does not count.
     #[cfg(test)]
     pub fn reads(&self) -> usize {
-        self.1.load(Ordering::Relaxed)
+        self.2.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -185,8 +188,29 @@ impl Store {
         Store::new(Inner::Pages(pdf))
     }
 
-    pub fn memory(picture: Bytes) -> Store {
-        Store::new(Inner::Memory(picture))
+    pub fn memory(picture: Bytes, name: String) -> Store {
+        Store::new(Inner::Memory(picture, name))
+    }
+
+    pub fn help(&self) -> &Help {
+        &self.1
+    }
+
+    /// The same pictures, for which ffmpeg is where `find` says.
+    #[cfg(test)]
+    pub fn with_tool(mut self, find: fn() -> Option<PathBuf>) -> Store {
+        self.1 = Help::new(find);
+        self
+    }
+
+    /// What a picture is called, at least at its end. Pages of a PDF file have no names.
+    pub fn name(&self, picture: u32) -> String {
+        match &*self.0 {
+            Inner::Files(files, ..) => files.get(picture as usize).and_then(|file| file.file_name()).unwrap_or_default().to_string_lossy().into_owned(),
+            Inner::Archive(shelf) => shelf.info.items.iter().find(|item| item.index == picture).map(|item| item.path.clone()).unwrap_or_default(),
+            Inner::Memory(_, name) => name.clone(),
+            Inner::Pages(_) => String::new(),
+        }
     }
 
     /// If that is where the pictures come from.
@@ -199,7 +223,7 @@ impl Store {
         match &*self.0 {
             Inner::Files(files, ..) => Some(files.get(picture as usize)?.metadata().ok()?.last_write_time()),
             Inner::Archive(shelf) => shelf.info.items.iter().find(|item| item.index == picture)?.modified,
-            Inner::Pages(_) | Inner::Memory(_) => None,
+            Inner::Pages(_) | Inner::Memory(..) => None,
         }
     }
 
@@ -214,7 +238,7 @@ impl Store {
     pub fn is_ready(&self, picture: u32) -> bool {
         match &*self.0 {
             Inner::Archive(shelf) => shelf.solid.as_ref().is_none_or(|s| lock(&s.state).found.contains_key(&picture)),
-            Inner::Files(..) | Inner::Pages(_) | Inner::Memory(_) => true,
+            Inner::Files(..) | Inner::Pages(_) | Inner::Memory(..) => true,
         }
     }
 
@@ -231,7 +255,7 @@ impl Store {
         let turn = match &*self.0 {
             Inner::Files(_, turn, _) => turn.as_ref(),
             Inner::Archive(shelf) => shelf.one_reader.as_ref(),
-            Inner::Pages(_) | Inner::Memory(_) => None,
+            Inner::Pages(_) | Inner::Memory(..) => None,
         };
         while turn.is_some_and(|turn| turn.pictures.load(Ordering::Relaxed) > 0) && !stop.is_cancelled() {
             std::thread::sleep(Duration::from_millis(10));
@@ -260,7 +284,7 @@ impl Store {
     /// Reading only the beginning of a picture saves reading the rest of it.
     pub fn has_starts(&self) -> bool {
         match &*self.0 {
-            Inner::Files(..) | Inner::Memory(_) => true,
+            Inner::Files(..) | Inner::Memory(..) => true,
             Inner::Archive(shelf) => shelf.solid.is_none(),
             Inner::Pages(_) => false,
         }
@@ -290,7 +314,7 @@ impl Store {
     /// Blocks until the picture is there. `None` if it cannot be read, if it is out of reach or `stop` was cancelled.
     pub fn read_from(&self, picture: u32, reach: Reach, stop: &Control) -> Option<Bytes> {
         #[cfg(test)]
-        let count = || _ = self.1.fetch_add(1, Ordering::Relaxed);
+        let count = || _ = self.2.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         if !matches!(&*self.0, Inner::Files(..)) {
             count();
@@ -314,7 +338,7 @@ impl Store {
                 Some(Arc::new(data))
             }),
             Inner::Pages(pdf) => pdf.picture(picture, stop).map(Arc::new),
-            Inner::Memory(data) => (picture == 0 && !stop.is_cancelled()).then(|| data.clone()),
+            Inner::Memory(data, _) => (picture == 0 && !stop.is_cancelled()).then(|| data.clone()),
             Inner::Archive(shelf) => match &shelf.solid {
                 None => shelf.read_with(true, |archive| archive.read(picture, LARGEST).ok()),
                 Some(solid) => {

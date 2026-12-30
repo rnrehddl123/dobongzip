@@ -40,7 +40,7 @@ pub fn missing(name: &str) -> Option<Missing> {
 fn choose(name: &str, knows_heif: impl Fn() -> bool, knows_webp: impl Fn() -> bool) -> Option<Missing> {
     match name.rsplit_once('.')?.1.to_lowercase().as_str() {
         // The container is one thing, the video format inside of it another.
-        "heic" | "heif" => Some(if knows_heif() { HEVC } else { HEIF }),
+        "heic" | "heif" | "hif" => Some(if knows_heif() { HEVC } else { HEIF }),
         "avif" => Some(if knows_heif() { AV1 } else { HEIF }),
         "webp" if !knows_webp() => Some(WEBP),
         "jxl" => Some(JPEG_XL),
@@ -57,6 +57,7 @@ mod tests {
         let (yes, no) = (|| true, || false);
         assert_eq!(choose("사진/IMG_1.HEIC", no, no), Some(HEIF));
         assert_eq!(choose("IMG_1.heic", yes, no), Some(HEVC));
+        assert_eq!(choose("DSC_1.HIF", yes, no), Some(HEVC));
         assert_eq!(choose("a.avif", no, yes), Some(HEIF));
         assert_eq!(choose("a.avif", yes, yes), Some(AV1));
         assert_eq!(choose("a.webp", yes, no), Some(WEBP));

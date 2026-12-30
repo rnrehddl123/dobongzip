@@ -32,7 +32,7 @@ struct Room {
 }
 
 /// Keeps some of the memory for one picture until its pixels are there.
-struct Promise<'a> {
+pub struct Promise<'a> {
     room: &'a Room,
     bytes: u64,
 }
@@ -87,6 +87,8 @@ pub struct Decoded {
     pub is_ink: bool,
     /// Smaller than it was asked for, because there was not enough memory at that moment.
     pub is_short: bool,
+    /// It consists of lines and areas, so it is just as sharp with any number of pixels, also with more than its size says.
+    pub is_drawing: bool,
 }
 
 /// Lets a background thread decode pictures. It must have no other use for COM.
@@ -125,8 +127,15 @@ pub fn decode_still(data: &[u8], detail: Detail) -> Result<Decoded> {
     decode_mode(data, detail, false, &MEMORY)
 }
 
+/// Memory for pixels that somebody else is about to make, or as much of it as there is. That says `true` if it is all.
+pub fn reserve(wanted: u64) -> (Promise<'static>, u64, bool) {
+    let promise = MEMORY.promise(wanted);
+    let bytes = promise.bytes;
+    (promise, bytes, bytes == wanted)
+}
+
 /// How much smaller a picture has to become for this. No picture gets larger than it is.
-fn scale_for(detail: Detail, width: u32, height: u32) -> f64 {
+pub fn scale_for(detail: Detail, width: u32, height: u32) -> f64 {
     let most = (LARGEST as f64 / (width as f64 * height as f64).max(1.0)).sqrt().min(1.0);
     let factor = match detail {
         Detail::Full => most,
@@ -175,7 +184,7 @@ fn decode_mode(data: &[u8], detail: Detail, animate: bool, room: &Room) -> Resul
             Detail::Fit(..) if !stands_in => content = without_margins(&pixels),
             Detail::Fit(..) | Detail::Width(_) | Detail::Full => {}
         }
-        Ok(Decoded { width, height, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short })
+        Ok(Decoded { width, height, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short, is_drawing: false })
     }
 }
 
@@ -190,7 +199,7 @@ pub fn drawn(pixels: Pixels, size: (u32, u32), detail: Detail) -> Decoded {
         }
         Detail::Width(_) | Detail::Full => (pixels, None),
     };
-    Decoded { width: size.0, height: size.1, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short: false }
+    Decoded { width: size.0, height: size.1, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short: false, is_drawing: false }
 }
 
 /// The same picture after some quarter turns to the right.
@@ -634,7 +643,7 @@ unsafe fn webp_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) 
         let seconds = if delay <= 10 { 0.1 } else { delay as f32 / 1000.0 };
         frames.push((scaled(wic, &frame, 1.0, UPRIGHT)?, seconds));
     }
-    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false })
+    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false, is_drawing: false })
 }
 
 unsafe fn gif_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> Result<Decoded> {
@@ -690,7 +699,7 @@ unsafe fn gif_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -
             _ => {}
         }
     }
-    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false })
+    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false, is_drawing: false })
 }
 
 #[cfg(test)]

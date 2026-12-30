@@ -9,7 +9,9 @@ use dz_engine::streams::lock;
 use dz_engine::Control;
 
 use crate::decode;
+use crate::drawing::Drawing;
 use crate::loader::step_back;
+use crate::stills;
 use crate::store::{Reach, Store};
 use crate::window::Waker;
 
@@ -93,6 +95,8 @@ fn size_in(store: &Store, picture: u32, stop: &Control) -> Option<(u32, u32)> {
         let is_cut = start.len() >= START && start.starts_with(&[0xFF, 0xD8]) && !stop.is_cancelled();
         decode::size_of(&is_cut.then(|| store.read_from(picture, Reach::Here, stop))??)
     });
+    // Windows knows nothing of these.
+    let size = size.or_else(|| stills::size_at_start(&store.name(picture), &start)).or_else(|| Drawing::of_file(&start).map(|drawing| drawing.whole_size()));
     size.filter(|(w, h)| *w > 0 && *h > 0)
 }
 

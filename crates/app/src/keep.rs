@@ -13,11 +13,12 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
 
-use crate::decode::{decode_exactly, turned, ImagingThread};
+use crate::decode::{turned, ImagingThread};
 use crate::gfx;
 use crate::loader::Detail;
 use crate::portable;
 use crate::shell::ShellThread;
+use crate::stills;
 
 /// Puts a picture into the folder, next to whatever is there. `date` is that of the file it comes from, if there is one.
 /// What has been seen is what is kept, whatever has become of that file by now. False if the folder has this picture
@@ -103,11 +104,11 @@ fn has(folder: &Path, data: &[u8]) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Makes a picture the background of the desktop. `quarters` says how often it was turned to the right, and `side` how
+/// Makes a picture the background of the desktop. `name` is that of its file, `quarters` says how often it was turned to the right, and `side` how
 /// many pixels are enough. Only for background threads.
-pub fn put_on_desktop(data: &[u8], quarters: u8, side: u32) -> Result<(), String> {
+pub fn put_on_desktop(data: &[u8], name: &str, quarters: u8, side: u32) -> Result<(), String> {
     let folder = portable::data().join("wallpaper");
-    let file = prepare(&folder, data, quarters, side)?;
+    let file = prepare(&folder, data, name, quarters, side)?;
     let set = || -> windows::core::Result<()> {
         let _com = ShellThread::new();
         unsafe {
@@ -132,9 +133,9 @@ fn forget_backgrounds(folder: &Path, is_useless: impl Fn(&Path) -> bool) {
 
 /// Windows does not know every kind of picture as a background, and nothing about how somebody has turned it here. So it
 /// gets a new file, which also has to have a new name: Windows would not look into the same one again.
-fn prepare(folder: &Path, data: &[u8], quarters: u8, side: u32) -> Result<PathBuf, String> {
+fn prepare(folder: &Path, data: &[u8], name: &str, quarters: u8, side: u32) -> Result<PathBuf, String> {
     let _imaging = ImagingThread::new();
-    let picture = decode_exactly(data, Detail::Fit(side, side)).map_err(|_| tr("사진을 읽지 못했습니다", "Could not read the picture"))?;
+    let picture = stills::pixels(data, name, Detail::Fit(side, side)).map_err(|_| tr("사진을 읽지 못했습니다", "Could not read the picture"))?;
     let png = turned(picture, quarters).and_then(|picture| gfx::png(&picture)).map_err(|e| e.message())?;
     let file = folder.join(format!("{}.png", util::unique_id()));
     fs::create_dir_all(folder).and_then(|()| fs::write(&file, png)).map_err(|e| os_message(&e))?;
@@ -244,16 +245,16 @@ mod tests {
             gfx::png(&pixels).unwrap()
         };
         let seen = |quarters| {
-            let file = prepare(&folder, &png, quarters, 4000).unwrap();
+            let file = prepare(&folder, &png, "a.png", quarters, 4000).unwrap();
             let _imaging = ImagingThread::new();
             let picture = decode(&fs::read(file).unwrap(), Detail::Full).unwrap().frames.swap_remove(0).0;
             (picture.width, picture.height, picture.data[2] == 255)
         };
         assert_eq!([0, 1, 2, 3].map(seen), [(2, 1, true), (1, 2, true), (2, 1, false), (1, 2, false)]);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
-        assert!(prepare(&folder, b"no picture", 0, 4000).is_err());
+        assert!(prepare(&folder, b"no picture", "a.png", 0, 4000).is_err());
         // Nobody would ever know that there was not enough memory for more of it.
-        let large = with_free(0, || prepare(&folder, &bitmap(6100, 6000), 1, 7680)).unwrap();
+        let large = with_free(0, || prepare(&folder, &bitmap(6100, 6000), "a.bmp", 1, 7680)).unwrap();
         assert_eq!(size_of(&fs::read(&large).unwrap()), Some((6000, 6100)));
         // All but the last one go away, and nothing that somebody else has put there.
         fs::write(folder.join("mine.png"), "x").unwrap();
@@ -266,7 +267,7 @@ mod tests {
     #[test]
     fn without_enough_memory_there_is_a_reason_and_no_background() {
         let folder = temp();
-        let made = |parts| with_parts(parts, || prepare(&folder, &bitmap(90, 40), 1, 4000));
+        let made = |parts| with_parts(parts, || prepare(&folder, &bitmap(90, 40), "a.bmp", 1, 4000));
         // For the picture, for the one that is turned, for some rows of it, and for the file.
         for parts in 0..4 {
             assert!(made(parts).is_err_and(|reason| !reason.is_empty()) && !folder.exists(), "{parts}");

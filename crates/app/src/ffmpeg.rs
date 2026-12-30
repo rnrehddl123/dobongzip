@@ -109,10 +109,10 @@ impl Input {
 }
 
 /// Kinds of files that are films. Some files are only lists of others, anywhere in the world, and are not to be followed.
-const FILMS: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,mpeg,mpegts,mpegvideo,ogg,h264,hevc,rm";
+pub const FILMS: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,mpeg,mpegts,mpegvideo,ogg,h264,hevc,rm";
 
-/// Reads the film from about `from` seconds on.
-fn command(tool: &Path, input: &Input, from: f64) -> Command {
+/// Without a window of its own, and without anything to read or to write yet.
+pub fn quiet(tool: &Path) -> Command {
     let mut command = Command::new(tool);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -121,6 +121,12 @@ fn command(tool: &Path, input: &Input, from: f64) -> Command {
         command.env_remove(name);
     }
     command.args(["-hide_banner", "-nostdin"]);
+    command
+}
+
+/// Reads the film from about `from` seconds on.
+fn command(tool: &Path, input: &Input, from: f64) -> Command {
+    let mut command = quiet(tool);
     if from > 0.0 {
         command.args(["-ss", &format!("{from:.3}")]);
     }
@@ -130,8 +136,8 @@ fn command(tool: &Path, input: &Input, from: f64) -> Command {
 
 /// A program that ends when nobody needs it any more, even if this one is ended by force. What is called ffmpeg may only be a
 /// small program that starts the real one, so everything that it has started ends as well.
-struct Worker {
-    child: Child,
+pub struct Worker {
+    pub child: Child,
     /// Whatever belongs to it ends when this is closed.
     job: Job,
 }
@@ -148,7 +154,7 @@ unsafe impl Send for Worker {}
 
 impl Worker {
     /// Fails if nobody could be sure that it ends.
-    fn start(mut command: Command) -> io::Result<Worker> {
+    pub fn start(mut command: Command) -> io::Result<Worker> {
         let job = unsafe {
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -163,6 +169,14 @@ impl Worker {
             assigned?;
         }
         Ok(worker)
+    }
+
+    /// Together with everything that it has started, it gets no more memory than this.
+    pub fn allow_memory(&self, bytes: u64) -> io::Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { JobMemoryLimit: bytes as usize, ..Default::default() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        unsafe { SetInformationJobObject(self.job.0, JobObjectExtendedLimitInformation, &limits as *const _ as _, size_of_val(&limits) as u32)? };
+        Ok(())
     }
 }
 
