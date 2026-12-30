@@ -1636,7 +1636,8 @@ impl Shelf {
             ui.s.focus = Some(search_id());
             self.search.quiet = false;
         }
-        if ui.key_with(VK_W, true, false) {
+        // Not while it is still held down from closing the viewer.
+        if ui.key_ctrl_once(VK_W) {
             ui.s.close = true;
         }
         if ui.key_with(VK_RETURN, false, true) {

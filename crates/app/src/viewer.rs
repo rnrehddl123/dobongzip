@@ -265,6 +265,8 @@ impl Flight {
 pub enum Leave {
     /// Whatever was there before.
     Back,
+    /// The whole window closes, or the same as [`Leave::Back`] if somebody has set that.
+    Window,
     /// All pictures at a glance.
     Overview,
     /// The book after this one, or before it.
@@ -2501,7 +2503,7 @@ impl Show {
             self.leave = Some(Leave::Overview);
         }
         if ui.key_with(VK_W, true, false) {
-            ui.s.close = true;
+            self.leave = Some(Leave::Window);
         }
         if chrome::wants_pin(ui) {
             self.command(ui, command::PIN);

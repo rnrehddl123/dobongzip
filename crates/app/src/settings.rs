@@ -478,6 +478,7 @@ fn viewer(page: &mut Page, picked: &Picked) {
     let middle = [(tr("안 함", "Nothing"), MiddleClick::Nothing), (tr("전체 화면", "Full screen"), MiddleClick::FullScreen), (tr("실제 크기", "Actual size"), MiddleClick::Actual), (tr("닫기", "Close"), MiddleClick::Close)];
     page.choice(Experts, tr("휠 누르기", "Wheel click"), tr("마우스의 가운데 단추", "The middle button of the mouse"), &middle, |c| &mut c.middle_click);
     page.switch(Experts, tr("양옆을 눌러 넘기기", "Click the sides to turn"), tr("사진의 왼쪽이나 오른쪽 끝을 누르면 넘어갑니다", "A click at the left or right edge of a picture moves on"), |c| &mut c.click_sides);
+    page.switch(All, tr("닫기(✕)로 목록으로 돌아가기", "Close button returns to list"), tr("목록에서 연 사진·동영상·음악·책은 ✕나 Ctrl+W로 뷰어만 닫습니다", "✕ and Ctrl+W close only a viewer opened from a list, not the window"), |c| &mut c.close_viewer_only);
     tab_key(page);
     page.choice(Experts, tr("확대하는 폭", "Zoom step"), tr("한 번에 얼마나 커지고 작아질지", "How much it changes each time"), &named(&AMOUNTS), |c| &mut c.zoom_step);
     let ends = [(tr("멈추기", "Stop"), AtEnd::Stop), (tr("처음으로", "Start over"), AtEnd::Again), (tr("다음 폴더", "Next folder"), AtEnd::NextFolder)];

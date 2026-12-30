@@ -393,6 +393,8 @@ settings! {
     middle_click: MiddleClick = MiddleClick::Nothing, "MiddleClick";
     /// A click at the side of a photo turns to the next one, like in a book.
     click_sides: bool = false, "ClickSides";
+    /// The ✕ of the window and Ctrl+W only close the viewer if there is a page to go back to. Counts for books and films as well.
+    close_viewer_only: bool = false, "CloseViewerOnly";
     /// Counts for films as well.
     tab_key: TabKey = TabKey::Both, "TabKey";
     controls: Controls = Controls::Moving, "Controls";
@@ -1306,6 +1308,7 @@ pub(crate) mod tests {
             double_click: DoubleClick::Nothing,
             middle_click: MiddleClick::Close,
             click_sides: true,
+            close_viewer_only: true,
             tab_key: TabKey::Brief,
             controls: Controls::Always,
             controls_time: 50,

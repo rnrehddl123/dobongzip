@@ -16,7 +16,7 @@ use dz_engine::trf;
 use dz_engine::streams::lock;
 use dz_engine::{recycle, Archive, ArchiveInfo};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_W};
 
 use crate::chrome;
 use crate::comic;
@@ -656,6 +656,16 @@ impl App {
         self.shelf.is_some() || self.home.is_some()
     }
 
+    /// The viewer has a page that it can go back to.
+    fn has_way_back(&self) -> bool {
+        if self.passing { !self.before.is_empty() } else { self.has_page() }
+    }
+
+    /// The ✕ of the window and Ctrl+W mean only the viewer, because somebody has set that.
+    fn closes_viewer_only(&self) -> bool {
+        self.common.config.close_viewer_only && self.front.is_some() && self.has_way_back()
+    }
+
     /// There is more in the window than music, or about to be. A window that was only opened for that is too small then.
     fn needs_room(&self) -> bool {
         let is_more = match &self.front {
@@ -1225,6 +1235,11 @@ impl App {
     }
 
     fn leave_viewer(&mut self, ui: &mut Ui, leave: Leave) {
+        let leave = match leave {
+            Leave::Window if !self.closes_viewer_only() => return ui.s.close = true,
+            Leave::Window => Leave::Back,
+            leave => leave,
+        };
         if leave == Leave::Settings {
             let tab = match &self.front {
                 Some(Front::Reader(_)) => Tab::Books,
@@ -1338,17 +1353,20 @@ impl App {
     }
 
     /// Escape closes the viewer, but on the page below it takes back what is chosen and then closes the window. Whoever presses it several
-    /// times in a row wants to get out of the viewer, also where that is gone at once instead of taking a moment.
+    /// times in a row wants to get out of the viewer, also where that is gone at once instead of taking a moment. The same goes for Ctrl+W
+    /// and the ✕ of the window if they only close the viewer.
     fn heed_escape(&mut self, ui: &mut Ui) {
         let now = ui.s.time;
         self.left_at = self.left_at.filter(|left| now - left < SECONDS);
         if self.left_at.is_none() {
             return;
         }
+        let viewer_only = self.common.config.close_viewer_only;
+        let clicked = viewer_only && std::mem::take(&mut ui.s.close_clicked);
         let keys = &mut ui.s.input.keys;
         let count = keys.len();
-        keys.retain(|key| key.code != VK_ESCAPE.0);
-        if keys.len() < count {
+        keys.retain(|key| key.code != VK_ESCAPE.0 && !(viewer_only && key.code == VK_W.0 && key.ctrl && !key.alt));
+        if keys.len() < count || clicked {
             self.left_at = Some(now);
         }
     }
@@ -2314,7 +2332,7 @@ impl View for App {
             shelf.rest();
         }
         ui.block(modal);
-        let below = if self.passing { !self.before.is_empty() } else { self.has_page() };
+        let below = self.has_way_back();
         let leave = match &mut self.front {
             Some(Front::Show(show)) => {
                 let shelf = self.shelf.as_ref().filter(|_| shown < 1.0);
@@ -2330,6 +2348,14 @@ impl View for App {
         };
         if let Some(leave) = leave {
             self.leave_viewer(ui, leave);
+        }
+        // Whatever waits for an answer has nothing to do with the viewer, so then the window closes as always.
+        if ui.s.close_clicked && !modal && self.closes_viewer_only() {
+            ui.s.close_clicked = false;
+            // It may be on its way out already.
+            if !matches!(self.flight, Some((_, false))) {
+                self.leave_viewer(ui, Leave::Back);
+            }
         }
         ui.block(false);
         self.draw_zones(ui);
@@ -2785,6 +2811,131 @@ mod tests {
         window::set_design(Design::Default);
         drop(c);
         gfx::shutdown();
+    }
+
+    /// The ✕ of the window and Ctrl+W, in every viewer. Without a page to go back to, they close the window whatever is set.
+    #[test]
+    fn closing_leads_back_to_the_list_if_somebody_wants_that() {
+        let _com = shell::ShellThread::new();
+        crate::portable::tests::with_portable(b"", |own| {
+            let c = Canvas::offscreen(1040.0, 700.0, 1.0).unwrap();
+            let folder = own.root().join("모음");
+            std::fs::create_dir(&folder).unwrap();
+            let picture = gfx::png(&gfx::Pixels { width: 4, height: 3, data: vec![0x80; 4 * 3 * 4] }).unwrap();
+            let [picture, song, text] = [("1.png", &picture[..]), ("2.mp3", b"x"), ("3.txt", b"abc")].map(|(name, data)| {
+                std::fs::write(folder.join(name), data).unwrap();
+                folder.join(name)
+            });
+
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Way {
+                Button,
+                Key,
+            }
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Page {
+                Nothing,
+                List,
+                Home,
+                /// Nobody has asked for the list, and there is nothing before it.
+                Passing,
+                /// The same with the start page before it.
+                PassingHome,
+            }
+            struct Desk<'a>(App, State, &'a Canvas);
+            impl Desk<'_> {
+                fn wait(&mut self, seconds: f64) {
+                    for _ in 0..(seconds * 50.0).round() as u32 {
+                        (self.1.time, self.1.dt) = (self.1.time + 0.02, 0.02);
+                        self.2.begin(Color::BLACK);
+                        let mut ui = Ui::begin(self.2, DARK, &mut self.1);
+                        self.0.frame(&mut ui);
+                        ui.end();
+                        self.2.end(false).unwrap();
+                    }
+                }
+
+                /// Whether the window closes because of that.
+                fn close(&mut self, way: Way, again: bool) -> bool {
+                    match way {
+                        Way::Button => self.1.close_clicked = true,
+                        Way::Key => self.1.input.keys.push(Key { code: VK_W.0, ctrl: true, shift: false, alt: false, again }),
+                    }
+                    self.wait(0.02);
+                    // Nobody else says so, or the window would ask itself twice.
+                    let closes = [std::mem::take(&mut self.1.close_clicked), std::mem::take(&mut self.1.close)];
+                    assert!(closes == [false; 2] || closes == [way == Way::Button, way == Way::Key]);
+                    closes != [false; 2]
+                }
+            }
+
+            let desk = |file: &Path, close_viewer_only: bool, page: Page, style: &'static UiStyle| {
+                let config = Config { close_viewer_only, no_records: true, video_volume: 0, ..Config::default() };
+                let mut app = App::new(Start::Home, config.clone(), Waker::none());
+                (app.start, app.has_looked, app.home) = (None, true, None);
+                app.ask_no_more();
+                match page {
+                    Page::Nothing => {}
+                    Page::Home => app.home = Some(Home::new()),
+                    _ => app.shelf = Some(Box::new(Shelf::new(Place::Folder(Rc::new(Folder::read(&folder).unwrap())), 0, Waker::none()))),
+                }
+                app.passing = matches!(page, Page::Passing | Page::PassingHome);
+                app.before.extend((page == Page::PassingHome).then(Spot::default));
+                app.front = Some(if file == picture {
+                    let (album, start) = Album::around(file, &config).unwrap();
+                    Front::Show(Box::new(Show::new(album, Begin::At(start), None, &config, Waker::none())))
+                } else if file == song {
+                    let (films, at) = Films::around(file).unwrap();
+                    Front::Player(Box::new(Player::new(films, at, &config, Waker::none())))
+                } else {
+                    let volume = Volume::of_text(crate::novel::read(b"abc").unwrap(), None, None);
+                    Front::Reader(Box::new(Reader::new(file, volume, Begin::First, None, &config, Waker::none())))
+                });
+                let mut state = State::default();
+                (state.style, state.active_window, state.time) = (style, true, 5.0);
+                let mut desk = Desk(app, state, &c);
+                desk.wait(0.1);
+                desk
+            };
+
+            for file in [&picture, &song, &text] {
+                for way in [Way::Button, Way::Key] {
+                    let name = format!("{way:?}, {}", file.display());
+                    // As it has always been.
+                    for page in [Page::Nothing, Page::List, Page::Home, Page::Passing, Page::PassingHome] {
+                        let mut desk = desk(file, false, page, &UiStyle::DEFAULT);
+                        assert!(desk.close(way, false) && desk.0.front.is_some() && desk.0.flight.is_none(), "{name}, {page:?}");
+                    }
+                    for page in [Page::Nothing, Page::Passing] {
+                        let mut desk = desk(file, true, page, &UiStyle::DEFAULT);
+                        assert!(desk.close(way, false) && desk.0.front.is_some(), "{name}, {page:?}");
+                    }
+                    for (page, style) in [Page::List, Page::Home, Page::PassingHome].into_iter().flat_map(|page| [(page, &UiStyle::DEFAULT), (page, &UiStyle::STILL)]) {
+                        let name = format!("{name}, {page:?}, static: {}", style.static_mode);
+                        let mut desk = desk(file, true, page, style);
+                        assert!(!desk.close(way, false), "{name}");
+                        // Whoever does it twice in a row, or holds the key down, does not mean the page either.
+                        desk.wait(0.1);
+                        assert!(!desk.close(way, false), "{name}");
+                        desk.wait(0.6);
+                        assert!(way == Way::Button || !desk.close(way, true), "{name}");
+                        assert!(desk.0.front.is_none() && desk.0.has_page() && desk.0.home.is_some() == (page != Page::List), "{name}");
+                        // There it means the window again.
+                        assert!(desk.close(way, false), "{name}");
+                    }
+                }
+                // A question comes first. Its window closes as always.
+                let mut asked = desk(file, true, Page::List, &UiStyle::DEFAULT);
+                asked.0.dialog = Some(Dialog::notice("", ""));
+                assert!(asked.close(Way::Button, false) && asked.0.front.is_some() && asked.0.flight.is_none());
+                // Everybody else who closes the window does not get to the list, whatever is set.
+                asked.0.dialog = None;
+                assert!(asked.0.closing() && asked.0.front.is_some() && asked.0.flight.is_none());
+            }
+            drop(c);
+            crate::media::shutdown();
+            gfx::shutdown();
+        });
     }
 
     /// Whoever pins a picture wants to see it next to something else, and not the list that it came from.

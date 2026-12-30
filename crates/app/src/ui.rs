@@ -234,6 +234,9 @@ pub struct State {
     pub caret: Option<Rect>,
     pub wants_ime: bool,
     pub close: bool,
+    /// The ✕ of the window was clicked. The window closes after this frame, unless the content takes this for something else. Windows
+    /// itself and Alt+F4 never come this way.
+    pub close_clicked: bool,
     /// The open list of a picker, and what was chosen from it for the next frame.
     picker: Option<(Id, Menu)>,
     picked: Option<(Id, usize)>,

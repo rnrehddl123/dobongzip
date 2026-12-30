@@ -887,7 +887,7 @@ impl Reader {
             self.toggle_fullscreen(ui);
         }
         if ui.key_with(VK_W, true, false) {
-            ui.s.close = true;
+            self.leave = Some(Leave::Window);
         }
         if ui.key_once(VK_ESCAPE) {
             if self.chosen.take().is_some() {

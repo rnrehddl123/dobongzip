@@ -803,7 +803,7 @@ impl Window {
             self.draw(&mut core);
             let later = std::mem::take(&mut core.state.later);
             let outgoing = core.view.take_drag();
-            let close = std::mem::take(&mut core.state.close);
+            let (close, close_clicked) = (std::mem::take(&mut core.state.close), std::mem::take(&mut core.state.close_clicked));
             let (lend, fullscreen, topmost) = (core.state.lend.take(), core.state.set_fullscreen.take(), core.state.set_topmost.take());
             let (grow, compact, stretch) = (std::mem::take(&mut core.state.grow), core.state.compact.take(), core.state.stretch.take());
             drop(core);
@@ -836,6 +836,8 @@ impl Window {
             }
             if close {
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            } else if close_clicked {
+                self.caption_clicked(Caption::Close);
             }
         }
     }
@@ -876,7 +878,11 @@ impl Window {
             Event::CaptionUp(kind) => {
                 input.caption = Some(kind);
                 if input.caption_down.take() == Some(kind) {
-                    self.caption_clicked(kind);
+                    match kind {
+                        // The content comes first, see `State::close_clicked`.
+                        Caption::Close => core.state.close_clicked = true,
+                        _ => self.caption_clicked(kind),
+                    }
                 }
             }
             Event::Dropped(dropped, at) => core.view.dropped(dropped, at),
@@ -1893,6 +1899,8 @@ mod tests {
         refuses: Cell<bool>,
         /// How much room it needs in every frame.
         stretch: Cell<Option<(f32, f32)>>,
+        /// The ✕ of the window means something else than closing it.
+        keeps: Cell<bool>,
     }
 
     const BUTTON: Rect = Rect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 };
@@ -1903,6 +1911,7 @@ mod tests {
     impl View for Witness {
         fn frame(&mut self, ui: &mut Ui) {
             ui.s.stretch = self.story.stretch.get();
+            ui.s.close_clicked &= !self.story.keeps.get();
             let clicked = ui.touch(1, BUTTON).clicked;
             self.story.clicks.set(self.story.clicks.get() + clicked as u32);
             let input = &ui.s.input;
@@ -2435,6 +2444,37 @@ mod tests {
             tell(hwnd, WM_NCMOUSELEAVE, 0, 0);
         });
         assert_eq!((posted(), caption(&hidden)), (None, (None, None, false)));
+    }
+
+    /// Nobody may ever be locked in, so that is only up to the content where its own button is clicked.
+    #[test]
+    fn only_the_button_of_the_window_can_mean_something_else() {
+        let hidden = Hidden::new();
+        let hwnd = hidden.window.hwnd;
+        let posted = |kind: u32| {
+            let mut message = MSG::default();
+            let is_there = unsafe { PeekMessageW(&mut message, Some(hwnd), kind, kind, PM_REMOVE) };
+            is_there.as_bool().then_some(message.wParam.0 as u32)
+        };
+        let click = |hit: u32| [WM_NCLBUTTONDOWN, WM_NCLBUTTONUP].into_iter().for_each(|message| tell(hwnd, message, hit as usize, 0));
+        for keeps in [false, true] {
+            hidden.story.keeps.set(keeps);
+            click(HTCLOSE);
+            assert_eq!((posted(WM_SYSCOMMAND), posted(WM_SYSCOMMAND)), ((!keeps).then_some(SC_CLOSE), None));
+            // The same in the middle of a frame.
+            hidden.draw(move |hwnd| [WM_NCLBUTTONDOWN, WM_NCLBUTTONUP].into_iter().for_each(|message| tell(hwnd, message, HTCLOSE as usize, 0)));
+            assert_eq!((posted(WM_SYSCOMMAND), posted(WM_SYSCOMMAND)), ((!keeps).then_some(SC_CLOSE), None));
+            assert!(!hidden.state(|s| s.close_clicked) && posted(WM_CLOSE).is_none());
+            click(HTMINBUTTON);
+            assert_eq!(posted(WM_SYSCOMMAND), Some(SC_MINIMIZE));
+
+            // Alt+F4 and the taskbar, and the end of Windows: all of that goes on to Windows, or asks as always.
+            let asked = hidden.story.closings.get();
+            let is_left_to_windows = |message, wparam: u32| unsafe { handle(hwnd, message, WPARAM(wparam as usize), LPARAM(0)) }.is_none();
+            assert!(is_left_to_windows(WM_SYSCOMMAND, SC_CLOSE) && is_left_to_windows(WM_QUERYENDSESSION, 0));
+            tell(hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(hidden.story.closings.get(), asked + 1);
+        }
     }
 
     #[test]

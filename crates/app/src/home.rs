@@ -210,7 +210,8 @@ impl Home {
         if ui.key_with(VK_O, true, false) {
             *go = Some(Go::PickFile);
         }
-        if ui.key_with(VK_W, true, false) {
+        // Not while it is still held down from closing the viewer.
+        if ui.key_ctrl_once(VK_W) {
             ui.s.close = true;
         }
         // Not while it is still held down from closing something else.

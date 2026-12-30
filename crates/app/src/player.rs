@@ -1393,7 +1393,7 @@ impl Player {
             self.leave = Some(Leave::Overview);
         }
         if ui.key_with(VK_W, true, false) {
-            ui.s.close = true;
+            self.leave = Some(Leave::Window);
         }
         if chrome::wants_pin(ui) {
             self.command(ui, command::PIN);
