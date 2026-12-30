@@ -13,7 +13,7 @@ use dz_engine::{names, ArchiveInfo, Result};
 
 use crate::containers::{self, Tracks};
 use crate::ffmpeg::{self, About, Bridge, Input, Inquiry};
-use crate::filminfo::{self, Movie};
+use crate::filminfo::{self, Kind, Movie, Track};
 use crate::gfx::{Canvas, Pixels, Rect};
 use crate::loopback::Server;
 use crate::media::{self, Event, Film};
@@ -78,6 +78,8 @@ pub enum Need {
     Sound,
     /// Nothing, but somebody wants it.
     Wish,
+    /// Somebody wants to hear another track, and Windows does not know how that one is packed.
+    Track,
 }
 
 pub enum Status<'a> {
@@ -271,6 +273,11 @@ pub struct Playback {
     is_muted: bool,
     speed: f64,
     failures: u32,
+    /// The tracks with sound as Windows counts them, and whether it can play each of them.
+    by_windows: Vec<(Track, bool)>,
+    /// The one that somebody wants to hear, and the one that was heard before that.
+    chosen: Option<usize>,
+    unchosen: Option<usize>,
 }
 
 impl Playback {
@@ -305,6 +312,9 @@ impl Playback {
             is_muted: false,
             speed: 1.0,
             failures: 0,
+            by_windows: Vec::new(),
+            chosen: None,
+            unchosen: None,
         }
     }
 
@@ -470,6 +480,35 @@ impl Playback {
         self.study.known.as_ref().map(|(movie, _)| movie.clone())
     }
 
+    fn count_sounds(&self) -> usize {
+        self.helper().map_or(0, |helper| helper.about.audios.len()).max(self.by_windows.len())
+    }
+
+    /// Its tracks with sound, if there is something to choose from. Only then somebody has to look into the file for them.
+    pub fn sounds(&mut self) -> Vec<Track> {
+        let count = self.count_sounds();
+        if count < 2 {
+            return Vec::new();
+        }
+        let sounds = |tracks: &[Track]| tracks.iter().filter(|track| track.kind == Kind::Sound).cloned().collect::<Vec<_>>();
+        let own = self.study().map(|movie| sounds(&movie.tracks)).filter(|own| own.len() == count);
+        let told = || self.helper().map(|helper| sounds(&filminfo::from_ffmpeg(&helper.about.tracks))).filter(|told| told.len() == count);
+        own.or_else(told).unwrap_or_else(|| self.by_windows.iter().map(|(track, _)| track.clone()).collect())
+    }
+
+    /// Which of [`Playback::sounds`] can be heard, or is about to be.
+    pub fn sound(&self) -> Option<usize> {
+        let now = self.now.as_ref().filter(|_| self.chosen.is_none());
+        match now.map(|now| (now, now.bridge.is_some())) {
+            None => self.chosen,
+            Some((now, false)) => now.film.as_ref()?.sound(),
+            Some((_, true)) => {
+                let about = &self.helper()?.about;
+                about.audios.iter().position(|audio| Some(*audio) == about.audio)
+            }
+        }
+    }
+
     /// Nothing more is to be found out about it.
     pub fn is_studied(&self) -> bool {
         self.study.own.as_ref().is_some_and(|(_, was_there)| *was_there) || matches!(self.stage, Stage::Failed(_)) && self.stream.is_none()
@@ -538,9 +577,66 @@ impl Playback {
         }
     }
 
+    /// Windows can play this one of [`Playback::sounds`].
+    fn is_known(&self, at: usize) -> bool {
+        self.by_windows.len() == self.count_sounds() && self.by_windows.get(at).is_some_and(|(_, is_known)| *is_known)
+    }
+
+    /// Lets another one of [`Playback::sounds`] be heard, at the same place. That is up to ffmpeg if Windows cannot do it.
+    pub fn choose_sound(&mut self, at: usize) {
+        let (before, is_direct) = (self.sound(), matches!(self.stage, Stage::Direct));
+        // Windows may have chosen one by itself that it does not play.
+        if at >= self.count_sounds() || before == Some(at) && (!is_direct || self.is_known(at)) {
+            return;
+        }
+        if !matches!(self.stage, Stage::Asking) {
+            self.unchosen = before;
+        }
+        self.chosen = Some(at);
+        match self.stage {
+            Stage::Direct if self.is_known(at) => self.tell_sound(),
+            Stage::Direct => {
+                if matches!(self.answer, Some(Answer::Absent | Answer::Silent)) {
+                    self.answer = None;
+                }
+                self.hire(Need::Track);
+            }
+            Stage::Bridged | Stage::Asking if self.need == Need::Track && self.is_known(at) => self.go_back_to_windows(self.time()),
+            Stage::Bridged => {
+                let from = self.time().min(self.last_place());
+                if let Some(bridge) = self.now.as_ref().and_then(|now| now.bridge.as_ref()) {
+                    bridge.stop();
+                }
+                (self.wanted, self.back, self.way) = (None, None, self.first_way());
+                self.next = Some(self.bridged(from));
+            }
+            _ => {}
+        }
+        self.run();
+    }
+
+    /// Those that Windows plays by itself hear which track is wanted.
+    fn tell_sound(&self) {
+        let Some(at) = self.chosen else { return };
+        for film in self.now.iter().chain(&self.next).filter(|reel| reel.bridge.is_none()).filter_map(|reel| reel.film.as_ref()) {
+            film.choose_sound(at);
+        }
+    }
+
+    /// Without ffmpeg, only what Windows knows can be heard.
+    fn choose_what_is_known(&mut self) {
+        if self.chosen.is_some_and(|at| !self.is_known(at)) {
+            self.chosen = self.unchosen.filter(|at| self.is_known(*at));
+        }
+    }
+
     /// Goes on in the other way at the same place.
     pub fn let_help(&mut self, with_ffmpeg: bool) {
         if with_ffmpeg && matches!(self.stage, Stage::Direct) {
+            if self.count_sounds() > 1 {
+                // The same one as until now, which may be another one than ffmpeg would take.
+                self.chosen = self.sound();
+            }
             if matches!(self.answer, Some(Answer::Absent | Answer::Silent)) {
                 // It may have come in the meantime, or be in a better mood.
                 self.answer = None;
@@ -568,6 +664,7 @@ impl Playback {
     pub fn do_without(&mut self) {
         if matches!(self.stage, Stage::NeedsTool) && self.need != Need::Everything {
             self.stage = Stage::Direct;
+            self.choose_what_is_known();
             self.run();
         }
     }
@@ -699,6 +796,8 @@ impl Playback {
             let mut about = helper.about.clone();
             if self.way == Way::WithoutSound {
                 about.audio = None;
+            } else if let Some(audio) = self.chosen.and_then(|at| about.audios.get(at)) {
+                about.audio = Some(*audio);
             }
             Bridge::start(&helper.tool, &helper.input, &about, from, self.way == Way::Copy, self.waker)
         });
@@ -788,6 +887,11 @@ impl Playback {
         if !matches!(self.stage, Stage::Asking) {
             return;
         }
+        let is_of_use = |about: &About| match self.need {
+            Need::Sound => about.audio.is_some(),
+            Need::Track => self.chosen.is_some_and(|at| at < about.audios.len()),
+            Need::Everything | Need::Wish => true,
+        };
         match &self.answer {
             None => {}
             Some(Answer::Absent) => {
@@ -798,7 +902,7 @@ impl Playback {
                 }
                 self.run();
             }
-            Some(Answer::Yes(helper)) if self.need != Need::Sound || helper.about.audio.is_some() => {
+            Some(Answer::Yes(helper)) if is_of_use(&helper.about) => {
                 self.way = self.first_way();
                 // It may have come to its end while the answer was on its way.
                 let from = self.time().min(self.last_place());
@@ -827,13 +931,18 @@ impl Playback {
             let reason = self.stream.as_ref().and_then(|stream| stream.failure()).map_or(unknown.to_string(), |e| e.to_string());
             return self.fail(&reason);
         }
-        let is_wish = self.need == Need::Wish;
-        news.push(News::Says(if is_wish { tr("FFmpeg로 재생하지 못했습니다", "FFmpeg could not play it") } else { tr("이 동영상의 소리는 재생할 수 없습니다", "The sound of this video cannot be played") }.to_string()));
+        let reason = match self.need {
+            Need::Wish => tr("FFmpeg로 재생하지 못했습니다", "FFmpeg could not play it"),
+            Need::Track => tr("이 오디오 트랙은 재생할 수 없습니다", "This audio track cannot be played"),
+            Need::Everything | Need::Sound => tr("이 동영상의 소리는 재생할 수 없습니다", "The sound of this video cannot be played"),
+        };
+        news.push(News::Says(reason.to_string()));
         self.go_back_to_windows(self.time());
     }
 
     fn go_back_to_windows(&mut self, time: f64) {
         (self.stage, self.need, self.is_judged) = (Stage::Direct, Need::Everything, true);
+        self.choose_what_is_known();
         // It may still be there.
         let is_direct = |reel: &Reel| reel.bridge.is_none() && !reel.is_dead;
         if self.next.as_ref().is_some_and(|next| !is_direct(next)) {
@@ -842,6 +951,7 @@ impl Playback {
         if !self.next.iter().chain(&self.now).any(is_direct) {
             self.next = Some(self.direct(time));
         }
+        self.tell_sound();
         self.run();
     }
 
@@ -864,6 +974,16 @@ impl Playback {
         for event in next.listen() {
             match event {
                 Event::Failed(_) | Event::Lost => next.is_dead = true,
+                // Every new one begins with the track that Windows would take.
+                Event::Loaded if next.bridge.is_none() => {
+                    let Some(film) = &next.film else { continue };
+                    if self.by_windows.is_empty() {
+                        self.by_windows = film.sounds();
+                    }
+                    if let Some(at) = self.chosen {
+                        film.choose_sound(at);
+                    }
+                }
                 // Without having shown anything.
                 Event::Ended if !next.is_shown && next.has_pictures() => next.is_dead = true,
                 _ => {}
@@ -934,7 +1054,7 @@ impl Playback {
         let has_both = self.helper().is_some_and(|helper| helper.about.audio.is_some() && helper.about.video.is_some());
         self.way = match self.way {
             Way::Copy => Way::Encode,
-            Way::Encode if has_both && self.need != Need::Sound => Way::WithoutSound,
+            Way::Encode if has_both && !matches!(self.need, Need::Sound | Need::Track) => Way::WithoutSound,
             _ => return self.do_what_is_left(news),
         };
         self.next = Some(self.bridged(from));
@@ -1472,6 +1592,94 @@ mod tests {
         show.playback.do_without();
         show.until(|p| is_playing(p) && p.time() > 1.1);
         assert!(show.playback.time() < 2.0);
+        end();
+    }
+
+    /// Only with ffmpeg on this computer, which makes it. Windows plays the first two tracks of it, and not the third one.
+    #[test]
+    fn another_track_is_heard_at_the_same_place() {
+        let (true, true, Some(tool)) = (ready(), media::has_speakers(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("sounds");
+        let tiny = dir.write("tiny.mp4", TINY);
+        let quiet = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "1:a", "-c:v", "libx264", "-vf", "tpad=stop_mode=clone:stop_duration=17"];
+        let names = ["-metadata:s:a:0", "language=kor", "-metadata:s:a:1", "language=eng", "-metadata:s:a:2", "language=jpn", "-metadata:s:a:1", "title=Director"];
+        let packed = ["-c:a:0", "aac", "-c:a:1", "aac", "-c:a:2", "libvorbis", "-t", "20"];
+        let Some(path) = made_with(&tool, &tiny, &[&quiet[..], &names, &packed].concat(), &dir.0.join("three.mkv")) else { return };
+        let origin = Origin::File(path);
+        let own = |p: &Playback| p.now.as_ref().and_then(|now| now.film.as_ref()).and_then(Film::sound);
+        let is_helped = |p: &Playback| p.now.as_ref().is_some_and(|now| now.bridge.is_some());
+
+        let mut show = Show::new(origin.clone(), None, false);
+        show.until(|p| is_playing(p) && p.time() > 0.3);
+        show.until(|p| p.study.own.is_some() || p.study.reading.is_none());
+        let is_told = |sounds: &[Track]| sounds.iter().map(|s| (s.language.clone(), s.codec.clone(), s.channels)).collect::<Vec<_>>();
+        let sounds = show.playback.sounds();
+        assert_eq!(is_told(&sounds).iter().map(|(_, codec, channels)| (codec.as_str(), *channels)).collect::<Vec<_>>(), [("AAC", Some(2)), ("AAC", Some(2)), ("Vorbis", Some(2))]);
+        // As soon as somebody has looked into the file, its titles are known as well.
+        said(&mut show);
+        assert_eq!(show.playback.sounds().iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["", "Director", ""]);
+        assert_eq!((show.playback.sound(), own(&show.playback)), (Some(0), Some(0)));
+
+        // Windows does it by itself, while the film goes on.
+        let (first, before) = (show.playback.now.as_ref().unwrap().opened, show.playback.time());
+        show.playback.choose_sound(1);
+        assert_eq!((show.playback.sound(), own(&show.playback), show.playback.is_paused()), (Some(1), Some(1), false));
+        show.until(|p| is_playing(p) && p.time() > before + 0.3);
+        assert!(show.playback.time() < before + 3.0 && show.playback.now.as_ref().unwrap().opened == first);
+        // It stands still if it did so before, and going somewhere else does not change what is heard.
+        show.playback.pause();
+        show.playback.seek(5.0);
+        show.rests_at();
+        show.playback.choose_sound(0);
+        assert!((show.rests_at() - 5.0).abs() < 0.1 && show.playback.is_paused() && own(&show.playback) == Some(0));
+        show.playback.choose_sound(1);
+        // Another film in the same place, as after the headphones were pulled out.
+        show.playback.next = Some(show.playback.direct(6.0));
+        show.until(|p| p.next.is_none());
+        assert!((show.rests_at() - 6.0).abs() < 0.1 && own(&show.playback) == Some(1) && show.playback.now.as_ref().unwrap().opened != first);
+
+        // What Windows does not know takes ffmpeg. Without it, everything stays as it was.
+        show.playback.choose_sound(9);
+        assert_eq!(show.playback.sound(), Some(1));
+        show.playback.choose_sound(2);
+        show.until(|p| matches!(p.status(), Status::NeedsTool(Need::Track)));
+        show.playback.do_without();
+        assert_eq!((show.playback.sound(), own(&show.playback), show.playback.is_paused()), (Some(1), Some(1), true));
+        assert!((show.rests_at() - 6.0).abs() < 0.1 && show.news.is_empty(), "{:?}", show.news);
+
+        // As soon as it is there, it plays that track, and nothing else has changed.
+        show.playback.find = Arc::new(move || Some(tool.clone()));
+        show.playback.choose_sound(2);
+        assert_eq!(show.playback.sound(), Some(2));
+        show.until(|p| is_helped(p) && !p.is_waiting());
+        assert!((show.rests_at() - 6.0).abs() < 0.25 && show.playback.is_paused() && show.playback.need() == Need::Track, "{}", show.playback.time());
+        assert_eq!((show.playback.sound(), show.news.clone(), show.playback.sounds().len()), (Some(2), vec![News::Helped], 3));
+        show.playback.play();
+        show.until(|p| is_playing(p) && p.time() > 6.4);
+        // And back to one that does not need it.
+        show.playback.choose_sound(0);
+        show.until(|p| !is_helped(p) && is_playing(p));
+        assert!((6.2..9.0).contains(&show.playback.time()) && own(&show.playback) == Some(0) && !show.playback.is_helped(), "{}", show.playback.time());
+
+        // Whoever wants ffmpeg anyway goes on with the same track there, and gets every other one from it.
+        show.playback.choose_sound(1);
+        show.playback.let_help(true);
+        show.until(|p| is_helped(p) && is_playing(p));
+        assert_eq!((show.playback.sound(), show.playback.need()), (Some(1), Need::Wish));
+        let (time, last) = (show.playback.time(), show.playback.now.as_ref().unwrap().opened);
+        show.news.clear();
+        show.playback.choose_sound(0);
+        show.until(|p| p.next.is_none() && is_playing(p));
+        assert!(is_helped(&show.playback) && show.playback.now.as_ref().unwrap().opened != last && show.playback.sound() == Some(0));
+        assert!((time - 0.3..time + 3.0).contains(&show.playback.time()) && show.news.is_empty(), "{} after {time}: {:?}", show.playback.time(), show.news);
+        show.playback.let_help(false);
+        show.until(|p| !is_helped(p) && is_playing(p));
+        assert_eq!(own(&show.playback), Some(0));
+
+        // A film with one track has nothing to choose from, and nobody looks into it for that.
+        let mut show = Show::new(Origin::File(dir.write("one.mp4", TINY)), None, false);
+        show.until(is_playing);
+        assert!(show.playback.sounds().is_empty() && show.playback.study.reading.is_none());
         end();
     }
 

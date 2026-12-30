@@ -181,6 +181,10 @@ pub struct State {
     pub fullscreen: bool,
     /// Asks the window to enter or leave full screen after this frame.
     pub set_fullscreen: Option<bool>,
+    /// The window stays above all others because somebody wants that.
+    pub topmost: bool,
+    /// Asks the window for that, or to be one of them again after this frame.
+    pub set_topmost: Option<bool>,
     /// Asks the window to fill the screen for a while, or to go back to its own size.
     pub lend: Option<bool>,
     /// Size of the monitor in pixels.
@@ -489,6 +493,11 @@ impl<'a> Ui<'a> {
     /// For something that should happen only once however long the key is held down.
     pub fn key_once(&mut self, code: VIRTUAL_KEY) -> bool {
         self.take_key(|k| k.code == code.0 && !k.ctrl && !k.alt && !k.again)
+    }
+
+    /// The same together with Ctrl.
+    pub fn key_ctrl_once(&mut self, code: VIRTUAL_KEY) -> bool {
+        self.take_key(|k| k.code == code.0 && k.ctrl && !k.alt && !k.again)
     }
 
     fn take_key(&mut self, wanted: impl Fn(&Key) -> bool) -> bool {

@@ -1210,6 +1210,7 @@ pub(crate) mod tests {
             config::remember_folder(Path::new(r"D:\풀린 것"));
             config::remember_book(book(1, 5));
             config::remember_book(book(2, 6));
+            config::remember_film(7, Some(323));
             config::change_reading(3, None, |_| reading(3))
         };
         with_portable(b"", |own| {
@@ -1217,19 +1218,32 @@ pub(crate) mod tests {
             assert_eq!(config::recent(), [paths[1].clone(), paths[0].clone()]);
             assert_eq!(config::books(), [book(2, 6), book(1, 5)]);
             assert_eq!((config::reading(3, None), config::count_books()), (Some(reading(3)), 3));
+            assert_eq!((config::film_place(7), config::film_place(8), config::count_films()), (Some(323), None, 1));
+            assert!(fs::read_to_string(own.file()).unwrap().contains("[Films]\r\n1=7 323"));
+            config::remember_film(7, None);
+            assert_eq!((config::film_place(7), config::count_films()), (None, 0));
+            config::remember_film(8, Some(60));
             assert_eq!(config::progress().get(&1), Some(&9));
             assert_eq!(Config::load().last_folder, Some(r"D:\풀린 것".into()));
             config::forget_recent(&paths[1]);
             assert_eq!(config::recent(), [paths[0].clone()]);
             config::clear_recent();
             config::forget_books();
-            assert!(config::recent().is_empty() && config::count_books() == 0);
+            config::forget_films();
+            assert!(config::recent().is_empty() && config::count_books() == 0 && config::count_films() == 0);
             assert!(!fs::read_to_string(own.file()).unwrap().contains("만화"));
         });
         with_portable(b"NoRecords=1", |own| {
             assert!(config::is_secret());
             assert_eq!(open_all(), None);
             assert_eq!(fs::read(own.file()).unwrap(), b"NoRecords=1");
+        });
+        // What was written down before is not told, and stays as it is.
+        let before = b"NoRecords=1\r\n[Films]\r\n1=7 323\r\n";
+        with_portable(before, |own| {
+            config::remember_film(7, None);
+            config::remember_film(8, Some(60));
+            assert_eq!((config::film_place(7), fs::read(own.file()).unwrap().as_slice()), (None, &before[..]));
         });
         // Nobody knows whether this is a secret if the file is gone, and even less if it cannot be read.
         with_portable(b"NoRecords=1", |own| {

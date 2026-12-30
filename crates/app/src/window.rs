@@ -172,6 +172,8 @@ struct Window {
     before_fullscreen: Cell<Option<(isize, WINDOWPLACEMENT)>>,
     /// Maximized only for what is shown at the moment.
     lent: Cell<bool>,
+    /// Somebody wants it above all others. That ends with the window, and is written down nowhere.
+    pinned: Cell<bool>,
     grip: Grip,
     dark: Cell<Option<bool>>,
     /// What its frame was made for.
@@ -352,6 +354,7 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
             style |= WS_MAXIMIZEBOX;
         }
         let rect = initial_place(&options, style);
+        let over_topmost = options.over.is_some_and(|over| is_topmost(HWND(over as *mut c_void)));
         let title = HSTRING::from(options.title.as_str());
         let mut setup = Some((options, make));
         let hwnd = CreateWindowExW(
@@ -384,6 +387,7 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
             ime_on: Cell::new(None),
             before_fullscreen: Cell::new(None),
             lent: Cell::new(false),
+            pinned: Cell::new(false),
             grip: Grip::default(),
             dark: Cell::new(None),
             design: Cell::new(None),
@@ -397,6 +401,10 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
         }
         // Recalculate the frame now that the window procedure knows the window.
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+        if over_topmost {
+            // Otherwise nobody would ever see it behind the one that it belongs to.
+            set_topmost(hwnd, true);
+        }
         Ok(hwnd)
     }
 }
@@ -404,6 +412,30 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
 /// Text for the taskbar and the window switcher; the window itself does not show it.
 pub fn set_title(hwnd: HWND, title: &str) {
     let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(title)) };
+}
+
+/// Keeps a window above all others, or lets it be one of them again. It stays where it is, and nobody loses the keyboard to it. The
+/// dialogs that belong to it come along. False if Windows does not do it.
+pub fn set_topmost(hwnd: HWND, on: bool) -> bool {
+    /// When another window finds its place in the same moment, Windows says that it has done this, and has not. More than four
+    /// attempts were never needed.
+    const TRIES: usize = 20;
+    let put = |on: bool| {
+        let place = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe { SetWindowPos(hwnd, Some(place), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.is_ok() && is_topmost(hwnd) == on
+    };
+    (0..TRIES).any(|attempt| {
+        if attempt > 0 {
+            // Its dialogs may be there already without it, and it does not follow them as long as they are.
+            put(!on);
+        }
+        put(on)
+    })
+}
+
+pub fn is_topmost(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    style & WS_EX_TOPMOST.0 as isize != 0
 }
 
 /// Changes the size of the content. The upper right corner stays where it is, as long as the screen has room.
@@ -735,13 +767,16 @@ impl Window {
             let later = std::mem::take(&mut core.state.later);
             let outgoing = core.view.take_drag();
             let close = std::mem::take(&mut core.state.close);
-            let (lend, fullscreen) = (core.state.lend.take(), core.state.set_fullscreen.take());
+            let (lend, fullscreen, topmost) = (core.state.lend.take(), core.state.set_fullscreen.take(), core.state.set_topmost.take());
             drop(core);
             if let Some(on) = lend {
                 self.lend(on);
             }
             if let Some(on) = fullscreen {
                 self.set_fullscreen(on);
+            }
+            if let Some(on) = topmost {
+                self.pin(on);
             }
             for action in later {
                 action(self.hwnd);
@@ -829,6 +864,8 @@ impl Window {
         core.state.maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
 
         core.state.fullscreen = self.before_fullscreen.get().is_some();
+        // Other programs do that to windows as well. What they have done is theirs, and they may take back what was done here.
+        core.state.topmost = self.pinned.get() && is_topmost(self.hwnd);
         core.state.monitor = self.monitor_size();
         let design = design();
         if self.design.get() != Some(design) {
@@ -889,6 +926,13 @@ impl Window {
         ((area.right - area.left) as u32, (area.bottom - area.top) as u32)
     }
 
+    /// Above all other windows, or among them again.
+    fn pin(&self, on: bool) {
+        let is_done = set_topmost(self.hwnd, on);
+        self.pinned.set(on && is_done);
+        self.invalidate();
+    }
+
     fn set_fullscreen(&self, on: bool) {
         unsafe {
             if on && self.before_fullscreen.get().is_none() {
@@ -910,6 +954,9 @@ impl Window {
                 let _ = SetWindowPlacement(self.hwnd, &placement);
                 let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER;
                 let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, flags);
+                if self.pinned.get() && !is_topmost(self.hwnd) {
+                    set_topmost(self.hwnd, true);
+                }
             }
         }
     }
@@ -1751,6 +1798,103 @@ mod tests {
             let (w, h) = (old.right - old.left + by, old.bottom - old.top + by);
             SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
         }
+    }
+
+    /// Asks for it as the viewers do.
+    fn pin(hidden: &Hidden, on: bool) {
+        hidden.window.core.borrow_mut().state.set_topmost = Some(on);
+        hidden.draw(|_| {});
+        // That is what the next frame shows.
+        hidden.draw(|_| {});
+    }
+
+    /// Whether that comes true. When windows of other tests or programs find their places in the same moment, Windows may leave
+    /// one where it was, but not each time.
+    fn comes_true(attempt: impl Fn() -> bool) -> bool {
+        (0..6).any(|_| attempt())
+    }
+
+    #[test]
+    fn a_pinned_window_stays_above_the_others() {
+        let hidden = Hidden::new();
+        let hwnd = hidden.window.hwnd;
+        // What Windows says, and what the page is told in the next frame.
+        let after = |what: &dyn Fn()| {
+            what();
+            hidden.draw(|_| {});
+            (is_topmost(hwnd), hidden.state(|s| s.topmost))
+        };
+        // Every window begins like any other.
+        assert_eq!(after(&|| {}), (false, false));
+        let place = || {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();
+            rect
+        };
+        let before = (place(), unsafe { GetForegroundWindow() });
+        assert!(comes_true(|| after(&|| pin(&hidden, true)) == (true, true)));
+        assert_eq!(hidden.state(|s| s.set_topmost), None);
+        assert_eq!((place(), unsafe { GetForegroundWindow() } == hwnd), (before.0, before.1 == hwnd));
+
+        // Full screen comes and goes, and it is still there.
+        for _ in 0..2 {
+            let go = |on: bool| after(&|| hidden.window.set_fullscreen(on)) == (true, true) && hidden.state(|s| s.fullscreen) == on;
+            assert!(comes_true(|| go(true) && go(false)));
+        }
+        assert_eq!(place(), before.0);
+        // It can also be taken back in full screen.
+        hidden.window.set_fullscreen(true);
+        assert!(comes_true(|| after(&|| pin(&hidden, false)) == (false, false)));
+        assert_eq!(after(&|| hidden.window.set_fullscreen(false)), (false, false));
+
+        // What another program does is not said to come from here.
+        let change = |on: bool| {
+            set_topmost(hwnd, on);
+        };
+        assert!(comes_true(|| after(&|| change(true)) == (true, false)));
+        assert!(comes_true(|| after(&|| pin(&hidden, true)) == (true, true) && after(&|| change(false)) == (false, false)));
+    }
+
+    /// Whether `upper` comes before `lower` on the way down through all windows. Those of other programs may go away or move while
+    /// somebody is on the way, so it may take more than one attempt, and none of them goes on forever.
+    fn is_above(upper: HWND, lower: HWND) -> bool {
+        let is_met = || {
+            let below = std::iter::successors(Some(upper), |window| unsafe { GetWindow(*window, GW_HWNDNEXT) }.ok());
+            below.take(10_000).any(|window| window == lower)
+        };
+        (0..20).any(|_| is_met())
+    }
+
+    #[test]
+    fn nothing_that_belongs_to_a_pinned_window_is_lost_behind_it() {
+        let hidden = Hidden::new();
+        let hwnd = hidden.window.hwnd;
+        // As Windows opens its dialogs, before and after that.
+        let dialog = || unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""), WS_POPUP | WS_CAPTION, 0, 0, 50, 50, Some(hwnd), None, None, None) }.unwrap();
+        assert!(comes_true(|| {
+            pin(&hidden, false);
+            let early = dialog();
+            pin(&hidden, true);
+            let all = [early, dialog()];
+            let are_above = all.iter().all(|dialog| is_topmost(*dialog) && is_above(*dialog, hwnd));
+            all.iter().for_each(|dialog| unsafe { DestroyWindow(*dialog) }.unwrap());
+            are_above
+        }));
+        // Windows of this program that show how something goes on are not dialogs, and only lie over it.
+        let over = |over: Option<isize>| {
+            let options = Options { title: String::new(), width: 300.0, height: 200.0, min: (100.0, 100.0), resizable: false, place: None, on_place: None, size: WindowSize::AsBefore, over };
+            let view = |waker: Waker| Witness { hwnd: HWND(waker.0 as *mut c_void), seen: Rc::default(), during: Rc::default(), story: Rc::default() };
+            let own = create(options, |waker| Box::new(view(waker))).unwrap();
+            let is_so = (is_topmost(own), is_above(own, hwnd));
+            unsafe { DestroyWindow(own) }.unwrap();
+            is_so
+        };
+        assert!(comes_true(|| over(Some(hwnd.0 as isize)) == (true, true)));
+        assert!(!over(None).0);
+        assert!(comes_true(|| {
+            pin(&hidden, false);
+            !is_topmost(hwnd) && !over(Some(hwnd.0 as isize)).0
+        }));
     }
 
     #[test]

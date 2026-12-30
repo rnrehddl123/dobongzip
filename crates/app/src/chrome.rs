@@ -3,10 +3,12 @@
 
 use dz_engine::lang::{tr, Text};
 
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_T;
+
 use crate::config::Controls;
 use crate::gfx::{Align, Color, Rect};
-use crate::theme::{Theme, SMALL, SMALL_STRONG, STRONG};
-use crate::ui::{id, Cursor, Look, Ui};
+use crate::theme::{icon, Theme, SMALL, SMALL_STRONG, STRONG};
+use crate::ui::{id, Cursor, Look, MenuItem, Ui};
 
 /// The ground of everything that lies on top of pictures.
 pub const BAR: Color = Color::hex(0x1C2220);
@@ -154,6 +156,35 @@ pub fn tool_card(ui: &mut Ui, bar: Rect) {
 pub fn tool_gap(ui: &Ui, space: Rect) {
     let color = if ui.t.dark { Color::WHITE.alpha(0.12) } else { ui.t.line };
     ui.c.fill(Rect::new(space.cx() - 0.5, space.y + 8.0, 1.0, space.h - 16.0), 0.0, color);
+}
+
+// ---- above all other windows ----
+
+/// Ctrl+T, because T alone has a meaning of its own on some of the pages.
+pub fn wants_pin(ui: &mut Ui) -> bool {
+    ui.key_ctrl_once(VK_T)
+}
+
+/// Keeps the window above all others, or lets it be one of them again. Returns what there is to say about that.
+pub fn toggle_pin(ui: &mut Ui) -> &'static str {
+    let is_pinned = !ui.s.topmost;
+    ui.s.set_topmost = Some(is_pinned);
+    ui.s.animating = true;
+    if is_pinned { tr("항상 위에 고정됨", "Always on top") } else { tr("고정 해제됨", "Unpinned") }
+}
+
+/// The same in the menu of a page.
+pub fn pin_entry(command: u32, is_pinned: bool) -> MenuItem {
+    MenuItem::new(command, Some(icon::PIN), tr("항상 위에 고정", "Always on top")).hint("Ctrl+T").checked(is_pinned)
+}
+
+/// The same next to the buttons of the window, which are `taken` wide. Returns whether it was pressed, and how wide all of them are.
+pub fn pin_button(ui: &mut Ui, taken: f32) -> (bool, f32) {
+    let place = Rect::new(ui.window().right() - taken - 40.0, 6.0, 34.0, 34.0);
+    ui.no_drag(place);
+    let is_pinned = ui.s.topmost;
+    let (glyph, tip) = if is_pinned { (icon::PINNED, tr("고정 해제 (Ctrl+T)", "Unpin (Ctrl+T)")) } else { (icon::PIN, tr("항상 위에 고정 (Ctrl+T)", "Always on top (Ctrl+T)")) };
+    (ui.toggle_button("pin", place, glyph, tip, true, is_pinned), taken + 40.0)
 }
 
 /// How much of a picture is hidden by the words in front of it. Letters would shine through too clearly.
