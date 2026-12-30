@@ -278,6 +278,12 @@ impl Opening {
         self.control.cancel();
         self.asking.desk.close();
     }
+
+    /// As if somebody had typed it.
+    #[cfg(test)]
+    pub fn answer(&self, password: &str) {
+        self.asking.desk.reply((password.to_string(), false));
+    }
 }
 
 impl Drop for Opening {

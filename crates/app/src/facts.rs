@@ -14,11 +14,12 @@ use crate::decode::{ImagingThread, LowestBits};
 use crate::exif::{Exif, List, Value, COMMENT};
 use crate::filminfo::{Kind, Movie, Track};
 use crate::imageinfo::Found;
+use crate::markup::{self, Event, Markup};
 use crate::player::clock;
 use crate::recipe::{self, Recipe};
 use crate::store::{Reach, Store};
 use crate::task::Task;
-use crate::tree::is_in_cloud;
+use crate::tree::{self, is_in_cloud, kind_of};
 use crate::window::Waker;
 use crate::{novel, shell, subtitle};
 
@@ -199,6 +200,42 @@ fn format_of(name: &str, format: &str) -> String {
         _ if is_right || ending.is_empty() => format.to_string(),
         _ => trf!("{format} (확장자는 {ending})", "{format} (named .{ending})"),
     }
+}
+
+/// What HEIC files and their relatives say first about themselves. Films begin in the same way, but with other names.
+const HEIF: [&[u8]; 14] = [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"mif2", b"msf1", b"miaf", b"avci", b"avcs"];
+
+/// Whether the outermost element of a document is a drawing. What is inside of it is not looked at, however much that is.
+fn is_drawing(data: &[u8]) -> bool {
+    /// Nobody writes more in front of it.
+    const MOST: usize = 1 << 20;
+    let text = markup::text_of(&data[..data.len().min(MOST)]);
+    let first = Markup::xml(&text).find(|event| !matches!(event, Event::Text(text) if text.trim().is_empty()));
+    matches!(first, Some(Event::Open(tag)) if tag.name == "svg")
+}
+
+/// The name of a picture, with an ending that goes with what is in it, because everything else here goes by the ending. `None` if it is
+/// no picture.
+pub fn rightly_named(name: &str, data: &[u8]) -> Option<String> {
+    let ending = ending_of(name);
+    // All of them say at their beginning what they are.
+    let head = &data[..data.len().min(4 << 10)];
+    let endings = match Found::read(head).format {
+        // Everything that is made like a film and not known by its name is called that.
+        "HEIC" if !head.get(8..12).is_some_and(|name| HEIF.contains(&name)) => return None,
+        "" if ending == "ico" && head.starts_with(&[0, 0, 1, 0]) => "ico",
+        "" if is_drawing(data) => "svg",
+        format => ENDINGS.iter().find(|(own, _)| *own == format)?.1,
+    };
+    let own = short_name(name);
+    let folders = &name[..name.len() - own.len()];
+    // Anything else behind a dot belongs to the name. Without a letter in front, nobody else would take ".png" for an ending.
+    let title = own.rsplit_once('.').filter(|_| kind_of(&format!("a.{ending}")) == tree::Kind::Image).map_or(own, |(title, _)| title);
+    let is_right = endings.split(' ').any(|own| own == ending);
+    let ending = if is_right { &own[title.len()..] } else { &format!(".{}", endings.split(' ').next()?) };
+    // Nothing but dots is no name.
+    let title = if title.trim_matches(['.', ' ']).is_empty() { tr("사진", "Picture") } else { title };
+    Some(format!("{folders}{title}{ending}"))
 }
 
 /// "4032 × 3024 (12.2 MP)"
@@ -984,6 +1021,96 @@ pub mod tests {
 
     fn sound(language: &str, codec: &str, channels: u32, bitrate: u64) -> Track {
         Track { kind: Kind::Sound, language: language.into(), codec: codec.into(), channels: Some(channels), samples: Some(48000), bitrate: Some(bitrate), ..Default::default() }
+    }
+
+    #[test]
+    fn endings_go_with_what_is_in_a_picture() {
+        // The first name is what it is, and the others only go with it.
+        let atom = |names: &[u8]| [&(names.len() as u32 + 12).to_be_bytes()[..], b"ftyp", &names[..4], &[0; 4], &names[4..]].concat();
+        let (jpeg, png) = (jpeg(&[]), png(&[]));
+        let bmp = [&b"BM"[..], &[0; 12], &40u32.to_le_bytes(), &[0; 40]].concat();
+        let wide: Vec<u8> = "\u{FEFF}<svg/>".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // Neither long nor deep ones take their time, and it does no harm to break off in the middle of a letter.
+        let long = format!("<svg><text>{}</text></svg>", "가".repeat(1 << 20));
+        let deep = "<svg>".repeat(1 << 20);
+        let pictures: &[(&[u8], &str, &str)] = &[
+            (&png, "a.png", "a.png"),
+            (&png, "a.b.webp", "a.b.png"),
+            (&png, "v1.5", "v1.5.png"),
+            (&jpeg, "a.JFIF", "a.JFIF"),
+            (&jpeg, "a.png", "a.jpg"),
+            (b"GIF89a", "a.jpg", "a.gif"),
+            (b"RIFF\0\0\0\0WEBPVP8 ", "a.jpg", "a.webp"),
+            (&bmp, "a", "a.bmp"),
+            (&atom(b"avif"), "a.jpg", "a.avif"),
+            (&atom(b"mif1avifmiaf"), "a.jpg", "a.avif"),
+            (&atom(b"heic"), "a.heif", "a.heif"),
+            (&atom(b"heicmif1heic"), "a.jpg", "a.heic"),
+            (&atom(b"mif1heic"), "a", "a.heic"),
+            (&atom(b"msf1hevciso8"), "a", "a.heic"),
+            (&atom(b"crx isom"), "a.CR3", "a.CR3"),
+            (&atom(b"jxl "), "a", "a.jxl"),
+            (&[0xFF, 0x0A, 0], "a", "a.jxl"),
+            (&[&b"\0\0\0\x0CjP  \r\n\x87\n"[..], &atom(b"jp2 ")].concat(), "a", "a.jp2"),
+            // A drawing is one whatever it is called, and whatever stands in front of it.
+            (b"<?xml version=\"1.0\"?><svg xmlns=\"\"/>", "a.svg", "a.svg"),
+            (b"<svg/>", "a.png", "a.svg"),
+            (b"<svg/>", "a", "a.svg"),
+            (b"\xEF\xBB\xBF\r\n<!DOCTYPE svg [<!ENTITY a \"<html>\">]>\n<!-- <html> -->\n<v:svg xmlns:v=\"\"/>", "a.html", "a.html.svg"),
+            (&wide, "a.svg", "a.svg"),
+            (long.as_bytes(), "a.svg", "a.svg"),
+            (deep.as_bytes(), "a.svg", "a.svg"),
+            (&[0, 0, 1, 0, 1, 0], "favicon.ico", "favicon.ico"),
+            (b"GIF89a", "산/a.gif", "산/a.gif"),
+            (b"GIF89a", "산/a.png", "산/a.gif"),
+            (b"GIF89a", "v1.5/a", "v1.5/a.gif"),
+            // There has to be something in front of the ending.
+            (&png, ".png", "사진.png"),
+            (&png, ".PNG", "사진.PNG"),
+            (&jpeg, ".png", "사진.jpg"),
+            (&png, "...", "사진.png"),
+            (&png, "...png", "사진.png"),
+            (&png, " .png", "사진.png"),
+            (&png, "", "사진.png"),
+            (&png, ".hidden", ".hidden.png"),
+            (&png, ".a.png", ".a.png"),
+            (&png, "a.url", "a.url.png"),
+            (b"<svg/>", ".svg", "사진.svg"),
+            (&[0, 0, 1, 0, 1, 0], ".ico", "사진.ico"),
+            (b"GIF89a", "산/.gif", "산/사진.gif"),
+            (b"GIF89a", "산/", "산/사진.gif"),
+        ];
+        for (data, name, right) in pictures {
+            let named = rightly_named(name, data);
+            assert_eq!(named.as_deref(), Some(*right), "{name}");
+            // Otherwise it would be packed instead of shown.
+            assert_eq!(kind_of(right), tree::Kind::Image, "{right}");
+        }
+        let others: &[(&[u8], &str)] = &[
+            (b"<html>", "a.png"),
+            (b"", "a.png"),
+            (b"<html>", "a.svg"),
+            (b"<html><body><svg/></body></html>", "a.svg"),
+            (b"<!DOCTYPE html><!-- <svg> --><html><svg/></html>", "a.svg"),
+            (b"look at <svg/>", "a.svg"),
+            (b"</a><svg/>", "a.svg"),
+            (b"<!-- <svg/>", "a.svg"),
+            (b"<svgs/>", "a.svg"),
+            (&atom(b"mp42mp42isom"), "movie.mp4"),
+            (&atom(b"mp42mp42isom"), "a.heic"),
+            (&atom(b"isomiso2avc1mp41"), "a.jpg"),
+            (&atom(b"qt  "), "a.mov"),
+            (&atom(b"M4A "), "a.png"),
+            (b"\0\0\0\x08ftyp", "a.heic"),
+            (b"MZ", "a.ico"),
+            (&[0, 0, 1, 0, 1, 0], "a.png"),
+            (b"PK\x03\x04", "a.jpg"),
+        ];
+        for (data, name) in others {
+            assert_eq!(rightly_named(name, data), None, "{name}: {}", data.escape_ascii());
+        }
+        // Whoever only wants to know what is in a file still gets an answer.
+        assert_eq!(Found::read(&atom(b"mp42mp42isom")).format, "HEIC");
     }
 
     #[test]

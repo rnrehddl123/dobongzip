@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::*;
-use dz_engine::create::{create, modify, password_problem, test, verify, CreateOptions, Kind, Level, Method, Modified, PasswordProblem};
+use dz_engine::create::{create, free_name_in, modify, password_problem, test, verify, CreateOptions, Kind, Level, Method, Modified, PasswordProblem};
 use dz_engine::util::for_each_parallel;
 use dz_engine::extract::{check_conflicts, extract, find_conflicts, preview_output, Conflict, ExtractOptions, Layout, Marks, Progress, Selection};
 use dz_engine::identity::Protected;
@@ -1303,6 +1303,25 @@ fn archives_keep_names_as_they_are() {
         let mut expected = vec![format!("{folder}/{file}"), format!("{folder}/{added}"), format!("{folder}/바다.txt")];
         expected.sort();
         assert_eq!(names(), expected, "{name}");
+    }
+}
+
+/// Whoever does not want to replace anything gets another name.
+#[test]
+fn a_free_name_takes_nobodys_place() {
+    let dir = TempDir::new("free-name");
+    for file in ["그림.png", "그림 (2).png", "Sub/A.PNG", "sub/b.png/inner.txt", "subway/c.png", "none"] {
+        dir.write(&format!("in/{file}"), file);
+    }
+    for (name, kind) in [("a.zip", Kind::Zip), ("a.7z", Kind::SevenZip)] {
+        let path = dir.path(name);
+        create(&["그림.png", "그림 (2).png", "Sub", "subway", "none"].map(|file| dir.path("in").join(file)), &CreateOptions::new(path.clone(), kind), &Arc::default()).unwrap();
+        let info = open(&path).unwrap().info.clone();
+        let free = |folder: &str, name: &str| free_name_in(&info, folder, name).unwrap();
+        assert_eq!([free("", "그림.png"), free("", "a.png"), free("", "NONE")], ["그림 (3).png", "a.png", "NONE (2)"], "{name}");
+        // Folders have names as well, and Windows does not care about capitals.
+        assert_eq!([free("", "SUB"), free("Sub", "a.png"), free("/sub/", "B.png")], ["SUB (2)", "a (2).png", "B (2).png"], "{name}");
+        assert_eq!([free("Sub", "c.png"), free("Sub", "그림.png"), free("nowhere", "a.png")], ["c.png", "그림.png", "a.png"], "{name}");
     }
 }
 

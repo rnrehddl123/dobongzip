@@ -1177,6 +1177,22 @@ fn replace_archive(old: Archive, new: &mut Own, progress: &Progress) -> Result<(
     new.rename(&path, Some(Way::Older)).map_err(failed)
 }
 
+/// What a new file can be called in a folder of the archive without taking the place of anything there: `name`, or `name (2)` and so on.
+pub fn free_name_in(info: &ArchiveInfo, folder: &str, name: &str) -> Result<String> {
+    let folder = folder.trim_matches('/').to_lowercase();
+    let taken: HashSet<String> = info
+        .items
+        .iter()
+        .filter_map(|item| {
+            let path = item.path.to_lowercase();
+            let inside = if folder.is_empty() { &path } else { path.strip_prefix(&folder)?.strip_prefix('/')? };
+            // Not every folder has an item of its own, but then there is something in it.
+            inside.split('/').next().map(str::to_string)
+        })
+        .collect();
+    names::free_name(name, true, 0, None, |name| Ok(taken.contains(&name.to_lowercase())))
+}
+
 /// Which items the new files take the place of, and the paths of the files that do so. Nothing may get lost that nobody has
 /// chosen, so there is an error if that is not clear.
 fn find_replaced(present: &[&Item], found: &[Source]) -> Result<(HashSet<u32>, HashSet<String>)> {

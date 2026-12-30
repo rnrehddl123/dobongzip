@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, Design, WindowSize};
 use crate::crash;
-use crate::dragdrop;
+use crate::dragdrop::{self, Dropped};
 use crate::gfx::{forget_device, Canvas, Color, Shown};
 use crate::session;
 use crate::style::UiStyle;
@@ -38,8 +37,8 @@ pub trait View {
         true
     }
 
-    /// Files were dropped on the window.
-    fn dropped(&mut self, _files: Vec<PathBuf>, _at: (f32, f32)) {}
+    /// Something was dropped on the window.
+    fn dropped(&mut self, _dropped: Dropped, _at: (f32, f32)) {}
 
     /// Whether dropping files makes sense right now.
     fn accepts_drop(&self) -> bool {
@@ -92,7 +91,7 @@ enum Event {
     Text(String),
     Composing(String),
     CaptionUp(Caption),
-    Dropped(Vec<PathBuf>, (f32, f32)),
+    Dropped(Dropped, (f32, f32)),
     /// The window has another size or scale. Which one is up to [`Window::fit`].
     Resized,
     /// See [`Window::change`].
@@ -607,13 +606,18 @@ unsafe fn window_of(hwnd: HWND) -> Option<Rc<Window>> {
     Some(Rc::from_raw(window))
 }
 
-/// Reports files hovering over or dropped on a window. Used by the drop target.
-pub fn drag_event(hwnd: HWND, screen: Option<POINT>, files: Option<Vec<PathBuf>>) -> bool {
+/// Whether a window would take something right now. Used by the drop target.
+pub fn accepts_drop(hwnd: HWND) -> bool {
+    unsafe { window_of(hwnd) }.is_some_and(|window| window.accepts_drop())
+}
+
+/// Reports something that hovers over a window or was dropped on it. Used by the drop target.
+pub fn drag_event(hwnd: HWND, screen: Option<POINT>, dropped: Option<Dropped>) -> bool {
     let Some(window) = (unsafe { window_of(hwnd) }) else { return false };
     let at = screen.map(|p| window.to_dips(p));
-    let accepts = window.core.try_borrow().is_ok_and(|core| core.view.accepts_drop());
-    let dragging = accepts && at.is_some() && files.is_none();
-    // Nobody reports twice that the files are gone again.
+    let accepts = window.accepts_drop();
+    let dragging = accepts && at.is_some() && dropped.is_none();
+    // Nobody reports twice that it is gone again.
     window.change(move |state| {
         state.input.dragging = dragging;
         match at {
@@ -621,13 +625,17 @@ pub fn drag_event(hwnd: HWND, screen: Option<POINT>, files: Option<Vec<PathBuf>>
             None => state.input.leave(),
         }
     });
-    if let (Some(files), Some(at), true) = (files, at, accepts) {
-        window.send(Event::Dropped(files, at));
+    if let (Some(dropped), Some(at), true) = (dropped, at, accepts) {
+        window.send(Event::Dropped(dropped, at));
     }
     accepts
 }
 
 impl Window {
+    fn accepts_drop(&self) -> bool {
+        self.core.try_borrow().is_ok_and(|core| core.view.accepts_drop())
+    }
+
     fn invalidate(&self) {
         Window::invalidate_at(self.hwnd);
     }
@@ -793,7 +801,7 @@ impl Window {
                     self.caption_clicked(kind);
                 }
             }
-            Event::Dropped(files, at) => core.view.dropped(files, at),
+            Event::Dropped(dropped, at) => core.view.dropped(dropped, at),
             Event::Resized => core.state.resized = true,
             Event::Change(change) => change(&mut core.state),
             Event::Redraw => {}
@@ -1625,6 +1633,10 @@ mod tests {
         clicks: Cell<u32>,
         /// How often it was asked whether the window may close. It never may.
         closings: Cell<u32>,
+        /// What was dropped, and where.
+        drops: RefCell<Vec<(Dropped, (f32, f32))>>,
+        /// Nothing may be dropped for now.
+        refuses: Cell<bool>,
     }
 
     const BUTTON: Rect = Rect { x: 0.0, y: 0.0, w: 300.0, h: 300.0 };
@@ -1657,7 +1669,11 @@ mod tests {
         }
 
         fn accepts_drop(&self) -> bool {
-            true
+            !self.story.refuses.get()
+        }
+
+        fn dropped(&mut self, dropped: Dropped, at: (f32, f32)) {
+            self.story.drops.borrow_mut().push((dropped, at));
         }
     }
 
@@ -1789,6 +1805,62 @@ mod tests {
         assert!(state(|s| !s.input.dragging));
     }
 
+    #[test]
+    fn a_picture_from_a_page_gets_to_the_window() {
+        use crate::dragdrop::tests::{drop_on, page, png, Offer};
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE};
+        let _com = crate::shell::ShellThread::new();
+        let hidden = Hidden::new();
+        let at = hidden.window.to_dips(POINT { x: 5, y: 5 });
+        assert_eq!(drop_on(hidden.window.hwnd, page("a.png", &png())), (DROPEFFECT_COPY, DROPEFFECT_COPY));
+        let mut drops = hidden.story.drops.take();
+        let Some((Dropped::Picture(name, picture), place)) = drops.pop() else { panic!() };
+        assert!(name == "a.png" && *picture == png() && place == at && drops.is_empty() && hidden.state(|s| !s.input.dragging));
+        // Nobody asks the window about anything else, and nothing stays behind that it would wait for.
+        assert_eq!(drop_on(hidden.window.hwnd, Offer::default()), (DROPEFFECT_NONE, DROPEFFECT_NONE));
+        assert!(hidden.story.drops.take().is_empty() && hidden.state(|s| !s.input.dragging));
+    }
+
+    /// It has to be let go to learn why, but nobody may believe that something was copied.
+    #[test]
+    fn a_picture_from_a_page_that_does_not_come_is_not_copied() {
+        use crate::dragdrop::tests::{drop_on, page, Offer};
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE};
+        let _com = crate::shell::ShellThread::new();
+        let hidden = Hidden::new();
+        for offer in [Offer { address: Some("https://example.com"), ..Default::default() }, page("a.png", b"<html>404</html>"), page("a.png", b"")] {
+            assert_eq!(drop_on(hidden.window.hwnd, offer), (DROPEFFECT_COPY, DROPEFFECT_NONE));
+            let drops = hidden.story.drops.take();
+            assert!(matches!(drops.as_slice(), [(Dropped::Nothing(why), _)] if !why.is_empty()) && hidden.state(|s| !s.input.dragging));
+        }
+        // Real files are what they always were.
+        let files = vec![std::path::PathBuf::from(r"C:\a.zip")];
+        assert_eq!(drop_on(hidden.window.hwnd, Offer { files: Some(files.clone()), ..Default::default() }), (DROPEFFECT_COPY, DROPEFFECT_COPY));
+        assert!(matches!(hidden.story.drops.take().as_slice(), [(Dropped::Files(dropped), _)] if *dropped == files));
+    }
+
+    /// What it would not take is not even read.
+    #[test]
+    fn nobody_reads_what_the_window_does_not_take() {
+        use crate::dragdrop::tests::{drop_while, page, png};
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE};
+        let _com = crate::shell::ShellThread::new();
+        let hidden = Hidden::new();
+        let drop_here = |meanwhile: &dyn Fn()| {
+            let offer = page("a.png", &png());
+            let asked = offer.asked.clone();
+            let said = drop_while(hidden.window.hwnd, offer, || {
+                assert!(hidden.state(|s| s.input.dragging));
+                meanwhile();
+            });
+            assert!(hidden.state(|s| !s.input.dragging));
+            let count = asked.lock().unwrap().len();
+            (said, count, hidden.story.drops.take().len())
+        };
+        assert_eq!(drop_here(&|| {}), ((DROPEFFECT_COPY, DROPEFFECT_COPY), 3, 1));
+        // A question has come up in the window in the meantime.
+        assert_eq!(drop_here(&|| hidden.story.refuses.set(true)), ((DROPEFFECT_COPY, DROPEFFECT_NONE), 0, 0));
+    }
     /// The first of two comes in the middle of a frame, and the other one when that is over but the first one still waits.
     #[test]
     fn the_last_word_counts() {

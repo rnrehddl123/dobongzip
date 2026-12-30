@@ -51,6 +51,8 @@ enum Inner {
     Archive(Box<Shelf>),
     /// The pages of a PDF file, which only become pictures when they are needed.
     Pages(Pdf),
+    /// A single picture that is in no file. Its number is 0.
+    Memory(Bytes),
 }
 
 struct Shelf {
@@ -183,6 +185,10 @@ impl Store {
         Store::new(Inner::Pages(pdf))
     }
 
+    pub fn memory(picture: Bytes) -> Store {
+        Store::new(Inner::Memory(picture))
+    }
+
     /// If that is where the pictures come from.
     pub fn pdf(&self) -> Option<&Pdf> {
         if let Inner::Pages(pdf) = &*self.0 { Some(pdf) } else { None }
@@ -193,7 +199,7 @@ impl Store {
         match &*self.0 {
             Inner::Files(files, ..) => Some(files.get(picture as usize)?.metadata().ok()?.last_write_time()),
             Inner::Archive(shelf) => shelf.info.items.iter().find(|item| item.index == picture)?.modified,
-            Inner::Pages(_) => None,
+            Inner::Pages(_) | Inner::Memory(_) => None,
         }
     }
 
@@ -208,7 +214,7 @@ impl Store {
     pub fn is_ready(&self, picture: u32) -> bool {
         match &*self.0 {
             Inner::Archive(shelf) => shelf.solid.as_ref().is_none_or(|s| lock(&s.state).found.contains_key(&picture)),
-            Inner::Files(..) | Inner::Pages(_) => true,
+            Inner::Files(..) | Inner::Pages(_) | Inner::Memory(_) => true,
         }
     }
 
@@ -225,7 +231,7 @@ impl Store {
         let turn = match &*self.0 {
             Inner::Files(_, turn, _) => turn.as_ref(),
             Inner::Archive(shelf) => shelf.one_reader.as_ref(),
-            Inner::Pages(_) => None,
+            Inner::Pages(_) | Inner::Memory(_) => None,
         };
         while turn.is_some_and(|turn| turn.pictures.load(Ordering::Relaxed) > 0) && !stop.is_cancelled() {
             std::thread::sleep(Duration::from_millis(10));
@@ -254,7 +260,7 @@ impl Store {
     /// Reading only the beginning of a picture saves reading the rest of it.
     pub fn has_starts(&self) -> bool {
         match &*self.0 {
-            Inner::Files(..) => true,
+            Inner::Files(..) | Inner::Memory(_) => true,
             Inner::Archive(shelf) => shelf.solid.is_none(),
             Inner::Pages(_) => false,
         }
@@ -308,6 +314,7 @@ impl Store {
                 Some(Arc::new(data))
             }),
             Inner::Pages(pdf) => pdf.picture(picture, stop).map(Arc::new),
+            Inner::Memory(data) => (picture == 0 && !stop.is_cancelled()).then(|| data.clone()),
             Inner::Archive(shelf) => match &shelf.solid {
                 None => shelf.read_with(true, |archive| archive.read(picture, LARGEST).ok()),
                 Some(solid) => {

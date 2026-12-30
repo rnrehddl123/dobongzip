@@ -29,7 +29,7 @@ use crate::pairs::{self, Pairs, Shift};
 use crate::pdf::Pdf;
 use crate::place::{Bundle, Place};
 use crate::session::StayAlive;
-use crate::store::{affordable, Reach, Store};
+use crate::store::{affordable, Bytes, Reach, Store};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, LIGHT, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{is_in_cloud, kind_of, Kind};
@@ -92,12 +92,14 @@ pub struct Entry {
 pub enum Origin {
     Folder(PathBuf),
     Archive(PathBuf),
+    /// Somebody has dropped a picture here that is on no disk. This leads nowhere and is only what the window is called.
+    Dropped(PathBuf),
 }
 
 impl Origin {
     pub fn path(&self) -> &Path {
         match self {
-            Origin::Folder(path) | Origin::Archive(path) => path,
+            Origin::Folder(path) | Origin::Archive(path) | Origin::Dropped(path) => path,
         }
     }
 
@@ -158,6 +160,13 @@ impl Album {
         let entries = (0..count).map(|n| Entry { id: n as u32, name: format!("{title} {:0digits$}.png", n + 1), size: 0 }).collect();
         let origin = Origin::Archive(path.to_path_buf());
         Album { store: Arc::new(Store::pages(pdf)), entries, origin, whole: true, is_book: true, right_to_left: false }
+    }
+
+    /// A picture that came without a file. There is nothing else to page to, and nothing is written anywhere for it.
+    pub fn of_dropped(name: String, picture: Bytes) -> Album {
+        let entries = vec![Entry { id: 0, name, size: picture.len() as u64 }];
+        let origin = Origin::Dropped(tr("끌어 온 사진", "Dropped picture").into());
+        Album { store: Arc::new(Store::memory(picture)), entries, origin, whole: true, is_book: false, right_to_left: false }
     }
 
     /// All pictures of an opened folder or archive.
@@ -2354,7 +2363,7 @@ impl Show {
         if ui.key_with(VK_LEFT, false, true) {
             self.leave = Some(Leave::Back);
         }
-        if ui.key(VK_G) {
+        if ui.key(VK_G) && !self.is_dropped() {
             self.leave = Some(Leave::Overview);
         }
         if ui.key_with(VK_W, true, false) {
@@ -2396,8 +2405,13 @@ impl Show {
             // Without a name, that would be the folder itself.
             (_, entry) if entry.id == NOTHING => None,
             (Origin::Folder(folder), entry) => Some(folder.join(&entry.name)),
-            (Origin::Archive(_), _) => None,
+            (Origin::Archive(_) | Origin::Dropped(_), _) => None,
         }
+    }
+
+    /// There is no place that it comes from, neither to show nor to go back to.
+    fn is_dropped(&self) -> bool {
+        matches!(self.album.origin, Origin::Dropped(_))
     }
 
     /// The PDF file, if there is one on the disk and not only for the moment.
@@ -2408,6 +2422,7 @@ impl Show {
     /// Where all of this comes from, for the way out: other pictures, or what a PDF file lies next to.
     fn elsewhere(&self) -> (char, &'static str) {
         match self.album.store.pdf() {
+            None if self.is_dropped() => (icon::CANCEL, tr("닫기 (Esc)", "Close (Esc)")),
             None => (icon::GRID, tr("모아 보기 (G)", "Overview (G)")),
             Some(pdf) if pdf.is_inside() => (icon::ZIP, tr("압축파일에서 보기 (G)", "Show in archive (G)")),
             Some(_) => (icon::FOLDER, tr("폴더에서 보기 (G)", "Show in folder (G)")),
@@ -2429,7 +2444,7 @@ impl Show {
             }
         }
         items.push(self.info.entry(command::FACTS, self.config.tab_key));
-        if !pdf.is_some_and(Pdf::is_inside) {
+        if !pdf.is_some_and(Pdf::is_inside) && !self.is_dropped() {
             let label = if in_folder || pdf.is_some() { tr("파일 위치 열기", "Show file in Explorer") } else { tr("압축파일 위치 열기", "Show archive in Explorer") };
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
         }
@@ -2548,6 +2563,7 @@ impl Show {
             command::REVEAL => match (&self.album.origin, self.path(self.at)) {
                 (_, Some(path)) => shell::show_in_explorer(&path),
                 (Origin::Archive(path), None) | (Origin::Folder(path), None) => shell::show_in_explorer(path),
+                (Origin::Dropped(_), None) => {}
             },
             command::DELETE if self.path(self.at).is_none() => {}
             // One after the other. It only takes a moment.
@@ -2704,7 +2720,8 @@ impl Show {
             }
             None => {
                 let in_archive = matches!(self.album.origin, Origin::Archive(_));
-                facts::Picture { name: entry.name.clone(), place: path.to_path_buf(), in_archive, bytes: entry.size, pixels: self.pixels(entry.id) }
+                let place = if self.is_dropped() { PathBuf::new() } else { path.to_path_buf() };
+                facts::Picture { name: entry.name.clone(), place, in_archive, bytes: entry.size, pixels: self.pixels(entry.id) }
             }
         }
     }
@@ -2894,7 +2911,7 @@ impl Show {
             ui.no_drag(back);
             let (glyph, tip) = if below { (icon::BACK, tr("목록으로 (Esc)", "Back to list (Esc)")) } else { self.elsewhere() };
             if ui.icon_button("leave", back, glyph, tip, true) {
-                self.leave = Some(if below { Leave::Back } else { Leave::Overview });
+                self.leave = Some(if below || self.is_dropped() { Leave::Back } else { Leave::Overview });
             }
             let taken = if ui.s.fullscreen {
                 let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, HEAD);
@@ -3187,6 +3204,32 @@ mod tests {
         let entries = (0..9).map(|i| Entry { id: i, name: i.to_string(), size: 0 }).collect();
         let origin = Origin::Folder(PathBuf::from(r"Q:\nowhere").join(name));
         Album { store, entries, origin, whole: true, is_book: false, right_to_left: false }
+    }
+
+    /// Nothing is offered that would need a file or a folder. What makes a file of its own works as always.
+    #[test]
+    fn a_dropped_picture_leads_nowhere() {
+        let mut show = Show::new(Album::of_dropped("a.png".into(), Arc::new(vec![1, 2, 3])), Begin::At(0), None, &Config::default(), Waker::none());
+        show.open_menu(Rect::default());
+        let menu = show.menu.take().unwrap();
+        assert!([command::SAVE, command::COPY, command::KEEP, command::DESKTOP].into_iter().all(|command| menu.has(command)));
+        assert!(!menu.has(command::REVEAL) && !menu.has(command::DELETE));
+        assert!(show.path(0).is_none() && show.paper().is_none() && show.bookmark().is_none());
+        assert_eq!(show.outlines(0).place, PathBuf::new());
+        let read = |picture| show.album.store.read(picture, &Control::default());
+        assert_eq!((read(0).unwrap().as_slice(), read(1)), (&[1, 2, 3][..], None));
+
+        // There is no overview, and the button leads back to where the picture was dropped.
+        assert_eq!(show.elsewhere().0, icon::CANCEL);
+        let c = Canvas::offscreen(800.0, 600.0, 1.0).unwrap();
+        let mut state = crate::ui::State::default();
+        for (code, leave) in [(VK_G, None), (VK_ESCAPE, Some(Leave::Back))] {
+            state.input.keys = vec![crate::ui::Key { code: code.0, ctrl: false, shift: false, alt: false, again: false }];
+            show.leave = None;
+            show.common_keys(&mut Ui::begin(&c, DARK, &mut state));
+            assert!(show.leave == leave, "{}", code.0);
+        }
+        assert!(!crate::comic::is_comic(&Origin::Dropped("3권.cbz".into()), true));
     }
 
     /// Nine pages, of which the sixth is a double page.

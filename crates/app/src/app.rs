@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dz_engine::create::{modify, Modified};
+use dz_engine::create::{free_name_in, modify, Modified};
 use dz_engine::error::{os_message, Error, Result};
 use dz_engine::extract::{extract, ExtractOptions, Layout, Problem, Progress, Selection};
 use dz_engine::lang::{many, tr, Text};
@@ -22,7 +22,7 @@ use crate::chrome;
 use crate::comic;
 use crate::compress::{left_out, CompressForm};
 use crate::config::{self, Config, Design, WindowSize};
-use crate::dragdrop::{Outgoing, Prepare};
+use crate::dragdrop::{Dropped, Outgoing, Prepare};
 use crate::epub::{is_book_file, Fault};
 use crate::forms::Dialog;
 use crate::gfx::{Align, Color, Rect};
@@ -40,6 +40,7 @@ use crate::player::{Films, Player};
 use crate::portable;
 use crate::reader::{self, Reader, Volume};
 use crate::session::{self, Session, StayAlive, Unfinished, WindowSession};
+use crate::store::Bytes;
 use crate::settings::Tab;
 use crate::setup::{self, Offer};
 use crate::setupform::SetupForm;
@@ -142,6 +143,8 @@ pub enum Go {
     Fetch(Vec<u32>, Then),
     Drag(Vec<u32>),
     Add(Vec<PathBuf>),
+    /// The same for a picture without a file: what it is called and what is in it.
+    AddPicture(String, Bytes),
     Remove(Vec<u32>),
     Jobs(Vec<Request>),
     Compress(Vec<PathBuf>),
@@ -170,7 +173,7 @@ impl Go {
     fn is_about_the_list(&self) -> bool {
         match self {
             Go::Look { nodes, .. } => !nodes.is_empty(),
-            Go::Watch { .. } | Go::Fetch(..) | Go::Drag(_) | Go::Remove(_) | Go::Add(_) => true,
+            Go::Watch { .. } | Go::Fetch(..) | Go::Drag(_) | Go::Remove(_) | Go::Add(_) | Go::AddPicture(..) => true,
             Go::Unlock(then) => then.as_ref().is_some_and(|go| go.is_about_the_list()),
             _ => false,
         }
@@ -510,7 +513,7 @@ pub struct App {
     next: Option<(PathBuf, Arrival)>,
     /// Names of what the running jobs have produced in this folder.
     produced: Vec<String>,
-    dropped: Option<(Vec<PathBuf>, (f32, f32))>,
+    dropped: Option<(Dropped, (f32, f32))>,
     outgoing: Option<Outgoing>,
     start: Option<Start>,
     /// What the window looks like until there is something in it. One that was opened for a picture does not begin with a
@@ -518,6 +521,8 @@ pub struct App {
     ground: Option<(Color, Theme)>,
     /// The folder may have changed.
     stale: bool,
+    /// Work in this window has changed something while something else was being opened, so it is read again after that.
+    outdated: bool,
     was_active: bool,
     title: String,
 }
@@ -574,6 +579,7 @@ impl App {
             start: Some(start),
             ground,
             stale: false,
+            outdated: false,
             was_active: true,
             title: String::new(),
         }
@@ -724,6 +730,15 @@ impl App {
         self.load(ui, Coming::Path(task), arrival);
     }
 
+    /// Reads the current place again after work in this window. Somebody may have opened something else in the meantime, be typing the
+    /// password for it, or have dropped something, and that goes first.
+    fn renew(&mut self, ui: &Ui) {
+        self.outdated = self.dropped.is_some() || self.loading.as_ref().is_some_and(|l| l.arrival.how != How::Quietly);
+        if !self.outdated {
+            self.reload(ui, How::Update);
+        }
+    }
+
     /// Reads the current place again.
     fn reload(&mut self, ui: &Ui, how: How) {
         match self.shelf.as_ref().map(|s| s.place.clone()) {
@@ -856,8 +871,12 @@ impl App {
         while let Ok(report) = self.reports.1.try_recv() {
             self.reported(ui, report);
         }
-        if let Some((files, at)) = self.dropped.take() {
-            self.take_drop(ui, files, at);
+        if self.dropped.is_some() {
+            // The window stands still while a picture comes in. Work that has ended meanwhile does not keep it out any more.
+            self.supervise(ui);
+        }
+        if let Some((dropped, at)) = self.dropped.take() {
+            self.take_drop(ui, dropped, at);
         }
         for i in (0..self.launching.len()).rev() {
             if let Some(result) = self.launching[i].poll() {
@@ -882,6 +901,9 @@ impl App {
         // Other programs may have changed the folder while this window was in the background.
         self.stale |= ui.s.active_window && !self.was_active;
         self.was_active = ui.s.active_window;
+        if self.outdated && self.loading.is_none() && self.work.is_none() {
+            self.renew(ui);
+        }
         if self.stale && self.loading.is_none() && self.front.is_none() {
             self.stale = false;
             if let Some(shelf) = &mut self.shelf {
@@ -1405,8 +1427,7 @@ impl App {
                 _ => {}
             },
             Go::Drag(nodes) => self.drag(ui, nodes),
-            Go::Add(files) => self.change(ui, Vec::new(), files),
-            Go::Remove(nodes) => self.change(ui, nodes, Vec::new()),
+            Go::Add(_) | Go::AddPicture(..) | Go::Remove(_) => self.change(ui, go),
 
             Go::Jobs(requests) => {
                 self.produced.clear();
@@ -1556,8 +1577,8 @@ impl App {
         }
     }
 
-    /// Adds files to the archive or removes entries.
-    fn change(&mut self, ui: &mut Ui, remove: Vec<u32>, add: Vec<PathBuf>) {
+    /// Adds files or a picture to the archive, or removes entries.
+    fn change(&mut self, ui: &mut Ui, go: Go) {
         let Some(shelf) = &self.shelf else { return };
         let Place::Archive(bundle) = shelf.place.clone() else { return };
         let folder = bundle.tree.path(shelf.content.folder);
@@ -1565,30 +1586,53 @@ impl App {
             let why = tr("ZIP과 7z 파일에만 넣거나 뺄 수 있습니다.\n나뉜 파일과 다른 압축파일 안에 든 파일도 바꿀 수 없습니다.", "Only ZIP and 7z files can be changed.\nSplit archives and archives inside other archives cannot be changed either.");
             return self.fail(tr("바꿀 수 없는 압축파일입니다", "This archive cannot be changed"), why);
         }
-        if bundle.is_locked() {
-            // New files must get the same password as the others.
-            let then = if add.is_empty() { Go::Remove(remove) } else { Go::Add(add) };
-            return self.perform(ui, Go::Unlock(Some(Box::new(then))));
-        }
+        // Nobody types a password only to hear that afterwards.
         if self.is_busy(ui) {
             return;
+        }
+        if bundle.is_locked() {
+            // New files must get the same password as the others.
+            return self.perform(ui, Go::Unlock(Some(Box::new(go))));
         }
         if let Some(shelf) = &mut self.shelf {
             shelf.release();
         }
-        let gone: HashSet<u32> = bundle.selection(&remove, 0).indices;
-        let (label, done) = if add.is_empty() {
-            (tr("빼는 중", "Removing"), trf!("{}개 삭제했습니다", remove.len(); "Deleted {}", many(remove.len() as u64, "item")))
-        } else {
-            (tr("넣는 중", "Adding"), trf!("{}개 넣었습니다", add.len(); "Added {}", many(add.len() as u64, "item")))
+        let (mut gone, mut add, mut picture) = (HashSet::new(), Vec::new(), None);
+        let adding = |count: usize| (tr("넣는 중", "Adding"), trf!("{count}개 넣었습니다"; "Added {}", many(count as u64, "item")));
+        let (label, done) = match go {
+            Go::Remove(nodes) => {
+                gone = bundle.selection(&nodes, 0).indices;
+                (tr("빼는 중", "Removing"), trf!("{}개 삭제했습니다", nodes.len(); "Deleted {}", many(nodes.len() as u64, "item")))
+            }
+            Go::Add(files) => {
+                add = files;
+                adding(add.len())
+            }
+            Go::AddPicture(name, contents) => {
+                // It needs a file until it is in there, but not any sooner than now.
+                picture = Some((name, contents, Session::new()));
+                adding(1)
+            }
+            _ => return,
         };
         let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
         let (own, info, password, leave_out) = (progress.clone(), bundle.info.clone(), bundle.password.clone(), left_out(&self.common.config));
         let control = progress.control.clone();
         let unfinished = Unfinished::new(move || control.cancel());
         let task = Task::start(self.common.waker, move || {
-            let (_alive, _unfinished) = (alive, unfinished);
+            // The file of the picture goes away when this is over, whatever comes of it, and before anybody hears of it.
+            let (_alive, _unfinished, picture, mut lent) = (alive, unfinished, picture, None);
             let archive = Archive::reopen(&info, password, &own.control)?;
+            if let Some((name, contents, session)) = picture {
+                let session = lent.insert(session.map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &portable::temp(), &e))?);
+                // Half of the pictures in the web have the same name, and nobody has chosen a file to be replaced.
+                let path = session.root.join(free_name_in(&archive.info, &folder, &name)?);
+                if own.control.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                std::fs::write(&path, &*contents).map_err(|e| Error::io(tr("임시 파일을 쓰지", "write a temporary file"), &path, &e))?;
+                add.push(path);
+            }
             modify(archive, &gone, &add, &folder, &leave_out, &own)
         });
         self.work(ui, label, progress, Doing::Change(task, done));
@@ -1617,7 +1661,7 @@ impl App {
                         self.fail(tr("꺼내지 못했습니다", "Could not take it out"), &e.to_string());
                         if e == Error::Changed {
                             // The list is that of a file that is not there any more.
-                            self.reload(ui, How::Update);
+                            self.renew(ui);
                         }
                     }
                 }
@@ -1631,7 +1675,7 @@ impl App {
                     None if result.is_ok() => self.say(ui, done, None),
                     None => {}
                 }
-                self.reload(ui, How::Update);
+                self.renew(ui);
             }
             Doing::Recycle(task, count) => {
                 let Some(result) = task.poll() else { return };
@@ -1642,7 +1686,7 @@ impl App {
                     Err(Error::Cancelled) => {}
                     Err(e) => self.fail(tr("삭제하지 못했습니다", "Could not delete"), &e.to_string()),
                 }
-                self.reload(ui, How::Update);
+                self.renew(ui);
             }
             Doing::Drag(ending) => {
                 if ending.is_over.load(Ordering::Acquire) {
@@ -1652,7 +1696,7 @@ impl App {
                         self.fail(tr("꺼내지 못한 파일이 있습니다", "Some files could not be taken out"), &text);
                     }
                     if has_changed {
-                        self.reload(ui, How::Update);
+                        self.renew(ui);
                     }
                 }
             }
@@ -1723,14 +1767,21 @@ impl App {
         vec![(Zone::Add, Rect { w: half, ..area }), (Zone::Open, Rect { x: area.x + half + 12.0, w: half, ..area })]
     }
 
-    fn take_drop(&mut self, ui: &mut Ui, mut files: Vec<PathBuf>, at: (f32, f32)) {
+    fn take_drop(&mut self, ui: &mut Ui, dropped: Dropped, at: (f32, f32)) {
+        let mut files = match dropped {
+            Dropped::Files(files) => files,
+            Dropped::Picture(name, contents) if self.zone_at(ui, at) == Zone::Add => return self.perform(ui, Go::AddPicture(name, contents)),
+            // It is only shown, and stays in the memory.
+            Dropped::Picture(name, contents) => return self.look(ui, Album::of_dropped(name, contents), Begin::At(0)),
+            Dropped::Nothing(why) => return self.fail(tr("사진을 받지 못했습니다", "Could not get a picture"), &why),
+        };
         if let Some(Front::Player(player)) = &mut self.front {
             match player.take(files) {
                 Some(others) => files = others,
                 None => return,
             }
         }
-        let zone = self.zones(ui.window()).into_iter().find(|(_, rect)| rect.contains(at)).map_or(Zone::Open, |(z, _)| z);
+        let zone = self.zone_at(ui, at);
         let archives = files.iter().all(|f| kind_of(&f.to_string_lossy()) == Kind::Archive && !f.is_dir());
         let go = match files.as_slice() {
             [] => return,
@@ -1740,6 +1791,10 @@ impl App {
             _ => Go::Compress(files),
         };
         self.perform(ui, go);
+    }
+
+    fn zone_at(&self, ui: &Ui, at: (f32, f32)) -> Zone {
+        self.zones(ui.window()).into_iter().find(|(_, rect)| rect.contains(at)).map_or(Zone::Open, |(zone, _)| zone)
     }
 
     fn draw_zones(&self, ui: &mut Ui) {
@@ -2317,8 +2372,8 @@ impl View for App {
         self.dialog.is_none() && self.loading.is_none()
     }
 
-    fn dropped(&mut self, files: Vec<PathBuf>, at: (f32, f32)) {
-        self.dropped = Some((files, at));
+    fn dropped(&mut self, dropped: Dropped, at: (f32, f32)) {
+        self.dropped = Some((dropped, at));
     }
 
     fn backdrop(&self) -> Option<(Color, Theme)> {
@@ -2370,6 +2425,7 @@ mod tests {
                 Go::Look { nodes: vec![1], begin: Begin::At(0) },
                 film(),
                 Go::Add(vec![PathBuf::from("c")]),
+                Go::AddPicture("c.png".into(), Arc::default()),
                 Go::Unlock(Some(Box::new(film()))),
             ]
         };
@@ -2659,6 +2715,183 @@ mod tests {
         window::set_design(Design::Default);
         drop(c);
         gfx::shutdown();
+    }
+
+    /// It is on no disk, so nothing may lead there afterwards, and nothing of anybody can get lost with it.
+    #[test]
+    fn a_picture_from_a_page_is_only_a_guest() {
+        use crate::dragdrop::tests::{page, png, received, Offer};
+        let _com = shell::ShellThread::new();
+        crate::portable::tests::with_portable(b"", |own| {
+            let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            (app.start, app.has_looked) = (None, true);
+            app.ask_no_more();
+            let mut state = State::default();
+            // Lets go of something, and returns the place and the name of what the viewer shows after that.
+            let mut drop_here = |app: &mut App, dropped: Dropped| {
+                app.dropped(dropped, (50.0, 50.0));
+                until(|| {
+                    (state.time, state.dt) = (state.time + 0.02, 0.02);
+                    c.begin(Color::BLACK);
+                    let mut ui = Ui::begin(&c, DARK, &mut state);
+                    app.frame(&mut ui);
+                    ui.end();
+                    c.end(false).unwrap();
+                    app.dropped.is_none() && app.loading.is_none()
+                });
+                let Some(Front::Show(show)) = &app.front else { panic!("no picture is shown") };
+                assert_eq!(show.album.entries.len(), 1);
+                (show.album.origin.path().to_path_buf(), show.album.entries[0].name.clone())
+            };
+            let nowhere = PathBuf::from("끌어 온 사진");
+
+            let first = drop_here(&mut app, received(page("a.png", &png())));
+            assert_eq!(first, (nowhere.clone(), "a.png".into()));
+            let second = drop_here(&mut app, received(page("b.png", &png())));
+            assert_eq!(second, (nowhere, "b.png".into()));
+            assert!(config::recent().is_empty());
+
+            // An address does not take away what is there.
+            assert_eq!(drop_here(&mut app, received(Offer { address: Some("https://example.com"), ..Default::default() })), second);
+            assert!(matches!(app.dialog.take(), Some(Dialog::Notice { .. })));
+
+            // Somebody's own pictures are found again as always.
+            let theirs = own.root().join("사진");
+            std::fs::create_dir(&theirs).unwrap();
+            std::fs::write(theirs.join("c.png"), png()).unwrap();
+            assert_eq!(drop_here(&mut app, Dropped::Files(vec![theirs.join("c.png")])), (theirs.clone(), "c.png".into()));
+            assert_eq!(config::recent(), [theirs]);
+            // Nothing was written anywhere else than that.
+            assert!(!crate::portable::temp().exists());
+            drop(app);
+            drop(c);
+            gfx::shutdown();
+        });
+    }
+
+    /// Only there does it need a file, which is gone again as soon as it is in there. What was in the archive before stays.
+    #[test]
+    fn a_picture_from_a_page_can_go_into_an_archive() {
+        use crate::dragdrop::tests::{page, png, received};
+        use dz_engine::create::{create, CreateOptions};
+        let _com = shell::ShellThread::new();
+        crate::portable::tests::with_portable(b"", |own| {
+            // Another thread reads the passwords that are known on this computer, and this is certainly none of them.
+            let secret = dz_engine::util::unique_id();
+            let text = own.root().join("a.txt");
+            std::fs::write(&text, "a").unwrap();
+            let pack = |name: &str, password: Option<String>| {
+                let options = CreateOptions { password, ..CreateOptions::new(own.root().join(name), Format::Zip) };
+                create(std::slice::from_ref(&text), &options, &Default::default()).unwrap().output
+            };
+            let (archive, locked) = (pack("a.zip", None), pack("b.zip", Some(secret.clone())));
+            // The names in an archive, and what is in them.
+            let contents = |path: &Path| {
+                let read = Archive::open(path, &OpenOptions { password: Some(secret.clone()), ..Default::default() }).unwrap();
+                let mut all: Vec<_> = read.info.items.iter().map(|item| (item.path.clone(), read.read(item.index, 1 << 20).unwrap())).collect();
+                all.sort();
+                all
+            };
+            let all = |pictures: &[(&str, Vec<u8>)]| [&[("a.txt", b"a".to_vec())], pictures].concat().into_iter().map(|(name, data)| (name.to_string(), data)).collect::<Vec<_>>();
+            // The folder for all of them may stay, because whoever cleans up on another thread does not know of the copy of this test.
+            let is_clean = || match std::fs::read_dir(crate::portable::temp().join("DobongZip")) {
+                Ok(mut files) => files.next().is_none(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            let other = gfx::png(&gfx::Pixels { width: 5, height: 5, data: vec![0x40; 5 * 5 * 4] }).unwrap().to_vec();
+
+            let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            (app.start, app.has_looked) = (None, true);
+            app.ask_no_more();
+            let mut state = State::default();
+            let mut go_on = |app: &mut App, is_there: &dyn Fn(&App) -> bool| {
+                until(|| {
+                    (state.time, state.dt) = (state.time + 0.02, 0.02);
+                    c.begin(Color::BLACK);
+                    let mut ui = Ui::begin(&c, DARK, &mut state);
+                    app.frame(&mut ui);
+                    ui.end();
+                    c.end(false).unwrap();
+                    app.dropped.is_none() && is_there(app)
+                });
+                assert!(app.dialog.is_none());
+            };
+            let is_quiet = |app: &App| app.loading.is_none() && app.work.is_none() && !app.outdated;
+            let (left, right) = ((50.0, 50.0), (550.0, 50.0));
+
+            app.dropped(Dropped::Files(vec![archive.clone()]), left);
+            go_on(&mut app, &is_quiet);
+            assert!(app.shelf.is_some() && app.front.is_none());
+            // To the right it is only shown.
+            app.dropped(received(page("b.png", &png())), right);
+            go_on(&mut app, &is_quiet);
+            assert!(app.front.is_some() && contents(&archive) == all(&[]) && !crate::portable::temp().exists());
+            app.front = None;
+
+            // Another one with the same name does not take the place of the first one.
+            app.dropped(received(page("산.png", &png())), left);
+            go_on(&mut app, &is_quiet);
+            assert!(app.front.is_none() && is_clean() && contents(&archive) == all(&[("산.png", png())]));
+            app.dropped(received(page("산.PNG", &other)), left);
+            go_on(&mut app, &is_quiet);
+            let both = all(&[("산 (2).PNG", other.clone()), ("산.png", png())]);
+            assert!(is_clean() && contents(&archive) == both);
+
+            // Something else that this window does until somebody ends it.
+            let begin = |app: &mut App| {
+                let (end, wait) = std::sync::mpsc::channel::<()>();
+                let task = Task::start(Waker::none(), move || {
+                    let _ = wait.recv();
+                    Err(Error::Cancelled)
+                });
+                app.work = Some(Work { label: "", progress: Arc::default(), doing: Doing::Change(task, "done".into()), since: 0.0 });
+                end
+            };
+            // Meanwhile it is left at that, and nobody is asked for a password either.
+            for path in [&archive, &locked] {
+                app.dropped(Dropped::Files(vec![path.clone()]), right);
+                go_on(&mut app, &is_quiet);
+                let end = begin(&mut app);
+                app.toast = None;
+                app.dropped(received(page("c.png", &png())), left);
+                go_on(&mut app, &|_| true);
+                assert!(app.work.is_some() && app.loading.is_none() && app.toast.is_some() && is_clean());
+                drop(end);
+                go_on(&mut app, &is_quiet);
+            }
+            assert!(is_clean() && contents(&archive) == both && contents(&locked) == all(&[]));
+
+            // There is no file yet while a password is needed, and none after somebody has given up.
+            let is_asked = |app: &App| matches!(&app.loading, Some(Loading { what: Coming::Archive(opening), .. }) if opening.is_asking());
+            for knows_it in [false, true] {
+                // Other work has just ended, but no frame has been drawn since.
+                let ending = Ending { is_over: true.into(), has_changed: true.into(), ..Default::default() };
+                app.work = Some(Work { label: "", progress: Arc::default(), doing: Doing::Drag(Arc::new(ending)), since: 0.0 });
+                app.dropped(received(page("산.png", &png())), left);
+                go_on(&mut app, &is_asked);
+                assert!(is_clean() && contents(&locked) == all(&[]));
+                // Other work that is over now does not take the question away. The list is only read again after that.
+                drop(begin(&mut app));
+                go_on(&mut app, &|app| app.work.is_none());
+                assert!(is_asked(&app) && app.outdated);
+                let Some(Loading { what: Coming::Archive(opening), .. }) = &app.loading else { panic!() };
+                if knows_it {
+                    opening.answer(&secret);
+                } else {
+                    opening.cancel();
+                }
+                go_on(&mut app, &is_quiet);
+                let right = if knows_it { all(&[("산.png", png())]) } else { all(&[]) };
+                assert!(is_clean() && contents(&locked) == right, "{knows_it}");
+            }
+            // It is as secret as everything else in there.
+            assert!(Archive::open(&locked, &OpenOptions::default()).unwrap().info.items.iter().all(|item| item.encrypted));
+            drop(app);
+            drop(c);
+            gfx::shutdown();
+        });
     }
 
     /// Waits for something that is on its way, but not forever.

@@ -1159,6 +1159,11 @@ pub enum MenuResult {
 }
 
 impl Menu {
+    #[cfg(test)]
+    pub fn has(&self, id: u32) -> bool {
+        self.items.iter().any(|item| item.id == id)
+    }
+
     pub fn at(at: (f32, f32), items: Vec<MenuItem>) -> Menu {
         Menu::below(Rect::new(at.0, at.1, 0.0, 0.0), items)
     }

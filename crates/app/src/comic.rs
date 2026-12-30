@@ -18,6 +18,10 @@ pub fn is_comic_file(path: &Path) -> bool {
 /// Whether there is a comic in an archive or folder: because of what kind of file it is, or `by_name`. PDF files consist of
 /// pages, too.
 pub fn is_comic(origin: &Origin, by_name: bool) -> bool {
+    // That is a single picture, and no name of anybody's file.
+    if matches!(origin, Origin::Dropped(_)) {
+        return false;
+    }
     let path = origin.path();
     let is_certain = is_comic_file(path) || paper::is_pdf(path);
     if is_certain || !by_name {
@@ -88,7 +92,7 @@ pub fn keys(origin: &Origin) -> Keys {
     let path = origin.path();
     let own = match origin {
         Origin::Archive(_) => key_of_file(&name_of(path), path.metadata().map_or(0, |m| m.len())),
-        Origin::Folder(_) => key_of_folder(path),
+        Origin::Folder(_) | Origin::Dropped(_) => key_of_folder(path),
     };
     let shelf = path.parent().unwrap_or(Path::new("")).to_string_lossy().to_lowercase();
     Keys { own, series: hash(&format!("{shelf}|{}", series(&name_of(path)))) }
@@ -107,7 +111,7 @@ pub fn key_of_folder(path: &Path) -> u64 {
 pub fn print_of(origin: &Origin) -> Option<u64> {
     match origin {
         Origin::Archive(path) => print_in(std::fs::File::open(path).ok()?),
-        Origin::Folder(_) => None,
+        Origin::Folder(_) | Origin::Dropped(_) => None,
     }
 }
 
@@ -183,6 +187,7 @@ impl Volumes {
         match origin {
             Origin::Archive(path) => Volumes::of_archive(path),
             Origin::Folder(path) => Volumes::of_folder(path),
+            Origin::Dropped(_) => None,
         }
         .unwrap_or_default()
     }
