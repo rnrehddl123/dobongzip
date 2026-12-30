@@ -226,3 +226,37 @@ impl UpdateForm {
         None
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+
+    use crate::{gfx::Canvas, theme::LIGHT, ui::{Key, State}};
+
+    /// The page of the release opens in the browser. Nothing is brought here, because there is nothing that it could take the place of.
+    #[test]
+    fn a_copy_that_is_not_installed_only_opens_the_page() {
+        let press = |code: VIRTUAL_KEY| {
+            let mut form = UpdateForm { step: Step::Found(Release::sample()), installed: false, parts: None, full: false };
+            let c = Canvas::offscreen(600.0, 500.0, 1.0).unwrap();
+            let mut state = State::default();
+            let mut closed = false;
+            for keys in [Vec::new(), vec![Key { code: code.0, ctrl: false, shift: false, alt: false, again: false }]] {
+                assert!(!closed && state.later.is_empty() && matches!(form.step, Step::Found(_)));
+                state.input.keys = keys;
+                let mut ui = Ui::begin(&c, LIGHT, &mut state);
+                let answer = form.frame(&mut ui, Waker::none());
+                ui.end();
+                assert!(!matches!(answer, Some(Some(_))));
+                closed = answer.is_some();
+            }
+            assert!(!matches!(form.step, Step::Loading(..)));
+            // Nobody carries this out here.
+            (closed, state.later.len(), state.close)
+        };
+        assert_eq!((press(VK_RETURN), press(VK_ESCAPE)), ((true, 1, false), (true, 0, false)));
+        assert!(update::page().starts_with("https://github.com/") && update::page().ends_with("/releases/latest"));
+    }
+}

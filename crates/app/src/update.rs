@@ -772,9 +772,15 @@ fn today() -> u32 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_secs() / 86_400) as u32)
 }
 
-/// Whether it is time to look for a new version without being asked. Trial builds never do.
+/// Whether it is time to look for a new version without being asked. Trial builds never do. Whoever has only downloaded the program is
+/// told as well, because nothing else would say that there is a safer one by now. A portable copy has to be asked to, see
+/// [`Config::usual`].
 pub fn is_due(config: &Config) -> bool {
-    cfg!(not(debug_assertions)) && config.updates && registry::read_u32(KEY, "UpdateChecked") != Some(today()) && runs_installed()
+    cfg!(not(debug_assertions)) && is_time(config)
+}
+
+fn is_time(config: &Config) -> bool {
+    config.updates && registry::read_u32(KEY, "UpdateChecked") != Some(today())
 }
 
 /// That is enough for today: there is nothing new, or the user has just been told about it.
@@ -808,6 +814,81 @@ pub fn try_from(version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::portable::tests::with_portable;
+    use crate::setup::tests::with_own_registry;
+
+    /// It does not matter what is installed: neither the program itself nor a copy that somebody has downloaded is left out, and nobody
+    /// hears of it more than once.
+    #[test]
+    fn everybody_hears_of_new_versions_once_a_day() {
+        let folder = std::env::temp_dir().join(format!("dz-installed-{}", unique_id()));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("DobongZip.exe"), "another copy").unwrap();
+        let result = std::panic::catch_unwind(|| {
+            with_own_registry(|_| {
+                let uninstall = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DobongZip";
+                for installed in [false, true] {
+                    if installed {
+                        registry::write_string(uninstall, "InstallLocation", &folder.to_string_lossy());
+                        registry::write_string(uninstall, "DisplayVersion", VERSION);
+                    }
+                    // This is a download in both cases.
+                    assert!(crate::setup::installed().is_some() == installed && !runs_installed());
+                    registry::delete_value(KEY, "UpdateChecked");
+                    let config = Config::load();
+                    assert!(config.updates && is_time(&config), "{installed}");
+                    // Somebody may not want that.
+                    assert!(!is_time(&Config { updates: false, ..config.clone() }), "{installed}");
+                    is_done();
+                    assert_eq!(registry::read_u32(KEY, "UpdateChecked"), Some(today()));
+                    assert!(!is_time(&config), "{installed}");
+                    registry::write_u32(KEY, "UpdateChecked", today() - 1);
+                    assert!(is_time(&config), "{installed}");
+                    // Trial builds, such as this one, leave everybody alone.
+                    assert_eq!(is_due(&config), cfg!(not(debug_assertions)));
+                }
+            });
+        });
+        let _ = fs::remove_file(folder.join("DobongZip.exe"));
+        let _ = fs::remove_dir(&folder);
+        result.unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
+    /// It runs on computers of other people, and neither asks the internet by itself nor leaves anything in their registry.
+    #[test]
+    fn a_portable_copy_only_looks_if_its_file_says_so() {
+        with_own_registry(|all| {
+            // The program that is installed there has its own opinion, and has looked today.
+            registry::write_u32(KEY, "Updates", 1);
+            is_done();
+            let before = all();
+            assert!(!is_time(&Config::load()));
+            for ini in ["", "[DobongZip]\r\nTile=200\r\n", "Updates=0", "Updates=", "Updates=yes", "Updates=2"] {
+                with_portable(ini.as_bytes(), |_| assert!(!Config::load().updates && !is_time(&Config::load()) && !is_due(&Config::load()), "{ini}"));
+            }
+            with_portable(b"[DobongZip]\r\nUpdates=1\r\n", |own| {
+                let there = || fs::read_to_string(own.root().join("DobongZip.ini")).unwrap();
+                assert!(is_time(&Config::load()), "what counts in the registry does not count here");
+                is_done();
+                assert!(!is_time(&Config::load()));
+                assert_eq!(there(), format!("[DobongZip]\r\nUpdates=1\r\nUpdateChecked={}\r\n", today()));
+                own.change(|ini| ini.set("UpdateChecked", &(today() - 1).to_string()));
+                assert!(is_time(&Config::load()));
+            });
+            // The switch in the settings writes it down, and back to how it was at first means off.
+            with_portable(b"", |own| {
+                let there = || fs::read_to_string(own.root().join("DobongZip.ini")).unwrap();
+                assert_eq!(Config::load(), Config::usual());
+                Config::update(|c| c.updates = true);
+                assert!(is_time(&Config::load()) && there().contains("Updates=1\r\n"), "{}", there());
+                Config::update(|c| *c = Config::usual());
+                assert!(!is_time(&Config::load()) && there().contains("Updates=0\r\n"), "{}", there());
+            });
+            assert!(all() == before, "a portable copy has written to the registry");
+            assert!(Config::usual() == Config::default() && Config::load().updates);
+        });
+    }
 
     const SIGNATURE: &str = "2c3b1599ec2ee4d0423be177fc31bd2705a866bb2b44ac693b0d7ce3a466489d34175a31fc0e7019aa08d75f11da83bc9ae26997839528be73e561f80ca752f9";
     const SIGNED: &str = "dobongzip-update 1\nversion 0.0.1\nsize 3\nsha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n\n시험용입니다\n둘째 줄\n";

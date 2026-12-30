@@ -847,7 +847,7 @@ pub(crate) mod tests {
     /// The stick was pulled out after the old settings were gone and before the new ones had their name.
     #[test]
     fn an_interrupted_save_does_not_end_the_portable_mode() {
-        let left = Config { tile: 200, no_records: true, ..Config::default() };
+        let left = Config { tile: 200, no_records: true, updates: false, ..Config::default() };
         with_folder(|folder| {
             leave(folder, READY, LEFT);
             start_in(folder);
@@ -981,7 +981,7 @@ pub(crate) mod tests {
             // The drive takes the old ones away first, and that is all it gets done.
             fs::remove_file(own.file()).unwrap();
             start_in(own.root());
-            assert_eq!(Config::load(), Config { tile: 200, no_records: true, ..Config::default() });
+            assert_eq!(Config::load(), Config { tile: 200, no_records: true, ..Config::usual() });
             clean_up();
             assert_eq!((names(own.root()), fs::read(own.file()).unwrap()), (vec![FILE.to_string()], LEFT.to_vec()));
             // Somebody holds the old ones for so long that the new ones never get their name. They do not stay behind.
@@ -1076,9 +1076,9 @@ pub(crate) mod tests {
                 ffmpeg_path: Some(PathBuf::from(own.root().to_str().unwrap().to_uppercase()).join("tools")),
                 favorites: Some(r"D:\찜".into()),
                 last_folder: Some(own.root().with_file_name("other")),
-                ..Config::default()
+                ..Config::usual()
             };
-            chosen.save(&Config::default());
+            chosen.save(&Config::usual());
             assert_eq!(Config::load(), Config { ffmpeg_path: Some(own.root().join("tools")), ..chosen });
             config::remember_folder(&own.root().join("last"));
             moved = fs::read(own.file()).unwrap();
@@ -1154,7 +1154,7 @@ pub(crate) mod tests {
         let damaged: [&[u8]; 6] = [b"", b"[", b"\0\0\0\0\0\0", b"\xff\xfe\x41", b"=\n]\n[]\n==\n%", &[0xEA; 5000]];
         for data in damaged {
             with_portable(data, |own| {
-                assert!(Config::load() == Config::default() && config::recent().is_empty(), "{data:?}");
+                assert!(Config::load() == Config::usual() && config::recent().is_empty(), "{data:?}");
                 Config::update(|c| c.tile = 200);
                 assert!(Config::load().tile == 200 && !own.is_stuck());
                 assert_eq!(names(own.root()), [FILE]);
@@ -1162,12 +1162,12 @@ pub(crate) mod tests {
         }
         // One bad line, in the encoding of an old editor or without any sense, does not spoil the others.
         with_portable(b"[DobongZip]\r\nTile=200\r\nPackTo=D:\\\xb9\xad\xc0\xbd\r\nBook\0Size=3\r\nFlip=x\r\nTheme=77\r\nPaper=2\r\n", |_| {
-            assert_eq!(Config::load(), Config { tile: 200, paper: config::Paper::Cream, ..Config::default() });
+            assert_eq!(Config::load(), Config { tile: 200, paper: config::Paper::Cream, ..Config::usual() });
         });
         // Nobody has deleted it, but it is gone.
         with_portable(b"[DobongZip]\r\nTile=200\r\n", |own| {
             fs::remove_file(own.file()).unwrap();
-            assert_eq!(Config::load(), Config::default());
+            assert_eq!(Config::load(), Config::usual());
             Config::update(|c| c.flip = false);
             assert_eq!(fs::read_to_string(own.file()).unwrap(), "[DobongZip]\r\nFlip=0\r\n");
         });
@@ -1177,7 +1177,7 @@ pub(crate) mod tests {
     fn all_settings_are_in_the_file() {
         with_portable(include_bytes!("../assets/DobongZip.ini"), |own| {
             // The file in the package only explains itself.
-            assert_eq!((Config::load(), config::saved_design(), config::has_saved_design()), (Config::default(), None, false));
+            assert_eq!((Config::load(), config::saved_design(), config::has_saved_design()), (Config::usual(), None, false));
             let changed = config::tests::all_changed();
             changed.save(&Config::default());
             assert_eq!(Config::load(), changed);
@@ -1371,7 +1371,7 @@ pub(crate) mod tests {
                 config::add_recent(Path::new(r"D:\a.zip"));
                 assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
                 // It counts until the program ends.
-                assert!(own.is_stuck() && Config::load() == Config { tile: 200, flip: false, ..Config::default() });
+                assert!(own.is_stuck() && Config::load() == Config { tile: 200, flip: false, ..Config::usual() });
                 assert_eq!(config::recent(), [PathBuf::from(r"D:\a.zip")]);
                 assert!(Session::new().is_err() && crash::write_down("x").is_err());
                 clean_up();
@@ -1399,7 +1399,7 @@ pub(crate) mod tests {
             assert_eq!(fs::read(own.file()).unwrap(), b"Tile=200");
             set(false);
             fs::write(own.file(), "Tile=104").unwrap();
-            assert_eq!(Config::load(), Config { tile: 104, ..Config::default() });
+            assert_eq!(Config::load(), Config { tile: 104, ..Config::usual() });
         });
     }
 
@@ -1529,7 +1529,7 @@ pub(crate) mod tests {
             setup::set_menu(true);
             setup::translate();
             setup::sweep(0, own.root());
-            assert!(!update::is_due(&Config::default()) && update::Next::left_over().is_none());
+            assert!(!update::is_due(&Config::load()) && update::Next::left_over().is_none());
             assert_eq!(names(own.root()), [FILE]);
         });
         assert!(!registry::key_exists(OTHER));

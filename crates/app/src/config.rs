@@ -347,7 +347,7 @@ settings! {
     gentle: bool = false, "Gentle";
     /// Tells with a sound that the work is done.
     sound: bool = false, "Sound";
-    /// Looks for a new version once a day.
+    /// Looks for a new version once a day. A portable copy only does if that is in its file, see [`Config::usual`].
     updates: bool = true, "Updates";
     /// Nothing is written down about what was opened and how far it was read.
     no_records: bool = false, "NoRecords";
@@ -533,6 +533,12 @@ pub fn use_sample_progress(progress: HashMap<u64, u8>) {
 }
 
 impl Config {
+    /// What everything is at first in this copy. A portable one often runs on the computer of somebody else, so it asks nobody on the
+    /// internet unless it was told to.
+    pub fn usual() -> Config {
+        Config { updates: !portable::is_on(), ..Config::default() }
+    }
+
     pub fn load() -> Config {
         if let Some(own) = portable::current() {
             // The file is only read once for all of them.
@@ -549,10 +555,12 @@ impl Config {
 
     /// What is in the file of a portable copy.
     pub fn of(ini: &Ini) -> Config {
-        Config::read(&|name, is_text| {
+        let get = |name: &str, is_text: bool| {
             let value = ini.get(name)?;
             if is_text { Some(Value::Text(value.to_string())) } else { value.parse().ok().map(Value::Number) }
-        })
+        };
+        // Nothing but a clear yes counts.
+        Config { updates: get("Updates", false) == Some(Value::Number(1)), ..Config::read(&get) }
     }
 
     /// Leaves alone what is the same as before, because another window may have changed it meanwhile.

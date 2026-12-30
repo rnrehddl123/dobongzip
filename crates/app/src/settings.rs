@@ -68,6 +68,8 @@ struct Known {
     installed: Option<Installed>,
     /// Whether the menu can be changed from here, see [`Installed::is_alike`].
     is_alike: bool,
+    /// Whether this is the installed program. Any other copy cannot replace itself.
+    is_own: bool,
     menu: bool,
     /// Programs that open archives and pictures at the moment.
     programs: String,
@@ -81,6 +83,7 @@ impl Known {
         let installed = setup::installed();
         Known {
             is_alike: installed.as_ref().is_some_and(Installed::is_alike),
+            is_own: setup::runs_installed(),
             installed,
             menu: setup::has_menu(),
             // A portable copy is none of them, so it does not have to look.
@@ -388,12 +391,11 @@ impl Settings {
                 next = Some(Dialog::Parts(PartsForm::new(Next::Full(parts))));
             }
         }
-        let detail = if portable::is_on() {
-            page.action(tr("새 버전 알려 주기", "Tell me about new versions"), portable::UNAVAILABLE.get(), "", false);
-            tr("새 버전이 있는지 확인하고, 내려받는 곳을 엽니다", "Looks for a new version and opens the download page")
-        } else {
-            page.switch(All, tr("새 버전 알려 주기", "Tell me about new versions"), tr("하루에 한 번, 새 버전이 나왔는지만 확인합니다", "Only checks once a day whether there is a new version"), |c| &mut c.updates);
+        page.switch(All, tr("새 버전 알려 주기", "Tell me about new versions"), tr("하루에 한 번, 새 버전이 나왔는지만 확인합니다", "Only checks once a day whether there is a new version"), |c| &mut c.updates);
+        let detail = if !portable::is_on() && self.known.as_ref().is_none_or(|known| known.is_own) {
             tr("새 버전이 있으면 받아서 바꿉니다", "Downloads and installs a new version if there is one")
+        } else {
+            tr("새 버전이 있는지 확인하고, 내려받는 곳을 엽니다", "Looks for a new version and opens the download page")
         };
         if page.action(tr("업데이트", "Update"), detail, tr("확인", "Check"), true) {
             next = Some(Dialog::Update(UpdateForm::new()));
@@ -684,7 +686,7 @@ mod tests {
             let count = looks.clone();
             let is_read = settings.refresh(is_active, Waker::none(), move || {
                 count.fetch_add(1, Ordering::Relaxed);
-                Known { installed: None, is_alike: false, menu: false, programs: String::new(), passwords: 1, recent: 2, books: 3 }
+                Known { installed: None, is_alike: false, is_own: false, menu: false, programs: String::new(), passwords: 1, recent: 2, books: 3 }
             });
             // Until it has been found, so that all of them are counted.
             while let Some(looking) = &settings.looking {

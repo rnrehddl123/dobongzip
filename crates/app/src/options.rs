@@ -65,7 +65,7 @@ pub fn mode(ui: &mut Ui, rect: Rect, expert: &mut bool) {
 
 impl<'a, 'c> Page<'a, 'c> {
     pub fn new(ui: &'a mut Ui<'c>, config: &'a mut Config, rows: Rect, scope: &'static str, reset: bool) -> Self {
-        Page { ui, config, usual: Config::default(), rows, scope, reset, heading: "", changed: 0, hidden: 0, entered: false }
+        Page { ui, config, usual: Config::usual(), rows, scope, reset, heading: "", changed: 0, hidden: 0, entered: false }
     }
 
     pub fn heading(&mut self, text: &'static str) {
