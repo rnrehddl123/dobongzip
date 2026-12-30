@@ -1,6 +1,6 @@
 DobongZip exists thanks to the following works.
 
-■ 7-Zip 26.06 (Igor Pavlov, www.7-zip.org)
+■ 7-Zip 26.07 (Igor Pavlov, www.7-zip.org)
   Extracting and creating archives is done by the 7z.dll of 7-Zip.
   It is included unchanged and is under the GNU LGPL.
   The source code is available at www.7-zip.org.

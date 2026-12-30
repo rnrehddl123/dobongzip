@@ -105,7 +105,7 @@ cargo build --release      # target\release\DobongZip.exe
 
 | 이름 | 라이선스 | 어떻게 쓰는지 |
 | --- | --- | --- |
-| [7-Zip](https://www.7-zip.org) 26.06의 `7z.dll` | [GNU LGPL, 일부 BSD, unRAR 제한](crates/engine/assets/7-Zip-License.txt) | 고치지 않고 exe에 넣음 |
+| [7-Zip](https://www.7-zip.org) 26.07의 `7z.dll` | [GNU LGPL, 일부 BSD, unRAR 제한](crates/engine/assets/7-Zip-License.txt) | 고치지 않고 exe에 넣음 |
 | [windows-rs](https://github.com/microsoft/windows-rs), Rust 표준 라이브러리 | [MIT](crates/app/assets/Rust-License.txt) | exe에 들어감 |
 | [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) | [Zlib](crates/app/assets/Zlib-rs-License.txt) | `dz-codec.dll`에 들어감. 이 파일은 Full에 들어 있거나, 사용자가 고르면 받음 |
 | [Pretendard](https://github.com/orioncactus/pretendard) | [SIL OFL 1.1](crates/app/assets/Pretendard-License.txt) | Full에 들어 있거나, 사용자가 고르면 받음 |

@@ -1,6 +1,6 @@
 도봉집은 아래 작품들 덕분에 만들어졌습니다.
 
-■ 7-Zip 26.06 (Igor Pavlov, www.7-zip.org)
+■ 7-Zip 26.07 (Igor Pavlov, www.7-zip.org)
   압축을 풀고 만드는 일은 7-Zip의 7z.dll이 합니다.
   고치지 않고 그대로 담았으며, GNU LGPL을 따릅니다.
   소스 코드는 www.7-zip.org 에서 받을 수 있습니다.

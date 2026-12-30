@@ -383,7 +383,7 @@ pub unsafe fn pwstr_to_string(ptr: *const u16) -> String {
 // ---- loader ----
 
 static DLL: &[u8] = include_bytes!("../assets/7z.dll");
-pub const DLL_VERSION: &str = "26.06";
+pub const DLL_VERSION: &str = "26.07";
 
 #[derive(Debug, Clone)]
 pub struct Format {
