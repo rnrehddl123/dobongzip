@@ -615,6 +615,7 @@ mod command {
     pub const CLEAR: u32 = 19;
     pub const COVER: u32 = 20;
     pub const FACTS: u32 = 21;
+    pub const PIN: u32 = 22;
 }
 
 impl Show {
@@ -2369,6 +2370,9 @@ impl Show {
         if ui.key_with(VK_W, true, false) {
             ui.s.close = true;
         }
+        if chrome::wants_pin(ui) {
+            self.command(ui, command::PIN);
+        }
         if ui.key_with(VK_C, true, false) {
             self.command(ui, command::COPY);
         }
@@ -2395,7 +2399,7 @@ impl Show {
         }
         if std::mem::take(&mut ui.s.input.right) {
             let at = ui.s.input.mouse;
-            self.open_menu(Rect::new(at.0, at.1, 0.0, 0.0));
+            self.open_menu(Rect::new(at.0, at.1, 0.0, 0.0), ui.s.topmost);
         }
         ui.s.input.text.clear();
     }
@@ -2429,7 +2433,7 @@ impl Show {
         }
     }
 
-    fn open_menu(&mut self, anchor: Rect) {
+    fn open_menu(&mut self, anchor: Rect, is_pinned: bool) {
         let in_folder = matches!(self.album.origin, Origin::Folder(_));
         let pdf = self.album.store.pdf();
         let mut items = vec![
@@ -2483,6 +2487,7 @@ impl Show {
         items.push(MenuItem::new(command::CLEAR, None, tr("또렷하게 보기", "Clearer view")).hint("E").checked(self.is_clear));
         let is_near = self.controls() == Controls::Near;
         items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near));
+        items.push(chrome::pin_entry(command::PIN, is_pinned));
         items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
         self.menu = Some(Menu::below(anchor, items));
     }
@@ -2616,6 +2621,10 @@ impl Show {
                 self.say(ui, if self.config.shuffle { tr("슬라이드쇼를 섞어서 보여 줍니다", "The slideshow is shuffled") } else { tr("슬라이드쇼를 차례대로 보여 줍니다", "The slideshow runs in order") });
             }
             command::FACTS => self.info.toggle(ui),
+            command::PIN => {
+                let text = chrome::toggle_pin(ui);
+                self.say(ui, text);
+            }
             command::SETTINGS => self.leave = Some(Leave::Settings),
             command::NEXT_VOLUME | command::LAST_VOLUME => self.open_volume(ui, command == command::NEXT_VOLUME),
             _ => {}
@@ -2924,6 +2933,10 @@ impl Show {
             } else {
                 ui.caption_buttons(HEAD, true, true)
             };
+            let (is_pressed, taken) = chrome::pin_button(ui, taken);
+            if is_pressed {
+                self.command(ui, command::PIN);
+            }
             let entry = &self.album.entries[self.at];
             // A book has a title; its pages are only numbers.
             let is_pdf = self.album.store.pdf().is_some();
@@ -3080,7 +3093,7 @@ impl Show {
         }
         let more = row.cut_left(S, 0.0);
         if ui.icon_button("more", more, icon::MORE, tr("더 보기", "More"), true) {
-            self.open_menu(more);
+            self.open_menu(more, ui.s.topmost);
         }
     }
 
@@ -3210,7 +3223,7 @@ mod tests {
     #[test]
     fn a_dropped_picture_leads_nowhere() {
         let mut show = Show::new(Album::of_dropped("a.png".into(), Arc::new(vec![1, 2, 3])), Begin::At(0), None, &Config::default(), Waker::none());
-        show.open_menu(Rect::default());
+        show.open_menu(Rect::default(), false);
         let menu = show.menu.take().unwrap();
         assert!([command::SAVE, command::COPY, command::KEEP, command::DESKTOP].into_iter().all(|command| menu.has(command)));
         assert!(!menu.has(command::REVEAL) && !menu.has(command::DELETE));
@@ -3804,6 +3817,31 @@ mod tests {
         crate::gfx::shutdown();
     }
 
+    /// T alone cuts the margins of a comic, and Ctrl+T does not, whatever is shown.
+    #[test]
+    fn a_window_can_stay_above_the_others() {
+        let c = Canvas::offscreen(800.0, 600.0, 1.0).unwrap();
+        for mut show in [photos(&Config::default()), comic()] {
+            let mut state = crate::ui::State::default();
+            let trim = show.config.trim;
+            for (again, expected, said) in [(false, Some(true), Some("항상 위에 고정됨")), (true, None, Some("항상 위에 고정됨")), (false, Some(false), Some("고정 해제됨"))] {
+                state.input.keys.push(crate::ui::Key { code: VK_T.0, ctrl: true, shift: false, alt: false, again });
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                show.book_keys(&mut ui);
+                show.common_keys(&mut ui);
+                ui.end();
+                assert_eq!((state.set_topmost, show.toast.says(state.time)), (expected, said));
+                // As the window does it.
+                state.topmost = state.set_topmost.take().unwrap_or(state.topmost);
+            }
+            assert_eq!(show.config.trim, trim);
+            show.open_menu(Rect::default(), true);
+            assert!(show.menu.take().unwrap().has(command::PIN));
+        }
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
     /// Turns the wheel by so many notches, some time after the last time. Returns the picture that comes then.
     fn turn_wheel(show: &mut Show, state: &mut crate::ui::State, notches: f32, seconds: f64) -> usize {
         let c = Canvas::offscreen(800.0, 600.0, 1.0).unwrap();
@@ -3949,7 +3987,7 @@ mod tests {
         // Nothing is left of that for a picture that somebody looks at later.
         assert_eq!((press(&mut show, Some(VK_TAB), 0.0), show.info.level, show.facts.is_none()), (0.0, factsview::Level::Off, true));
         // The way from the menu.
-        show.open_menu(Rect::new(0.0, 0.0, 1.0, 1.0));
+        show.open_menu(Rect::new(0.0, 0.0, 1.0, 1.0), false);
         assert!(show.menu.take().is_some());
         with_ui(|ui| show.command(ui, command::FACTS));
         assert_eq!((press(&mut show, None, 0.0), show.info.level), (400.0, factsview::Level::Full));

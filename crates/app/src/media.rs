@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnDemand};
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::System::Variant::VT_CLSID;
@@ -39,6 +39,7 @@ struct Platform {
     new_manager: unsafe extern "system" fn(*mut u32, *mut Raw) -> HRESULT,
     new_result: unsafe extern "system" fn(Raw, Raw, Raw, *mut Raw) -> HRESULT,
     call_back: unsafe extern "system" fn(Raw) -> HRESULT,
+    find_decoders: unsafe extern "system" fn(GUID, MFT_ENUM_FLAG, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut *mut Raw, *mut u32) -> HRESULT,
 }
 
 fn platform() -> Result<&'static Platform> {
@@ -58,6 +59,7 @@ fn platform() -> Result<&'static Platform> {
             new_manager: find!("MFCreateDXGIDeviceManager"),
             new_result: find!("MFCreateAsyncResult"),
             call_back: find!("MFInvokeCallback"),
+            find_decoders: find!("MFTEnumEx"),
         };
         start(MF_VERSION, MFSTARTUP_FULL).is_ok().then_some(platform)
     };
@@ -75,6 +77,27 @@ pub fn has_speakers() -> bool {
         let devices: Result<IMMDeviceEnumerator> = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
         devices.and_then(|d| d.GetDefaultAudioEndpoint(eRender, eConsole)).is_ok()
     }
+}
+
+/// Whether Windows can unpack a kind of sound. It says nothing about a track that it does not know, and plays silence. Having something
+/// for it does not mean much either: what there is for DTS only hands it on to a receiver, and nothing comes out of the speakers.
+fn is_playable(codec: &str, kind: GUID) -> bool {
+    const KNOWN: [&str; 9] = ["AAC", "AC-3", "ALAC", "E-AC-3", "FLAC", "MP2", "MP3", "Opus", "WMA"];
+    if codec.starts_with("PCM") {
+        return true;
+    }
+    let (Ok(platform), true) = (platform(), KNOWN.iter().any(|known| codec.starts_with(known))) else { return false };
+    let wanted = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Audio, guidSubtype: kind };
+    let (mut found, mut count) = (std::ptr::null_mut::<Raw>(), 0);
+    unsafe {
+        if (platform.find_decoders)(MFT_CATEGORY_AUDIO_DECODER, MFT_ENUM_FLAG_ALL, &wanted, std::ptr::null(), &mut found, &mut count).is_err() || found.is_null() {
+            return false;
+        }
+        // Each of them has to be given back, and the list as well.
+        (0..count as usize).for_each(|i| drop(IUnknown::from_raw(*found.add(i))));
+        CoTaskMemFree(Some(found as *const c_void));
+    }
+    count > 0
 }
 
 // ---- what a film is read from ----
@@ -460,6 +483,9 @@ struct Surfaces {
 /// More bytes than any film needs for a picture, but some files say that theirs are larger.
 const LARGEST_PICTURE: u64 = 512 << 20;
 
+/// No film has more tracks that anybody would look at.
+const MOST_TRACKS: u32 = 64;
+
 /// See [`Film::ask_before_going`].
 type Gate = Box<dyn Fn(&AtomicBool) -> bool>;
 
@@ -653,9 +679,14 @@ impl Film {
 
     /// What Windows says about its tracks. Their files know more than that, but there are many kinds of those.
     pub fn tracks(&self) -> Vec<Track> {
-        const MOST: u32 = 64;
         let count = if self.is_loaded.get() { unsafe { self.engine.GetNumberOfStreams() }.unwrap_or(0) } else { 0 };
-        (0..count.min(MOST)).filter_map(|number| self.track(number)).collect()
+        (0..count.min(MOST_TRACKS)).filter_map(|number| self.track(number)).collect()
+    }
+
+    fn id(&self, number: u32, name: &GUID) -> Option<u128> {
+        // Only then there is a place where it leads to.
+        let value = unsafe { self.engine.GetStreamAttribute(number, name) }.ok().filter(|value| value.vt() == VT_CLSID)?;
+        unsafe { value.Anonymous.Anonymous.Anonymous.puuid.as_ref() }.map(GUID::to_u128)
     }
 
     fn track(&self, number: u32) -> Option<Track> {
@@ -666,11 +697,7 @@ impl Film {
             let both = u64::try_from(&get(name)?).ok()?;
             Some(((both >> 32) as u32, both as u32)).filter(|(a, b)| *a > 0 && *b > 0)
         };
-        let id = |name: &GUID| {
-            // Only then there is a place where it leads to.
-            let value = get(name).filter(|value| value.vt() == VT_CLSID)?;
-            unsafe { value.Anonymous.Anonymous.Anonymous.puuid.as_ref() }.map(GUID::to_u128)
-        };
+        let id = |name: &GUID| self.id(number, name);
         let kind = match id(&MF_MT_MAJOR_TYPE)? {
             major if major == MFMediaType_Video.to_u128() => Kind::Video,
             major if major == MFMediaType_Audio.to_u128() => Kind::Sound,
@@ -691,6 +718,36 @@ impl Film {
             is_default: true,
             ..Default::default()
         })
+    }
+
+    /// The numbers of its tracks with sound, as Windows counts all of them.
+    fn numbers_of_sounds(&self) -> Vec<u32> {
+        let is_sound = |number: &u32| self.track(*number).is_some_and(|track| track.kind == Kind::Sound);
+        let count = if self.is_loaded.get() { unsafe { self.engine.GetNumberOfStreams() }.unwrap_or(0) } else { 0 };
+        (0..count.min(MOST_TRACKS)).filter(is_sound).collect()
+    }
+
+    /// Its tracks with sound, and whether Windows can play each of them.
+    pub fn sounds(&self) -> Vec<(Track, bool)> {
+        let tell = |number: &u32| {
+            let track = self.track(*number)?;
+            let is_known = self.id(*number, &MF_MT_SUBTYPE).is_some_and(|kind| is_playable(&track.codec, GUID::from_u128(kind)));
+            Some((track, is_known))
+        };
+        self.numbers_of_sounds().iter().filter_map(tell).collect()
+    }
+
+    /// Which of [`Film::sounds`] can be heard.
+    pub fn sound(&self) -> Option<usize> {
+        self.numbers_of_sounds().iter().position(|number| unsafe { self.engine.GetStreamSelection(*number) }.is_ok_and(|is_on| is_on.as_bool()))
+    }
+
+    /// Lets another one of [`Film::sounds`] be heard, right where the film is. False if that is not possible.
+    pub fn choose_sound(&self, at: usize) -> bool {
+        let numbers = self.numbers_of_sounds();
+        let Some(wanted) = numbers.get(at) else { return false };
+        let is_told = numbers.iter().all(|number| unsafe { self.engine.SetStreamSelection(*number, number == wanted) }.is_ok());
+        is_told && unsafe { self.engine.ApplyStreamSelections() }.is_ok()
     }
 
     /// How large the pictures are meant to be. Those of some films are stored narrower than that.

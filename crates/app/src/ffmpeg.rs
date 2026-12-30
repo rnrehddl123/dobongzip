@@ -187,6 +187,8 @@ pub struct About {
     pub video: Option<Video>,
     /// The best track for sound.
     pub audio: Option<Audio>,
+    /// All tracks for sound, in the order of the file. What they are called is written in `tracks`.
+    pub audios: Vec<Audio>,
     pub subtitles: Vec<Embedded>,
     /// Everything that is said about each of its tracks, and their titles.
     pub tracks: Vec<(String, String)>,
@@ -315,8 +317,10 @@ fn read_about(text: &str) -> About {
                     about.video = Some(read_video(index, video));
                 }
             } else if let Some(audio) = what.strip_prefix("Audio: ") {
+                let own = Audio { index, channels: channels(audio) };
+                about.audios.push(own);
                 if about.audio.is_none() || is_default && !has_default_audio {
-                    about.audio = Some(Audio { index, channels: channels(audio) });
+                    about.audio = Some(own);
                     has_default_audio |= is_default;
                 }
             } else if let Some(kind) = what.strip_prefix("Subtitle: ") {
@@ -1097,6 +1101,10 @@ At least one output file must be specified
         let about = read_about(MATROSKA);
         assert_eq!((about.format.as_str(), about.duration, about.start), ("matroska,webm", Some(3723.5), 0.0));
         assert_eq!(about.audio, Some(Audio { index: 3, channels: 2 }));
+        // Those that are not chosen by themselves can be chosen by somebody.
+        assert_eq!(about.audios, [Audio { index: 2, channels: 6 }, Audio { index: 3, channels: 2 }]);
+        let chosen = About { audio: Some(about.audios[0]), ..about.clone() };
+        assert!(arguments(&chosen, Way::Copy).join(" ").contains("-map 0:2 -c:a aac") && !arguments(&chosen, Way::Copy).join(" ").contains("0:3"));
         let video = about.video.clone().unwrap();
         assert_eq!((video.index, video.codec.as_str(), video.pixels.as_str(), video.width, video.height), (1, "h264", "yuv420p10le", 1920, 1080));
         assert!(!video.may_be_copied());

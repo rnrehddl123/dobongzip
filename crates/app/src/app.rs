@@ -1306,6 +1306,9 @@ impl App {
         if ui.s.fullscreen {
             ui.s.set_fullscreen = Some(false);
         }
+        if ui.s.topmost {
+            ui.s.set_topmost = Some(false);
+        }
         ui.s.lend = Some(false);
         self.flight = Some((None, false));
         self.left_at = Some(ui.s.time);
@@ -2343,6 +2346,10 @@ impl View for App {
             if ui.s.fullscreen {
                 ui.s.set_fullscreen = Some(false);
             }
+            // The same goes for staying above all other windows.
+            if ui.s.topmost {
+                ui.s.set_topmost = Some(false);
+            }
             ui.s.lend = Some(false);
         }
         self.keep_title(ui);
@@ -2715,6 +2722,37 @@ mod tests {
             assert!(often.0.front.is_none() && !often.1.close && chosen(&often) == has_list as usize, "{name}");
         }
         window::set_design(Design::Default);
+        drop(c);
+        gfx::shutdown();
+    }
+
+    /// Whoever pins a picture wants to see it next to something else, and not the list that it came from.
+    #[test]
+    fn only_what_is_shown_stays_above_the_other_windows() {
+        let _com = shell::ShellThread::new();
+        let c = Canvas::offscreen(1040.0, 700.0, 1.0).unwrap();
+        let config = Config { no_records: true, ..Config::default() };
+        let mut app = App::new(Start::Home, config.clone(), Waker::none());
+        (app.start, app.has_looked) = (None, true);
+        app.ask_no_more();
+        let picture = gfx::png(&gfx::Pixels { width: 4, height: 3, data: vec![0x80; 4 * 3 * 4] }).unwrap();
+        app.front = Some(Front::Show(Box::new(Show::new(Album::of_dropped("a.png".into(), Arc::new(picture)), Begin::At(0), None, &config, Waker::none()))));
+        let mut state = State::default();
+        (state.active_window, state.topmost, state.time) = (true, true, 5.0);
+        let mut frame = |app: &mut App, key: Option<u16>| {
+            state.input.keys.extend(key.map(|code| Key { code, ctrl: false, shift: false, alt: false, again: false }));
+            (state.time, state.dt) = (state.time + 0.5, 0.5);
+            c.begin(Color::BLACK);
+            let mut ui = Ui::begin(&c, DARK, &mut state);
+            app.frame(&mut ui);
+            ui.end();
+            c.end(false).unwrap();
+            state.topmost = state.set_topmost.take().unwrap_or(state.topmost);
+            state.topmost
+        };
+        assert!(frame(&mut app, None) && frame(&mut app, None));
+        // It begins to go away, and is one of many windows already.
+        assert!(!frame(&mut app, Some(VK_ESCAPE.0)));
         drop(c);
         gfx::shutdown();
     }

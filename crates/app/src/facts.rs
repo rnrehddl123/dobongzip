@@ -440,7 +440,7 @@ fn speed(bits: u64) -> String {
     }
 }
 
-fn channels(count: u32) -> String {
+pub fn channels(count: u32) -> String {
     match count {
         1 => tr("모노", "Mono").to_string(),
         2 => tr("스테레오", "Stereo").to_string(),
@@ -452,7 +452,7 @@ fn channels(count: u32) -> String {
 }
 
 /// Everybody knows some of them by their names. The others stay as they are written in the file.
-fn language(code: &str) -> String {
+pub fn language(code: &str) -> String {
     subtitle::language(code).map_or_else(|| code.to_string(), |known| subtitle::called(known).to_string())
 }
 

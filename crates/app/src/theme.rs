@@ -158,4 +158,6 @@ pub mod icon {
     pub const SUBTITLES: char = '\u{E7F0}';
     pub const MUSIC: char = '\u{E8D6}';
     pub const GLOBE: char = '\u{E774}';
+    pub const PIN: char = '\u{E718}';
+    pub const PINNED: char = '\u{E840}';
 }

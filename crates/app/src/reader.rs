@@ -321,6 +321,7 @@ mod command {
     pub const SETTINGS: u32 = 9;
     pub const NEXT_VOLUME: u32 = 10;
     pub const LAST_VOLUME: u32 = 11;
+    pub const PIN: u32 = 12;
 }
 
 impl Reader {
@@ -793,6 +794,10 @@ impl Reader {
         self.printer.update(ui.c, ui.s.monitor);
 
         let blocked = ui.is_blocked();
+        // Also while the contents lie open at the side.
+        if is_there && self.menu.is_none() && chrome::wants_pin(ui) {
+            self.command(ui, command::PIN);
+        }
         ui.block(blocked || self.is_covered() || !is_there);
         self.arrange(ui, view);
         self.keys(ui);
@@ -898,7 +903,7 @@ impl Reader {
         }
         if std::mem::take(&mut ui.s.input.right) {
             let at = ui.s.input.mouse;
-            self.open_menu(Rect::new(at.0, at.1, 0.0, 0.0));
+            self.open_menu(Rect::new(at.0, at.1, 0.0, 0.0), ui.s.topmost);
         }
         ui.s.input.text.clear();
     }
@@ -1194,7 +1199,7 @@ impl Reader {
 
     // ---- commands ----
 
-    fn open_menu(&mut self, anchor: Rect) {
+    fn open_menu(&mut self, anchor: Rect, is_pinned: bool) {
         let is_marked = self.sheet().is_some_and(|s| self.marks.iter().any(|m| s.holds(*m)));
         let mut items = Vec::new();
         if self.chosen.is_some() {
@@ -1217,6 +1222,7 @@ impl Reader {
         items.push(MenuItem::separator());
         items.push(MenuItem::new(command::FLIP, None, tr("책장 넘기는 효과", "Page-turning effect")).checked(self.config.flip));
         items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(self.config.book_controls == Controls::Near));
+        items.push(chrome::pin_entry(command::PIN, is_pinned));
         items.push(MenuItem::separator());
         if !self.volume.is_inside() {
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), tr("파일 위치 열기", "Show file in Explorer")));
@@ -1273,6 +1279,10 @@ impl Reader {
             command::REVEAL => shell::show_in_explorer(&self.path),
             command::FILES => self.leave = Some(Leave::Overview),
             command::SETTINGS => self.leave = Some(Leave::Settings),
+            command::PIN => {
+                let text = chrome::toggle_pin(ui);
+                self.say(ui, text);
+            }
             command::NEXT_VOLUME | command::LAST_VOLUME => self.open_volume(ui, command == command::NEXT_VOLUME),
             _ => {}
         }
@@ -1490,6 +1500,10 @@ impl Reader {
             } else {
                 ui.caption_buttons(HEAD, true, true)
             };
+            let (is_pressed, taken) = chrome::pin_button(ui, taken);
+            if is_pressed {
+                self.command(ui, command::PIN);
+            }
             let book = &self.volume.book;
             let title = self.title();
             let room = view.w - taken - 72.0;
@@ -1573,7 +1587,7 @@ impl Reader {
         if ui.icon_button("more", more, icon::MORE, tr("더 보기", "More"), true) {
             self.sidebar.open = None;
             self.dressing = false;
-            self.open_menu(more);
+            self.open_menu(more, ui.s.topmost);
         }
     }
 
@@ -2109,6 +2123,20 @@ mod tests {
         gfx::shutdown();
     }
 
+    /// T alone opens the contents, and Ctrl+T works with and without them.
+    #[test]
+    fn a_book_can_stay_above_the_other_windows() {
+        let mut desk = Desk::new(&[&text(9)], Begin::First, WIDE);
+        for (tab, is_pinned) in [(None, true), (Some(Tab::Contents), false), (Some(Tab::Find), true)] {
+            desk.reader.sidebar.open = tab;
+            desk.key_with(VK_T, true, false);
+            assert_eq!((desk.state.set_topmost.take(), desk.reader.sidebar.open), (Some(is_pinned), tab));
+            assert_eq!(desk.reader.toast.says(desk.state.time), Some(if is_pinned { "항상 위에 고정됨" } else { "고정 해제됨" }));
+            desk.state.topmost = is_pinned;
+        }
+        gfx::shutdown();
+    }
+
     #[test]
     fn everything_fits_into_a_small_window() {
         for size in [(640.0, 470.0), (200.0, 120.0)] {
@@ -2125,7 +2153,7 @@ mod tests {
             desk.reader.note = desk.reader.note_at(spot(0, 0)).map(|text| Note { spot: spot(0, 0), text, from: Rect::new(190.0, 110.0, 1.0, 20.0) });
             desk.frame();
             desk.key(VK_ESCAPE);
-            desk.reader.open_menu(Rect::new(190.0, 110.0, 0.0, 0.0));
+            desk.reader.open_menu(Rect::new(190.0, 110.0, 0.0, 0.0), false);
             desk.frame();
             desk.key(VK_ESCAPE);
             desk.key(VK_END);

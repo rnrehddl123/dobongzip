@@ -482,6 +482,8 @@ settings! {
     video_memory: u32 = 1024, "VideoMemory", 64..=65536;
     /// Where the program is that helps with films Windows does not know. If there is none, it is looked for.
     ffmpeg_path: Option<PathBuf> = None, "FfmpegPath";
+    /// Films go on where somebody has stopped watching them.
+    remember_video: bool = true, "RememberVideo";
 
     // ---- extracting ----
     after: After = After::Close, "After";
@@ -940,6 +942,47 @@ pub fn forget_books() {
     });
 }
 
+/// Where somebody has stopped watching a film, in seconds. Films are only known by numbers, like books. Where that is nobody's
+/// business, what was written down before is not told either.
+pub fn film_place(film: u64) -> Option<u32> {
+    if is_secret() {
+        return None;
+    }
+    find_film(&registry::read_strings(KEY, "Films"), film)
+}
+
+/// `None` if there is nothing to go on with any more.
+pub fn remember_film(film: u64, seconds: Option<u32>) {
+    record("Films", |list| set_film(list, film, seconds));
+}
+
+fn parse_film(line: &str) -> Option<(u64, u32)> {
+    let (film, seconds) = line.split_once(' ')?;
+    Some((u64::from_str_radix(film, 16).ok()?, seconds.parse().ok()?))
+}
+
+fn find_film(list: &[String], film: u64) -> Option<u32> {
+    list.iter().filter_map(|line| parse_film(line)).find(|(own, _)| *own == film).map(|(_, seconds)| seconds)
+}
+
+/// The one that was watched last comes first.
+fn set_film(list: &mut Vec<String>, film: u64, seconds: Option<u32>) {
+    list.retain(|line| parse_film(line).is_some_and(|(own, _)| own != film));
+    if let Some(seconds) = seconds {
+        list.insert(0, format!("{film:x} {seconds}"));
+    }
+    list.truncate(400);
+}
+
+/// How many films there are to go on with.
+pub fn count_films() -> usize {
+    registry::read_strings(KEY, "Films").iter().filter(|line| parse_film(line).is_some()).count()
+}
+
+pub fn forget_films() {
+    in_turn(KEY, || registry::delete_value(KEY, "Films"));
+}
+
 /// Where reading a book with text stopped, and what is marked in it. Places are a chapter and a position in its text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reading {
@@ -1283,6 +1326,7 @@ pub(crate) mod tests {
             subtitle_size: 140,
             video_memory: 4096,
             ffmpeg_path: Some(r"D:\도구\ffmpeg".into()),
+            remember_video: false,
             after: After::Stay,
             after_time: 100,
             delete_for_good: true,
@@ -1456,6 +1500,22 @@ pub(crate) mod tests {
         for wrong in ["", "1", "1 2 ", "1 a:b ", "x 1:2 "] {
             assert_eq!(Reading::parse(wrong), None);
         }
+    }
+
+    #[test]
+    fn films_go_on_where_they_were() {
+        let mut list = vec!["nonsense".to_string(), "abc 12".to_string()];
+        set_film(&mut list, 0xDEF, Some(323));
+        assert_eq!(list, ["def 323", "abc 12"]);
+        // Each of them is there once, and the last one comes first.
+        set_film(&mut list, 0xABC, Some(99));
+        assert_eq!((list.as_slice(), find_film(&list, 0xABC), find_film(&list, 1)), (&["abc 99".to_string(), "def 323".to_string()][..], Some(99), None));
+        set_film(&mut list, 0xABC, None);
+        assert_eq!((list.len(), find_film(&list, 0xABC), find_film(&list, 0xDEF)), (1, None, Some(323)));
+        // The oldest ones make room for others.
+        (0..500).for_each(|film| set_film(&mut list, film, Some(60)));
+        assert_eq!((list.len(), find_film(&list, 499), find_film(&list, 99)), (400, Some(60), None));
+        assert!(["", "abc", "xyz 5", "abc -5", "abc 5 6"].iter().all(|wrong| parse_film(wrong).is_none()));
     }
 
     #[test]

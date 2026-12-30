@@ -23,7 +23,7 @@ use crate::config::{self, Config, Controls, MiddleClick};
 use crate::decode::ImagingThread;
 use crate::facts::{self, Facts};
 use crate::factsview::{self, FactsView};
-use crate::filminfo::Movie;
+use crate::filminfo::{Movie, Track};
 use crate::gfx::{self, Align, Color, Rect};
 use crate::place::Place;
 use crate::playback::{Finder, Need, News, Origin, Playback, Status};
@@ -37,7 +37,7 @@ use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Ui};
 use crate::update::{self, Progress};
 use crate::viewer::{title_of, Leave};
 use crate::window::Waker;
-use crate::{ffmpeg, keep, media, subtitle};
+use crate::{comic, ffmpeg, keep, media, subtitle};
 
 /// Seconds that the arrow keys go, and those with Shift.
 const STEP: f64 = 5.0;
@@ -51,6 +51,9 @@ const NUDGE: f64 = 0.5;
 const REGRET: f64 = 2.5;
 /// The volume is written down when it has not changed for so many seconds.
 const SETTLED: f64 = 0.6;
+/// Nobody has to find a place again in a film that is shorter than this, or so close to its beginning or its end. In seconds.
+const LONG: f64 = 60.0;
+const EDGE: f64 = 5.0;
 
 const CRASHED: Text = Text("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.");
 
@@ -68,8 +71,11 @@ mod command {
     pub const IN_TIME: u32 = 11;
     pub const OPEN: u32 = 12;
     pub const FACTS: u32 = 13;
+    pub const PIN: u32 = 14;
+    pub const SOUNDS: u32 = 15;
     /// From here on they are counted.
     pub const SPEED: u32 = 100;
+    pub const SOUND: u32 = 500;
     pub const TRACK: u32 = 1000;
 }
 
@@ -162,6 +168,9 @@ struct Tools {
     bring: Errand<Progress>,
     /// In whatever Windows has for it.
     open: Errand<Path>,
+    /// Where somebody has stopped watching the film with this number, and what writes that down.
+    recall: Arc<dyn Fn(u64) -> Option<u32>>,
+    keep: Arc<dyn Fn(u64, Option<u32>)>,
 }
 
 impl Tools {
@@ -172,7 +181,13 @@ impl Tools {
             Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Err(String::new()),
             Err(e) => Err(trf!("열지 못했습니다: {}", "Could not open it: {}", e.message())),
         };
-        Tools { find: Arc::new(|| ffmpeg::find(Config::load().ffmpeg_path.as_deref())), bring: Arc::new(update::bring_ffmpeg), open: Arc::new(open) }
+        Tools {
+            find: Arc::new(|| ffmpeg::find(Config::load().ffmpeg_path.as_deref())),
+            bring: Arc::new(update::bring_ffmpeg),
+            open: Arc::new(open),
+            recall: Arc::new(config::film_place),
+            keep: Arc::new(config::remember_film),
+        }
     }
 }
 
@@ -194,6 +209,37 @@ pub fn clock(seconds: f64, whole: f64) -> String {
 fn name_of_picture(film: &str, seconds: f64) -> String {
     let seconds = seconds.max(0.0) as u64;
     format!("{} {:02}-{:02}-{:02}.png", names::split_extension(film).0, seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+/// Films are remembered by a number that does not tell their name. One in an archive is found again wherever that one lies.
+fn number_of(entry: &Entry) -> u64 {
+    match &entry.origin {
+        Origin::File(_) => comic::key_of_file(&entry.name, entry.size),
+        Origin::Item { info, index, .. } => {
+            let path = info.items.iter().find(|item| item.index == *index).map_or(entry.name.as_str(), |item| item.path.as_str());
+            comic::key_of_file(&format!("{}|{path}", info.path.file_name().unwrap_or_default().to_string_lossy()), entry.size)
+        }
+    }
+}
+
+/// Where to go on with a film that was left at `time`. `None` if it might as well begin from the beginning.
+fn place_to_keep(time: f64, whole: f64) -> Option<u32> {
+    (time >= EDGE && time <= whole - EDGE).then_some(time as u32)
+}
+
+/// "트랙 1 · 한국어 (AAC 5.1)"
+fn name_of_sound(at: usize, track: &Track) -> String {
+    let name = if track.language.is_empty() { track.title.clone() } else { facts::language(&track.language) };
+    let packed = [track.codec.clone(), track.channels.map(facts::channels).unwrap_or_default()];
+    let packed = packed.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    let mut all = trf!("트랙 {}", "Track {}", at + 1);
+    if !name.is_empty() {
+        all += &format!(" · {}", shorten(&name, 30));
+    }
+    if !packed.is_empty() {
+        all += &format!(" ({packed})");
+    }
+    all
 }
 
 fn tell_delay(delay: f64) -> String {
@@ -315,6 +361,13 @@ pub struct Player {
     /// In percent, and since when it has been something else than what is written down.
     volume: u32,
     volume_since: Option<f64>,
+    /// The number of the film, see [`number_of`], and the place that is written down for it.
+    number: u64,
+    kept: Option<u32>,
+    /// It has begun there, and nobody has been told yet.
+    resumed: Option<u32>,
+    /// Where it stands still, and since when.
+    still: Option<(f64, f64)>,
     /// What it was before somebody turned it down to nothing.
     audible: u32,
     is_muted: bool,
@@ -384,6 +437,10 @@ impl Player {
             config: config.clone(),
             volume: config.video_volume,
             volume_since: None,
+            number: 0,
+            kept: None,
+            resumed: None,
+            still: None,
             audible: if config.video_volume > 0 { config.video_volume } else { Config::default().video_volume },
             is_muted: false,
             speed: 1.0,
@@ -480,6 +537,7 @@ impl Player {
     /// The window goes on with something else.
     pub fn remember(&mut self) {
         self.write_volume();
+        self.keep_place();
         self.playback.pause();
         self.screen = None;
     }
@@ -503,6 +561,45 @@ impl Player {
         if let Some(path) = self.path().filter(|_| cfg!(not(test))) {
             config::add_recent(path);
         }
+        self.number = number_of(self.entry());
+        self.kept = if self.remembers() { (self.tools.recall)(self.number) } else { None };
+        (self.resumed, self.still) = (self.kept, None);
+        if let Some(seconds) = self.kept {
+            self.playback.seek(seconds as f64);
+        }
+    }
+
+    fn remembers(&self) -> bool {
+        self.config.remember_video && !self.config.is_secret()
+    }
+
+    /// Writes down where to go on with this film the next time, or that there is no such place.
+    fn keep_place(&mut self) {
+        // Whoever leaves before there is anything to be seen has not been anywhere else.
+        let Some(whole) = self.playback.duration().filter(|whole| *whole >= LONG && self.is_open() && self.remembers()) else { return };
+        let place = place_to_keep(self.playback.time(), whole);
+        if self.kept != place {
+            self.kept = place;
+            (self.tools.keep)(self.number, place);
+        }
+    }
+
+    /// Whoever pauses it may not come back. A place that is only passed on the way to another one does not count.
+    fn keep_place_when_still(&mut self, ui: &mut Ui) {
+        if !self.is_open() || !self.playback.is_paused() {
+            self.still = None;
+            return;
+        }
+        let (now, time) = (ui.s.time, self.playback.time());
+        let (_, since) = *self.still.get_or_insert((time, now));
+        if self.still.is_some_and(|(place, _)| place != time) {
+            self.still = Some((time, now));
+            ui.wake_in(SETTLED);
+        } else if now - since < SETTLED {
+            ui.wake_in(SETTLED - (now - since));
+        } else {
+            self.keep_place();
+        }
     }
 
     /// To another film.
@@ -510,6 +607,7 @@ impl Player {
         if to >= self.films.entries.len() {
             return;
         }
+        self.keep_place();
         self.at = to;
         self.stop_bringing();
         let origin = self.entry().origin.clone();
@@ -619,6 +717,24 @@ impl Player {
         }
     }
 
+    // ---- tracks with sound ----
+
+    fn tell_sound(&mut self, ui: &mut Ui) {
+        let sounds = self.playback.sounds();
+        if let Some((at, track)) = self.playback.sound().and_then(|at| Some((at, sounds.get(at)?))) {
+            self.say(ui, &trf!("오디오 · {}", "Audio · {}", name_of_sound(at, track)));
+        }
+    }
+
+    fn next_sound(&mut self, ui: &mut Ui) {
+        let count = self.playback.sounds().len();
+        if count < 2 {
+            return self.say(ui, tr("다른 오디오 트랙이 없습니다", "There is no other audio track"));
+        }
+        self.playback.choose_sound(self.playback.sound().map_or(0, |at| (at + 1) % count));
+        self.tell_sound(ui);
+    }
+
     // ---- subtitles ----
 
     /// Files that were dropped here. Returns them if they are nothing for this page.
@@ -684,7 +800,7 @@ impl Player {
             self.bringing = None;
             match (result.unwrap_or(Err(CRASHED.get().into())), need) {
                 (Ok(()), _) => self.playback.try_again(),
-                (Err(text), Some(Need::Wish)) => {
+                (Err(text), Some(Need::Wish | Need::Track)) => {
                     self.playback.do_without();
                     self.say(ui, text.lines().next().unwrap_or_default());
                 }
@@ -788,6 +904,10 @@ impl Player {
                 let text = tr("재생을 돕는 프로그램 FFmpeg가 이 컴퓨터에 없습니다. 받으면 FFmpeg로 다시 엽니다. 한 번만 받으면 됩니다.", "FFmpeg, a program that helps with playback, is not on this computer. Download it to open the video again with it. It only has to be downloaded once.");
                 card(icon::FILM, tr("FFmpeg가 없습니다", "FFmpeg is missing"), text, &[bring, elsewhere, (Answer::Without, tr("그대로 보기", "Watch as it is"))])
             }
+            Need::Track => {
+                let text = tr("고른 오디오 트랙은 Windows가 모르는 소리 형식입니다. 재생을 돕는 프로그램 FFmpeg를 받으면 들을 수 있습니다. 한 번만 받으면 됩니다.", "Windows does not know the sound format of this audio track. With FFmpeg, a program that helps with playback, you can hear it. It only has to be downloaded once.");
+                card(icon::MUSIC, tr("Windows가 모르는 오디오 트랙입니다", "Windows does not know this audio track"), text, &[bring, elsewhere, (Answer::Without, tr("그대로 보기", "Watch as it is"))])
+            }
         }?;
         Some(Card { has_source: true, ..card })
     }
@@ -817,7 +937,7 @@ impl Player {
             match news {
                 News::Helped if self.playback.need() == Need::Wish => self.say(ui, tr("FFmpeg로 다시 열었습니다", "Opened again with FFmpeg")),
                 News::Helped if std::mem::replace(&mut self.is_told, true) => {}
-                News::Helped if self.playback.need() == Need::Sound => self.say(ui, tr("Windows가 모르는 소리 형식이라 FFmpeg로 재생합니다", "Windows does not know this sound format, so FFmpeg plays it")),
+                News::Helped if matches!(self.playback.need(), Need::Sound | Need::Track) => self.say(ui, tr("Windows가 모르는 소리 형식이라 FFmpeg로 재생합니다", "Windows does not know this sound format, so FFmpeg plays it")),
                 News::Helped => self.say(ui, tr("Windows가 모르는 형식이라 FFmpeg로 재생합니다", "Windows does not know this format, so FFmpeg plays it")),
                 News::Says(text) => self.say(ui, &text),
                 News::Ended if self.config.video_loop => self.playback.play(),
@@ -854,6 +974,10 @@ impl Player {
             }
         }
         self.look_after_help(ui);
+        if let Some(seconds) = self.resumed.take_if(|_| matches!(self.playback.status(), Status::Running)) {
+            self.say(ui, &trf!("{}부터 이어서 재생", "Resumed from {}", clock(seconds as f64, 0.0)));
+        }
+        self.keep_place_when_still(ui);
         match self.volume_since.map(|since| SETTLED - (now - since)) {
             Some(left) if left > 0.0 => ui.wake_in(left),
             _ => self.write_volume(),
@@ -1034,7 +1158,7 @@ impl Player {
         }
         if std::mem::take(&mut ui.s.input.right) {
             let at = ui.s.input.mouse;
-            self.open_menu(Rect::new(at.0, at.1, 0.0, 0.0));
+            self.open_menu(Rect::new(at.0, at.1, 0.0, 0.0), ui.s.topmost);
         }
     }
 
@@ -1093,6 +1217,9 @@ impl Player {
                 self.move_subtitles(ui, self.captions.delay + by);
             }
         }
+        if ui.key_once(VK_A) {
+            self.next_sound(ui);
+        }
         for (key, command) in [(VK_C, command::SUBTITLES), (VK_H, command::NEAR), (VK_R, command::REPEAT), (VK_L, command::KEEP)] {
             if ui.key_once(key) {
                 self.command(ui, command);
@@ -1118,12 +1245,15 @@ impl Player {
         if ui.key_with(VK_W, true, false) {
             ui.s.close = true;
         }
+        if chrome::wants_pin(ui) {
+            self.command(ui, command::PIN);
+        }
         ui.s.input.text.clear();
     }
 
     // ---- menus ----
 
-    fn open_menu(&mut self, anchor: Rect) {
+    fn open_menu(&mut self, anchor: Rect, is_pinned: bool) {
         let (is_open, is_helped) = (self.is_open(), self.playback.is_helped());
         let can_change = is_open && (!is_helped || self.playback.need() == Need::Wish);
         let mut items = vec![
@@ -1137,11 +1267,15 @@ impl Player {
         }
         items.push(self.info.entry(command::FACTS, self.config.tab_key));
         items.push(MenuItem::separator());
+        if self.playback.sounds().len() > 1 {
+            items.push(MenuItem::new(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙…", "Audio track…")).hint("A"));
+        }
         items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
         items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
         items.push(MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint("R").checked(self.config.video_loop));
         let is_near = self.config.video_controls == Controls::Near;
         items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near));
+        items.push(chrome::pin_entry(command::PIN, is_pinned));
         items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
         self.menu = Some(Menu::below(anchor, items));
     }
@@ -1149,6 +1283,18 @@ impl Player {
     fn open_speeds(&mut self, anchor: Rect) {
         let item = |(i, speed): (usize, &f64)| MenuItem::new(command::SPEED + i as u32, None, format!("{speed}x")).checked(*speed == self.speed);
         self.menu = Some(Menu::below(anchor, SPEEDS.iter().enumerate().map(item).collect()));
+    }
+
+    fn open_sounds(&mut self, ui: &Ui, anchor: Rect) {
+        let (sounds, chosen) = (self.playback.sounds(), self.playback.sound());
+        // A gets to those that have no room here.
+        let room = ((ui.window().h - 60.0) / 21.0) as usize;
+        let item = |(at, track): (usize, &Track)| {
+            // Without a language, the title is its name already.
+            let title = if track.language.is_empty() { String::new() } else { shorten(&track.title, 28) };
+            MenuItem::new(command::SOUND + at as u32, None, name_of_sound(at, track)).hint(&title).checked(chosen == Some(at))
+        };
+        self.menu = Some(Menu::below(anchor, sounds.iter().enumerate().take(room.max(4)).map(item).collect()));
     }
 
     fn open_subtitles(&mut self, ui: &Ui, anchor: Rect) {
@@ -1188,6 +1334,14 @@ impl Player {
             command::ELSEWHERE => self.open_elsewhere(false),
             command::KEEP => self.keep(ui),
             command::FACTS => self.info.toggle(ui),
+            command::PIN => {
+                let text = chrome::toggle_pin(ui);
+                self.say(ui, text);
+            }
+            command::SOUNDS => {
+                let at = ui.s.input.mouse;
+                self.open_sounds(ui, Rect::new(at.0, at.1, 0.0, 0.0));
+            }
             command::REVEAL => {
                 if let Some(path) = self.path().or(self.films.archive.as_deref()) {
                     shell::show_in_explorer(path);
@@ -1246,6 +1400,10 @@ impl Player {
                 } else {
                     self.say(ui, tr("자막 목록이 바뀌었습니다. 다시 골라 주세요", "The list of subtitles has changed. Please choose again"));
                 }
+            }
+            sound if sound >= command::SOUND => {
+                self.playback.choose_sound((sound - command::SOUND) as usize);
+                self.tell_sound(ui);
             }
             speed if speed >= command::SPEED => {
                 self.speed = SPEEDS.get((speed - command::SPEED) as usize).copied().unwrap_or(1.0);
@@ -1417,6 +1575,10 @@ impl Player {
             } else {
                 ui.caption_buttons(HEAD, true, true)
             };
+            let (is_pressed, taken) = chrome::pin_button(ui, taken);
+            if is_pressed {
+                self.command(ui, command::PIN);
+            }
             let mut details = Vec::new();
             if self.films.entries.len() > 1 {
                 details.push(format!("{} / {}", self.at + 1, self.films.entries.len()));
@@ -1472,7 +1634,8 @@ impl Player {
         let widest = self.playback.duration().map_or("0:00 / 0:00".to_string(), |whole| format!("{0} / {0}", clock(whole, whole)));
         let counter = c.text_width(&widest, SMALL_STRONG.tabular()) + 18.0;
         let steps = if has_more { S * 2.0 } else { 0.0 };
-        let width = 8.0 + steps + S + counter + GAP + S + SLIDER + GAP + SPEED + S * 2.0 + GAP + S * 2.0;
+        let has_sounds = self.playback.sounds().len() > 1;
+        let width = 8.0 + steps + S + counter + GAP + S + SLIDER + GAP + SPEED + S * if has_sounds { 3.0 } else { 2.0 } + GAP + S * 2.0;
         let bar = area.center(width, area.h);
         chrome::tool_card(ui, bar);
         let mut row = bar.inset(4.0);
@@ -1522,6 +1685,12 @@ impl Player {
         if ui.toggle_button("subtitles", place, icon::SUBTITLES, tr("자막 (C)", "Subtitles (C)"), true, is_read) {
             self.open_subtitles(ui, place);
         }
+        if has_sounds {
+            let place = row.cut_left(S, 0.0);
+            if ui.icon_button("sounds", place, icon::MUSIC, tr("오디오 트랙 (A)", "Audio track (A)"), true) {
+                self.open_sounds(ui, place);
+            }
+        }
         chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
 
         let (glyph, tip) = if ui.s.fullscreen { (icon::TO_WINDOW, tr("전체 화면 끝내기 (F)", "Exit full screen (F)")) } else { (icon::FULLSCREEN, tr("전체 화면 (F)", "Full screen (F)")) };
@@ -1530,7 +1699,7 @@ impl Player {
         }
         let place = row.cut_left(S, 0.0);
         if ui.icon_button("more", place, icon::MORE, tr("더 보기", "More"), true) {
-            self.open_menu(place);
+            self.open_menu(place, ui.s.topmost);
         }
     }
 
@@ -1576,6 +1745,7 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop_bringing();
+        self.keep_place();
     }
 }
 
@@ -1614,7 +1784,7 @@ mod tests {
 
     /// Nothing reaches out of these tests.
     fn no_tools() -> Tools {
-        Tools { find: Arc::new(|| None), bring: Arc::new(|_| Err("연결 없음".into())), open: Arc::new(|_| Ok(())) }
+        Tools { find: Arc::new(|| None), bring: Arc::new(|_| Err("연결 없음".into())), open: Arc::new(|_| Ok(())), recall: Arc::new(|_| None), keep: Arc::new(|_, _| {}) }
     }
 
     impl Stage {
@@ -1831,6 +2001,156 @@ mod tests {
         stage.state.fullscreen = false;
         stage.press(VK_ESCAPE);
         assert_eq!(stage.left, Some(Leave::Back));
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn a_film_can_stay_above_the_other_windows() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("pinned-film");
+        let film = dir.write("1.mp4", TINY);
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(is_playing);
+        // Without Ctrl, it means nothing.
+        stage.press(VK_T);
+        assert_eq!(stage.state.set_topmost, None);
+        for (is_pinned, text) in [(true, "항상 위에 고정됨"), (false, "고정 해제됨")] {
+            stage.state.input.keys.push(Key { code: VK_T.0, ctrl: true, shift: false, alt: false, again: false });
+            stage.frame();
+            assert_eq!((stage.state.set_topmost.take(), stage.player.toast.says(stage.state.time)), (Some(is_pinned), Some(text)));
+            // The window does that after the frame.
+            stage.state.topmost = is_pinned;
+        }
+        drop(stage);
+        end();
+    }
+
+    /// What was asked for, and what was written down.
+    type Places = Arc<Mutex<(Vec<u64>, Vec<Option<u32>>)>>;
+
+    /// Only with ffmpeg on this computer, which makes a film that is long enough.
+    #[test]
+    fn a_film_goes_on_where_it_was_left() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("resumed");
+        let tiny = dir.write("other/tiny.mp4", TINY);
+        std::fs::create_dir(dir.0.join("films")).unwrap();
+        let how = ["-an", "-c:v", "libx264", "-g", "20", "-vf", "tpad=stop_mode=clone:stop_duration=67"];
+        let film = made_with(&tool, &tiny, &how, &dir.0.join("films/1.mp4")).unwrap();
+        dir.write("films/2.mp4", TINY);
+        let open = |place: Option<u32>, config: &Config| {
+            let places = Places::default();
+            let (asked, kept) = (places.clone(), places.clone());
+            let recall = move |film| {
+                asked.lock().unwrap().0.push(film);
+                place
+            };
+            let tools = Tools { recall: Arc::new(recall), keep: Arc::new(move |_, place| kept.lock().unwrap().1.push(place)), ..no_tools() };
+            (Stage::new(Films::around(&film).unwrap().0, 0, config, tools), places)
+        };
+        let kept = |places: &Places| std::mem::take(&mut places.lock().unwrap().1);
+
+        let (mut stage, places) = open(Some(31), &quiet());
+        stage.until(is_playing);
+        assert!((31.0..35.0).contains(&stage.time()) && stage.player.toast.says(stage.state.time) == Some("0:31부터 이어서 재생"), "{}", stage.time());
+        // It is written down once when it stands still for a moment, and not on the way there.
+        stage.press(VK_SPACE);
+        stage.press(VK_RIGHT);
+        stage.press(VK_RIGHT);
+        assert!(kept(&places).is_empty());
+        stage.until(|p| p.kept.is_some_and(|place| place > 40));
+        (0..20).for_each(|_| stage.frame());
+        let written = kept(&places);
+        assert!(written.len() == 1 && (41..46).contains(&written[0].unwrap()), "{written:?}");
+        // There is nothing to go on with at the beginning, or at the end.
+        for (time, place) in [(2.0, None), (30.0, Some(30)), (67.0, None), (20.0, Some(20))] {
+            stage.player.playback.seek(time);
+            stage.player.keep_place();
+            assert_eq!(kept(&places), [place], "{time}");
+        }
+        // The next film is too short for all of that. The place of the first one is written down on the way there.
+        stage.player.playback.seek(25.0);
+        stage.press(VK_NEXT);
+        assert_eq!((stage.player.title().as_str(), kept(&places)), ("2.mp4", vec![Some(25)]));
+        let asked = places.lock().unwrap().0.clone();
+        assert!(asked.len() == 2 && asked[0] != asked[1]);
+        (stage.player.resumed, stage.player.kept) = (None, None);
+        stage.until(is_playing);
+        drop(stage);
+        assert!(kept(&places).is_empty());
+
+        // The end of the film, and whoever closes the window in the middle of it.
+        let (mut stage, places) = open(None, &quiet());
+        stage.until(is_playing);
+        assert!(stage.time() < 5.0);
+        stage.player.playback.seek(12.0);
+        drop(stage);
+        assert_eq!(kept(&places), [Some(12)]);
+        let (mut stage, places) = open(Some(50), &quiet());
+        stage.until(is_playing);
+        stage.player.playback.seek(99.0);
+        stage.until(|p| p.playback.is_over() && p.kept.is_none());
+        assert_eq!(kept(&places), [None]);
+        drop(stage);
+
+        // Nobody is asked where that is a secret, or not wanted, and nothing is written down.
+        for config in [Config { no_records: true, ..quiet() }, Config { remember_video: false, ..quiet() }] {
+            let (mut stage, places) = open(Some(31), &config);
+            stage.until(is_playing);
+            assert!(stage.time() < 5.0);
+            stage.player.playback.seek(30.0);
+            stage.press(VK_SPACE);
+            stage.player.keep_place();
+            drop(stage);
+            assert_eq!(*places.lock().unwrap(), (Vec::new(), Vec::new()));
+        }
+        end();
+    }
+
+    #[test]
+    fn places_and_tracks_are_told_in_a_few_words() {
+        assert_eq!([4.9, 5.0, 323.7, 595.0, 595.1, 600.0].map(|time| place_to_keep(time, 600.0)), [None, Some(5), Some(323), Some(595), None, None]);
+        let track = |language: &str, title: &str, codec: &str, channels| Track { language: language.into(), title: title.into(), codec: codec.into(), channels, ..Default::default() };
+        let names = [track("ko", "", "AAC", Some(6)), track("en", "Commentary", "DTS", None), track("", "해설", "", Some(2)), track("", "", "", None)];
+        let told: Vec<String> = names.iter().enumerate().map(|(at, track)| name_of_sound(at, track)).collect();
+        assert_eq!(told, ["트랙 1 · 한국어 (AAC 5.1)", "트랙 2 · 영어 (DTS)", "트랙 3 · 해설 (스테레오)", "트랙 4"]);
+    }
+
+    /// Only with ffmpeg on this computer, which makes a film with two tracks.
+    #[test]
+    fn tracks_can_be_chosen_with_the_keyboard_and_the_mouse() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("film-sounds");
+        let tiny = dir.write("other/tiny.mp4", TINY);
+        std::fs::create_dir(dir.0.join("films")).unwrap();
+        let how = ["-map", "0:v", "-map", "0:a", "-map", "0:a", "-c:v", "libx264", "-vf", "tpad=stop_mode=clone:stop_duration=17", "-c:a", "aac", "-af", "apad", "-t", "20", "-metadata:s:a:0", "language=kor", "-metadata:s:a:1", "language=eng"];
+        let film = made_with(&tool, &tiny, &how, &dir.0.join("films/1.mkv")).unwrap();
+        std::fs::copy(&tiny, dir.0.join("films/2.mp4")).unwrap();
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(is_playing);
+        let said = |stage: &Stage| stage.player.toast.says(stage.state.time).map(str::to_string);
+        for (at, text) in [(1, "오디오 · 트랙 2 · 영어 (AAC 모노)"), (0, "오디오 · 트랙 1 · 한국어 (AAC 모노)")] {
+            stage.press(VK_A);
+            assert_eq!((stage.player.playback.sound(), said(&stage).as_deref()), (Some(at), Some(text)));
+        }
+        // The menu leads to all of them.
+        let send = |stage: &mut Stage, command: u32| {
+            let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+            stage.player.command(&mut ui, command);
+        };
+        send(&mut stage, command::SOUNDS);
+        assert!(stage.player.menu.take().is_some());
+        send(&mut stage, command::SOUND + 1);
+        assert_eq!((stage.player.playback.sound(), said(&stage).as_deref()), (Some(1), Some("오디오 · 트랙 2 · 영어 (AAC 모노)")));
+        assert!(!stage.player.playback.is_helped() && stage.player.speed == 1.0);
+        // The next film has only one.
+        stage.press(VK_NEXT);
+        stage.until(is_playing);
+        stage.press(VK_A);
+        assert_eq!(said(&stage).as_deref(), Some("다른 오디오 트랙이 없습니다"));
         drop(stage);
         end();
     }

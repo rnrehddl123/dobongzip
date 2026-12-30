@@ -76,6 +76,7 @@ struct Known {
     passwords: usize,
     recent: usize,
     books: usize,
+    films: usize,
 }
 
 impl Known {
@@ -91,6 +92,7 @@ impl Known {
             passwords: config::passwords().len(),
             recent: config::recent().len(),
             books: config::count_books(),
+            films: config::count_films(),
         }
     }
 }
@@ -338,8 +340,14 @@ impl Settings {
             config::forget_books();
             self.change(|k| k.books = 0);
         }
+        let films = count(&self.known, |k| k.films);
+        let detail = describe(films, |n| trf!("{n}편 · 보던 곳을 기억해 두었습니다"; "{} · with the place where you stopped", many(n as u64, "video")));
+        if page.action(tr("보던 동영상", "Videos being watched"), &detail, tr("지우기", "Clear"), films > Some(0)) {
+            config::forget_films();
+            self.change(|k| k.films = 0);
+        }
 
-        page.switch(All, tr("기록 남기지 않기", "Keep no history"), tr("최근에 연 것과 읽던 곳을 더는 적어 두지 않습니다", "Stops recording what you opened and where you stopped reading"), |c| &mut c.no_records);
+        page.switch(All, tr("기록 남기지 않기", "Keep no history"), tr("최근에 연 것과 보던 곳을 더는 적어 두지 않습니다", "Stops recording what you opened and where you stopped"), |c| &mut c.no_records);
 
         page.heading(tr("Windows와 함께 쓰기", "Working with Windows"));
         match &mut self.known {
@@ -572,6 +580,7 @@ fn videos(page: &mut Page, picked: &Picked) {
     page.heading(tr("동영상을 열 때", "Opening videos"));
     page.switch(All, tr("동영상도 여기서 보기", "Play videos here"), tr("압축을 풀지 않고 재생합니다 · 끄면 기본 앱으로 엽니다", "Plays them without extracting · if off, in the default app"), |c| &mut c.open_videos);
     page.switch(All, tr("반복해서 보기", "Repeat"), tr("끝까지 보면 처음부터 다시 재생합니다", "Starts over when the video ends"), |c| &mut c.video_loop);
+    page.switch(All, tr("보던 곳 기억하기", "Remember where I stopped"), tr("다음에 열면 그곳부터 이어서 재생합니다 · 1분이 넘는 동영상만", "Continues from there next time · only for videos longer than a minute"), |c| &mut c.remember_video);
     let percent = |n| format!("{n}%");
     page.number(All, tr("소리 크기", "Volume"), tr("보다가 휠을 굴리거나 ↑와 ↓를 눌러도 바뀝니다", "You can also turn the wheel or press ↑ and ↓ while watching"), &[20, 40, 60, 80, 100], percent, |c| &mut c.video_volume);
 
@@ -686,7 +695,7 @@ mod tests {
             let count = looks.clone();
             let is_read = settings.refresh(is_active, Waker::none(), move || {
                 count.fetch_add(1, Ordering::Relaxed);
-                Known { installed: None, is_alike: false, is_own: false, menu: false, programs: String::new(), passwords: 1, recent: 2, books: 3 }
+                Known { installed: None, is_alike: false, is_own: false, menu: false, programs: String::new(), passwords: 1, recent: 2, books: 3, films: 4 }
             });
             // Until it has been found, so that all of them are counted.
             while let Some(looking) = &settings.looking {
