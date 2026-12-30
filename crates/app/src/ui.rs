@@ -191,7 +191,9 @@ pub struct State {
     pub lend: Option<bool>,
     /// Asks a window that has begun small to be as large as any other from now on.
     pub grow: bool,
-    /// How much room a window that has begun small needs at the moment, if that is more than it has.
+    /// Temporarily shrinks a normal window to a compact size (e.g. for music), restoring it when cleared.
+    pub compact: Option<crate::window::Small>,
+    /// How much room a small or compact window needs at the moment, if that is more than it has.
     pub stretch: Option<(f32, f32)>,
     /// Size of the monitor in pixels.
     pub monitor: (u32, u32),

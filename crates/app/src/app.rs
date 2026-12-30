@@ -391,7 +391,7 @@ impl Start {
 }
 
 /// Whoever opens a song wants to hear it, and that does not take a large window.
-const FOR_MUSIC: Small = Small { width: 500.0, height: 165.0, min: (380.0, 148.0) };
+const FOR_MUSIC: Small = Small { width: 480.0, height: 156.0, min: (380.0, 148.0) };
 
 /// How large the window is for the pictures of one place.
 fn size_for(origin: &Origin, config: &Config) -> WindowSize {
@@ -2375,6 +2375,11 @@ impl View for App {
             ui.s.lend = Some(false);
         }
         ui.s.grow = self.needs_room();
+        let is_compact_music = matches!(&self.front, Some(Front::Player(player)) if player.is_music())
+            && self.dialog.is_none()
+            && self.work.is_none()
+            && self.loading.is_none();
+        ui.s.compact = is_compact_music.then_some(FOR_MUSIC);
         self.keep_title(ui);
     }
 

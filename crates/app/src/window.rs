@@ -172,6 +172,14 @@ struct Stretched {
     ask: (f32, f32),
 }
 
+#[derive(Clone, Copy)]
+struct Compacted {
+    before: RECT,
+    during: RECT,
+    was_zoomed: bool,
+    small: Small,
+}
+
 struct Window {
     hwnd: HWND,
     core: RefCell<Core>,
@@ -194,6 +202,8 @@ struct Window {
     pinned: Cell<bool>,
     /// It has begun small and still is.
     small: Cell<bool>,
+    /// Temporarily shrunk from a normal window (e.g. for music opened from a list).
+    compacted: Cell<Option<Compacted>>,
     /// What a small window was before it was stretched, what came of that, and the last size asked for.
     stretched: Cell<Option<Stretched>>,
     grip: Grip,
@@ -411,6 +421,7 @@ fn create(options: Options, make: impl FnOnce(Waker) -> Box<dyn View>) -> Result
             lent: Cell::new(false),
             pinned: Cell::new(false),
             small: Cell::new(is_small),
+            compacted: Cell::new(None),
             stretched: Cell::new(None),
             grip: Grip::default(),
             dark: Cell::new(None),
@@ -794,11 +805,12 @@ impl Window {
             let outgoing = core.view.take_drag();
             let close = std::mem::take(&mut core.state.close);
             let (lend, fullscreen, topmost) = (core.state.lend.take(), core.state.set_fullscreen.take(), core.state.set_topmost.take());
-            let (grow, stretch) = (std::mem::take(&mut core.state.grow), core.state.stretch.take());
+            let (grow, compact, stretch) = (std::mem::take(&mut core.state.grow), core.state.compact.take(), core.state.stretch.take());
             drop(core);
             if grow {
                 self.grow();
             }
+            self.compact(compact);
             self.stretch(stretch);
             if let Some(on) = lend {
                 self.lend(on);
@@ -1089,12 +1101,69 @@ impl Window {
         }
     }
 
+    /// Temporarily shrinks a normal window to a compact deck (e.g. when playing music from a folder or archive),
+    /// and restores its previous size when leaving.
+    fn compact(&self, wanted: Option<Small>) {
+        if self.small.get() || self.before_fullscreen.get().is_some() || unsafe { IsIconic(self.hwnd).as_bool() } {
+            return;
+        }
+        match (wanted, self.compacted.get()) {
+            (Some(small), None) => unsafe {
+                let was_zoomed = IsZoomed(self.hwnd).as_bool();
+                let mut before = RECT::default();
+                if was_zoomed {
+                    let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                    let _ = GetWindowPlacement(self.hwnd, &mut placement);
+                    let info = monitor_info(self.hwnd);
+                    before = on_screen(placement.rcNormalPosition, info.rcMonitor, info.rcWork);
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else if GetWindowRect(self.hwnd, &mut before).is_err() {
+                    return;
+                }
+                let dpi = GetDpiForWindow(self.hwnd);
+                let area = work_area(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
+                let ((frame_x, frame_y), scale) = (frame_size(dpi), dpi as f32 / 96.0);
+                let w = ((small.width * scale).round() as i32 + frame_x * 2).min(area.right - area.left);
+                let h = ((small.height * scale).round() as i32 + frame_y).min(area.bottom - area.top);
+                // Keep the top-left corner in place (clamped on screen) so the back button stays under the cursor.
+                let x = before.left.min(area.right - w).max(area.left);
+                let y = before.top.min(area.bottom - h).max(area.top);
+                let during = RECT { left: x, top: y, right: x + w, bottom: y + h };
+                self.compacted.set(Some(Compacted { before, during, was_zoomed, small }));
+                let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            },
+            (None, Some(Compacted { before, during, was_zoomed, .. })) => unsafe {
+                self.compacted.set(None);
+                self.stretched.set(None);
+                let is_zoomed = IsZoomed(self.hwnd).as_bool();
+                if !was_zoomed && is_zoomed {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                }
+                let mut now = RECT::default();
+                let (w, h) = (before.right - before.left, before.bottom - before.top);
+                let (x, y) = if !was_zoomed && !is_zoomed && GetWindowRect(self.hwnd, &mut now).is_ok() {
+                    let area = work_area(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
+                    let moved_x = before.left + (now.left - during.left);
+                    let moved_y = before.top + (now.top - during.top);
+                    (moved_x.min(area.right - w).max(area.left), moved_y.min(area.bottom - h).max(area.top))
+                } else {
+                    (before.left, before.top)
+                };
+                let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                if was_zoomed && !is_zoomed {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                }
+            },
+            _ => {}
+        }
+    }
+
     /// Gives a small window more room for as long as something needs that, and takes it back afterwards. Whoever makes it larger or
     /// smaller by hand in the meantime wants it like that.
     fn stretch(&self, wanted: Option<(f32, f32)>) {
         let is_free = unsafe { !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } && self.before_fullscreen.get().is_none();
         let previous = self.stretched.get();
-        if !self.small.get() || !is_free {
+        if (!self.small.get() && self.compacted.get().is_none()) || !is_free {
             return;
         }
         if let (Some(ask), Some(last)) = (wanted, previous) {
@@ -1136,6 +1205,9 @@ impl Window {
 
     /// The least size of the content.
     fn least(&self) -> (f32, f32) {
+        if let Some(compacted) = self.compacted.get() {
+            return compacted.small.min;
+        }
         self.options.small.filter(|_| self.small.get()).map_or(self.options.min, |small| small.min)
     }
 
@@ -1239,6 +1311,10 @@ impl Window {
 
     fn remember_place(&self) {
         let Some(save) = self.options.on_place.filter(|_| !self.small.get()) else { return };
+        if let Some(Compacted { before, was_zoomed, .. }) = self.compacted.get() {
+            save([before.left, before.top, before.right - before.left, before.bottom - before.top], was_zoomed && !self.lent.get());
+            return;
+        }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut rect = RECT::default();
         unsafe {
