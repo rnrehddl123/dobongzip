@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 612" width="880" height="612" role="img" aria-labelledby="title desc">
+<title id="title">도봉집 속도와 크기 비교</title>
+<desc id="desc">Silesia(파일 12개, 211.9MB)를 보통 단계로 압축하고 푼 시간과 압축한 크기. ZIP 압축: 도봉집 Full 0.19초 68.9MB(32.5%), B 0.20초 69.2MB(32.7%), 도봉집 Lite 0.93초 65.9MB(31.1%), 7-Zip 26.06 3.61초 65.6MB(31.0%), N 3.75초 65.6MB(31.0%). ZIP 풀기: 도봉집 Full 0.10초, B 0.17초, 도봉집 Lite 0.20초, N 0.74초, 7-Zip 26.06 0.76초. 7z 압축: B 11.9초 49.8MB(23.5%), 도봉집 Full 15.9초 49.6MB(23.4%), 도봉집 Lite 15.9초 49.6MB(23.4%), 7-Zip 26.06 15.9초 49.6MB(23.4%), N 16.0초 49.6MB(23.4%).</desc>
+<style>
+text{font-family:'Pretendard', 'Pretendard Variable', 'Malgun Gothic', 'Apple SD Gothic Neo', 'Segoe UI', sans-serif;fill:#EFF6F2}
+.t{font-size:23px;font-weight:700}
+.h{font-size:19px;font-weight:700}
+.n,.v{font-size:15.5px}
+.v{font-weight:600}
+.b{font-weight:700}
+.g{fill:#5BE5AF;font-weight:700}
+.s{font-size:14px;font-weight:400;fill:#A3AFAA}
+.z{font-size:14px;font-weight:600}
+.e{text-anchor:end}
+.m{text-anchor:middle}
+.card{fill:#171D1C;stroke:#2C3533}
+.lite{fill:#2B8468}
+.other{fill:#55605C}
+</style>
+<defs>
+<linearGradient id="full" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#3EDD99"/><stop offset="1" stop-color="#27B9D2"/></linearGradient>
+<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#0F1D21"/><stop offset="1" stop-color="#1A3233"/></linearGradient>
+<linearGradient id="far" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1F444A"/><stop offset="1" stop-color="#1A2F31"/></linearGradient>
+<linearGradient id="climb" x1=".55" y1="0" x2=".45" y2="1"><stop stop-color="#27826A"/><stop offset="1" stop-color="#1D4B4A"/></linearGradient>
+<linearGradient id="near" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#155446"/><stop offset="1" stop-color="#123C3A"/></linearGradient>
+<linearGradient id="skin" gradientUnits="userSpaceOnUse" x1="-12" y1="-117" x2="12" y2="-30"><stop offset="0" stop-color="#E8EEF2"/><stop offset=".28" stop-color="#DFEBED"/><stop offset=".6" stop-color="#CDEFE3"/><stop offset="1" stop-color="#B3E3D2"/></linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#FFE08A"/><stop offset="1" stop-color="#FFB92E"/></linearGradient>
+<linearGradient id="jacket" gradientUnits="userSpaceOnUse" x1="0" y1="-34" x2="0" y2="12"><stop stop-color="#22C196"/><stop offset="1" stop-color="#0B8488"/></linearGradient>
+<linearGradient id="cloud" gradientUnits="userSpaceOnUse" x1="0" y1="-6" x2="0" y2="38"><stop stop-color="#F6FCFB"/><stop offset="1" stop-color="#CFE6E6"/></linearGradient>
+<radialGradient id="glow"><stop stop-color="#FFE3A0" stop-opacity=".28"/><stop offset="1" stop-color="#FFE3A0" stop-opacity="0"/></radialGradient>
+<clipPath id="hero"><rect width="430" height="256" rx="18"/></clipPath>
+<filter id="soft" filterUnits="userSpaceOnUse" x="-100" y="-150" width="200" height="190"><feGaussianBlur stdDeviation="6"/></filter>
+<clipPath id="body"><path d="M-82 14C-82-8-75-26-63-46C-49-69-35-89-21-101C-8-112 12-112 25-101C38-89 52-69 65-46C76-26 82-8 82 14Z"/></clipPath>
+</defs>
+<g clip-path="url(#hero)">
+<rect width="430" height="256" fill="url(#sky)"/>
+<circle cx="205" cy="104" r="110" fill="url(#glow)"/>
+<circle cx="205" cy="104" r="19" fill="#FFE3A0"/>
+<path d="M-30 176.8C-15.3 176.8 -0.6 161.2 14.1 161.2C27.2 161.2 40.2 169 53.3 169C69.6 169 86 143 102.3 143C113.7 143 125.2 153.4 136.6 153.4C154.6 153.4 172.5 130 190.5 130C201.9 130 213.4 140.4 224.8 140.4C242.8 140.4 260.7 122.2 278.7 122.2C296.7 122.2 314.6 143 332.6 143C348.9 143 365.3 135.2 381.6 135.2C394.7 135.2 407.7 156 420.8 156C433.9 156 446.9 148.2 460 148.2V260H-30Z" fill="url(#far)"/>
+<path d="M-30 236C-18.9 236 -7.9 218 3.2 218C11.1 218 19 222 26.9 222C39.5 222 52.2 194 64.8 194C73.5 194 82.2 200 90.9 200C102.7 200 114.6 172 126.4 172C133.5 172 140.6 176 147.8 176C158 176 168.3 165.5 178.6 156C185.7 149.5 192.8 123.1 199.9 116C205.4 110.5 210.9 109 216.5 109C222 109 227.5 132 233.1 136C243.3 143.5 253.6 152 263.9 152C276.5 152 289.2 150.8 301.8 144C308.9 140.2 316 123 323.1 112C329.4 102.2 335.8 74 342.1 66C347.6 59 353.2 56 358.7 56C365 56 371.3 71.5 377.6 80C383.2 87.5 388.7 110.1 394.2 116C399.8 121.9 405.3 119 410.8 124C417.1 129.7 423.5 149.3 429.8 156C434.5 161 439.3 168 444 168V260H-30Z" fill="url(#climb)"/>
+<path d="M-30 226C-8.8 226 12.5 234.1 33.7 236.8C64.7 240.8 95.8 251.2 126.8 251.2C156.2 251.2 185.6 241.5 215 238.6C244.4 235.7 273.8 229.6 303.2 229.6C331 229.6 358.7 238.6 386.5 238.6C411 238.6 435.5 224.2 460 224.2V260H-30Z" fill="url(#near)"/>
+<g fill="#DDF3EE"><circle cx="232" cy="30" r="1.3" opacity=".7"/><circle cx="352" cy="38" r="1.6" opacity=".8"/><circle cx="398" cy="66" r="1.2" opacity=".6"/><circle cx="378" cy="22" r="1.1" opacity=".5"/><circle cx="36" cy="124" r="1.3" opacity=".5"/><circle cx="104" cy="116" r="1.1" opacity=".5"/></g>
+<g stroke="#CFE9E8" stroke-width="4" stroke-linecap="round" fill="none" opacity=".8"><path d="M106 170H172"/><path d="M134 187H184"/><path d="M92 204H168"/></g>
+<g transform="translate(66 178) scale(0.95)"><g transform="translate(0 3.5)" fill="#86B3B7"><circle cx="-13" cy="1" r="8"/><circle cx="0" cy="-4" r="11"/><circle cx="13" cy="1" r="8"/><rect x="-24" y="-1" width="48" height="12" rx="6"/></g><g fill="#F6FCFB"><circle cx="-13" cy="1" r="8"/><circle cx="0" cy="-4" r="11"/><circle cx="13" cy="1" r="8"/><rect x="-24" y="-1" width="48" height="12" rx="6"/></g></g>
+<g transform="translate(134 143) scale(0.62)"><g transform="translate(0 3.5)" fill="#86B3B7"><circle cx="-13" cy="1" r="8"/><circle cx="0" cy="-4" r="11"/><circle cx="13" cy="1" r="8"/><rect x="-24" y="-1" width="48" height="12" rx="6"/></g><g fill="#F6FCFB"><circle cx="-13" cy="1" r="8"/><circle cx="0" cy="-4" r="11"/><circle cx="13" cy="1" r="8"/><rect x="-24" y="-1" width="48" height="12" rx="6"/></g></g>
+<ellipse cx="300" cy="245" rx="70" ry="4.5" fill="#04191A" opacity=".25"/>
+<g transform="translate(298 180) rotate(-5)">
+<path d="M2-106V-139" stroke="#E9B44C" stroke-width="3" stroke-linecap="round"/>
+<path d="M1-139C-7-145-14-133-27-138C-25-133-25-128-27-122C-14-117-7-128 1-123Z" fill="#FF7A45"/>
+<g clip-path="url(#body)">
+<path d="M-82 14C-82-8-75-26-63-46C-49-69-35-89-21-101C-8-112 12-112 25-101C38-89 52-69 65-46C76-26 82-8 82 14Z" fill="url(#skin)"/>
+<g filter="url(#soft)" fill="none" stroke-width="13" stroke-linecap="round">
+<path d="M27-99C40-87 53-68 66-46C77-26 83-8 83 14" stroke="#7FAFBB" opacity=".58"/>
+<path d="M-80-6C-76-24-64-46-60-52C-47-72-34-90-20-101C-13-107-6-109 0-109" stroke="#FFFFFF" stroke-width="9" opacity=".7"/>
+</g>
+<path d="M-88-38C-46-22 46-22 88-38V30H-88Z" fill="url(#jacket)"/>
+<path d="M65-34C72-18 73 2 69 20H92V-42Z" fill="#075B62" opacity=".2" filter="url(#soft)"/>
+<path d="M-88-38C-46-22 46-22 88-38" stroke="#7CEBC4" stroke-width="6" fill="none"/>
+</g>
+<g fill="#D9FBEF"><rect x="-5" y="-14" width="5" height="2.4" rx=".9"/><rect x="0" y="-10.2" width="5" height="2.4" rx=".9"/><rect x="-5" y="-6.4" width="5" height="2.4" rx=".9"/><rect x="0" y="-2.6" width="5" height="2.4" rx=".9"/><rect x="-5" y="1.2" width="5" height="2.4" rx=".9"/><rect x="0" y="5" width="5" height="2.4" rx=".9"/></g>
+<g transform="rotate(10 0 -25)"><rect x="-4.5" y="-26" width="9" height="15" rx="4.2" fill="url(#gold)"/><rect x="-1.7" y="-19.5" width="3.4" height="5" rx="1.7" fill="#A86A00"/></g>
+<rect x="-8.5" y="-33" width="17" height="11.5" rx="4.6" fill="url(#gold)"/>
+<g fill="#143C36"><ellipse cx="-17" cy="-53" rx="5.8" ry="7"/><ellipse cx="23" cy="-53" rx="5.8" ry="7"/></g>
+<g fill="#FFF"><circle cx="-15" cy="-56" r="2.3"/><circle cx="25" cy="-56" r="2.3"/><circle cx="-19" cy="-50" r="1.1"/><circle cx="21" cy="-50" r="1.1"/></g>
+<g fill="#FF8F85" opacity=".6"><ellipse cx="-31" cy="-43" rx="7" ry="4.3"/><ellipse cx="37" cy="-43" rx="7" ry="4.3"/></g>
+<path d="M-4-49.5C0-48 6-48 10-49.5C10-36-4-36-4-49.5Z" fill="#143C36" stroke="#143C36" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M-1.3-42.5C1-45 5-45 7.3-42.5C5.5-38.7.5-38.7-1.3-42.5Z" fill="#FF8F85"/>
+<g transform="translate(0 6)" fill="#86B3B7"><circle cx="-99" cy="27" r="10"/><circle cx="-79" cy="20" r="17"/><circle cx="-49" cy="8" r="21"/><circle cx="-15" cy="20" r="17"/><circle cx="17" cy="20" r="17"/><circle cx="50" cy="8" r="23"/><circle cx="80" cy="18" r="19"/><rect x="-99" y="24" width="179" height="13"/><rect x="-79" y="14" width="159" height="20"/></g>
+<g fill="url(#cloud)"><circle cx="-99" cy="27" r="10"/><circle cx="-79" cy="20" r="17"/><circle cx="-49" cy="8" r="21"/><circle cx="-15" cy="20" r="17"/><circle cx="17" cy="20" r="17"/><circle cx="50" cy="8" r="23"/><circle cx="80" cy="18" r="19"/><rect x="-99" y="24" width="179" height="13"/><rect x="-79" y="14" width="159" height="20"/></g>
+<g stroke="#A9CBCE" stroke-width="2.6" stroke-linecap="round" fill="none"><path d="M-34 21C-38 26-45 28-51 26"/><path d="M66 23C61 28 54 30 48 27"/><path d="M0 32C-4 35-9 36-14 34"/></g>
+</g>
+</g>
+<rect x=".5" y=".5" width="429" height="255" rx="18" fill="none" stroke="#EFF6F2" stroke-opacity=".12"/>
+<text x="24" y="44" class="t">압축하고 푼 시간</text>
+<text x="24" y="70" class="s">Silesia 12개 · 211.9MB</text>
+<text x="24" y="91" class="s">'보통' 단계</text>
+<g transform="translate(450 0)">
+<rect x=".5" y=".5" width="429" height="255" rx="18" class="card"/>
+<text x="24" y="39" class="h">ZIP 압축<tspan dx="10" class="s">↓ 짧을수록 빠름</tspan></text>
+<text x="406" y="39" class="s e">크기</text>
+<text x="24" y="81.5" class="n b">도봉집 Full</text>
+<rect x="122" y="68" width="5.17" height="16" rx="2.58" fill="url(#full)"/>
+<text x="135.2" y="81.5" class="v g">0.19초</text>
+<text x="354" y="81.5" class="z e">68.9MB</text>
+<text x="406" y="81.5" class="s e">32.5%</text>
+<text x="24" y="117.5" class="n">B</text>
+<rect x="122" y="104" width="5.44" height="16" rx="2.72" class="other"/>
+<text x="135.4" y="117.5" class="v">0.20초</text>
+<text x="354" y="117.5" class="z e">69.2MB</text>
+<text x="406" y="117.5" class="s e">32.7%</text>
+<text x="24" y="153.5" class="n b">도봉집 Lite</text>
+<rect x="122" y="140" width="25.30" height="16" rx="5.00" class="lite"/>
+<text x="155.3" y="153.5" class="v">0.93초</text>
+<text x="354" y="153.5" class="z e">65.9MB</text>
+<text x="406" y="153.5" class="s e">31.1%</text>
+<text x="24" y="189.5" class="n">7-Zip 26.06</text>
+<rect x="122" y="176" width="98.19" height="16" rx="5.00" class="other"/>
+<text x="228.2" y="189.5" class="v">3.61초</text>
+<text x="354" y="189.5" class="z e">65.6MB</text>
+<text x="406" y="189.5" class="s e">31.0%</text>
+<text x="24" y="225.5" class="n">N</text>
+<rect x="122" y="212" width="102.00" height="16" rx="5.00" class="other"/>
+<text x="232.0" y="225.5" class="v">3.75초</text>
+<text x="354" y="225.5" class="z e">65.6MB</text>
+<text x="406" y="225.5" class="s e">31.0%</text>
+</g>
+<g transform="translate(0 276)">
+<rect x=".5" y=".5" width="429" height="255" rx="18" class="card"/>
+<text x="24" y="39" class="h">ZIP 풀기<tspan dx="10" class="s">↓ 짧을수록 빠름</tspan></text>
+<text x="24" y="81.5" class="n b">도봉집 Full</text>
+<rect x="122" y="68" width="27.63" height="16" rx="5.00" fill="url(#full)"/>
+<text x="157.6" y="81.5" class="v g">0.10초</text>
+<text x="24" y="117.5" class="n">B</text>
+<rect x="122" y="104" width="46.97" height="16" rx="5.00" class="other"/>
+<text x="177.0" y="117.5" class="v">0.17초</text>
+<text x="24" y="153.5" class="n b">도봉집 Lite</text>
+<rect x="122" y="140" width="55.26" height="16" rx="5.00" class="lite"/>
+<text x="185.3" y="153.5" class="v">0.20초</text>
+<text x="24" y="189.5" class="n">N</text>
+<rect x="122" y="176" width="204.47" height="16" rx="5.00" class="other"/>
+<text x="334.5" y="189.5" class="v">0.74초</text>
+<text x="24" y="225.5" class="n">7-Zip 26.06</text>
+<rect x="122" y="212" width="210.00" height="16" rx="5.00" class="other"/>
+<text x="340.0" y="225.5" class="v">0.76초</text>
+</g>
+<g transform="translate(450 276)">
+<rect x=".5" y=".5" width="429" height="255" rx="18" class="card"/>
+<text x="24" y="39" class="h">7z 압축<tspan dx="10" class="s">↓ 짧을수록 빠름</tspan></text>
+<text x="406" y="39" class="s e">크기</text>
+<text x="24" y="81.5" class="n">B</text>
+<rect x="122" y="68" width="75.86" height="16" rx="5.00" class="other"/>
+<text x="205.9" y="81.5" class="v">11.9초</text>
+<text x="354" y="81.5" class="z e">49.8MB</text>
+<text x="406" y="81.5" class="s e">23.5%</text>
+<text x="24" y="117.5" class="n b">도봉집 Full</text>
+<rect x="122" y="104" width="101.36" height="16" rx="5.00" fill="url(#full)"/>
+<text x="231.4" y="117.5" class="v g">15.9초</text>
+<text x="354" y="117.5" class="z e">49.6MB</text>
+<text x="406" y="117.5" class="s e">23.4%</text>
+<text x="24" y="153.5" class="n b">도봉집 Lite</text>
+<rect x="122" y="140" width="101.36" height="16" rx="5.00" class="lite"/>
+<text x="231.4" y="153.5" class="v">15.9초</text>
+<text x="354" y="153.5" class="z e">49.6MB</text>
+<text x="406" y="153.5" class="s e">23.4%</text>
+<text x="24" y="189.5" class="n">7-Zip 26.06</text>
+<rect x="122" y="176" width="101.36" height="16" rx="5.00" class="other"/>
+<text x="231.4" y="189.5" class="v">15.9초</text>
+<text x="354" y="189.5" class="z e">49.6MB</text>
+<text x="406" y="189.5" class="s e">23.4%</text>
+<text x="24" y="225.5" class="n">N</text>
+<rect x="122" y="212" width="102.00" height="16" rx="5.00" class="other"/>
+<text x="232.0" y="225.5" class="v">16.0초</text>
+<text x="354" y="225.5" class="z e">49.6MB</text>
+<text x="406" y="225.5" class="s e">23.4%</text>
+</g>
+<g transform="translate(0 552)">
+<rect x=".5" y=".5" width="879" height="59" rx="18" class="card"/>
+<text x="440" y="26" class="s m">기본 단계('알아서')의 ZIP 압축: 도봉집 Full 0.18초, Lite 0.27초</text>
+<text x="440" y="46" class="s m">개인 컴퓨터 한 대에서 잰 값 · 막대의 눈금은 그래프마다 다름 · 크기의 %는 원본 211.9MB가 100%</text>
+</g>
+</svg>
