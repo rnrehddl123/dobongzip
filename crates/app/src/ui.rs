@@ -150,6 +150,8 @@ pub enum Cursor {
     Hand,
     Text,
     Grab,
+    /// Something can be made wider or narrower here.
+    SizeWE,
     Hidden,
 }
 

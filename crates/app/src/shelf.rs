@@ -1,5 +1,6 @@
 //! The listing page: a folder on disk or an archive, as a list or as a gallery.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::app::{crumb_row, slim_title_bar, title_bar, Common, Go, Step, Then, BAR, SLIM};
 use crate::comic;
 use crate::command::{self, Facts, Where};
-use crate::config::{self, Config, Design, NewFolder, ViewMode};
+use crate::config::{self, ColumnWidths, Config, Design, NewFolder, ViewMode};
 use crate::content::{Column, Content, Totals};
 use crate::edit::Edit;
 use crate::epub::is_book_file;
@@ -22,6 +23,7 @@ use crate::factsview::Copied;
 use crate::forms::{Dialog, ExtractForm};
 use crate::gfx::{Align, Color, Font, Rect};
 use crate::icons::chip;
+use crate::infoform::InfoForm;
 use crate::job::{extract_options, ExtractRequest, Request};
 use crate::loader::{Detail, Loader, Preview};
 use crate::media;
@@ -35,7 +37,7 @@ use crate::task::Task;
 use crate::theme::{icon, Theme, BODY, SMALL, SMALL_STRONG, TITLE};
 use crate::toolbar::{self, Hit};
 use crate::tree::{kind_of, kind_of_file, Kind};
-use crate::ui::{id, Id, Key, Look, Menu, MenuItem, MenuResult, Ui};
+use crate::ui::{id, Cursor, Id, Key, Look, Menu, MenuItem, MenuResult, Ui};
 use crate::viewer::{Album, Begin, Origin};
 use crate::window::Waker;
 
@@ -127,6 +129,37 @@ struct Forecast {
     /// Name of the folder that everything goes to, if there is one.
     place: Option<String>,
     free: Option<u64>,
+}
+
+/// A column of the classic design whose left edge follows the mouse. Whatever is on its right stays where it is, and the name takes what
+/// is left. That way the edge is always where the mouse is.
+struct Resizing {
+    column: Column,
+    /// Where the mouse was when it began, and the width of the column then.
+    from: f32,
+    width: f32,
+    /// How wide it may get, so that something is left for the name.
+    most: f32,
+    /// All others that could be seen then, as wide as they were. None of them comes or goes meanwhile.
+    shown: Vec<(Column, f32)>,
+    before: ColumnWidths,
+}
+
+impl Resizing {
+    fn widths(&self, mouse: f32) -> ColumnWidths {
+        let mut widths = self.before;
+        if mouse == self.from {
+            return widths;
+        }
+        // In a narrow window some of them have given way. What can be seen is what somebody means.
+        for (column, width) in &self.shown {
+            if *width != width_of(*column, &widths) {
+                set_width(&mut widths, *column, *width);
+            }
+        }
+        set_width(&mut widths, self.column, (self.width + self.from - mouse).clamp(LIMITS.0, self.most));
+        widths
+    }
 }
 
 /// What it takes to watch a film out of an archive.
@@ -245,6 +278,8 @@ pub struct Shelf {
     view: Rect,
     /// Columns of the classic design, by their place in a row.
     columns: Vec<(Column, Rect)>,
+    /// The one that somebody is making wider or narrower.
+    resizing: Option<Resizing>,
     /// The design of the last frame of this folder, and what to hold on to when it changes.
     design: Option<Design>,
     anchor: Option<Anchor>,
@@ -270,7 +305,7 @@ pub struct Shelf {
     /// Whether there is any picture in the archive. Looking for one takes a while in large archives.
     has_pictures: bool,
     /// The film that the button at the bottom speaks of, for this version of the content.
-    first: Option<(u64, Option<u32>)>,
+    first: Cell<Option<(u64, Option<u32>)>>,
     /// When the free memory was looked at, and how much there was.
     free: Option<(f64, u64)>,
     forecast: Option<Result<Forecast, Task<Forecast>>>,
@@ -322,6 +357,7 @@ impl Shelf {
             page: 1,
             view: Rect::default(),
             columns: Vec::new(),
+            resizing: None,
             design: None,
             anchor: None,
             below: Rect::default(),
@@ -335,7 +371,7 @@ impl Shelf {
             released: false,
             films,
             has_pictures,
-            first: None,
+            first: Cell::new(None),
             free: None,
             forecast,
         };
@@ -403,7 +439,7 @@ impl Shelf {
         self.rests = false;
         self.films = films(&place);
         self.has_pictures = tree.cover(0).is_some();
-        self.first = None;
+        self.first.set(None);
         self.content.renew(tree, info(&place), folder);
         self.forecast = forecast(&place, self.waker);
         self.place = place;
@@ -900,8 +936,9 @@ impl Shelf {
         let mut view = if is_classic { card } else { card.inset(1.0) };
         if !gallery && !self.content.rows.is_empty() {
             if is_classic {
-                self.columns = classic_columns(view.w - BAR_WIDTH, self.bundle().is_some());
-                self.classic_headings(ui, view.cut_top(LINE, 0.0), view.bottom());
+                self.resize(ui, &mut common.config);
+                self.columns = classic_columns(view.w - BAR_WIDTH, self.wanted_columns(&common.config));
+                self.classic_headings(ui, view.cut_top(LINE, 0.0), view.bottom(), &mut common.config);
             } else {
                 self.headings(ui, view.cut_top(33.0, 0.0));
             }
@@ -1028,14 +1065,17 @@ impl Shelf {
     }
 
     /// The same for the classic design, where lines between the columns go on down to `bottom`.
-    fn classic_headings(&mut self, ui: &mut Ui, area: Rect, bottom: f32) {
+    fn classic_headings(&mut self, ui: &mut Ui, area: Rect, bottom: f32, config: &mut Config) {
         let (c, t, edge) = (ui.c, ui.t, ui.style.edge(ui.c));
+        // Below all others, for what is left at the end of the row.
+        let mut asks = ui.touch(id("headings"), area).right;
         c.fill(area, 0.0, t.text.fade(0.035));
         c.fill(Rect::new(area.x, c.snap(area.bottom()) - edge, area.w, edge), 0.0, t.text.fade(0.14));
         for (column, place) in self.columns.clone() {
             let rect = place.moved(area.x, area.y);
             let id = id(("column", column as u8));
             let touch = ui.touch(id, rect);
+            asks |= touch.right;
             if touch.hovered {
                 c.fill(rect, 0.0, t.hover);
             }
@@ -1050,16 +1090,106 @@ impl Shelf {
             if is_right(column) {
                 inner = Rect { x: (inner.right() - width).max(inner.x), ..inner };
             }
-            c.text(Rect { w: width + 2.0, ..inner }, label, font, Align::Left, if is_current || touch.hovered { t.text } else { t.dim });
+            c.text(Rect { w: (width + 2.0).min(rect.right() - inner.x), ..inner }, label, font, Align::Left, if is_current || touch.hovered { t.text } else { t.dim });
             if is_current {
                 let glyph = if self.content.descending { icon::SORT_DOWN } else { icon::SORT_UP };
                 let x = if is_right(column) { inner.x - 14.0 } else { inner.x + width + 5.0 };
-                c.icon(Rect::new(x, rect.y, 10.0, rect.h), glyph, 8.0, t.accent);
+                if x >= rect.x && x + 10.0 <= rect.right() {
+                    c.icon(Rect::new(x, rect.y, 10.0, rect.h), glyph, 8.0, t.accent);
+                }
             }
             if touch.clicked {
                 self.content.sort_by(column);
             }
         }
+        for (column, place) in self.columns.clone().into_iter().skip(1) {
+            asks |= self.divider(ui, column, place.moved(area.x, area.y), config);
+        }
+        if asks && self.menu.is_none() {
+            self.menu = Some(Menu::at(ui.s.input.mouse, self.column_menu(config)));
+        }
+    }
+
+    /// The left edge of a heading, which can be pulled. A double click makes its column as wide as usual again. True if somebody wants to
+    /// have the menu there.
+    fn divider(&mut self, ui: &mut Ui, column: Column, rect: Rect, config: &mut Config) -> bool {
+        const REACH: f32 = 4.0;
+        let touch = ui.touch(id(("divider", column as u8)), Rect::new(rect.x - REACH, rect.y, 2.0 * REACH, rect.h));
+        if touch.hovered || touch.held {
+            ui.s.cursor = Cursor::SizeWE;
+            ui.c.fill(Rect::new(ui.c.snap(rect.x) - 1.0, rect.y, 2.0, rect.h), 0.0, ui.t.accent);
+        }
+        if touch.double {
+            if config.column_widths.0[column as usize] != 0 {
+                config.column_widths.0[column as usize] = 0;
+                config::save_columns(config.column_widths, config.hidden_columns);
+            }
+        } else if touch.pressed && ui.s.input.down {
+            let name = self.columns[0].1.w;
+            self.resizing = Some(Resizing {
+                column,
+                from: ui.s.input.mouse.0,
+                width: rect.w,
+                most: (rect.w + (name - LEAST_NAME).max(0.0)).min(LIMITS.1).max(LIMITS.0),
+                shown: self.columns.iter().skip(1).map(|(column, place)| (*column, place.w)).collect(),
+                before: config.column_widths,
+            });
+        }
+        touch.right
+    }
+
+    /// Keeps the edge of a column at the mouse until somebody lets go of it.
+    fn resize(&mut self, ui: &Ui, config: &mut Config) {
+        let Some(resizing) = &self.resizing else { return };
+        let input = &ui.s.input;
+        // Where the mouse is after something else has taken it away means nothing, and neither does a place outside of everything.
+        if !input.cancelled && (input.down || input.released) && input.mouse.0 > -5000.0 {
+            config.column_widths = resizing.widths(input.mouse.0);
+        }
+        if !input.down {
+            if config.column_widths != resizing.before {
+                config::save_columns(config.column_widths, config.hidden_columns);
+            }
+            self.resizing = None;
+        }
+    }
+
+    /// All but the name, as wide as somebody wants them to be.
+    fn wanted_columns(&self, config: &Config) -> Vec<(Column, f32)> {
+        let is_there = |column: &Column| match &self.resizing {
+            Some(resizing) => resizing.shown.iter().any(|(shown, _)| shown == column),
+            None => !is_hidden(*column, config),
+        };
+        own_columns(self.bundle().is_some()).skip(1).filter(is_there).map(|column| (column, width_of(column, &config.column_widths))).collect()
+    }
+
+    /// Which columns there are, for the right mouse button on their headings.
+    fn column_menu(&self, config: &Config) -> Vec<MenuItem> {
+        let columns = || own_columns(self.bundle().is_some());
+        let mut items: Vec<MenuItem> = columns()
+            .map(|column| MenuItem::new(command::COLUMN + column as u32, None, heading(column)).checked(!is_hidden(column, config)).enabled(column != Column::Name))
+            .collect();
+        let is_changed = columns().any(|column| is_hidden(column, config) || config.column_widths.0[column as usize] != 0);
+        items.extend([MenuItem::separator(), MenuItem::new(command::RESET_COLUMNS, None, tr("기본값으로 되돌리기", "Reset columns")).enabled(is_changed)]);
+        items
+    }
+
+    /// What was chosen there. In a folder, whatever only an archive has stays as it is.
+    fn change_columns(&mut self, command: u32, config: &mut Config) {
+        for column in own_columns(self.bundle().is_some()).skip(1) {
+            let bit = 1 << column as u32;
+            if command == command::RESET_COLUMNS {
+                config.hidden_columns &= !bit;
+                config.column_widths.0[column as usize] = 0;
+            } else if command == command::COLUMN + column as u32 {
+                config.hidden_columns ^= bit;
+                if is_hidden(column, config) && self.content.column == column {
+                    // Nobody could see any more what the list is sorted by.
+                    self.content.sort_by(Column::Name);
+                }
+            }
+        }
+        config::save_columns(config.column_widths, config.hidden_columns);
     }
 
     fn classic_row(&mut self, ui: &mut Ui, i: usize, rect: Rect, common: &mut Common) {
@@ -1144,7 +1274,7 @@ impl Shelf {
     fn highlight(&mut self, ui: &mut Ui, i: usize, rect: Rect, radius: f32) {
         let node = self.content.rows[i];
         let t = ui.t;
-        let over = ui.is_over(rect) && self.pressed.is_none_or(|(row, _)| row == i);
+        let over = ui.is_over(rect) && self.resizing.is_none() && self.pressed.is_none_or(|(row, _)| row == i);
         let hover = ui.glide(self.key ^ id(("over", node)), over as u8 as f32, 0.12);
         if self.content.is_selected(node) {
             // Neighbouring selected rows form one block.
@@ -1410,18 +1540,18 @@ impl Shelf {
             return chosen;
         }
         let inside = || nodes.iter().filter(|n| tree.get(**n).is_dir()).find_map(|n| tree.first_video(*n));
-        // Nothing chosen at all: one from the folder that is shown.
-        chosen.or_else(inside).or_else(|| tree.first_video(self.content.folder)).or_else(|| self.films.first().copied())
+        // Nothing chosen at all: one from the folder that is shown. If there is none in it, nobody expects one from somewhere else.
+        chosen.or_else(inside).or_else(|| tree.first_video(self.content.folder))
     }
 
     /// The same for what is chosen now. Looking for it takes a while in large archives, so that is not done in every frame.
-    fn next_film(&mut self) -> Option<u32> {
+    fn next_film(&self) -> Option<u32> {
         let version = self.content.version;
-        if let Some((_, film)) = self.first.filter(|(own, _)| *own == version) {
+        if let Some((_, film)) = self.first.get().filter(|(own, _)| *own == version) {
             return film;
         }
         let film = self.first_film(&self.content.chosen);
-        self.first = Some((version, film));
+        self.first.set(Some((version, film)));
         film
     }
 
@@ -1480,6 +1610,9 @@ impl Shelf {
         }
         if ui.key_with(VK_W, true, false) {
             ui.s.close = true;
+        }
+        if ui.key_with(VK_RETURN, false, true) {
+            *go = self.command(command::ARCHIVE_INFO, config);
         }
         if ui.key_with(VK_O, true, false) {
             *go = self.command(command::OPEN_FILE, config);
@@ -1699,7 +1832,8 @@ impl Shelf {
                     comment: !bundle.info.comment.trim().is_empty(),
                     encoding: bundle.code_page.or(bundle.info.code_page).is_some(),
                     pictures: self.has_pictures,
-                    films: films(!self.films.is_empty()),
+                    // Those of other folders in there are not what somebody sees.
+                    films: films(self.next_film().is_some()),
                     reads: book || self.has_chosen_book(config),
                     ..facts
                 }
@@ -1803,6 +1937,7 @@ impl Shelf {
             (command::UNLOCK, _) => Some(Go::Unlock(None)),
             (command::TEST, place) => Some(Go::Jobs(vec![Request::Test(place.path().to_path_buf())])),
             (command::ADD, _) => Some(Go::PickAdditions),
+            (command::ARCHIVE_INFO, Place::Archive(bundle)) => Some(Go::Ask(Dialog::Info(Box::new(InfoForm::new(bundle, path_of(bundle)))))),
             (command::COMMENT, Place::Archive(bundle)) => Some(Go::Ask(Dialog::notice(tr("압축파일 설명", "Archive comment"), &bundle.info.comment))),
             (command::COMPRESS, Place::Folder(folder)) => {
                 let sources = if chosen.is_empty() { vec![folder.path.clone()] } else { folder.paths(&chosen) };
@@ -1892,23 +2027,13 @@ impl Shelf {
             parts.push(folder.name.clone());
             at = folder.parent;
         }
-        // An inner archive lies in a temporary folder, which is nobody's business.
-        let mut own = bundle;
-        while let Some(inside) = &own.inside {
-            if inside.member.is_empty() {
-                parts.push(own.info.file_name());
-            } else {
-                parts.push(inside.member.replace('/', "\\"));
-            }
-            own = &inside.outer;
-        }
-        parts.push(own.info.path.to_string_lossy().into_owned());
+        parts.push(path_of(bundle));
         parts.reverse();
         parts.join("\\")
     }
 
     /// What a button of the toolbar opens.
-    fn tool_menu(&mut self, menu: u32, config: &Config) -> Vec<MenuItem> {
+    fn tool_menu(&self, menu: u32, config: &Config) -> Vec<MenuItem> {
         let mut facts = self.facts(config);
         let in_archive = facts.at == Where::Archive;
         match menu {
@@ -1939,7 +2064,8 @@ impl Shelf {
                 if in_archive {
                     items.push(MenuItem::separator());
                     items.push(menu_item(&facts, command::UNLOCK, Some(icon::LOCK), ""));
-                    items.push(menu_item(&facts, command::COMMENT, Some(icon::INFO), ""));
+                    items.push(menu_item(&facts, command::COMMENT, Some(icon::DOCUMENT), ""));
+                    items.push(menu_item(&facts, command::ARCHIVE_INFO, Some(icon::INFO), "Alt+Enter"));
                 } else {
                     items.push(menu_item(&facts, command::PRIVATE, Some(icon::EYE_OFF), ""));
                     items.push(MenuItem::separator());
@@ -1978,8 +2104,9 @@ impl Shelf {
                 }
                 items.push(MenuItem::new(command::TEST, Some(icon::TEST), tr("이상 없는지 검사", "Test for errors")));
                 if !bundle.info.comment.trim().is_empty() {
-                    items.push(MenuItem::new(command::COMMENT, Some(icon::INFO), tr("설명 보기", "View comment")));
+                    items.push(MenuItem::new(command::COMMENT, Some(icon::DOCUMENT), tr("설명 보기", "View comment")));
                 }
+                items.push(MenuItem::new(command::ARCHIVE_INFO, Some(icon::INFO), tr("압축파일 정보", "Archive info")).hint("Alt+Enter"));
                 if bundle.inside.is_none() {
                     items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER), tr("탐색기에서 보기", "Show in Explorer")));
                 }
@@ -1997,11 +2124,15 @@ impl Shelf {
         items
     }
 
-    fn menus(&mut self, ui: &mut Ui, common: &Common, go: &mut Option<Go>) {
+    fn menus(&mut self, ui: &mut Ui, common: &mut Common, go: &mut Option<Go>) {
         let Some(menu) = &mut self.menu else { return };
         match menu.frame(ui) {
             MenuResult::Open => {}
             MenuResult::Closed => self.menu = None,
+            MenuResult::Chosen(command @ command::COLUMN..=command::RESET_COLUMNS) => {
+                self.menu = None;
+                self.change_columns(command, &mut common.config);
+            }
             MenuResult::Chosen(command) => {
                 self.menu = None;
                 // The menu may have been made with settings of another window. The design is the one that can be seen.
@@ -2234,6 +2365,18 @@ fn foresee(info: &ArchiveInfo, config: &Config, target: &Path) -> Forecast {
     Forecast { output, is_file, place, free: free_space(target) }
 }
 
+/// Where an archive is: the outermost one, and those inside of it. An inner archive lies in a temporary folder, which is nobody's business.
+fn path_of(bundle: &Bundle) -> String {
+    let (mut own, mut parts) = (bundle, Vec::new());
+    while let Some(inside) = &own.inside {
+        parts.push(if inside.member.is_empty() { own.info.file_name() } else { inside.member.replace('/', "\\") });
+        own = &inside.outer;
+    }
+    parts.push(own.info.path.to_string_lossy().into_owned());
+    parts.reverse();
+    parts.join("\\")
+}
+
 /// Name, date and size in a row. Narrow windows go without the date.
 fn column_places(mut row: Rect) -> [Rect; 3] {
     row = row.inset_xy(10.0, 0.0);
@@ -2258,15 +2401,58 @@ struct NameSizes {
     symbol: f32,
 }
 
-/// The columns that have room in a row this wide. The name keeps enough of it, and what matters least goes first.
-fn classic_columns(width: f32, is_archive: bool) -> Vec<(Column, Rect)> {
-    const WIDTHS: [(Column, f32); 6] =
-        [(Column::Size, 84.0), (Column::Packed, 84.0), (Column::Ratio, 64.0), (Column::Modified, 126.0), (Column::Method, 104.0), (Column::Crc, 82.0)];
-    const LEAST: f32 = 180.0;
-    let mut others: Vec<_> = WIDTHS.into_iter().filter(|(column, _)| is_archive || !column.is_extra()).collect();
+/// So much of a row belongs to the name as long as anything else can give way.
+const LEAST_NAME: f32 = 180.0;
+/// How narrow and how wide any other column can be made.
+const LIMITS: (f32, f32) = (48.0, 400.0);
+
+/// The ones that a folder or an archive has, the name first.
+fn own_columns(is_archive: bool) -> impl Iterator<Item = Column> {
+    Column::ALL.into_iter().filter(move |column| is_archive || !column.is_extra())
+}
+
+/// The name is always there.
+fn is_hidden(column: Column, config: &Config) -> bool {
+    column != Column::Name && config.hidden_columns & 1 << column as u32 != 0
+}
+
+/// Until somebody has made it wider or narrower. The name takes what is left.
+fn usual_width(column: Column) -> f32 {
+    match column {
+        Column::Name => 0.0,
+        Column::Size | Column::Packed => 84.0,
+        Column::Ratio => 64.0,
+        Column::Modified => 126.0,
+        Column::Method => 104.0,
+        Column::Crc => 82.0,
+    }
+}
+
+fn width_of(column: Column, widths: &ColumnWidths) -> f32 {
+    match widths.0[column as usize] {
+        0 => usual_width(column),
+        own => (own as f32).clamp(LIMITS.0, LIMITS.1),
+    }
+}
+
+/// One that is as wide as usual is not worth writing down.
+fn set_width(widths: &mut ColumnWidths, column: Column, width: f32) {
+    let width = width.round();
+    widths.0[column as usize] = if width == usual_width(column) { 0 } else { width as u16 };
+}
+
+/// The columns that have room in a row this wide, `others` being all but the name. The name keeps enough of it. Whatever is wider than
+/// usual gives that back first, and then what matters least goes away.
+fn classic_columns(width: f32, mut others: Vec<(Column, f32)>) -> Vec<(Column, Rect)> {
     let name = |others: &[(Column, f32)]| width - others.iter().map(|(_, w)| w).sum::<f32>();
+    let mut missing = LEAST_NAME - name(&others);
+    for (column, w) in others.iter_mut().rev() {
+        let back = missing.clamp(0.0, (*w - usual_width(*column)).max(0.0));
+        *w -= back;
+        missing -= back;
+    }
     for column in [Column::Crc, Column::Method, Column::Ratio, Column::Packed, Column::Modified] {
-        if name(&others) >= LEAST {
+        if name(&others) >= LEAST_NAME {
             break;
         }
         others.retain(|(own, _)| *own != column);
@@ -2275,7 +2461,6 @@ fn classic_columns(width: f32, is_archive: bool) -> Vec<(Column, Rect)> {
     let first = (Column::Name, row.cut_left(name(&others).max(0.0), 0.0));
     std::iter::once(first).chain(others.into_iter().map(|(column, w)| (column, row.cut_left(w, 0.0)))).collect()
 }
-
 fn heading(column: Column) -> &'static str {
     match column {
         Column::Name => tr("이름", "Name"),
@@ -2323,7 +2508,7 @@ fn describe(all: &Totals, deep: bool) -> String {
 }
 
 /// "ZIP", "TAR.GZ", "RAR"
-fn format_label(format: &str) -> String {
+pub fn format_label(format: &str) -> String {
     match format {
         "Rar5" => "RAR".into(),
         "zstd" => "ZST".into(),
@@ -2578,7 +2763,7 @@ mod tests {
         }
         let mut shelf = folder(&dir);
         choose(&mut shelf, &["a.txt", "a.zip"]);
-        assert!(shelf.command(command::EXTRACT_DELETE, &config).is_none());
+        assert!(shelf.command(command::EXTRACT_DELETE, &config).is_none() && shelf.command(command::ARCHIVE_INFO, &config).is_none());
         choose(&mut shelf, &["a.zip"]);
         assert!(matches!(shelf.command(command::EXTRACT_DELETE, &config), Some(Go::Jobs(jobs)) if jobs.len() == 1));
     }
@@ -2719,16 +2904,251 @@ mod tests {
     #[test]
     fn columns_give_way_to_the_name() {
         use Column::*;
-        let names = |width: f32, is_archive| classic_columns(width - BAR_WIDTH, is_archive).into_iter().map(|(column, _)| column).collect::<Vec<_>>();
+        let usual = |is_archive| own_columns(is_archive).skip(1).map(|column| (column, usual_width(column))).collect::<Vec<_>>();
+        let names = |width: f32, is_archive| classic_columns(width - BAR_WIDTH, usual(is_archive)).into_iter().map(|(column, _)| column).collect::<Vec<_>>();
         assert_eq!(names(640.0, true), [Name, Size, Packed, Ratio, Modified]);
         assert_eq!(names(1040.0, true), [Name, Size, Packed, Ratio, Modified, Method, Crc]);
         assert_eq!([640.0, 1040.0].map(|width| names(width, false)), [[Name, Size, Modified]; 2]);
         assert_eq!(names(300.0, true), [Name, Size]);
         for width in 200..1400 {
-            let columns = classic_columns(width as f32, true);
-            assert!(columns.windows(2).all(|pair| pair[0].1.right() == pair[1].1.x), "{width}");
-            assert!((columns.last().unwrap().1.right() - width as f32).abs() < 0.01 && (columns[0].1.w >= 180.0 || columns.len() == 2), "{width}");
+            // Also with columns that somebody has made as wide or as narrow as they get.
+            let changed = |to: f32| own_columns(true).skip(1).map(|column| (column, to)).collect::<Vec<_>>();
+            for others in [usual(true), changed(LIMITS.0), changed(LIMITS.1)] {
+                let columns = classic_columns(width as f32, others);
+                assert!(columns.windows(2).all(|pair| (pair[0].1.right() - pair[1].1.x).abs() < 0.01), "{width}");
+                assert!((columns.last().unwrap().1.right() - width as f32).abs() < 0.01 && (columns[0].1.w >= 179.99 || columns.len() == 2), "{width}");
+            }
         }
+        // A wide one gives back what it has got before another one goes away, and no more than that.
+        let mut others = usual(true);
+        others[0].1 = 300.0;
+        let columns = classic_columns(784.0, others);
+        assert_eq!((columns.len(), columns[0].1.w, columns[1].1.w), (7, 180.0, 144.0));
+    }
+
+    /// A window with the classic list in it.
+    struct Desk {
+        canvas: Canvas,
+        state: State,
+        common: Common,
+        shelf: Shelf,
+    }
+
+    impl Desk {
+        fn new(shelf: Shelf, width: f32) -> Desk {
+            let config = Config { design: Design::Classic, view: ViewMode::List, ..Config::default() };
+            let mut desk = Desk { canvas: Canvas::offscreen(width, 500.0, 1.0).unwrap(), state: State::default(), common: Common::sample(config), shelf };
+            desk.state.style = &UiStyle::CLASSIC;
+            desk.at(-1e4);
+            desk
+        }
+
+        fn frame(&mut self) -> Option<Go> {
+            self.canvas.begin(Color::BLACK);
+            let mut ui = Ui::begin(&self.canvas, DARK, &mut self.state);
+            let go = self.shelf.frame(&mut ui, &mut self.common);
+            ui.end();
+            self.canvas.end(false).unwrap();
+            go
+        }
+
+        /// Moves the mouse along the headings.
+        fn at(&mut self, x: f32) {
+            self.state.input.mouse = (x, SLIM + TOOLS + ADDRESS + LINE / 2.0);
+            // Only the second one knows what lies on top there.
+            self.frame();
+            self.frame();
+        }
+
+        fn button(&mut self, down: bool, double: bool) {
+            let input = &mut self.state.input;
+            (input.down, input.pressed, input.released, input.double) = (down, down, !down, double);
+            self.frame();
+        }
+
+        fn drag(&mut self, from: f32, to: f32) {
+            self.at(from);
+            self.button(true, false);
+            self.at(to);
+            self.button(false, false);
+        }
+
+        fn place(&self, column: Column) -> Rect {
+            self.shelf.columns.iter().find(|(own, _)| *own == column).unwrap().1
+        }
+
+        fn names(&self) -> Vec<Column> {
+            self.shelf.columns.iter().map(|(column, _)| *column).collect()
+        }
+
+        /// Chooses something from the menu of the headings, the way `menus` does it.
+        fn change(&mut self, command: u32) {
+            self.shelf.change_columns(command, &mut self.common.config);
+            self.frame();
+        }
+    }
+
+    #[test]
+    fn columns_follow_the_mouse() {
+        let dir = Folder::new("column-widths");
+        let zip = dir.pack(&[dir.write("a.txt", "x"), dir.write("b.txt", "xx")], "a.zip", Format::Zip, |_| {});
+        let mut desk = Desk::new(archive(&zip), 1040.0);
+        let (method, ratio) = (desk.place(Column::Method), desk.place(Column::Ratio));
+        desk.at(method.x + 3.0);
+        assert_eq!(desk.state.cursor, Cursor::SizeWE);
+        desk.at(method.x + 30.0);
+        assert_ne!(desk.state.cursor, Cursor::SizeWE);
+
+        // The edge is as far from the mouse as it was, and nothing on its right moves.
+        desk.drag(method.x + 3.0, method.x - 37.0);
+        let wide = desk.place(Column::Method);
+        assert_eq!((wide.x, wide.right(), desk.place(Column::Ratio).w), (method.x - 40.0, method.right(), ratio.w));
+        assert_eq!(desk.common.config.column_widths.0, [0, 0, 0, 0, 0, 144, 0]);
+        assert_eq!((desk.shelf.content.column, desk.shelf.resizing.is_none()), (Column::Name, true));
+        // Moving the mouse does nothing any more. As wide as usual is not written down.
+        desk.at(300.0);
+        assert_eq!(desk.place(Column::Method), wide);
+        desk.drag(wide.x, method.x);
+        assert_eq!(desk.common.config.column_widths, ColumnWidths::default());
+
+        // However far it is pulled, something is left of it and of the name.
+        desk.drag(method.x, 1030.0);
+        assert_eq!(desk.place(Column::Method).w, LIMITS.0);
+        desk.drag(desk.place(Column::Method).x, 5.0);
+        assert!((desk.place(Column::Name).w - LEAST_NAME).abs() <= 1.0 || desk.place(Column::Method).w == LIMITS.1);
+        assert_eq!(desk.names().len(), 7);
+
+        // A double click undoes it, and does not take hold of anything.
+        let edge = desk.place(Column::Method).x;
+        desk.at(edge);
+        desk.button(true, true);
+        assert!(desk.shelf.resizing.is_none());
+        desk.button(false, false);
+        desk.frame();
+        assert_eq!((desk.place(Column::Method), desk.common.config.column_widths), (method, ColumnWidths::default()));
+
+        // Something else has taken the mouse away. It stays where it was last, and a click alone changes nothing.
+        desk.at(method.x);
+        desk.button(true, false);
+        desk.at(method.x - 20.0);
+        (desk.state.input.mouse.0, desk.state.input.cancelled) = (0.0, true);
+        desk.button(false, false);
+        assert_eq!((desk.place(Column::Method).w, desk.shelf.resizing.is_none()), (124.0, true));
+        let before = desk.common.config.column_widths;
+        desk.drag(method.x - 18.0, method.x - 18.0);
+        assert_eq!(desk.common.config.column_widths, before);
+        // The heading itself still sorts.
+        desk.drag(method.x + 40.0, method.x + 40.0);
+        assert_eq!(desk.shelf.content.column, Column::Method);
+        drop(desk);
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn columns_can_be_hidden() {
+        use Column::*;
+        let dir = Folder::new("column-menu");
+        let zip = dir.pack(&[dir.write("a.txt", "x"), dir.write("b.txt", "xx")], "a.zip", Format::Zip, |_| {});
+        let mut desk = Desk::new(archive(&zip), 1040.0);
+        let of = |column: Column| command::COLUMN + column as u32;
+        let entries = |desk: &Desk| desk.shelf.column_menu(&desk.common.config).into_iter().map(|item| (item.id, item.checked, item.enabled)).collect::<Vec<_>>();
+        let line = (u32::MAX, false, false);
+        let mut all: Vec<_> = Column::ALL.map(|column| (of(column), true, column != Name)).into();
+        all.extend([line, (command::RESET_COLUMNS, false, false)]);
+        assert_eq!(entries(&desk), all);
+        // On a heading, on an edge, and where there is none of them.
+        for x in [desk.place(Size).x + 20.0, desk.place(Size).x, 1036.0] {
+            desk.at(x);
+            desk.state.input.right = true;
+            desk.frame();
+            assert!(desk.shelf.menu.take().is_some_and(|menu| menu.has(of(Crc)) && menu.has(command::RESET_COLUMNS)), "{x}");
+            desk.state.input.right = false;
+        }
+
+        desk.shelf.content.sort_by(Crc);
+        desk.change(of(Method));
+        assert_eq!((desk.shelf.content.column, desk.names()), (Crc, vec![Name, Size, Packed, Ratio, Modified, Crc]));
+        // What cannot be seen any more is not what the list is sorted by.
+        desk.change(of(Crc));
+        assert_eq!((desk.shelf.content.column, desk.names()), (Name, vec![Name, Size, Packed, Ratio, Modified]));
+        desk.change(of(Name));
+        assert_eq!(desk.names()[0], Name);
+        desk.change(of(Method));
+        assert_eq!(desk.names(), [Name, Size, Packed, Ratio, Modified, Method]);
+        desk.common.config.column_widths = ColumnWidths([0, 100, 70, 0, 0, 0, 0]);
+        desk.change(of(Modified));
+
+        // A folder has its own part of all that, and leaves the rest alone.
+        desk.shelf = folder(&dir);
+        desk.frame();
+        assert_eq!((desk.names(), desk.place(Size).w), (vec![Name, Size], 100.0));
+        assert_eq!(entries(&desk), [(of(Name), true, false), (of(Size), true, true), (of(Modified), false, true), line, (command::RESET_COLUMNS, false, true)]);
+        desk.change(of(Crc));
+        desk.change(command::RESET_COLUMNS);
+        assert_eq!((desk.names(), desk.place(Size).w), (vec![Name, Size, Modified], usual_width(Size)));
+        assert!(!entries(&desk).last().unwrap().2);
+        assert_eq!((desk.common.config.column_widths.0, desk.common.config.hidden_columns), ([0, 0, 70, 0, 0, 0, 0], 1 << Crc as u32));
+        desk.shelf = archive(&zip);
+        desk.change(command::RESET_COLUMNS);
+        assert_eq!((desk.common.config.column_widths, desk.common.config.hidden_columns, desk.names().len()), (ColumnWidths::default(), 0, 7));
+        drop(desk);
+        gfx::shutdown();
+    }
+
+    /// Among nothing but pictures, the menu once offered to play a film that was somewhere else in the archive.
+    #[test]
+    fn nothing_is_played_where_there_are_only_pictures() {
+        let dir = Folder::new("only-pictures");
+        for name in ["모음/사진/a.jpg", "모음/사진/b.jpg", "모음/영화/c.mp4"] {
+            dir.write(name, "x");
+        }
+        let mut shelf = archive(&dir.pack(&[dir.0.join("모음")], "모음.zip", Format::Zip, |_| {}));
+        let config = Config { design: Design::Classic, ..Config::default() };
+        let inner = |shelf: &Shelf, name: &str| (0..shelf.content.tree.nodes.len() as u32).find(|n| shelf.content.tree.get(*n).name == name).unwrap();
+        let offers = |shelf: &Shelf| shelf.tool_menu(command::MENU_VIEW, &config).into_iter().find(|item| item.id == command::WATCH).unwrap();
+        let there = plays_here(&config);
+        for (name, has_film) in [("모음", true), ("사진", false), ("영화", true)] {
+            shelf.enter(inner(&shelf, name));
+            let item = offers(&shelf);
+            assert_eq!((item.enabled, shelf.next_film().is_some()), (has_film && there, has_film), "{name}");
+            assert!(has_film || item.hint == command::NO_FILM.get(), "{}", item.hint);
+        }
+        shelf.enter(inner(&shelf, "사진"));
+        choose(&mut shelf, &["a.jpg"]);
+        assert!(!offers(&shelf).enabled && shelf.command(command::WATCH, &config).is_none());
+        // Whatever is selected counts, wherever that is.
+        shelf.enter(inner(&shelf, "모음"));
+        choose(&mut shelf, &["영화"]);
+        assert_eq!(offers(&shelf).enabled, there);
+    }
+
+    #[test]
+    fn an_archive_tells_about_itself_in_both_designs() {
+        let dir = Folder::new("info-command");
+        let zip = dir.pack(&[dir.write("a.txt", "x")], "a.zip", Format::Zip, |_| {});
+        let (canvas, mut state) = (Canvas::offscreen(640.0, 700.0, 1.0).unwrap(), State::default());
+        for design in [Design::Default, Design::Classic] {
+            let config = Config { design, ..Config::default() };
+            let mut press = |shelf: &mut Shelf| {
+                state.focus = Some(search_id());
+                state.input.keys = vec![Key { code: VK_RETURN.0, ctrl: false, shift: false, alt: true, again: false }];
+                let mut go = None;
+                shelf.keys(&mut Ui::begin(&canvas, DARK, &mut state), &config, &mut go);
+                go
+            };
+            let (mut inside, mut outside) = (archive(&zip), folder(&dir));
+            assert!(matches!(press(&mut inside), Some(Go::Ask(Dialog::Info(_)))), "{design:?}");
+            // It is about the archive, whatever is selected, and that is not opened.
+            choose(&mut inside, &["a.txt"]);
+            assert!(matches!(press(&mut inside), Some(Go::Ask(Dialog::Info(_)))), "{design:?}");
+            choose(&mut outside, &["a.zip"]);
+            assert!(press(&mut outside).is_none(), "{design:?}");
+            let has = |items: Vec<MenuItem>| items.iter().any(|item| item.id == command::ARCHIVE_INFO && item.enabled);
+            assert_eq!([&inside, &outside].map(|shelf| has(shelf.general_menu(design))), [true, false]);
+            assert_eq!([&inside, &outside].map(|shelf| has(shelf.tool_menu(command::MENU_VIEW, &config))), [true, false]);
+        }
+        drop(canvas);
+        gfx::shutdown();
     }
 
     #[test]

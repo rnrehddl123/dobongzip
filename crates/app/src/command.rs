@@ -47,6 +47,11 @@ pub const MENU_EXTRACT: u32 = 34;
 pub const MENU_PACK: u32 = 35;
 pub const MENU_VIEW: u32 = 36;
 pub const MENU_ENCODING: u32 = 37;
+/// Everything that is known about the archive.
+pub const ARCHIVE_INFO: u32 = 38;
+/// Shows or hides a column of the classic design. Followed by one for each of them.
+pub const COLUMN: u32 = 40;
+pub const RESET_COLUMNS: u32 = 50;
 /// Followed by one for each of the encodings.
 pub const ENCODING: u32 = 100;
 
@@ -138,6 +143,7 @@ impl Facts {
             PRIVATE => unless(self.private, Text("폴더에서 한 항목을 선택하세요", "Select one item in a folder")),
             UNLOCK => unless(in_archive && self.locked, Text("잠긴 압축파일이 아닙니다", "This archive is not locked")),
             COMMENT => unless(in_archive && self.comment, Text("설명이 없습니다", "There is no comment")),
+            ARCHIVE_INFO => unless(in_archive, Text("압축파일에서만 볼 수 있습니다", "Only available for archives")),
             REVEAL => unless(!(in_archive && self.nested), Text("다른 압축파일 안에 있습니다", "It is inside another archive")),
             OPEN => unless(self.chosen == 1, Text("한 항목을 선택하세요", "Select one item")),
             COPY => unless(self.chosen > 0, Text("항목을 선택하세요", "Select something")),
@@ -176,6 +182,7 @@ impl Facts {
             PRIVATE => tr("기록 없이 새 창에서 열기", "Open in new window without history"),
             UNLOCK => tr("암호 입력…", "Enter password…"),
             COMMENT => tr("설명 보기", "View comment"),
+            ARCHIVE_INFO => tr("압축파일 정보", "Archive info"),
             REVEAL => tr("탐색기에서 보기", "Show in Explorer"),
             COPY => tr("복사", "Copy"),
             COPY_PATH => tr("경로 복사", "Copy path"),
@@ -207,7 +214,7 @@ mod tests {
 
     /// Every command there is.
     fn all() -> impl Iterator<Item = u32> {
-        (OPEN..=MENU_ENCODING).chain(ENCODING..ENCODING + 6)
+        (OPEN..=ARCHIVE_INFO).chain(ENCODING..ENCODING + 6)
     }
 
     fn usable(facts: Facts) -> Vec<u32> {
@@ -257,6 +264,11 @@ mod tests {
         assert_eq!(Facts { book: true, ..ARCHIVE }.why_not(EXTRACT_DELETE), Some("전자책에는 쓸 수 없습니다"));
         // A password is asked for when it is needed, so nothing is refused for that.
         assert_eq!(refused(Facts { locked: true, ..ARCHIVE }), refused(ARCHIVE));
+        // Even if there is nothing to read in it, there is something to say about it.
+        for facts in [ARCHIVE, inner, Facts { locked: true, ..ARCHIVE }, Facts { book: true, fixed: Some(FIXED), ..ARCHIVE }] {
+            assert_eq!(facts.why_not(ARCHIVE_INFO), None);
+        }
+        assert_eq!([Facts::FOLDER, Facts::HOME].map(|facts| facts.why_not(ARCHIVE_INFO).is_some()), [true, true]);
         assert_eq!((ARCHIVE.why_not(UNLOCK), Facts { locked: true, ..ARCHIVE }.why_not(UNLOCK)), (Some("잠긴 압축파일이 아닙니다"), None));
         for (facts, command) in [(Facts { comment: true, ..ARCHIVE }, COMMENT), (Facts { encoding: true, ..ARCHIVE }, MENU_ENCODING), (Facts { encoding: true, ..ARCHIVE }, ENCODING + 5)] {
             assert!(facts.why_not(command).is_none() && ARCHIVE.why_not(command).is_some(), "{command}");
