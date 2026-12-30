@@ -643,6 +643,11 @@ impl Film {
         }
     }
 
+    /// Whether Windows really plays it that fast. It takes every speed that it is told, but FLAC files never get faster.
+    pub fn keeps_up_with(&self, speed: f64) -> bool {
+        !self.is_loaded.get() || unsafe { self.engine.IsPlaybackRateSupported(speed) }.as_bool()
+    }
+
     pub fn has_sound(&self) -> bool {
         self.is_loaded.get() && unsafe { self.engine.HasAudio() }.as_bool()
     }
@@ -913,6 +918,28 @@ pub mod tests {
 
     /// Three seconds with sound, 96 × 64.
     pub static TINY: &[u8] = include_bytes!("../tests/tiny.mp4");
+
+    /// So many seconds of a quiet tone, as a WAV file.
+    pub fn tone(seconds: u32) -> Vec<u8> {
+        const RATE: u32 = 44100;
+        let samples: Vec<u8> = (0..RATE * seconds).map(|i| ((i as f32 * 0.06).sin() * 300.0) as i16).flat_map(i16::to_le_bytes).collect();
+        let format = [&1u16.to_le_bytes()[..], &1u16.to_le_bytes(), &RATE.to_le_bytes(), &(RATE * 2).to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes()].concat();
+        let size = |data: &[u8]| (data.len() as u32).to_le_bytes();
+        let body = [&b"WAVEfmt "[..], &size(&format), &format, b"data", &size(&samples), &samples].concat();
+        [&b"RIFF"[..], &size(&body), &body].concat()
+    }
+
+    /// Three seconds of silence as Monkey's Audio writes them. ffmpeg can only read these files.
+    pub fn silent_ape() -> Vec<u8> {
+        let numbers = |all: &[u32]| all.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+        let halves = |all: &[u16]| all.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+        // How long the parts are: this one, the next one, the list of frames, and the frames.
+        let first = [&b"MAC "[..], &halves(&[3990, 0]), &numbers(&[52, 24, 4, 0, 16, 0, 0]), &[0; 16]].concat();
+        // Packed normally, one frame that is not full, 16 bits, two channels.
+        let second = [halves(&[2000, 0]), numbers(&[294_912, 3 * 44100, 1]), halves(&[16, 2]), numbers(&[44100])].concat();
+        // Its only frame says that both channels are silent.
+        [first, second, numbers(&[80]), numbers(&[0x8000_0000, 3, 0, 0]), vec![0; 16]].concat()
+    }
 
     /// Windows has it, and it can be used from here. Some editions do not.
     pub fn ready() -> bool {

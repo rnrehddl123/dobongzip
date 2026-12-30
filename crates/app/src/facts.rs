@@ -159,7 +159,7 @@ pub struct Known {
 const RAW: [&str; 8] = ["cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf"];
 
 /// Endings that go with what is in the file.
-const ENDINGS: [(&str, &str); 26] = [
+const ENDINGS: [(&str, &str); 27] = [
     ("PNG", "png"),
     ("JPEG", "jpg jpeg jpe jfif"),
     ("WebP", "webp"),
@@ -174,18 +174,19 @@ const ENDINGS: [(&str, &str); 26] = [
     ("PSD", "psd"),
     ("PSB", "psb"),
     ("CR3", "cr3"),
-    ("MP4", "mp4 m4v mov 3gp"),
-    ("QuickTime", "mov qt mp4 m4v"),
+    ("MP4", "mp4 m4v mov 3gp 3g2 f4v m4a"),
+    ("QuickTime", "mov qt mp4 m4v m4a"),
     ("3GP", "3gp 3g2 mp4"),
     ("Matroska", "mkv mk3d"),
     ("WebM", "webm mkv"),
     ("AVI", "avi divx"),
-    ("Windows Media", "wmv asf"),
+    ("Windows Media", "wmv asf wma"),
     ("Flash Video", "flv f4v"),
-    ("Ogg", "ogv ogg ogm"),
+    ("Ogg", "ogv ogg ogm opus"),
     ("RealMedia", "rm rmvb"),
     ("MPEG-PS", "mpg mpeg vob mpe m2p dat"),
     ("MPEG-TS", "ts tp trp m2ts mts mpg mpeg"),
+    ("M2TS", "m2ts mts ts"),
 ];
 
 /// "JPEG", and what is wrong with the name of the file if it says something else.
@@ -591,6 +592,17 @@ fn about_tags(tags: &[(String, String)], has_recipe: bool) -> (Vec<Fact>, Vec<Fa
         }
     }
     (short, raw)
+}
+
+/// What there is to be heard, in one line: "FLAC  ·  44.1 kHz  ·  912 kbps  ·  스테레오". `None` as long as nobody knows.
+pub fn about_sound(movie: &Movie, bytes: u64, duration: Option<f64>) -> Option<String> {
+    let track = movie.of(Kind::Sound).next()?;
+    // Where nobody says how much there is for each second, everything together says it well enough.
+    let whole = || duration.or(movie.duration).filter(|seconds| *seconds > 0.0 && bytes > 0).map(|seconds| (bytes as f64 * 8.0 / seconds) as u64);
+    let is_alone = movie.tracks.len() == 1;
+    let bitrate = track.bitrate.or_else(|| whole().filter(|_| is_alone));
+    let parts = [Some(track.packed()), track.samples.map(tones), bitrate.map(speed), track.channels.map(channels)];
+    Line::new("", parts.into_iter().flatten()).map(|line| line.text)
 }
 
 impl Facts {
@@ -1165,6 +1177,31 @@ pub mod tests {
         movie.tracks.extend((0..3).map(|_| sound("jpn", "AC-3", 6, 448_000)).chain((0..9).map(|_| texts("jpn", "SRT", ""))));
         let facts = Facts::of_film(&film("도봉산.mkv"), Some(&movie));
         assert_eq!(lines(&facts)[4..], ["일본어  ·  AC-3  ·  5.1  ·  48 kHz  ·  448 kbps  ·  외 2개", "한국어 (PGS)  ·  fil (SRT)  ·  일본어 (SRT)  ·  일본어 (SRT)  ·  일본어 (SRT)  ·  외 6개"]);
+    }
+
+    #[test]
+    fn music_tells_how_it_sounds() {
+        let own = Film { bytes: 5_760_000, duration: Some(180.0), pixels: None, ..film("도봉산의 노래.flac") };
+        let track = Track { kind: Kind::Sound, codec: "FLAC".into(), channels: Some(2), samples: Some(44100), ..Default::default() };
+        let movie = |track: Track| Movie { tracks: vec![track], ..Default::default() };
+        let facts = Facts::of_film(&own, Some(&movie(track.clone())));
+        assert_eq!(lines(&facts), ["FLAC  ·  3:00  ·  5.49 MB  ·  256 kbps", "FLAC  ·  스테레오  ·  44.1 kHz"]);
+        assert_eq!((titles(&facts), facts.brief[1].label), (vec!["파일", "음성"], "음성"));
+
+        // The file as a whole says how much there is for each second, if nobody else does.
+        let said = |movie: &Movie| about_sound(movie, own.bytes, own.duration);
+        assert_eq!(said(&movie(track.clone())).as_deref(), Some("FLAC  ·  44.1 kHz  ·  256 kbps  ·  스테레오"));
+        let aac = Track { profile: "LC".into(), bitrate: Some(192_000), channels: Some(1), ..Track { codec: "AAC".into(), ..track.clone() } };
+        assert_eq!(said(&movie(aac)).as_deref(), Some("AAC LC  ·  44.1 kHz  ·  192 kbps  ·  모노"));
+        // Not if there is something else in it.
+        let with_pictures = Movie { tracks: vec![Track::default(), track.clone()], ..Default::default() };
+        assert_eq!(said(&with_pictures).as_deref(), Some("FLAC  ·  44.1 kHz  ·  스테레오"));
+        assert_eq!((said(&Movie::default()), about_sound(&movie(track), 0, None).as_deref()), (None, Some("FLAC  ·  44.1 kHz  ·  스테레오")));
+        // None of these is called by a wrong name.
+        for (name, format) in [("a.m4a", "MP4"), ("a.opus", "Ogg"), ("a.ogg", "Ogg"), ("a.wma", "Windows Media"), ("a.mts", "M2TS"), ("a.f4v", "MP4"), ("a.3g2", "3GP"), ("a.vob", "MPEG-PS")] {
+            assert_eq!(format_of(name, format), format, "{name}");
+        }
+        assert_eq!((format_of("a.mp3", ""), format_of("a.mp3", "Ogg")), ("MP3".into(), "Ogg (확장자는 mp3)".into()));
     }
 
     #[test]

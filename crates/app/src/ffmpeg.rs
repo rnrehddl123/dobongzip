@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -108,11 +108,16 @@ impl Input {
     }
 }
 
-/// Kinds of files that are films. Some files are only lists of others, anywhere in the world, and are not to be followed.
-const FILMS: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,mpeg,mpegts,mpegvideo,ogg,h264,hevc,rm";
+/// Kinds of files that are films or music. Some files are only lists of others, anywhere in the world, and are not to be followed.
+const FILMS: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,mpeg,mpegts,mpegvideo,ogg,h264,hevc,rm,mp3,flac,wav,ape,aac";
 
 /// Reads the film from about `from` seconds on.
 fn command(tool: &Path, input: &Input, from: f64) -> Command {
+    reading(tool, input, from, &[])
+}
+
+/// The same, and `how` it is to be read.
+fn reading(tool: &Path, input: &Input, from: f64, how: &[&str]) -> Command {
     let mut command = Command::new(tool);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -124,6 +129,7 @@ fn command(tool: &Path, input: &Input, from: f64) -> Command {
     if from > 0.0 {
         command.args(["-ss", &format!("{from:.3}")]);
     }
+    command.args(how);
     command.args(["-protocol_whitelist", input.protocols(), "-format_whitelist", FILMS, "-i"]).arg(input.argument());
     command
 }
@@ -404,6 +410,13 @@ impl Video {
         }
     }
 
+    /// Which of [`ON_CARD`] it is, if a graphics card may know how to unpack it. None of them does that with finer colors than
+    /// these, and trying it would only take time.
+    fn on_card(&self) -> Option<usize> {
+        let kind = ON_CARD.iter().position(|kind| *kind == self.codec)?;
+        matches!(self.pixels.as_str(), "yuv420p" | "yuv420p10le").then_some(kind)
+    }
+
     /// Graphics cards refuse tiny films, and that says nothing about the next one.
     fn is_usual(&self) -> bool {
         self.width.min(self.height) >= 240
@@ -438,6 +451,20 @@ fn ways(about: &About, may_copy: bool) -> Vec<Way> {
     let good = GOOD.load(Ordering::Relaxed);
     let encoders = std::iter::once(good).chain((0..ENCODERS.len()).filter(|i| *i != good)).map(Way::Encode);
     (may_copy && video.may_be_copied()).then_some(Way::Copy).into_iter().chain(encoders).collect()
+}
+
+/// Unpacking these is so much work for the processor that the graphics card is asked first. All others are left to the processor.
+const ON_CARD: [&str; 3] = ["hevc", "av1", "vp9"];
+/// Those that the card of this computer has failed at. That does not have to be found out again for every jump in a film.
+static REFUSED: [AtomicBool; ON_CARD.len()] = [const { AtomicBool::new(false) }; ON_CARD.len()];
+/// A card that does not know a film says so for every single picture, and ffmpeg goes on until the end of the film with that. Whoever
+/// has complained that much without having shown anything is not going to.
+const MOST_COMPLAINTS: usize = 16 << 10;
+
+/// Every way to go, and whether the graphics card unpacks the film. Wherever it does, the same comes once more without it.
+fn attempts(ways: &[Way], may_use_card: bool) -> Vec<(Way, bool)> {
+    let both = |way: &Way| [(*way, true), (*way, false)].into_iter().filter(move |(way, on_card)| !on_card || may_use_card && *way != Way::Copy);
+    ways.iter().flat_map(both).collect()
 }
 
 /// Whoever wants to be in front of this place gets the film from its very beginning.
@@ -486,6 +513,13 @@ fn arguments(about: &About, way: Way) -> Vec<String> {
     all
 }
 
+/// Makes the new film out of the old one.
+fn making(tool: &Path, input: &Input, about: &About, from: f64, way: Way, on_card: bool) -> Command {
+    let mut command = reading(tool, input, begins_at(about, from), if on_card { &["-hwaccel", "d3d11va"] } else { &[] });
+    command.args(["-loglevel", "error"]).args(arguments(about, way)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+
 /// The new film while it is being made. It has no size until it is complete.
 pub struct Bridge(Arc<Shared>);
 
@@ -523,6 +557,8 @@ struct Buffer {
     is_closed: bool,
     /// Nobody wants to have more than what is there.
     is_enough: bool,
+    /// The graphics card does not know this film.
+    is_refused: bool,
     /// Nothing has come out, and this is why.
     trouble: Option<String>,
     /// How it has ended, if nobody has stopped it.
@@ -771,11 +807,16 @@ impl Shared {
 
     fn run(&self, tool: &Path, input: &Input, about: &About, from: f64, may_copy: bool) {
         let (mut trouble, mut how) = (String::new(), None);
-        for way in ways(about, may_copy) {
+        let card = about.video.as_ref().and_then(Video::on_card);
+        let may_use_card = card.is_some_and(|kind| !REFUSED[kind].load(Ordering::Relaxed));
+        // The card does not know this film, or it did not work with its help in this way.
+        let (mut is_refused, mut has_failed) = (false, None);
+        for (way, on_card) in attempts(&ways(about, may_copy), may_use_card) {
+            if on_card && is_refused {
+                continue;
+            }
             let failures = input.failures();
-            let mut command = command(tool, input, begins_at(about, from));
-            command.args(["-loglevel", "error"]).args(arguments(about, way)).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut worker = match Worker::start(command) {
+            let mut worker = match Worker::start(making(tool, input, about, from, way, on_card)) {
                 Ok(worker) => worker,
                 Err(e) => {
                     trouble = dz_engine::error::os_message(&e);
@@ -784,37 +825,42 @@ impl Shared {
             };
             let (output, complaints) = (worker.child.stdout.take(), worker.child.stderr.take());
             *lock(&self.worker) = Some(worker);
+            self.forget();
             if lock(&self.buffer).is_wanted_no_more() {
                 // Nobody has seen it when it was looked for.
                 drop(lock(&self.worker).take());
             }
-            // It would stand still if nobody listened to it.
-            let listener = std::thread::spawn(move || {
-                let (mut said, mut part) = (Vec::new(), [0; 1024]);
-                let Some(mut complaints) = complaints else { return said };
-                while let Some(n) = complaints.read(&mut part).ok().filter(|n| *n > 0) {
-                    let room = 4096usize.saturating_sub(said.len());
-                    said.extend_from_slice(&part[..n.min(room)]);
-                }
-                said
+            let (has_come, is_whole, said) = std::thread::scope(|scope| {
+                // It would stand still if nobody listened to it.
+                let listener = scope.spawn(|| self.listen(complaints, on_card));
+                let (has_come, is_at_end) = output.map_or((false, false), |output| self.take(output, on_card));
+                let is_whole = is_at_end && self.has_ended_well() && input.failures() == failures;
+                // Has nobody to talk to any more in any case.
+                drop(lock(&self.worker).take());
+                (has_come, is_whole, listener.join().unwrap_or_default())
             });
-            let (has_come, is_at_end) = output.map_or((false, false), |output| self.take(output));
-            let is_whole = is_at_end && self.has_ended_well() && input.failures() == failures;
-            // Has nobody to talk to any more in any case.
-            drop(lock(&self.worker).take());
-            let said = listener.join().unwrap_or_default();
+            is_refused |= lock(&self.buffer).is_refused;
             if has_come {
                 if !lock(&self.buffer).is_wanted_no_more() {
                     how = Some(if is_whole { End::Whole } else { End::Broken });
                 }
-                if let (Way::Encode(encoder), true) = (way, how != Some(End::Broken) && about.video.as_ref().is_some_and(Video::is_usual)) {
+                let (is_usual, is_broken) = (about.video.as_ref().is_some_and(Video::is_usual), how == Some(End::Broken));
+                if let (Way::Encode(encoder), true) = (way, !is_broken && is_usual) {
                     GOOD.store(encoder, Ordering::Relaxed);
+                }
+                // It works without the card, or the card has given up in the middle. Whoever presses play goes on without it then.
+                let is_to_blame = if on_card { is_broken && input.failures() == failures } else { !is_broken && (is_refused || has_failed == Some(way)) };
+                if let Some(kind) = card.filter(|_| is_to_blame && is_usual) {
+                    REFUSED[kind].store(true, Ordering::Relaxed);
                 }
                 trouble.clear();
                 break;
             }
             if lock(&self.buffer).is_wanted_no_more() {
                 break;
+            }
+            if on_card {
+                has_failed = Some(way);
             }
             trouble = String::from_utf8_lossy(&said).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("nothing came out of it").to_string();
         }
@@ -840,15 +886,44 @@ impl Shared {
         false
     }
 
-    /// Keeps what comes out of ffmpeg. Says whether there was a piece of a film at all, and whether it has gone on until ffmpeg
-    /// had nothing more to say.
-    fn take(&self, mut output: ChildStdout) -> (bool, bool) {
-        {
-            // Whatever an encoder has left behind that does not work.
-            let mut buffer = lock(&self.buffer);
-            let (is_closed, is_enough) = (buffer.is_closed, buffer.is_enough);
-            *buffer = Buffer { is_closed, is_enough, mender: Mender::new(self.silence), ..Default::default() };
+    /// Whatever an encoder has left behind that does not work.
+    fn forget(&self) {
+        let mut buffer = lock(&self.buffer);
+        let (is_closed, is_enough) = (buffer.is_closed, buffer.is_enough);
+        *buffer = Buffer { is_closed, is_enough, mender: Mender::new(self.silence), ..Default::default() };
+    }
+
+    /// Returns the beginning of what ffmpeg complains about.
+    fn listen(&self, complaints: Option<ChildStderr>, on_card: bool) -> Vec<u8> {
+        let (mut said, mut part, mut count) = (Vec::new(), [0; 1024], 0);
+        let Some(mut complaints) = complaints else { return said };
+        while let Some(n) = complaints.read(&mut part).ok().filter(|n| *n > 0) {
+            let room = 4096usize.saturating_sub(said.len());
+            said.extend_from_slice(&part[..n.min(room)]);
+            count += n;
+            if on_card && count > MOST_COMPLAINTS {
+                self.give_up_on_card();
+            }
         }
+        said
+    }
+
+    /// Unless there is something to be seen.
+    fn give_up_on_card(&self) {
+        let mut buffer = lock(&self.buffer);
+        if buffer.is_refused || buffer.mender.pictures_from.is_some() {
+            return;
+        }
+        // From now on nothing is taken any more, so nobody begins with something that is about to go away.
+        buffer.is_refused = true;
+        drop(buffer);
+        self.changed.notify_all();
+        drop(lock(&self.worker).take());
+    }
+
+    /// Keeps what comes out of ffmpeg. Says whether there was a piece of a film at all, and whether it has gone on until ffmpeg
+    /// had nothing more to say. A card that fails may leave nothing but the sound, and that is no film.
+    fn take(&self, mut output: ChildStdout, on_card: bool) -> (bool, bool) {
         let mut part = vec![0; 128 << 10];
         let is_at_end = loop {
             let n = match output.read(&mut part) {
@@ -858,7 +933,7 @@ impl Shared {
             };
             let mut buffer = lock(&self.buffer);
             let (mut out, was_begun) = (Vec::new(), buffer.has_begun());
-            if buffer.is_wanted_no_more() || !buffer.mender.feed(&part[..n], &mut out) {
+            if buffer.is_wanted_no_more() || buffer.is_refused || !buffer.mender.feed(&part[..n], &mut out) {
                 break false;
             }
             let at = buffer.end;
@@ -870,11 +945,12 @@ impl Shared {
                 self.waker.wake();
             }
             self.changed.notify_all();
-            while buffer.end > buffer.read + AHEAD && !buffer.is_wanted_no_more() {
+            while buffer.end > buffer.read + AHEAD && !buffer.is_wanted_no_more() && !buffer.is_refused {
                 buffer = self.changed.wait(buffer).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        (lock(&self.buffer).mender.base().is_some(), is_at_end)
+        let (has_begun, has_pictures) = lock(&self.buffer).has_begun();
+        (has_begun && (has_pictures || !on_card), is_at_end)
     }
 }
 
@@ -1279,6 +1355,203 @@ At least one output file must be specified
         assert_eq!((begins_at(&about, 0.2), begins_at(&about, 2.0), begins_at(&about, 60.0)), (0.0, 0.0, 56.0));
         about.format = "matroska,webm".into();
         assert_eq!((begins_at(&about, 0.2), begins_at(&about, 60.0)), (0.0, 60.0));
+    }
+
+    fn film_of(codec: &str, pixels: &str) -> About {
+        let video = Video { index: 0, codec: codec.into(), pixels: pixels.into(), width: 1920, height: 1080 };
+        About { format: "matroska,webm".into(), video: Some(video), audio: Some(Audio { index: 1, channels: 2 }), ..Default::default() }
+    }
+
+    /// Unpacking what is easy, or copying it, does not need the graphics card.
+    #[test]
+    fn the_card_is_only_asked_where_it_is_worth_it() {
+        let (first, second) = (Way::Encode(0), Way::Encode(3));
+        assert_eq!(attempts(&[Way::Copy, first, second], true), [(Way::Copy, false), (first, true), (first, false), (second, true), (second, false)]);
+        assert_eq!(attempts(&[Way::Copy, first, second], false), [(Way::Copy, false), (first, false), (second, false)]);
+        let card = |codec: &str, pixels: &str| film_of(codec, pixels).video.unwrap().on_card().is_some();
+        for codec in ["hevc", "av1", "vp9"] {
+            assert_eq!(["yuv420p", "yuv420p10le", "yuv420p12le", "yuv422p", "yuv444p", ""].map(|pixels| card(codec, pixels)), [true, true, false, false, false, false], "{codec}");
+        }
+        for codec in ["h264", "mpeg4", "vp8", "mpeg2video", "wmv3", ""] {
+            assert!(!card(codec, "yuv420p") && !card(codec, "yuv420p10le"), "{codec}");
+        }
+
+        // Word for word. Whatever says how something is read stands in front of it.
+        let input = Input::File(PathBuf::from("a.mkv"));
+        let words = |command: Command| command.get_args().map(|word| word.to_str().unwrap().to_string()).collect::<Vec<_>>();
+        for (codec, pixels) in [("hevc", "yuv420p10le"), ("av1", "yuv420p"), ("vp9", "yuv420p"), ("h264", "yuv420p10le"), ("mpeg4", "yuv420p")] {
+            let about = film_of(codec, pixels);
+            let ways = ways(&about, true);
+            for (at, (way, on_card)) in attempts(&ways, about.video.as_ref().unwrap().on_card().is_some()).into_iter().enumerate() {
+                let own = words(making(Path::new("ffmpeg.exe"), &input, &about, 60.0, way, on_card));
+                let mut expected = vec!["-hide_banner", "-nostdin", "-ss", "60.000"];
+                expected.extend(on_card.then_some(["-hwaccel", "d3d11va"]).into_iter().flatten());
+                expected.extend(["-protocol_whitelist", "file,pipe", "-format_whitelist", FILMS, "-i", "file:a.mkv", "-loglevel", "error"]);
+                let expected: Vec<String> = expected.into_iter().map(String::from).chain(arguments(&about, way)).collect();
+                assert_eq!(own, expected, "{codec} {way:?}");
+                let is_hard = ON_CARD.contains(&codec);
+                // Each of them comes first with the card, and right after that without it.
+                let is_first = (at + ways.contains(&Way::Copy) as usize).is_multiple_of(2);
+                assert_eq!(on_card, is_hard && way != Way::Copy && is_first, "{codec} {way:?} at {at}");
+            }
+        }
+        // Nobody else who asks ffmpeg for something gets the card.
+        for from in [0.0, 60.0] {
+            assert!(!words(command(Path::new("ffmpeg.exe"), &input, from)).iter().any(|word| word.contains("hwaccel")));
+        }
+    }
+
+    /// Something that behaves like ffmpeg on a computer whose graphics card fails like this. Every time that somebody asks for the
+    /// card is written down.
+    fn with_bad_card(dir: &crate::stream::tests::Folder, tool: &Path, fails: &str) -> (PathBuf, impl Fn() -> usize) {
+        let tool = tool.display();
+        let lines = [
+            "@echo off".to_string(),
+            "for %%a in (%*) do if \"%%~a\"==\"-hwaccel\" goto card".to_string(),
+            format!("\"{tool}\" %*"),
+            "exit /b %errorlevel%".to_string(),
+            ":card".to_string(),
+            "echo asked>>\"%~dp0asked.txt\"".to_string(),
+            fails.replace("{tool}", &format!("\"{tool}\"")),
+        ];
+        let asked = dir.0.join("asked.txt");
+        (dir.write("ffmpeg.cmd", lines.join("\r\n") + "\r\n"), move || std::fs::read_to_string(&asked).map_or(0, |text| text.lines().count()))
+    }
+
+    #[track_caller]
+    fn until_it_is_over(bridge: &Bridge) {
+        let began = Instant::now();
+        while bridge.source().size().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(30), "it does not come to an end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn nothing_is_lost_if_the_card_fails() {
+        let Some(tool) = find(None) else { return };
+        const ONLY_SOUND: &str = "{tool} -hide_banner -nostdin -loglevel error -f lavfi -i sine=duration=2 -c:a aac -frag_duration 1000000 -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof+frag_discont pipe:1\r\nexit /b 69";
+        const COMPLAINTS: &str = ":more\r\necho Error submitting packet to decoder: Function not implemented 1>&2\r\ngoto more";
+        for (name, fails) in [("nothing", "exit /b 1"), ("sound", ONLY_SOUND), ("complaints", COMPLAINTS)] {
+            let dir = crate::stream::tests::Folder::new(&format!("bad-card-{name}"));
+            let input = Input::File(dir.write("tiny.mp4", TINY));
+            let mut about = look_into(&tool, &input).unwrap();
+            // It is so small that nobody holds this against the card later.
+            about.video.as_mut().unwrap().codec = "hevc".into();
+            let (bad, asked) = with_bad_card(&dir, &tool, fails);
+            let bridge = Bridge::start(&bad, &input, &about, 0.0, false, Waker::none());
+            until_it_is_over(&bridge);
+            assert!(asked() > 0, "{name}: nobody has asked for the card");
+            assert_eq!((bridge.is_whole(), bridge.trouble()), (true, None), "{name}");
+            assert!(lock(&bridge.0.buffer).mender.pictures_from.is_some() && (2.8..3.2).contains(&bridge.made_until().unwrap()), "{name}");
+            let tracks = crate::containers::tracks(&*bridge.source()).unwrap();
+            assert!(tracks.video && tracks.audio, "{name}");
+            // Copying does not need it.
+            let before = asked();
+            about.video.as_mut().unwrap().codec = "h264".into();
+            for may_copy in [true, false] {
+                until_it_is_over(&Bridge::start(&bad, &input, &about, 0.0, may_copy, Waker::none()));
+            }
+            assert_eq!(asked(), before, "{name}");
+        }
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn a_card_that_has_failed_is_not_asked_again() {
+        let Some(tool) = find(None) else { return };
+        let dir = crate::stream::tests::Folder::new("refused");
+        let tiny = dir.write("tiny.mp4", TINY);
+        let input = Input::File(made_with(&tool, &tiny, &["-vf", "scale=384:256", "-c:v", "mpeg4", "-c:a", "copy"], &dir.0.join("larger.mkv")).unwrap());
+        let mut about = look_into(&tool, &input).unwrap();
+        about.video.as_mut().unwrap().codec = "vp9".into();
+        let (bad, asked) = with_bad_card(&dir, &tool, "exit /b 1");
+        let kind = ON_CARD.iter().position(|kind| *kind == "vp9").unwrap();
+        let was_refused = REFUSED[kind].swap(false, Ordering::Relaxed);
+        let mut counts = [0; 2];
+        for count in &mut counts {
+            let bridge = Bridge::start(&bad, &input, &about, 0.0, false, Waker::none());
+            until_it_is_over(&bridge);
+            assert!(bridge.is_whole());
+            *count = asked();
+        }
+        assert!(counts[0] > 0 && counts[1] == counts[0] && REFUSED[kind].load(Ordering::Relaxed), "{counts:?}");
+        REFUSED[kind].store(was_refused, Ordering::Relaxed);
+    }
+
+    /// Only with ffmpeg on this computer. Whether the card helps depends on the card, but the film is there in any case.
+    #[test]
+    fn what_is_hard_to_unpack_is_made_into_a_film() {
+        let Some(tool) = find(None) else { return };
+        let dir = crate::stream::tests::Folder::new("hard");
+        let tiny = dir.write("tiny.mp4", TINY);
+        let kinds: [(&str, &str, &[&str]); 4] = [
+            ("hevc", "yuv420p", &["-c:v", "libx265", "-x265-params", "log-level=error"]),
+            ("hevc", "yuv420p10le", &["-c:v", "libx265", "-x265-params", "log-level=error"]),
+            ("av1", "yuv420p", &["-c:v", "libsvtav1", "-svtav1-params", "lp=1"]),
+            ("vp9", "yuv420p", &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8"]),
+        ];
+        for (codec, pixels, how) in kinds {
+            let how = [&["-vf", "scale=384:256", "-pix_fmt", pixels, "-c:a", "copy"], how].concat();
+            let Some(film) = made_with(&tool, &tiny, &how, &dir.0.join(format!("{codec}-{pixels}.mkv"))) else { continue };
+            let input = Input::File(film);
+            let about = look_into(&tool, &input).unwrap();
+            assert!(about.video.as_ref().unwrap().on_card().is_some(), "{codec} {pixels}: {about:?}");
+            for from in [0.0, 1.5] {
+                let bridge = Bridge::start(&tool, &input, &about, from, false, Waker::none());
+                until_it_is_over(&bridge);
+                assert_eq!((bridge.is_whole(), bridge.trouble()), (true, None), "{codec} {pixels} from {from}");
+                let (begins, place) = bridge.begins().unwrap();
+                assert!((begins + place - from).abs() < 0.25 && (2.8..3.3).contains(&bridge.made_until().unwrap()), "{codec} {pixels} from {from}: {begins} and {place}");
+                assert!(lock(&bridge.0.buffer).mender.pictures_from.is_some());
+            }
+        }
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn it_may_read_every_kind_of_film_and_music() {
+        let Some(tool) = find(None) else { return };
+        let dir = crate::stream::tests::Folder::new("kinds");
+        let tiny = dir.write("tiny.mp4", TINY);
+        let films: [(&str, &[&str]); 7] = [
+            ("a.mts", &["-c", "copy"]),
+            ("a.vob", &["-c:v", "mpeg2video", "-r", "25", "-c:a", "mp2", "-ar", "48000"]),
+            ("a.asf", &["-c:v", "wmv2", "-c:a", "wmav2"]),
+            ("a.rm", &["-c:v", "rv10", "-an"]),
+            ("a.rmvb", &["-c:v", "rv20", "-an", "-f", "rm"]),
+            ("a.f4v", &["-c", "copy"]),
+            ("a.3g2", &["-c", "copy"]),
+        ];
+        let music: [(&str, &[&str]); 8] = [
+            ("a.mp3", &["-c:a", "libmp3lame"]),
+            ("a.m4a", &["-c:a", "copy"]),
+            ("a.aac", &["-c:a", "copy"]),
+            ("a.flac", &["-c:a", "flac"]),
+            ("a.wav", &["-c:a", "pcm_s16le"]),
+            ("a.wma", &["-c:a", "wmav2"]),
+            ("a.opus", &["-c:a", "libopus"]),
+            ("a.ogg", &["-c:a", "libvorbis"]),
+        ];
+        for (name, how) in films {
+            // Not every ffmpeg can write all of them.
+            let Some(path) = made_with(&tool, &tiny, how, &dir.0.join(name)) else { continue };
+            assert!(look_into(&tool, &Input::File(path)).is_some_and(|about| about.video.is_some()), "{name}");
+        }
+        for (name, how) in music {
+            let Some(path) = made_with(&tool, &tiny, &[&["-vn"], how].concat(), &dir.0.join(name)) else { continue };
+            let about = look_into(&tool, &Input::File(path)).unwrap_or_else(|| panic!("{name}"));
+            assert!(about.video.is_none() && about.audio.is_some(), "{name}: {about:?}");
+        }
+        let ape = look_into(&tool, &Input::File(dir.write("a.ape", crate::media::tests::silent_ape()))).unwrap();
+        assert!(ape.audio == Some(Audio { index: 0, channels: 2 }) && (ape.duration.unwrap() - 3.0).abs() < 0.01, "{ape:?}");
+        // A list of other places does not become music by its name.
+        for (i, list) in ["#EXTM3U\n#EXTINF:10,\nhttp://127.0.0.1/a.mp3\n#EXT-X-ENDLIST\n", "ffconcat version 1.0\nfile 'a.mp3'\n", "[playlist]\nFile1=a.mp3\n"].iter().enumerate() {
+            for ending in ["mp3", "aac", "ogg"] {
+                assert_eq!(look_into(&tool, &Input::File(dir.write(&format!("{i}.{ending}"), list))), None, "{i}.{ending}");
+            }
+        }
     }
 
     fn empty_bridge() -> Shared {

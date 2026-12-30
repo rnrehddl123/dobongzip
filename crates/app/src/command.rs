@@ -78,7 +78,7 @@ pub struct Facts {
     /// The names could be meant in another encoding.
     pub encoding: bool,
     pub pictures: bool,
-    /// What the button for films says, or why there are none to play.
+    /// What the button for films and music says, or why there is nothing to play.
     pub films: Result<Text, Text>,
     /// There is a book to read.
     pub reads: bool,
@@ -88,7 +88,7 @@ pub struct Facts {
     pub private: bool,
 }
 
-pub const NO_FILM: Text = Text("재생할 동영상이 없습니다", "There are no videos to play");
+pub const NO_FILM: Text = Text("재생할 동영상이나 음악이 없습니다", "There are no videos or music to play");
 
 impl Facts {
     /// Nothing is open.

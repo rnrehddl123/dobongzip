@@ -579,6 +579,24 @@ fn films(folder: &Path) -> PathBuf {
     first
 }
 
+/// Half a minute of a quiet tone, twice.
+fn songs(folder: &Path) -> PathBuf {
+    const RATE: u32 = 44100;
+    let root = folder.join("demo").join("음악");
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["01 산에 오르는 아침.wav", "02 바람이 부는 능선.wav"] {
+        if !root.join(name).is_file() {
+            let samples: Vec<u8> = (0..RATE * 30).flat_map(|i| (((i as f32 * 0.06).sin() * 300.0) as i16).to_le_bytes()).collect();
+            let numbers = |all: &[u32]| all.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+            // Not packed, one channel, 16 bits.
+            let format = numbers(&[16, 1 | 1 << 16, RATE, RATE * 2, 2 | 16 << 16]);
+            let size = samples.len() as u32;
+            std::fs::write(root.join(name), [&b"RIFF"[..], &numbers(&[36 + size]), b"WAVEfmt ", &format, b"data", &numbers(&[size]), &samples].concat()).unwrap();
+        }
+    }
+    root.join("01 산에 오르는 아침.wav")
+}
+
 /// The same in an archive that has to unpack them first.
 fn packed_films(folder: &Path) -> PathBuf {
     let archive = folder.join("packed").join("산행 영상.zip");
@@ -712,6 +730,9 @@ fn draw(order: &Order, folder: &Path) {
         }
         if wanted("player") && dark {
             player(&films(folder), &file);
+        }
+        if wanted("music") && dark {
+            music(&songs(folder), &file);
         }
         if wanted("facts") && dark {
             facts(&telling(folder), &file);
@@ -1226,6 +1247,18 @@ fn facts_of_films(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
     use_sample(Config::default());
 }
 
+/// A player without a window around it.
+struct Page(Player);
+impl View for Page {
+    fn frame(&mut self, ui: &mut Ui) {
+        self.0.frame(ui, 1.0, true);
+    }
+
+    fn backdrop(&self) -> Option<(Color, Theme)> {
+        Some(self.0.backdrop())
+    }
+}
+
 fn player(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
     // Nobody wants to hear it.
     use_sample(Config { video_volume: 0, video_loop: true, ..Config::default() });
@@ -1256,16 +1289,7 @@ fn player(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
     stage.save(file("player-card"));
 
     // The same one on a computer without ffmpeg, before it comes and on its way.
-    struct Page(Player);
-    impl View for Page {
-        fn frame(&mut self, ui: &mut Ui) {
-            self.0.frame(ui, 1.0, true);
-        }
 
-        fn backdrop(&self) -> Option<(Color, Theme)> {
-            Some(self.0.backdrop())
-        }
-    }
     let (films, at) = Films::around(&film.with_file_name("2 내려오는 길.mkv")).unwrap();
     let mut page = Page(Player::without_ffmpeg(films, at, &Config::load()));
     let mut screen = Screen::new(1100.0, 720.0, true);
@@ -1277,6 +1301,58 @@ fn player(film: &Path, file: &dyn Fn(&str) -> PathBuf) {
     screen.click(&mut page, 710.0, 421.0, false);
     screen.run(&mut page, 0.5);
     screen.save(&file("player-bring"));
+    use_sample(Config::default());
+}
+
+/// In the window that it is opened in, in the smallest one, and in one that it shares with other things.
+fn music(song: &Path, file: &dyn Fn(&str) -> PathBuf) {
+    use_sample(Config { video_volume: 0, ..Config::default() });
+    for (name, size) in [("music", (500.0, 165.0)), ("music-smallest", (380.0, 148.0)), ("music-large", (1040.0, 700.0))] {
+        let mut stage = Stage::new(Start::Path(song.to_path_buf()), size, true);
+        stage.settle();
+        stage.save(file(name));
+        stage.key(VK_SPACE);
+        // Somewhere in the middle, and always at the same place.
+        stage.click(size.0 * 0.36, size.1 - 54.0);
+        stage.settle();
+        stage.screen.mouse(-1e4, -1e4);
+        stage.run(1.5);
+        stage.save(file(&format!("{name}-paused")));
+        stage.right_click(150.0, 60.0);
+        stage.run(0.5);
+        stage.save(file(&format!("{name}-menu")));
+        stage.key(VK_ESCAPE);
+        stage.key(VK_PRIOR);
+        stage.run(0.3);
+        stage.save(file(&format!("{name}-says")));
+        stage.click(size.0 - 17.0, size.1 - 54.0);
+        stage.screen.mouse(-1e4, -1e4);
+        stage.key(VK_SPACE);
+        for _ in 0..60 {
+            stage.run(0.05);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stage.save(file(&format!("{name}-over")));
+    }
+    // What the window makes of itself for that.
+    let mut stage = Stage::new(Start::Path(song.to_path_buf()), (700.0, 400.0), true);
+    stage.settle();
+    stage.key(VK_TAB);
+    stage.settle();
+    stage.save(file("music-facts"));
+    stage.key(VK_TAB);
+    // Something that Windows does not know, on a computer without ffmpeg.
+    let strange = song.with_file_name("다른 형식").join("노래.ape");
+    std::fs::create_dir_all(strange.parent().unwrap()).unwrap();
+    std::fs::write(&strange, b"This is no music. ".repeat(500)).unwrap();
+    let (songs, at) = Films::around(&strange).unwrap();
+    let mut page = Page(Player::without_ffmpeg(songs, at, &Config::load()));
+    let mut screen = Screen::new(560.0, 310.0, true);
+    while page.0.is_loading() {
+        screen.run(&mut page, 0.1);
+    }
+    screen.run(&mut page, 0.5);
+    screen.save(&file("music-ask"));
     use_sample(Config::default());
 }
 

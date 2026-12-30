@@ -313,6 +313,7 @@ pub fn open_extract(archives: Vec<PathBuf>) {
         on_place: None,
         size: WindowSize::AsBefore,
         over: None,
+        small: None,
     };
     let _ = window::open(options, |_: Waker| Box::new(content));
 }

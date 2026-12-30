@@ -191,6 +191,14 @@ impl Toast {
         }
     }
 
+    /// The message itself, for a page that has a place of its own for it.
+    pub fn read(&mut self, ui: &mut Ui) -> Option<String> {
+        self.0.take_if(|(_, until)| *until <= ui.s.time);
+        let (text, until) = self.0.as_ref()?;
+        ui.wake_in(until - ui.s.time);
+        Some(text.clone())
+    }
+
     /// What there is to read at that time.
     #[cfg(test)]
     pub fn says(&self, time: f64) -> Option<&str> {

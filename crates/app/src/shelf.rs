@@ -171,10 +171,10 @@ impl Effort {
 
     fn reason(self) -> &'static str {
         match self {
-            Effort::Nothing => tr("압축하지 않고 담은 동영상입니다\n풀지 않고 바로 재생합니다", "This video is stored without compression\nIt plays at once without extracting"),
-            Effort::Done => tr("압축파일을 열 때 이미 풀어 둔 동영상입니다\n더 풀지 않고 바로 재생합니다", "This video was already extracted when the archive was opened\nIt plays at once"),
-            Effort::Memory => tr("풀어야 볼 수 있는 동영상입니다\n메모리에 풀면서 재생합니다", "This video has to be extracted\nIt is extracted to memory while it plays"),
-            Effort::Disk => tr("풀어야 볼 수 있는 동영상입니다\n메모리에 두기에는 커서, 디스크에 잠시 풀면서 재생합니다", "This video has to be extracted\nIt is too large for memory, so it is extracted to disk for a while as it plays"),
+            Effort::Nothing => tr("압축하지 않고 담은 파일입니다\n풀지 않고 바로 재생합니다", "This file is stored without compression\nIt plays at once without extracting"),
+            Effort::Done => tr("압축파일을 열 때 이미 풀어 둔 파일입니다\n더 풀지 않고 바로 재생합니다", "This file was already extracted when the archive was opened\nIt plays at once"),
+            Effort::Memory => tr("풀어야 재생할 수 있는 파일입니다\n메모리에 풀면서 재생합니다", "This file has to be extracted\nIt is extracted to memory while it plays"),
+            Effort::Disk => tr("풀어야 재생할 수 있는 파일입니다\n메모리에 두기에는 커서, 디스크에 잠시 풀면서 재생합니다", "This file has to be extracted\nIt is too large for memory, so it is extracted to disk for a while as it plays"),
         }
     }
 }
@@ -267,6 +267,8 @@ pub struct Shelf {
     released: bool,
     /// All films of an archive in their order. Those of a folder on disk are in its rows already.
     films: Vec<u32>,
+    /// The same for music.
+    songs: Vec<u32>,
     /// Whether there is any picture in the archive. Looking for one takes a while in large archives.
     has_pictures: bool,
     /// The film that the button at the bottom speaks of, for this version of the content.
@@ -302,7 +304,7 @@ impl Shelf {
     pub fn new(place: Place, folder: u32, waker: Waker) -> Shelf {
         let content = Content::new(place.tree().clone(), folder).with_info(info(&place));
         let forecast = forecast(&place, waker);
-        let films = films(&place);
+        let (films, songs) = films_and_songs(&place);
         let has_pictures = place.tree().cover(0).is_some();
         let mut shelf = Shelf {
             place,
@@ -334,6 +336,7 @@ impl Shelf {
             goal: None,
             released: false,
             films,
+            songs,
             has_pictures,
             first: None,
             free: None,
@@ -401,7 +404,7 @@ impl Shelf {
         }
         self.arrivals.clear();
         self.rests = false;
-        self.films = films(&place);
+        (self.films, self.songs) = films_and_songs(&place);
         self.has_pictures = tree.cover(0).is_some();
         self.first = None;
         self.content.renew(tree, info(&place), folder);
@@ -1334,7 +1337,7 @@ impl Shelf {
         let entry = self.content.tree.get(node);
         Some(match (&self.place, entry.kind) {
             (_, Kind::Image) => return self.look(&[node]),
-            (_, Kind::Video) if plays_here(&Config::load()) => return self.watch(&[node]),
+            (_, Kind::Video | Kind::Audio) if plays_here(&Config::load()) => return self.watch(&[node]),
             (Place::Folder(folder), Kind::Folder | Kind::Archive | Kind::Book) => Go::Path(folder.path.join(&entry.name)),
             (Place::Folder(folder), Kind::Paper) if opens_here(&entry.name, &Config::load()) => Go::Path(folder.path.join(&entry.name)),
             (Place::Folder(folder), _) => Go::Launch(folder.path.join(&entry.name)),
@@ -1351,7 +1354,7 @@ impl Shelf {
                 Go::Fetch(vec![node], Then::Program),
             )),
             (Place::Archive(_), Kind::Paper) if opens_here(&entry.name, &Config::load()) => Go::Fetch(vec![node], Then::Paper),
-            (Place::Archive(_), Kind::Paper | Kind::Video | Kind::Other) => Go::Fetch(vec![node], Then::Document),
+            (Place::Archive(_), Kind::Paper | Kind::Video | Kind::Audio | Kind::Other) => Go::Fetch(vec![node], Then::Document),
         })
     }
 
@@ -1386,32 +1389,38 @@ impl Shelf {
         (!all.is_empty()).then_some(Go::Look { nodes: all, begin })
     }
 
-    /// Plays films. One stands for all around it, and several mean exactly those.
+    /// Plays films or music, but never one after the other. One stands for all of its kind around it, and several mean exactly those.
     fn watch(&self, nodes: &[u32]) -> Option<Go> {
         let tree = &self.content.tree;
-        let among = |nodes: &[u32]| -> Vec<u32> { nodes.iter().copied().filter(|n| tree.get(*n).kind == Kind::Video).collect() };
+        let first = self.first_film(nodes);
+        // Without any choice in a folder on disk, films come first.
+        let kind = first.map_or(if self.content.all.videos > 0 { Kind::Video } else { Kind::Audio }, |first| tree.get(first).kind);
+        let among = |nodes: &[u32]| -> Vec<u32> { nodes.iter().copied().filter(|n| tree.get(*n).kind == kind).collect() };
         let films = among(nodes);
         if films.len() > 1 {
             return Some(Go::Watch { nodes: films, at: 0 });
         }
         let all = match &self.place {
-            Place::Archive(_) => self.films.clone(),
+            Place::Archive(_) if kind == Kind::Video => self.films.clone(),
+            Place::Archive(_) => self.songs.clone(),
             Place::Folder(_) => among(&self.content.rows),
         };
-        let at = self.first_film(nodes).and_then(|film| all.iter().position(|n| *n == film)).unwrap_or(0);
+        let at = first.and_then(|film| all.iter().position(|n| *n == film)).unwrap_or(0);
         (!all.is_empty()).then_some(Go::Watch { nodes: all, at })
     }
 
-    /// The one that is played first if these are chosen.
+    /// The film or the piece of music that is played first if these are chosen.
     fn first_film(&self, nodes: &[u32]) -> Option<u32> {
         let tree = &self.content.tree;
-        let chosen = nodes.iter().copied().find(|n| tree.get(*n).kind == Kind::Video);
-        if self.films.is_empty() {
+        let chosen = nodes.iter().copied().find(|n| is_played(tree.get(*n).kind));
+        if self.films.is_empty() && self.songs.is_empty() {
             return chosen;
         }
-        let inside = || nodes.iter().filter(|n| tree.get(**n).is_dir()).find_map(|n| tree.first_video(*n));
+        // Wherever there are both, films come first.
+        let below = |folder: u32| tree.first(folder, Kind::Video).or_else(|| tree.first(folder, Kind::Audio));
+        let inside = || nodes.iter().copied().filter(|n| tree.get(*n).is_dir()).find_map(below);
         // Nothing chosen at all: one from the folder that is shown.
-        chosen.or_else(inside).or_else(|| tree.first_video(self.content.folder)).or_else(|| self.films.first().copied())
+        chosen.or_else(inside).or_else(|| below(self.content.folder)).or_else(|| self.films.first().or(self.songs.first()).copied())
     }
 
     /// The same for what is chosen now. Looking for it takes a while in large archives, so that is not done in every frame.
@@ -1622,7 +1631,7 @@ impl Shelf {
             [] => self.content.cursor.and_then(|c| self.activate(self.content.rows[c])),
             [one] => self.activate(*one),
             several if self.content.picked.pictures == several.len() => self.look(several),
-            several if self.content.picked.videos == several.len() && plays_here(&Config::load()) => self.watch(several),
+            several if is_only_media(&self.content.picked) && plays_here(&Config::load()) => self.watch(several),
             _ => None,
         }
     }
@@ -1670,19 +1679,19 @@ impl Shelf {
         let some = picked.entries > 0;
         let films = |are_there: bool| match () {
             _ if !are_there => Err(command::NO_FILM),
-            _ if !config.open_videos => Err(Text("설정에서 동영상 재생을 꺼 두었습니다", "Playing videos is turned off in Settings")),
+            _ if !config.open_videos => Err(Text("설정에서 동영상과 음악 재생을 꺼 두었습니다", "Playing videos and music is turned off in Settings")),
             _ if !media::is_there() => Err(Text("Windows에 ‘미디어 기능 팩’이 없습니다", "Windows has no ‘Media Feature Pack’")),
             _ => Ok(Text("재생", "Play")),
         };
         let one = if let [node] = self.content.chosen.as_slice() { Some(self.content.tree.get(*node)) } else { None };
-        let is_film = one.is_some_and(|node| node.kind == Kind::Video && plays_here(config));
+        let is_film = one.is_some_and(|node| is_played(node.kind) && plays_here(config));
         let is_paper = one.is_some_and(|node| node.kind == Kind::Paper && opens_here(&node.name, config));
         let facts = Facts { chosen: self.content.chosen.len(), elsewhere: is_film || is_paper, ..Facts::FOLDER };
         match &self.place {
             Place::Folder(_) => Facts {
                 archives_only: picked.archives > 0 && picked.archives == picked.entries,
                 pictures: if some { picked.pictures } else { self.content.all.pictures } > 0,
-                films: films(if some { picked.videos } else { self.content.all.videos } > 0),
+                films: films(has_media(if some { picked } else { &self.content.all })),
                 reads: self.has_chosen_book(config),
                 private: one.is_some_and(|node| is_film || matches!(node.kind, Kind::Folder | Kind::Archive | Kind::Image)) && !config.is_secret()
                     || self.has_chosen_book(config) && !config.is_secret(),
@@ -1699,7 +1708,7 @@ impl Shelf {
                     comment: !bundle.info.comment.trim().is_empty(),
                     encoding: bundle.code_page.or(bundle.info.code_page).is_some(),
                     pictures: self.has_pictures,
-                    films: films(!self.films.is_empty()),
+                    films: films(!self.films.is_empty() || !self.songs.is_empty()),
                     reads: book || self.has_chosen_book(config),
                     ..facts
                 }
@@ -1835,7 +1844,7 @@ impl Shelf {
             let config = Config::load();
             let node = self.content.chosen[0];
             let kind = self.content.tree.get(node).kind;
-            let (is_book, is_film) = (self.has_chosen_book(&config), kind == Kind::Video && plays_here(&config));
+            let (is_book, is_film) = (self.has_chosen_book(&config), is_played(kind) && plays_here(&config));
             let (glyph, label) = match (picked.pictures, is_book) {
                 (1, _) => (icon::PICTURE, tr("크게 보기", "View large")),
                 (_, true) => (icon::BOOK, tr("읽기", "Read")),
@@ -1852,8 +1861,16 @@ impl Shelf {
             }
         } else if picked.pictures > 1 {
             items.push(MenuItem::new(command::LOOK, Some(icon::PICTURE), trf!("사진 {}장만 보기", picked.pictures; "View only {}", many(picked.pictures as u64, "picture"))));
-        } else if picked.videos > 1 && plays_here(&Config::load()) {
-            items.push(MenuItem::new(command::WATCH, Some(icon::PLAY), trf!("동영상 {}개만 재생", picked.videos; "Play only {}", many(picked.videos as u64, "video"))));
+        } else if picked.videos + picked.songs > 1 && plays_here(&Config::load()) {
+            // The first one that is chosen says which of them are played.
+            let is_music = self.first_film(&self.content.chosen).is_some_and(|first| self.content.tree.get(first).kind == Kind::Audio);
+            let label = match (is_music, if is_music { picked.songs } else { picked.videos }) {
+                // One stands for all around it.
+                (_, 1) => tr("재생", "Play").to_string(),
+                (true, count) => trf!("음악 {count}곡만 재생"; "Play only {}", many(count as u64, "song")),
+                (false, count) => trf!("동영상 {count}개만 재생"; "Play only {}", many(count as u64, "video")),
+            };
+            items.push(MenuItem::new(command::WATCH, Some(icon::PLAY), label));
         }
         match &self.place {
             Place::Archive(bundle) => {
@@ -2018,7 +2035,7 @@ impl Shelf {
         let picked = self.content.picked;
         let some = picked.entries > 0;
         // Whether a film has to be unpacked can be seen before somebody plays it.
-        let film = if self.films.is_empty() || !plays_here(config) { None } else { self.next_film() };
+        let film = if self.films.is_empty() && self.songs.is_empty() || !plays_here(config) { None } else { self.next_film() };
         let free = film.map(|_| self.free_memory(ui.s.time));
         let effort = film.zip(free).and_then(|(film, free)| self.effort(film, config, free));
         let buttons = self.foot_buttons(config, effort);
@@ -2103,7 +2120,7 @@ impl Shelf {
                 if self.has_chosen_book(config) {
                     buttons.push((command::READ, icon::BOOK, tr("읽기", "Read"), false));
                 }
-                if picked.videos == picked.entries && plays_here(config) {
+                if is_only_media(picked) && plays_here(config) {
                     buttons.push((command::WATCH, icon::PLAY, tr("재생", "Play"), false));
                 }
                 buttons.push((command::COMPRESS, icon::ZIP, tr("압축하기", "Compress"), false));
@@ -2116,7 +2133,7 @@ impl Shelf {
                 if folder_has_pictures {
                     buttons.push((command::LOOK, icon::PICTURE, tr("사진 보기", "View pictures"), false));
                 }
-                if self.content.all.videos > 0 && plays_here(config) {
+                if has_media(&self.content.all) && plays_here(config) {
                     buttons.push((command::WATCH, icon::PLAY, tr("재생", "Play"), folder_has_pictures));
                 }
                 buttons.push((command::COMPRESS, icon::ZIP, tr("이 폴더 압축", "Compress folder"), true));
@@ -2184,11 +2201,25 @@ fn info(place: &Place) -> Option<Arc<ArchiveInfo>> {
     }
 }
 
-fn films(place: &Place) -> Vec<u32> {
+fn films_and_songs(place: &Place) -> (Vec<u32>, Vec<u32>) {
     match place {
-        Place::Archive(bundle) => bundle.tree.videos_below(0),
-        Place::Folder(_) => Vec::new(),
+        Place::Archive(bundle) => (bundle.tree.videos_below(0), bundle.tree.songs_below(0)),
+        Place::Folder(_) => Default::default(),
     }
+}
+
+/// Whether the player is there for it.
+fn is_played(kind: Kind) -> bool {
+    matches!(kind, Kind::Video | Kind::Audio)
+}
+
+fn has_media(sum: &Totals) -> bool {
+    sum.videos + sum.songs > 0
+}
+
+/// Films or music, and nothing else. Those two are not played together either.
+fn is_only_media(sum: &Totals) -> bool {
+    sum.entries > 0 && (sum.videos == sum.entries || sum.songs == sum.entries)
 }
 
 fn loader(place: &Place, waker: Waker) -> Loader {
@@ -2338,7 +2369,7 @@ pub fn is_ours(path: &Path, config: &Config) -> bool {
     let name = path.to_string_lossy();
     let is_film = || {
         let size = path.metadata().map_or(0, |m| m.len());
-        kind_of_file(&name, size) == Kind::Video && plays_here(config)
+        is_played(kind_of_file(&name, size)) && plays_here(config)
     };
     path.is_dir() || matches!(kind_of(&name), Kind::Image | Kind::Archive | Kind::Book) || opens_here(&name, config) || is_film()
 }
@@ -2477,6 +2508,52 @@ mod tests {
         }
     }
 
+    /// Whoever goes to the next one gets one of the same kind.
+    #[test]
+    fn films_and_music_are_never_played_together() {
+        let dir = Folder::new("mixed");
+        for name in ["모음/1.mp3", "모음/2.mp4", "모음/3.flac", "모음/4.mkv", "모음/글.txt", "모음/앨범/5.opus"] {
+            dir.write(name, "x");
+        }
+        let zip = dir.pack(&[dir.0.join("모음")], "모음.zip", Format::Zip, |_| {});
+        let config = Config::default();
+        let (films, songs) = (vec!["2.mp4", "4.mkv"], vec!["1.mp3", "3.flac"]);
+        for is_packed in [false, true] {
+            let mut shelf = if is_packed { archive(&zip) } else { Shelf::new(Place::Folder(Rc::new(crate::place::Folder::read(&dir.0.join("모음")).unwrap())), 0, Waker::none()) };
+            if is_packed {
+                shelf.enter(shelf.content.tree.find("모음").unwrap());
+            }
+            // Chapters and albums of an archive lie in several folders.
+            let all_songs = if is_packed { vec!["1.mp3", "3.flac", "5.opus"] } else { songs.clone() };
+            let cases = [
+                (vec![], films.clone(), "2.mp4"),
+                (vec!["4.mkv"], films.clone(), "4.mkv"),
+                (vec!["3.flac"], all_songs.clone(), "3.flac"),
+                (songs.clone(), songs.clone(), "1.mp3"),
+                (vec!["1.mp3", "2.mp4", "3.flac"], songs.clone(), "1.mp3"),
+            ];
+            for (chosen, expected, first) in cases {
+                choose(&mut shelf, &chosen);
+                let Some(Go::Watch { nodes, at }) = shelf.watch(&shelf.content.chosen) else { panic!("nothing is played for {chosen:?}") };
+                let name = |node: u32| shelf.content.tree.get(node).name.as_str();
+                assert_eq!((nodes.iter().map(|n| name(*n)).collect::<Vec<_>>(), name(nodes[at])), (expected, first), "{is_packed} {chosen:?}");
+                assert_eq!(shelf.facts(&config).films.is_ok(), media::is_there());
+            }
+            // Several at once with Enter, but only if they belong together.
+            for (chosen, plays) in [(songs.clone(), true), (films.clone(), true), (vec!["1.mp3", "2.mp4"], false)] {
+                choose(&mut shelf, &chosen);
+                assert_eq!(is_only_media(&shelf.content.picked), plays, "{chosen:?}");
+            }
+        }
+        // Where there is nothing but music, it is played without choosing any.
+        let mut shelf = archive(&zip);
+        shelf.enter(shelf.content.tree.find("모음/앨범").unwrap());
+        let Some(Go::Watch { nodes, at }) = shelf.watch(&[]) else { panic!("nothing is played") };
+        assert_eq!((nodes.len(), shelf.content.tree.get(nodes[at]).name.as_str()), (3, "5.opus"));
+        assert_eq!(is_ours(&dir.0.join("모음/1.mp3"), &config), media::is_there());
+        assert!(!is_ours(&dir.0.join("모음/1.mp3"), &Config { open_videos: false, ..config }));
+    }
+
     #[test]
     fn it_foretells_a_file_with_another_name() {
         let dir = Folder::new("forecast");
@@ -2526,9 +2603,9 @@ mod tests {
     #[test]
     fn everything_the_default_design_offers_can_be_used() {
         let dir = Folder::new("offers");
-        let files: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.mp4", "d.mp4", "e.txt", "f.epub", "g.bin", "속/h.jpg"].map(|name| dir.write(name, "x")).into();
+        let files: Vec<PathBuf> = ["a.jpg", "b.jpg", "c.mp4", "d.mp4", "k.mp3", "l.flac", "e.txt", "f.epub", "g.bin", "속/h.jpg"].map(|name| dir.write(name, "x")).into();
         let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
-        let plain = dir.pack(&files[6..7], "b.7z", Format::SevenZip, |_| {});
+        let plain = dir.pack(&files[8..9], "b.7z", Format::SevenZip, |_| {});
         let split = dir.pack(&[dir.write("큰 것.bin", film(300_000))], "c.zip", Format::Zip, |o| (o.level, o.volume_size) = (Level::Store, Some(100_000)));
         let book = dir.0.join("d.epub");
         std::fs::copy(&zip, &book).unwrap();
@@ -2540,7 +2617,7 @@ mod tests {
             let names: Vec<String> = shelf.content.rows.iter().map(|n| shelf.content.tree.get(*n).name.clone()).collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             let of = |end: &str| names.iter().copied().filter(|name| name.ends_with(end)).collect::<Vec<_>>();
-            let mut choices = vec![Vec::new(), names.clone(), of(".jpg"), of(".mp4"), of(".zip"), [of(".jpg"), of(".mp4")].concat()];
+            let mut choices = vec![Vec::new(), names.clone(), of(".jpg"), of(".mp4"), of(".zip"), [of(".jpg"), of(".mp4")].concat(), [of(".mp4"), of(".mp3"), of(".flac")].concat(), [of(".mp3"), of(".flac")].concat()];
             choices.extend(names.iter().map(|name| vec![*name]));
             for chosen in choices {
                 choose(shelf, &chosen);

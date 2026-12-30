@@ -284,6 +284,7 @@ impl Icons {
                 let glyph = match kind_of(name) {
                     _ if folder => icon::FOLDER,
                     Kind::Image => icon::PICTURE,
+                    Kind::Audio => icon::MUSIC,
                     _ => icon::DOCUMENT,
                 };
                 c.icon(rect, glyph, rect.w * 0.7, t.faint.fade(opacity));
