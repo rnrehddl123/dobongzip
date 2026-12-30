@@ -80,6 +80,26 @@ impl Setting for Option<PathBuf> {
     }
 }
 
+/// How wide the columns of the classic design are, by the numbers of [`crate::content::Column`]. 0 stands for the usual width, so whoever
+/// has never changed one gets what a later version thinks of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColumnWidths(pub [u16; 7]);
+
+impl Setting for ColumnWidths {
+    const IS_TEXT: bool = true;
+
+    fn store(&self) -> Value {
+        Value::Text(self.0.map(|width| width.to_string()).join(","))
+    }
+
+    /// What makes no sense there is as wide as usual, and all the others stay as they are.
+    fn restore(value: Value) -> Option<ColumnWidths> {
+        let text = String::restore(value)?;
+        let mut parts = text.split(',');
+        Some(ColumnWidths(std::array::from_fn(|_| parts.next().and_then(|part| part.trim().parse().ok()).unwrap_or(0))))
+    }
+}
+
 /// Alternatives are stored as their place in this list, so new ones have to go to the end of it.
 macro_rules! numbered {
     ($($name:ident { $($variant:ident),+ })+) => {$(
@@ -343,6 +363,10 @@ settings! {
     view: ViewMode = ViewMode::Auto, "View";
     /// Smallest width of the pictures in the gallery.
     tile: u32 = 148, "Tile", 88..=320;
+    /// Only the list of the classic design has these.
+    column_widths: ColumnWidths = ColumnWidths::default(), "ColumnWidths";
+    /// One bit for each of the columns that nobody wants to see, by the same numbers.
+    hidden_columns: u32 = 0, "HiddenColumns";
     /// Other programs go first while there is something to extract or to compress.
     gentle: bool = false, "Gentle";
     /// Tells with a sound that the work is done.
@@ -645,6 +669,13 @@ pub fn has_saved_design() -> bool {
 pub fn save_design(design: Design) {
     if let (false, Value::Number(number)) = (is_apart() || is_private(), design.store()) {
         registry::write_u32(KEY, "Design", number);
+    }
+}
+
+/// Which columns there are in the classic list, and how wide they are.
+pub fn save_columns(widths: ColumnWidths, hidden: u32) {
+    if !is_apart() {
+        Config::update(|config| (config.column_widths, config.hidden_columns) = (widths, hidden));
     }
 }
 
@@ -1172,6 +1203,8 @@ pub(crate) mod tests {
             expert: true,
             view: ViewMode::Gallery,
             tile: 200,
+            column_widths: ColumnWidths([0, 90, 0, 70, 130, 0, 100]),
+            hidden_columns: 0b0100100,
             gentle: true,
             sound: true,
             updates: false,
@@ -1303,6 +1336,24 @@ pub(crate) mod tests {
         assert_eq!(read(&odd), Config { tile: 88, flip: false, after: After::Stay, ..usual });
         // More than fits into 32 bits.
         assert_eq!([Config::default().video_room(), changed.video_room()], [1 << 30, 4 << 30]);
+    }
+
+    #[test]
+    fn widths_of_columns_survive_whatever_is_written_there() {
+        let widths = |text: &str| Config::read(&|name, is_text| (name == "ColumnWidths" && is_text).then(|| Value::Text(text.into()))).column_widths.0;
+        assert_eq!(all_changed().column_widths.store(), Value::Text("0,90,0,70,130,0,100".into()));
+        assert_eq!(widths("0,90,0,70,130,0,100"), all_changed().column_widths.0);
+        for (text, expected) in [("", [0; 7]), ("0,90", [0, 90, 0, 0, 0, 0, 0]), ("0,x,-5,70000, 80", [0, 0, 0, 0, 80, 0, 0]), ("1,2,3,4,5,6,7,8", [1, 2, 3, 4, 5, 6, 7])] {
+            assert_eq!(widths(text), expected, "{text}");
+        }
+        // A portable copy keeps them in a file.
+        let mut ini = Ini::default();
+        all_changed().write(&Config::default(), &mut |name, value| match value {
+            Value::Number(number) => ini.set(name, &number.to_string()),
+            Value::Text(text) => ini.set(name, &text),
+        });
+        let read = Config::of(&ini);
+        assert_eq!((read.column_widths, read.hidden_columns), (all_changed().column_widths, all_changed().hidden_columns));
     }
 
     /// People have these numbers in their registries.

@@ -33,6 +33,7 @@ mod home;
 mod icons;
 mod imageinfo;
 mod inflate;
+mod infoform;
 mod job;
 mod jobview;
 mod json;

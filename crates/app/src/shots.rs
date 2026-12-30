@@ -1002,6 +1002,12 @@ fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBu
     stage.save(file("shelf-menu"));
     stage.key(VK_ESCAPE);
     stage.key(VK_ESCAPE);
+    if window::design() == Design::Classic {
+        stage.right_click(300.0, row(0, 0.0) - 26.0);
+        stage.run(0.4);
+        stage.save(file("shelf-columns-menu"));
+        stage.key(VK_ESCAPE);
+    }
 
     // Into the folder with the pictures.
     stage.double_click(300.0, row(1, 190.0));
@@ -1119,6 +1125,11 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
         stage.key(VK_ESCAPE);
         stage.run(0.1);
     }
+    stage.screen.state.input.keys.push(Key { code: VK_RETURN.0, ctrl: false, shift: false, alt: true, again: false });
+    stage.run(0.8);
+    stage.save(file("dialog-info"));
+    stage.key(VK_ESCAPE);
+    stage.run(0.1);
     // Only with the new design, because it looks the same in both of them but for the shapes.
     if window::design() == Design::Classic {
         stage.app.ask(Dialog::Design);

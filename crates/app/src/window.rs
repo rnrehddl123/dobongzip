@@ -984,6 +984,7 @@ impl Window {
             Cursor::Hand => IDC_HAND,
             Cursor::Text => IDC_IBEAM,
             Cursor::Grab => IDC_SIZEALL,
+            Cursor::SizeWE => IDC_SIZEWE,
             Cursor::Hidden => {
                 unsafe { SetCursor(None) };
                 return;

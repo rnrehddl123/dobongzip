@@ -43,11 +43,15 @@ pub struct Copied {
 impl Copied {
     /// Puts it into the clipboard, and tells how that went.
     pub fn take(self) -> String {
-        // A zero would be the end of it, and other programs of Windows expect both signs at the end of a line.
-        let text = self.text.replace('\0', " ").replace("\r\n", "\n").replace('\n', "\r\n");
-        let units: Vec<u16> = text.encode_utf16().collect();
-        if edit::set_clipboard(&units) { trf!("복사했습니다 · {}", "Copied · {}", self.what) } else { tr("복사하지 못했습니다. 다시 해 보세요", "Could not copy. Please try again").to_string() }
+        if copy(&self.text) { trf!("복사했습니다 · {}", "Copied · {}", self.what) } else { tr("복사하지 못했습니다. 다시 해 보세요", "Could not copy. Please try again").to_string() }
     }
+}
+
+/// Puts a text into the clipboard. False if that did not work.
+pub fn copy(text: &str) -> bool {
+    // A zero would be the end of it, and other programs of Windows expect both signs at the end of a line.
+    let text = text.replace('\0', " ").replace("\r\n", "\n").replace('\n', "\r\n");
+    edit::set_clipboard(&text.encode_utf16().collect::<Vec<_>>())
 }
 
 pub struct FactsView {
@@ -92,7 +96,7 @@ pub fn is_wanted(ui: &mut Ui) -> bool {
 }
 
 /// The beginning of a text, and how long it really is.
-fn beginning(text: &str, longest: usize) -> String {
+pub fn beginning(text: &str, longest: usize) -> String {
     match text.char_indices().nth(longest) {
         None => text.to_string(),
         Some((end, _)) => format!("{}…\n{}", &text[..end], trf!("(모두 {}자)", "({} characters in all)", format_count(text.chars().count() as u64))),

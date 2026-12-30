@@ -10,6 +10,7 @@ use dz_engine::{names, ArchiveInfo, Item};
 
 use crate::tree::{Kind, Matcher, Tree};
 
+/// The settings know them by their numbers, so a new one has to go to the end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Column {
     Name,
@@ -22,6 +23,9 @@ pub enum Column {
 }
 
 impl Column {
+    /// In the order of their numbers, which is also that in the list.
+    pub const ALL: [Column; 7] = [Column::Name, Column::Size, Column::Packed, Column::Ratio, Column::Modified, Column::Method, Column::Crc];
+
     /// Large and new things come first, words start at A.
     fn starts_descending(self) -> bool {
         !matches!(self, Column::Name | Column::Method)
@@ -42,12 +46,12 @@ pub struct Ratio {
 }
 
 impl Ratio {
-    fn of(packed: u64, size: u64) -> Option<Ratio> {
+    pub fn of(packed: u64, size: u64) -> Option<Ratio> {
         (size > 0).then_some(Ratio { packed, size })
     }
 
     /// Can be more than 100.
-    fn percent(self) -> u128 {
+    pub fn percent(self) -> u128 {
         (self.packed as u128 * 100 + self.size as u128 / 2) / self.size as u128
     }
 }
