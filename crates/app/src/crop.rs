@@ -45,10 +45,12 @@ pub enum CropFormat {
     Png,
     /// Only with ffmpeg.
     Webp,
+    /// The same.
+    Avif,
 }
 
 impl CropFormat {
-    const ALL: [CropFormat; 3] = [CropFormat::Jpg, CropFormat::Png, CropFormat::Webp];
+    const ALL: [CropFormat; 4] = [CropFormat::Jpg, CropFormat::Png, CropFormat::Webp, CropFormat::Avif];
 
     /// Those that a file can be made of, depending on whether ffmpeg is there.
     pub fn possible(has_tool: bool) -> &'static [CropFormat] {
@@ -70,6 +72,7 @@ impl CropFormat {
             CropFormat::Jpg => PhotoFormat::Jpg,
             CropFormat::Png => PhotoFormat::Png,
             CropFormat::Webp => PhotoFormat::Webp,
+            CropFormat::Avif => PhotoFormat::Avif,
         }
     }
 
@@ -78,11 +81,7 @@ impl CropFormat {
     }
 
     fn extension(self) -> &'static str {
-        match self {
-            CropFormat::Jpg => "jpg",
-            CropFormat::Png => "png",
-            CropFormat::Webp => "webp",
-        }
+        self.photo().extension()
     }
 
     /// A file with these pixels. In a JPG file, whatever is transparent lies on white paper. `tool` is where ffmpeg is.
@@ -101,6 +100,13 @@ impl CropFormat {
                 let tool = tool.ok_or(tr("WebP로 저장하려면 FFmpeg가 필요합니다", "FFmpeg is needed to save as WebP"))?;
                 // This is said within a line, where no other sentence ends.
                 return convert::webp(tool, pixels, QUALITY, &Control::default()).map_err(|e| e.trim_end_matches('.').into());
+            }
+            CropFormat::Avif if longest > convert::LONGEST_AVIF => {
+                return Err(tr("AVIF로 저장하기에는 너무 깁니다. PNG로 저장해 보세요", "It is too long for an AVIF file. Try PNG instead").into());
+            }
+            CropFormat::Avif => {
+                let tool = tool.ok_or(tr("AVIF로 저장하려면 FFmpeg가 필요합니다", "FFmpeg is needed to save as AVIF"))?;
+                return convert::avif(tool, pixels, QUALITY, &Control::default()).map_err(|e| e.trim_end_matches('.').into());
             }
             CropFormat::Jpg => gfx::jpeg(pixels, QUALITY),
             CropFormat::Png => gfx::png(pixels),
@@ -261,8 +267,8 @@ pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: 
 
 /// Puts it into the clipboard, both as a file and as pixels. `name` is that of the picture it comes from.
 pub fn copy_cropped(owner: Option<isize>, pixels: &Pixels, format: CropFormat, name: &str) -> Result<(), String> {
-    // Hardly any program takes a WebP file from there.
-    let format = if format == CropFormat::Webp { CropFormat::Png } else { format };
+    // Hardly any program takes a WebP or an AVIF file from there.
+    let format = if format.photo().needs_ffmpeg() { CropFormat::Png } else { format };
     let file = format.encode(pixels, None)?;
     shell::copy_picture(owner, &file, None, &cropped_name(name, format)).map_err(|e| e.message())
 }
@@ -743,7 +749,7 @@ mod tests {
     fn webp_needs_ffmpeg() {
         let _imaging = ImagingThread::new();
         let folder = Folder::new("crop-webp");
-        assert_eq!((CropFormat::possible(false).len(), CropFormat::possible(true).len()), (2, 3));
+        assert_eq!((CropFormat::possible(false).len(), CropFormat::possible(true).len()), (2, 4));
         let (part, target) = (numbered(40, 30), Target::Beside(folder.0.join("a.png")));
         assert_eq!(save_cropped(&part, CropFormat::Webp, &target, None).err().as_deref(), Some("WebP로 저장하려면 FFmpeg가 필요합니다"));
         // Without it, no file is called like something that it is not.
@@ -756,6 +762,55 @@ mod tests {
         }
         let long = Pixels { width: 4, height: 16_384, data: vec![255; 4 * 16_384 * 4] };
         assert!(CropFormat::Webp.encode(&long, Some(&tool)).unwrap_err().starts_with("WebP로 저장하기에는"));
+    }
+
+    #[test]
+    fn avif_needs_ffmpeg_as_well() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("crop-avif");
+        let original = folder.write("a.png", gfx::png(&numbered(80, 60)).unwrap());
+        let before = std::fs::read(&original).unwrap();
+        // An odd size, and one half of it can be seen through.
+        let mut part = numbered(33, 27);
+        part.data.as_chunks_mut::<4>().0.iter_mut().enumerate().filter(|(i, _)| i % 33 > 16).for_each(|(_, pixel)| pixel.copy_from_slice(&[0, 0, 128, 128]));
+        let target = Target::Beside(original.clone());
+        assert_eq!(save_cropped(&part, CropFormat::Avif, &target, None).err().as_deref(), Some("AVIF로 저장하려면 FFmpeg가 필요합니다"));
+        assert_eq!(save_cropped(&part, CropFormat::Png, &Target::At(folder.0.join("b.avif")), None), Ok(folder.0.join("b.avif.png")));
+        // One that does not know how. No sentence ends within a line.
+        let other = convert::tests::complaining(&folder, "Unknown encoder 'libaom-av1'");
+        assert_eq!(save_cropped(&part, CropFormat::Avif, &target, Some(&other)).err().as_deref(), Some("이 FFmpeg에는 AVIF를 만드는 기능(libaom-av1)이 없습니다"));
+        assert_eq!(names_in(&folder), ["a.png", "b.avif.png", "tools"]);
+
+        let Some(tool) = crate::ffmpeg::find(None) else { return };
+        for name in ["a 자르기.avif", "a 자르기 (2).avif"] {
+            assert_eq!(save_cropped(&part, CropFormat::Avif, &target, Some(&tool)), Ok(folder.0.join(name)));
+        }
+        // The name decides, whatever was chosen, and what is there already stays.
+        assert_eq!(save_cropped(&part, CropFormat::Jpg, &Target::At(folder.0.join("c.AVIF")), Some(&tool)), Ok(folder.0.join("c.AVIF")));
+        assert_eq!(save_cropped(&part, CropFormat::Avif, &Target::At(folder.0.join("c.avif")), Some(&tool)), Ok(folder.0.join("c (2).avif")));
+        for name in ["a 자르기.avif", "a 자르기 (2).avif", "c.AVIF", "c (2).avif"] {
+            let seen = convert::tests::seen_by_ffmpeg(&tool, &folder.0.join(name), (33, 27));
+            let (whole, half) = (at(&seen, 6, 13), at(&seen, 27, 13));
+            assert!(whole.iter().zip([6, 13, 7, 255]).chain(half.iter().zip([0, 0, 255, 128])).all(|(a, b)| a.abs_diff(b) < 10), "{name}: {whole:?} {half:?}");
+        }
+        assert!(std::fs::read(&original).unwrap() == before && !names_in(&folder).iter().any(|name| name.starts_with("~dz-")));
+        let long = Pixels { width: 4, height: 16_385, data: vec![255; 4 * 16_385 * 4] };
+        assert!(CropFormat::Avif.encode(&long, Some(&tool)).unwrap_err().starts_with("AVIF로 저장하기에는"));
+    }
+
+    /// The names of the formats are the same in both languages. Each has 58 in the bar of the viewer, less the frame around all of them and some
+    /// space between two.
+    #[test]
+    fn all_formats_can_be_read_in_the_bar() {
+        let c = gfx::Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let formats = CropFormat::possible(true);
+        assert_eq!(formats.iter().map(|format| format.label()).collect::<Vec<_>>(), ["JPG", "PNG", "WebP", "AVIF"]);
+        for format in formats {
+            let (width, room) = (c.text_width(format.label(), crate::theme::STRONG), 58.0 - 6.0 / formats.len() as f32 - 4.0);
+            assert!(width <= room, "{format:?}: {width} of {room}");
+        }
+        drop(c);
+        gfx::shutdown();
     }
 
     #[test]
@@ -970,7 +1025,7 @@ mod tests {
 
     #[test]
     fn photos_stay_photos() {
-        for (name, format) in [("a.jpg", CropFormat::Jpg), ("b.JPEG", CropFormat::Jpg), ("c.png", CropFormat::Png), ("d.webp", CropFormat::Png), ("e", CropFormat::Png)] {
+        for (name, format) in [("a.jpg", CropFormat::Jpg), ("b.JPEG", CropFormat::Jpg), ("c.png", CropFormat::Png), ("d.webp", CropFormat::Png), ("d.avif", CropFormat::Png), ("e", CropFormat::Png)] {
             assert_eq!(CropFormat::usual_for(name), format, "{name}");
         }
         assert_eq!((cropped_name("a.b.webp", CropFormat::Png), cropped_name("a", CropFormat::Jpg)), ("a.b 자르기.png".into(), "a 자르기.jpg".into()));

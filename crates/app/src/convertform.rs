@@ -131,6 +131,7 @@ fn about(format: PhotoFormat) -> Text {
         PhotoFormat::Jpg => Text("용량이 작습니다. 투명한 곳은 흰색이 됩니다.", "Small files. Transparent areas become white."),
         PhotoFormat::Png => Text("화질이 그대로지만 용량이 커집니다.", "Keeps the quality, but the files are larger."),
         PhotoFormat::Webp => Text("용량이 작고, 투명한 곳도 그대로 둡니다.", "Small files that keep transparent areas."),
+        PhotoFormat::Avif => Text("용량이 더 작고, 투명한 곳도 그대로 둡니다. 못 여는 프로그램도 있습니다.", "Even smaller. Keeps transparent areas. Not every program opens it."),
     }
 }
 
@@ -200,7 +201,7 @@ impl ConvertForm {
         self
     }
 
-    /// Somebody has chosen WebP on a computer without ffmpeg.
+    /// Somebody has chosen WebP, the first one that needs it, on a computer without ffmpeg.
     #[cfg(debug_assertions)]
     pub fn lacking(mut self) -> ConvertForm {
         self.tools.find = Arc::new(|| None);
@@ -467,9 +468,10 @@ impl ConvertForm {
         let (c, t) = (ui.c, ui.t);
         let (first, mut second) = (rows.cut_top(LINE, 4.0), rows.cut_top(18.0, 0.0));
         let Some(Bringing(_, progress)) = &self.bringing else {
-            let why = tr("WebP로 변환하려면 FFmpeg가 필요합니다. 한 번만 받으면 됩니다.", "WebP needs FFmpeg. It only has to be downloaded once.");
+            let label = self.chosen().label();
+            let why = trf!("{label}로 변환하려면 FFmpeg가 필요합니다. 한 번만 받으면 됩니다.", "{label} needs FFmpeg. It only has to be downloaded once.");
             // The rest of a longer one says what to do about it, and that is to try again.
-            let text = self.regret.as_deref().and_then(|regret| regret.lines().next()).unwrap_or(why);
+            let text = self.regret.as_deref().and_then(|regret| regret.lines().next()).unwrap_or(&why);
             c.text(first, text, BODY, Align::Left, t.text);
             // Whoever does not want to get it from here can do that there.
             if ui.link("convert-source", second.x, second.y, second.h, SOURCE.get(), SMALL) {
@@ -697,8 +699,13 @@ mod tests {
 
     /// Nothing of this reaches the internet.
     #[test]
-    fn webp_waits_for_ffmpeg_and_brings_it() {
-        let folder = Folder::new("convert-form-webp");
+    fn webp_and_avif_wait_for_ffmpeg_and_bring_it() {
+        [PhotoFormat::Webp, PhotoFormat::Avif].into_iter().for_each(waits_for_ffmpeg);
+        gfx::shutdown();
+    }
+
+    fn waits_for_ffmpeg(format: PhotoFormat) {
+        let folder = Folder::new("convert-form-waits");
         let png = folder.write("a.png", picture());
         let there = Arc::new(Mutex::new(None::<PathBuf>));
         let tries = Arc::new(AtomicUsize::new(0));
@@ -727,7 +734,7 @@ mod tests {
         desk.press(None);
         assert!(desk.2.ffmpeg.is_none() && !desk.2.is_lacking());
 
-        look_for(&mut desk, PhotoFormat::Webp);
+        look_for(&mut desk, format);
         assert!(desk.2.is_lacking() && desk.2.ffmpeg == Some(None));
         // There is no way around it, and nothing is loaded unless somebody asks for it.
         assert!(desk.press(Some(VK_RETURN)).is_none() && push(&mut desk, "convert-yes").is_none());
@@ -758,9 +765,29 @@ mod tests {
         assert!(desk.wait().is_none());
         let Step::Done(outcome) = &desk.2.step else { panic!() };
         match real {
-            Some(_) => assert_eq!((outcome.converted.as_slice(), folder.0.join("a.webp").is_file()), (&[folder.0.join("a.webp")][..], true)),
+            Some(_) => {
+                let made = folder.0.join(format!("a.{}", format.extension()));
+                assert!(outcome.converted == [made.clone()] && made.is_file(), "{outcome:?}");
+            }
             None => assert_eq!(outcome.failed.len(), 1),
         }
+    }
+
+    /// There is one, but it was made without what is needed for that. Whoever reads the answer knows what is wrong.
+    #[test]
+    fn an_ffmpeg_that_cannot_make_avif_files_is_named_as_the_reason() {
+        let folder = Folder::new("convert-form-stripped");
+        let png = folder.write("a.png", picture());
+        let tool = crate::convert::tests::complaining(&folder, "Unknown encoder 'libaom-av1'");
+        let mut desk = Desk::new(Vec::new());
+        desk.2 = ConvertForm::with(vec![png.into()], Tools { find: Arc::new(move || Some(tool.clone())), bring: Arc::new(|_: &update::Progress| Ok(())) });
+        look_for(&mut desk, PhotoFormat::Avif);
+        assert!(!desk.2.is_lacking() && desk.2.has_tool());
+        assert!(desk.press(Some(VK_RETURN)).is_none() && desk.wait().is_none());
+        let Step::Done(outcome) = &desk.2.step else { panic!() };
+        assert_eq!(outcome.failed, [("a.png".to_string(), "이 FFmpeg에는 AVIF를 만드는 기능(libaom-av1)이 없습니다.".to_string())]);
+        assert!(outcome.converted.is_empty() && !folder.0.join("a.avif").exists());
+        assert!(desk.press(None).is_none());
         gfx::shutdown();
     }
 
@@ -867,7 +894,7 @@ mod tests {
     fn everything_has_its_place() {
         let tools = |there: bool| Tools { find: Arc::new(move || there.then(|| r"C:\tools\ffmpeg.exe".into())), bring: Arc::new(|_: &update::Progress| Ok(())) };
         for (design, (width, height)) in [Design::Default, Design::Classic].into_iter().flat_map(|design| [(640.0, 560.0), (620.0, 300.0)].map(|size| (design, size))) {
-            for (format, has_tool) in [(PhotoFormat::Jpg, true), (PhotoFormat::Png, true), (PhotoFormat::Webp, true), (PhotoFormat::Webp, false)] {
+            for (format, has_tool) in [(PhotoFormat::Jpg, true), (PhotoFormat::Png, true), (PhotoFormat::Webp, true), (PhotoFormat::Webp, false), (PhotoFormat::Avif, true), (PhotoFormat::Avif, false)] {
                 let mut desk = Desk::new(Vec::new());
                 desk.0 = Canvas::offscreen(width, height, 1.0).unwrap();
                 desk.1.style = design.style();
@@ -907,6 +934,10 @@ mod tests {
         for text in [QUALITY, SIZE, MOST, PLACE].into_iter().flat_map(both) {
             fits(text, BODY, LABEL - 6.0);
         }
+        // These have the whole width.
+        for text in PhotoFormat::ALL.map(PhotoFormat::label) {
+            fits(text, STRONG, (whole - 6.0) / PhotoFormat::ALL.len() as f32 - 4.0);
+        }
         for text in PhotoQuality::ALL.map(PhotoQuality::label).into_iter().flat_map(both) {
             fits(text, STRONG, cell(4));
         }
@@ -924,6 +955,7 @@ mod tests {
         }
         for text in PhotoFormat::ALL.map(way_out).into_iter().flat_map(both) {
             fits(&format!("Already in WebP format. {text}"), BODY, whole);
+            fits(&format!("이미 AVIF 파일입니다. {text}"), BODY, whole);
         }
         drop(c);
         gfx::shutdown();
