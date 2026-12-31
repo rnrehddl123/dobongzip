@@ -77,10 +77,11 @@ $own, $others = $programs.Where({ (Split-Path $_ -Leaf) -like 'DobongZip*' }, 'S
 $usual = @(if ($Filter) { $Filter }; if ($Skip) { '--skip', $Skip })
 $rounds = @(
     @{ Programs = $own; Arguments = $usual + @($alone | ForEach-Object { '--skip', $_ }) }
-    if ($single) { @{ Programs = $own; Arguments = @('--exact', '--test-threads=1') + $single } }
+    if ($single) { @{ Programs = $own; Arguments = @('--exact', '--test-threads=1') + $single; Expected = $single.Count } }
     @{ Programs = $others; Arguments = $usual }
 )
 foreach ($round in $rounds) {
+    $before = $ran
     Receive-All @($round.Programs | Where-Object { $_ } | ForEach-Object {
         Start-ThreadJob -ThrottleLimit 12 -ArgumentList $_, $round.Arguments {
             param($program, $arguments)
@@ -95,6 +96,8 @@ foreach ($round in $rounds) {
             @{ Good = $code -eq 0 -and $null -ne $result; Ran = $ran }
         } | Add-Member Title (Split-Path $_ -Leaf) -PassThru
     })
+    # One that has another name by now would be left out of both rounds.
+    if ($round.Programs -and $round.Expected -and $ran - $before -ne $round.Expected) { "FAILED: $($ran - $before) of $($round.Expected) tests that run alone were found."; $failed++ }
 }
 
 # With pwsh -File, everything between two spaces is a single word.
