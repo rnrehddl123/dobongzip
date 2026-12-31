@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONEXCLAMATIO
 use crate::config::{After, Config, Design, WindowSize};
 use crate::edit::set_clipboard;
 use crate::gfx::{Align, Font, Rect};
-use crate::job::{Answer, Finished, Job, Notify, Original, Phase, Purpose, Question, Report, Request, State, Warning};
+use crate::job::{Answer, Encoding, Finished, Job, Notify, Original, Phase, Purpose, Question, Report, Request, State, Warning};
 use crate::mountain::{emblem, Climb};
 use crate::prompts::{conflict, PasswordBox, Typed};
 use crate::taskbar::{call_attention, Bar, Taskbar};
@@ -53,6 +53,8 @@ enum About {
     Original,
     /// Nor with this one. It is only somewhere else than usual.
     Place,
+    /// Nor with this one. It is only not quite what somebody may expect.
+    Note,
 }
 
 /// Everything that went wrong, everything that was left behind, and every original that was not deleted. New archives that should have
@@ -90,11 +92,31 @@ fn troubles(reports: &[Report], away: Option<&Path>) -> Vec<Trouble> {
                     let how = tr("설정의 ‘압축’에서 전문가용을 켜면 바꿀 수 있습니다.", "To change it, see Compress in the advanced settings.");
                     add(&done.output.to_string_lossy(), format!("{reason}\n{how}"), About::Place);
                 }
+                if let Some(note) = note_of(report) {
+                    add(&done.output.to_string_lossy(), note.into(), About::Note);
+                }
             }
         }
         report.left.iter().for_each(|p| add(&p.path, p.reason.clone(), About::Problem));
     }
     list
+}
+
+/// What has to be told about a file that was converted, although nothing went wrong.
+fn note_of(report: &Report) -> Option<&str> {
+    report.result.as_ref().ok()?.converted.as_ref()?.note.as_deref()
+}
+
+/// "파일 3개 · 1.2 GB → 340 MB". Only those that were converted count, or nobody could compare the two sizes.
+fn converted_summary(reports: &[Report]) -> String {
+    let done: Vec<_> = reports.iter().filter_map(|r| r.result.as_ref().ok()?.converted.as_ref()).collect();
+    let (before, after) = done.iter().fold((0, 0), |(b, a), d| (u64::saturating_add(b, d.source_bytes), u64::saturating_add(a, d.output_bytes)));
+    let sizes = format!("{} → {}", format_size(before), format_size(after));
+    match (done.len(), reports.len()) {
+        (0, _) => String::new(),
+        (_, 1) => sizes,
+        (count, _) => trf!("파일 {}개 · {sizes}", format_count(count as u64); "{} · {sizes}", many(count as u64, "file")),
+    }
 }
 
 /// What became of all of it, in a few words.
@@ -108,6 +130,7 @@ fn finished_title(purpose: Purpose, reports: &[Report]) -> &'static str {
     let unchecked = is_any(&|f| f.warning == Some(Warning::Unchecked));
     let doubtful = is_any(&|f| f.warning == Some(Warning::Doubtful));
     let cancelled = reports.iter().any(|r| matches!(r.result, Err(Error::Cancelled)));
+    let is_any_done = is_any(&|_| true);
     match purpose {
         Purpose::Extract if failed => tr("풀지 못했습니다", "Could not extract"),
         Purpose::Extract if problems => tr("일부 파일을 풀지 못했습니다", "Some files could not be extracted"),
@@ -124,6 +147,11 @@ fn finished_title(purpose: Purpose, reports: &[Report]) -> &'static str {
         Purpose::Create => tr("압축했습니다", "Compressed"),
         Purpose::Test if failed || problems => tr("문제가 있습니다", "There are problems"),
         Purpose::Test => tr("이상 없습니다", "Everything is fine"),
+        // Nobody knows whether those that were cancelled would have failed as well.
+        Purpose::Convert if failed && (is_any_done || cancelled) => tr("일부 파일을 변환하지 못했습니다", "Some files could not be converted"),
+        Purpose::Convert if failed => tr("변환하지 못했습니다", "Could not convert"),
+        Purpose::Convert if cancelled => tr("취소했습니다", "Cancelled"),
+        Purpose::Convert => tr("변환했습니다", "Converted"),
     }
 }
 
@@ -131,6 +159,12 @@ fn finished_title(purpose: Purpose, reports: &[Report]) -> &'static str {
 fn count_troubles(list: &[Trouble]) -> String {
     let of = |about| list.iter().filter(|t| t.about == about).count();
     let count = |n: usize| format_count(n as u64);
+    // There are only notes about files that were converted, and their originals always stay.
+    match (of(About::Problem), of(About::Note)) {
+        (_, 0) => {}
+        (0, n) => return trf!("안내가 {}건 있습니다", count(n); "{}", many(n as u64, "note")),
+        (errors, notes) => return trf!("문제가 {}건 있습니다  ·  안내 {}건", count(errors), count(notes); "{}  ·  {}", many(errors as u64, "problem"), many(notes as u64, "note")),
+    }
     match (of(About::Problem), of(About::Original)) {
         (0, n) => trf!("원본을 지우지 않은 것이 {}건 있습니다", count(n); "{} not deleted", many(n as u64, "original")),
         (n, 0) => trf!("문제가 {}건 있습니다", count(n); "{}", many(n as u64, "problem")),
@@ -204,6 +238,21 @@ impl Numbers {
                 (false, false) => tr("취소하면 이 원본 다음부터 멈춥니다", "If you cancel, it stops after this original"),
                 (false, true) => tr("지우기 시작하면 취소할 수 없습니다", "Deleting cannot be cancelled once it has begun"),
             });
+        }
+        numbers
+    }
+
+    /// Here `count` and `rate` are in parts of a file and not in bytes, so only the time that is left comes from them.
+    fn converting(is_last: bool, count: Count, rate: Option<f64>, encoding: Encoding) -> Numbers {
+        let mut numbers = Numbers::default();
+        if encoding.source_bytes > 0 {
+            numbers.size = trf!("원본 {}", "Original: {}", format_size(encoding.source_bytes));
+        }
+        numbers.speed = encoding.speed.filter(|s| s.is_finite() && *s > 0.0).map(|s| if s < 1.0 { format!("{s:.2}x") } else { format!("{s:.1}x") });
+        if let Some(rate) = rate.filter(|r| *r > 0.0 && count.total > count.done) {
+            let left = time_left((count.total - count.done) as f64 / rate);
+            // How long the others take cannot be told from this one.
+            numbers.left = Some(if is_last { left } else { trf!("이 파일 {left}", "This file: {left}") });
         }
         numbers
     }
@@ -365,6 +414,7 @@ impl JobView {
                 Phase::Compressing => tr("압축하는 중", "Compressing"),
                 Phase::Checking => tr("검사하는 중", "Checking"),
                 Phase::Deleting => tr("원본 지우는 중", "Deleting originals"),
+                Phase::Converting => tr("변환하는 중", "Converting"),
             };
         }
         finished_title(self.purpose, &state.reports)
@@ -389,8 +439,14 @@ impl JobView {
             count = Count { done: done + (ui.s.time * 48e6) as u64, total, files: files.0, all_files: files.1 };
         }
         let control = self.job.control();
-        let speed = if control.is_paused() { None } else { self.speed.update(ui.s.time, count.done) };
-        Numbers::new(state.phase, state.number + 1 == state.count, control.is_cancel_wanted(), count, speed)
+        let is_paused = control.is_paused();
+        let speed = if is_paused { None } else { self.speed.update(ui.s.time, count.done) };
+        let is_last = state.number + 1 == state.count;
+        if state.phase == Phase::Converting {
+            let encoding = Encoding { speed: state.encoding.speed.filter(|_| !is_paused), ..state.encoding };
+            return Numbers::converting(is_last, count, speed, encoding);
+        }
+        Numbers::new(state.phase, is_last, control.is_cancel_wanted(), count, speed)
     }
 
     /// Stops the work for a while or for good. Returns what is left of the panel.
@@ -426,7 +482,7 @@ impl JobView {
             let close = panel.cut_right(86.0, 8.0);
             ui.s.close |= ui.button("close", close, None, tr("닫기", "Close"), Look::Primary);
         } else {
-            let label = if self.purpose == Purpose::Create { tr("위치 열기", "Open location") } else { tr("폴더 열기", "Open folder") };
+            let label = if matches!(self.purpose, Purpose::Create | Purpose::Convert) { tr("위치 열기", "Open location") } else { tr("폴더 열기", "Open folder") };
             let width = ui.button_width(label, true);
             if ui.button("open", panel.cut_right(width, 8.0), Some(icon::FOLDER_OPEN), label, Look::Primary) {
                 // Several archives usually end up next to each other, if not in the same folder.
@@ -453,6 +509,9 @@ impl JobView {
         let mut summary = if files > 0 { trf!("{some} {}개 · {}", format_count(files), format_size(bytes); "{} · {}", many(files, some), format_size(bytes)) } else { String::new() };
         if state.reports.len() > 1 {
             summary = trf!("압축파일 {}개", state.reports.len(); "{}", many(state.reports.len() as u64, "archive")) + if summary.is_empty() { "" } else { " · " } + &summary;
+        }
+        if self.purpose == Purpose::Convert {
+            summary = converted_summary(&state.reports);
         }
         let originals = if self.purpose == Purpose::Create { tr("원본", "Originals") } else { tr("압축파일", "Archives") };
         let fate = match results.last().map(|r| &r.original) {
@@ -570,8 +629,8 @@ impl View for JobView {
             (state.phase, state.number, state.count) = (phase, number, count);
         }
         let all_good = state.finished && !state.reports.is_empty() && state.reports.iter().all(Report::is_good);
-        // Then the window stays until somebody has seen where the archive is.
-        let good = all_good && self.away.is_none();
+        // Then the window stays until somebody has seen where the archive is, or what there is to know about a new file.
+        let good = all_good && self.away.is_none() && !state.reports.iter().any(|r| note_of(r).is_some());
         if state.finished && self.finished_at.is_none() {
             self.on_finished(ui, &state, good);
         }
@@ -841,12 +900,15 @@ mod tests {
 
     use dz_engine::extract::Problem;
 
+    use crate::job::ConvertDone;
+    #[cfg(debug_assertions)]
+    use crate::job::{tests::{converted, converting, finish}, ConvertTick};
     #[cfg(debug_assertions)]
     use crate::{gfx::Canvas, style::UiStyle, theme::LIGHT, ui::State};
 
     fn report(archive: &str, problems: &[(&str, &str)], original: Original) -> Report {
         let problems = problems.iter().map(|(path, reason)| Problem { path: path.to_string(), reason: reason.to_string() }).collect();
-        let done = Finished { output: PathBuf::new(), files: 1, bytes: 1, problems, had_failures: false, warning: None, original, picture: None };
+        let done = Finished { output: PathBuf::new(), files: 1, bytes: 1, problems, had_failures: false, warning: None, original, picture: None, converted: None };
         Report { purpose: Purpose::Extract, archive: archive.into(), result: Ok(done), left: Vec::new() }
     }
 
@@ -916,6 +978,120 @@ mod tests {
         let failed = |error| [Report { result: Err(error), ..report("a.zip", &[], Original::Untouched) }];
         assert_eq!((finished_title(Purpose::Create, &failed(Error::OutOfMemory)), finished_title(Purpose::Create, &failed(Error::Cancelled))), ("압축하지 못했습니다", "취소했습니다"));
         assert_eq!((title(Purpose::Test, &[], None), title(Purpose::Test, &problem, None)), ("이상 없습니다", "문제가 있습니다"));
+    }
+
+    /// The sizes before and after, or why it did not work.
+    fn conversion(name: &str, result: Result<(u64, u64), Error>, note: Option<&str>) -> Report {
+        let result = result.map(|(source_bytes, output_bytes)| {
+            let output = PathBuf::from(format!(r"D:\영상\{name}.mp4"));
+            let converted = Some(ConvertDone { output: output.clone(), source_bytes, output_bytes, note: note.map(String::from) });
+            Finished { output, bytes: output_bytes, converted, ..report("a", &[], Original::Untouched).result.unwrap() }
+        });
+        Report { purpose: Purpose::Convert, archive: format!(r"D:\영상\{name}.mkv").into(), result, left: Vec::new() }
+    }
+
+    #[test]
+    fn converted_files_are_told_in_words() {
+        let good = || conversion("a", Ok((1 << 30, 300 << 20)), None);
+        let noted = || conversion("b", Ok((512 << 20, 40 << 20)), Some("2.5초 앞에서 시작합니다."));
+        let failed = || conversion("c", Err(Error::Other("소리를 읽지 못했습니다.".into())), None);
+        let stopped = || conversion("d", Err(Error::Cancelled), None);
+        let title = |reports: &[Report]| finished_title(Purpose::Convert, reports);
+        assert_eq!([title(&[good()]), title(&[good(), noted()])], ["변환했습니다"; 2]);
+        assert_eq!([title(&[good(), failed()]), title(&[failed(), stopped()])], ["일부 파일을 변환하지 못했습니다"; 2]);
+        assert_eq!([title(&[failed()]), title(&[failed(), failed()])], ["변환하지 못했습니다"; 2]);
+        assert_eq!([title(&[stopped()]), title(&[good(), stopped()])], ["취소했습니다"; 2]);
+
+        // What did not work does not make the sizes look better.
+        assert_eq!(converted_summary(&[good()]), "1.00 GB → 300 MB");
+        assert_eq!(converted_summary(&[good(), failed(), noted()]), "파일 2개 · 1.50 GB → 340 MB");
+        assert_eq!(converted_summary(&[failed(), stopped()]), "");
+
+        assert!(troubles(&[good(), stopped()], None).is_empty() && noted().is_good());
+        let list = troubles(&[good(), noted(), failed()], None);
+        let [note, problem] = list.as_slice() else { panic!("{list:?}") };
+        assert_eq!((note.name.as_str(), note.folder.as_str(), note.reason.as_str(), note.about), ("b.mp4", r"D:\영상", "2.5초 앞에서 시작합니다.", About::Note));
+        assert_eq!((problem.path.as_str(), problem.reason.as_str(), problem.about), (r"D:\영상\c.mkv", "소리를 읽지 못했습니다.", About::Problem));
+        assert_eq!(count_troubles(&list), "문제가 1건 있습니다  ·  안내 1건");
+        assert_eq!(count_troubles(&troubles(&[noted(), noted()], None)), "안내가 2건 있습니다");
+    }
+
+    #[test]
+    fn converting_tells_how_fast_it_is() {
+        let count = Count { done: 250_000, total: 1_000_000, ..Count::default() };
+        let numbers = |is_last, rate, speed| Numbers::converting(is_last, count, rate, Encoding { source_bytes: 1 << 30, speed });
+        let all = numbers(true, Some(25_000.0), Some(2.41));
+        assert_eq!((all.size.as_str(), all.files.as_deref()), ("원본 1.00 GB", None));
+        assert_eq!(all.line(), "2.4x  ·  약 30초 남음");
+        assert_eq!(numbers(false, Some(25_000.0), Some(0.456)).line(), "0.46x  ·  이 파일 약 30초 남음");
+        // Nobody knows yet, or it stands still.
+        for (rate, speed) in [(None, None), (Some(0.0), Some(0.0)), (None, Some(f64::NAN))] {
+            assert_eq!(numbers(true, rate, speed).line(), "");
+        }
+        assert_eq!(Numbers::converting(true, Count::default(), Some(1.0), Encoding::default()), Numbers::default());
+    }
+
+    /// In both designs, from the first frame until the window closes or waits for somebody.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn converting_can_be_watched() {
+        let c = Canvas::offscreen(SIZE.0, SIZE.1, 1.0).unwrap();
+        for design in [Design::Default, Design::Classic] {
+            window::set_design(design);
+            let mut state = State::default();
+            state.style = design.style();
+            let next = |view: &mut JobView, state: &mut State| {
+                (state.time, state.dt) = (state.time + 0.5, 0.5);
+                c.begin(LIGHT.base);
+                let mut ui = Ui::begin(&c, LIGHT, state);
+                view.frame(&mut ui);
+                let is_closed = ui.s.close;
+                ui.end();
+                c.end(false).unwrap();
+                (c.read_pixels().unwrap().data, is_closed)
+            };
+            let start = |requests| JobView::new(requests, Config::default(), Waker::none(), None);
+
+            // Half of the first one, for as long as nobody lets it go on.
+            let (go_on, wait) = std::sync::mpsc::channel::<()>();
+            let wait = std::sync::Mutex::new(wait);
+            let half = converting(Path::new(r"Q:\a.mkv"), move |_, tell| {
+                tell(ConvertTick { ratio: 0.5, speed: Some(2.4), ..Default::default() });
+                let _ = wait.lock().unwrap().recv();
+                converted(r"Q:\a.mp4", 1 << 30, 300 << 20, None)
+            });
+            let mut view = start(vec![half, converting(Path::new(r"Q:\b.mkv"), |_, _| converted(r"Q:\b.mp4", 1 << 29, 40 << 20, None))]);
+            while view.job.state().encoding.speed.is_none() {
+                std::thread::yield_now();
+            }
+            let (first, _) = next(&mut view, &mut state);
+            assert_eq!((view.title(&view.job.state()), view.shown), ("변환하는 중", 0.25));
+            go_on.send(()).unwrap();
+            finish(&view.job);
+            let (last, is_closed) = next(&mut view, &mut state);
+            assert!(first != last && !is_closed && view.troubles.is_empty() && view.closes_at.is_some());
+            assert_eq!((view.title(&view.job.state()), view.shown), ("변환했습니다", 1.0));
+            assert_eq!(JobView::outputs(&view.job.state()), [Path::new(r"Q:\a.mp4"), Path::new(r"Q:\b.mp4")]);
+
+            // Whatever there is to read keeps the window open.
+            for (note, reason) in [(Some("2.5초 앞에서 시작합니다."), None), (None, Some("소리를 읽지 못했습니다."))] {
+                let runner = move |_: &dz_engine::Control, _: &mut dyn FnMut(ConvertTick)| match reason {
+                    Some(reason) => Err(reason.to_string()),
+                    None => converted(r"Q:\a.mp4", 9, 4, note),
+                };
+                let mut view = start(vec![converting(Path::new(r"Q:\a.mkv"), runner)]);
+                finish(&view.job);
+                let (_, is_closed) = next(&mut view, &mut state);
+                assert!(!is_closed && view.closes_at.is_none());
+                assert_eq!((view.troubles.len(), Some(view.troubles[0].reason.as_str())), (1, note.or(reason)));
+            }
+
+            // Nobody has to read that something was cancelled.
+            let mut view = start(vec![converting(Path::new(r"Q:\a.mkv"), |control, _| { control.cancel(); Err("FFmpeg 종료".into()) })]);
+            finish(&view.job);
+            assert!(next(&mut view, &mut state).1);
+        }
+        window::set_design(Design::Default);
     }
 
     #[test]

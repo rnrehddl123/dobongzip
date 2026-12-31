@@ -1,4 +1,4 @@
-//! Work that runs behind a progress window: extracting, compressing, testing and viewing.
+//! Work that runs behind a progress window: extracting, compressing, testing, viewing and converting.
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -103,10 +103,52 @@ pub struct CreateRequest {
     pub away: Option<PathBuf>,
 }
 
+/// How far a file has been converted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConvertTick {
+    /// From 0 to 1.
+    pub ratio: f32,
+    /// The same as a number of whatever is easy to count, such as bytes or microseconds. It only counts as long as `ratio` is 0.
+    pub done: u64,
+    pub total: u64,
+    /// How many seconds of a film or of music are done in one second.
+    pub speed: Option<f64>,
+}
+
+impl ConvertTick {
+    fn fraction(&self) -> f64 {
+        let counted = if self.total > 0 { self.done as f64 / self.total as f64 } else { 0.0 };
+        if self.ratio > 0.0 { self.ratio as f64 } else { counted }.min(1.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConvertDone {
+    pub output: PathBuf,
+    pub source_bytes: u64,
+    pub output_bytes: u64,
+    /// What somebody has to know about the new file although nothing went wrong, such as that it begins a little earlier.
+    pub note: Option<String>,
+}
+
+/// Does the work for one file, and leaves nothing behind unless it succeeds. It has to stop as soon as the control says so, and whatever
+/// it returns as an error then does not matter. While the job is paused, the call that tells how far it is does not return.
+pub type ConvertRunner = Arc<dyn Fn(&Control, &mut dyn FnMut(ConvertTick)) -> std::result::Result<ConvertDone, String> + Send + Sync>;
+
+pub struct ConvertRequest {
+    /// Is only read.
+    pub source: PathBuf,
+    pub display_name: String,
+    pub runner: ConvertRunner,
+}
+
 pub enum Request {
     Extract(ExtractRequest),
     Create(CreateRequest),
     Test(PathBuf),
+    // Until there is a form that asks for it.
+    #[allow(dead_code)]
+    Convert(ConvertRequest),
 }
 
 impl Request {
@@ -115,6 +157,15 @@ impl Request {
             Request::Extract(_) => Purpose::Extract,
             Request::Create(_) => Purpose::Create,
             Request::Test(_) => Purpose::Test,
+            Request::Convert(_) => Purpose::Convert,
+        }
+    }
+
+    /// What the window calls it.
+    fn name(&self) -> String {
+        match self {
+            Request::Convert(c) => c.display_name.clone(),
+            _ => file_name(self.path()),
         }
     }
 
@@ -123,6 +174,7 @@ impl Request {
             Request::Extract(e) => &e.archive,
             Request::Create(c) => &c.options.output,
             Request::Test(p) => p,
+            Request::Convert(c) => &c.source,
         }
     }
 
@@ -130,6 +182,7 @@ impl Request {
     fn weight(&self) -> f64 {
         match self {
             Request::Create(_) => 1.0,
+            Request::Convert(c) => size_of(&c.source).max(64 << 10) as f64,
             _ => VolumeSet::find(self.path()).total_size().max(64 << 10) as f64,
         }
     }
@@ -144,6 +197,7 @@ pub enum Phase {
     Compressing,
     Checking,
     Deleting,
+    Converting,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +253,8 @@ pub struct Finished {
     pub original: Original,
     /// First picture in the output, for the viewer.
     pub picture: Option<PathBuf>,
+    /// Only for a file that was converted. Its new size is in `bytes` as well.
+    pub converted: Option<ConvertDone>,
 }
 
 /// What reading the new archive `name` back means: the problems that somebody has to know of, a warning about the whole, and why
@@ -228,6 +284,7 @@ pub enum Purpose {
     Extract,
     Create,
     Test,
+    Convert,
 }
 
 #[derive(Clone, Debug)]
@@ -249,10 +306,20 @@ impl Report {
     }
 }
 
+/// The file that is being converted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Encoding {
+    /// 0 if nobody knows.
+    pub source_bytes: u64,
+    /// See [`ConvertTick::speed`].
+    pub speed: Option<f64>,
+}
+
 #[derive(Clone)]
 pub struct State {
     pub name: String,
     pub phase: Phase,
+    pub encoding: Encoding,
     /// Counted from zero.
     pub number: usize,
     pub count: usize,
@@ -279,7 +346,8 @@ impl Inputs {
         let mut inputs = Inputs { protected: Protected::default(), ids: Vec::new() };
         for request in requests {
             let id = match request {
-                Request::Create(_) => None,
+                // Nothing is ever replaced or deleted when a file is converted.
+                Request::Create(_) | Request::Convert(_) => None,
                 Request::Extract(_) | Request::Test(_) => {
                     VolumeSet::find(request.path()).parts.iter().chain([&request.path().to_path_buf()]).for_each(|part| inputs.protected.add(part));
                     Identity::of(request.path()).ok().map(|identity| identity.id)
@@ -307,13 +375,18 @@ pub struct Job {
 impl Job {
     /// Starts working right away. `notify` is called on the worker thread after every request.
     pub fn start(requests: Vec<Request>, config: Config, waker: Waker, notify: Option<Notify>) -> Arc<Job> {
-        let name = requests.first().map(|r| file_name(r.path())).unwrap_or_default();
-        let phase = if matches!(requests.first(), Some(Request::Create(_))) { Phase::Compressing } else { Phase::Opening };
+        let name = requests.first().map(Request::name).unwrap_or_default();
+        let phase = match requests.first() {
+            Some(Request::Create(_)) => Phase::Compressing,
+            Some(Request::Convert(_)) => Phase::Converting,
+            _ => Phase::Opening,
+        };
         let job = Arc::new(Job {
             progress: Arc::default(),
             state: Mutex::new(State {
                 name,
                 phase,
+                encoding: Encoding::default(),
                 number: 0,
                 count: requests.len(),
                 share: (0.0, 0.0),
@@ -382,12 +455,18 @@ impl Job {
             self.progress.set_current("");
             self.change(|s| {
                 s.number = number;
-                s.name = file_name(request.path());
+                s.name = request.name();
                 s.share = share;
             });
             // A crash in one archive must not leave the window waiting forever.
             let result = catch_unwind(AssertUnwindSafe(|| self.perform(number, request, share, &mut passwords, &inputs)))
-                .unwrap_or_else(|_| Err(Error::Other(tr("예상하지 못한 오류가 발생했습니다. 압축파일은 그대로 두었습니다.", "An unexpected error occurred. The archive was left as it is.").into())));
+                .unwrap_or_else(|_| {
+                    let why = match request {
+                        Request::Convert(_) => tr("예상하지 못한 오류가 발생했습니다. 원본은 그대로 두었습니다.", "An unexpected error occurred. The original was left as it is."),
+                        _ => tr("예상하지 못한 오류가 발생했습니다. 압축파일은 그대로 두었습니다.", "An unexpected error occurred. The archive was left as it is."),
+                    };
+                    Err(Error::Other(why.into()))
+                });
             let cancelled = matches!(result, Err(Error::Cancelled));
             let left = std::mem::take(&mut *lock(&self.progress.left));
             let report = Report { purpose: request.purpose(), archive: request.path().to_path_buf(), result, left };
@@ -405,6 +484,7 @@ impl Job {
         match request {
             Request::Extract(request) => self.extract(request, passwords, inputs, number),
             Request::Create(request) => self.create(request, share),
+            Request::Convert(request) => self.convert(request),
             Request::Test(path) => {
                 let _turn = self.wait_for_disks(&[path])?;
                 inputs.check(number, path)?;
@@ -422,6 +502,7 @@ impl Job {
                     warning: None,
                     original: Original::Untouched,
                     picture: None,
+                    converted: None,
                 })
             }
         }
@@ -524,7 +605,7 @@ impl Job {
         let picture = first_picture(&outcome.output, outcome.placed.values());
         let defect = info.defects().into_iter().next().or_else(|| outcome.has_more.then(|| info.more_behind()));
         let warning = defect.map(|defect| Warning::Damaged(defect.reason));
-        Ok(Finished { output: outcome.output, files: outcome.files, bytes: outcome.bytes, problems, had_failures: !outcome.failures.is_empty(), warning, original, picture })
+        Ok(Finished { output: outcome.output, files: outcome.files, bytes: outcome.bytes, problems, had_failures: !outcome.failures.is_empty(), warning, original, picture, converted: None })
     }
 
     /// `changed` is the reason if something is not any more what it was when it was read.
@@ -604,7 +685,48 @@ impl Job {
             }
         };
         drop(held);
-        Ok(Finished { output: created.output, files: created.files, bytes, problems, had_failures, warning, original, picture: None })
+        Ok(Finished { output: created.output, files: created.files, bytes, problems, had_failures, warning, original, picture: None, converted: None })
+    }
+
+    /// The processor is what this waits for, not the disk, so it does not take turns with the others. Whatever is set, other programs go
+    /// first, because this can take hours. Programs that are started by the runner are as gentle as this one.
+    fn convert(&self, request: &ConvertRequest) -> Result<Finished> {
+        /// Parts of a file, to count how many are done.
+        const WHOLE: u64 = 1_000_000;
+        let _gentle = Gentle::new();
+        self.progress.start(WHOLE, 0);
+        self.change(|s| {
+            s.phase = Phase::Converting;
+            s.encoding = Encoding { source_bytes: size_of(&request.source), speed: None };
+        });
+        if !self.control().proceed() {
+            return Err(Error::Cancelled);
+        }
+        let mut tell = |tick: ConvertTick| {
+            self.progress.done.store((tick.fraction() * WHOLE as f64) as u64, std::sync::atomic::Ordering::Relaxed);
+            // The window looks for itself often enough.
+            lock(&self.state).encoding.speed = tick.speed;
+            self.control().proceed();
+        };
+        match (request.runner)(self.control(), &mut tell) {
+            // It may have been cancelled a moment too late, and then the new file is there.
+            Ok(done) => {
+                self.progress.done.store(WHOLE, std::sync::atomic::Ordering::Relaxed);
+                Ok(Finished {
+                    output: done.output.clone(),
+                    files: 1,
+                    bytes: done.output_bytes,
+                    problems: Vec::new(),
+                    had_failures: false,
+                    warning: None,
+                    original: Original::Untouched,
+                    picture: None,
+                    converted: Some(done),
+                })
+            }
+            Err(_) if self.control().is_cancelled() => Err(Error::Cancelled),
+            Err(reason) => Err(Error::Other(reason)),
+        }
     }
 
     /// A compressed tar had to be unpacked before anybody could see what is in it. As long as its files are certainly the
@@ -690,6 +812,11 @@ fn places<'a>(paths: &[&'a Path]) -> HashSet<&'a Path> {
 
 fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// 0 if nobody knows.
+fn size_of(path: &Path) -> u64 {
+    path.metadata().map_or(0, |meta| meta.len())
 }
 
 /// The names on the way to a file or folder. However the path is written, they are the same: with other letters, as a short
@@ -1731,6 +1858,132 @@ pub mod tests {
         let archive = Archive::open(&path, &OpenOptions::default()).unwrap();
         assert!(archive.info.damaged);
         assert!(!matches!(test(&archive, &Arc::default()), Ok(issues) if issues.is_empty()));
+    }
+
+    /// A file that is converted by whatever `runner` does.
+    pub fn converting(source: &Path, runner: impl Fn(&Control, &mut dyn FnMut(ConvertTick)) -> std::result::Result<ConvertDone, String> + Send + Sync + 'static) -> Request {
+        Request::Convert(ConvertRequest { source: source.to_path_buf(), display_name: file_name(source), runner: Arc::new(runner) })
+    }
+
+    /// Says that there is a new file, without making one.
+    pub fn converted(output: &str, source_bytes: u64, output_bytes: u64, note: Option<&str>) -> std::result::Result<ConvertDone, String> {
+        Ok(ConvertDone { output: output.into(), source_bytes, output_bytes, note: note.map(String::from) })
+    }
+
+    pub fn finish(job: &Job) -> Vec<Report> {
+        let begun = Instant::now();
+        while !job.state().finished {
+            assert!(begun.elapsed().as_secs() < 30, "it does not come to an end");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        job.state().reports.to_vec()
+    }
+
+    fn convert_all(requests: Vec<Request>) -> (Arc<Job>, Vec<Report>) {
+        let job = Job::start(requests, Config::default(), Waker::none(), None);
+        let reports = finish(&job);
+        (job, reports)
+    }
+
+    #[test]
+    fn a_converted_file_says_what_has_become_of_it() {
+        use windows::Win32::System::Threading::GetPriorityClass;
+        let dir = Folder::new();
+        let source = dir.write("여행.mkv", "0123456789");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (notes, output) = (seen.clone(), dir.0.join("여행.mp4"));
+        let path = output.clone();
+        let request = ConvertRequest {
+            source: source.clone(),
+            display_name: "여행 (구간)".into(),
+            runner: Arc::new(move |control, tell| {
+                assert!(!control.is_cancelled());
+                tell(ConvertTick { ratio: 0.5, speed: Some(2.4), ..Default::default() });
+                lock(&notes).push(unsafe { GetPriorityClass(GetCurrentProcess()) });
+                fs::write(&path, "0123").unwrap();
+                Ok(ConvertDone { output: path.clone(), source_bytes: 10, output_bytes: 4, note: Some("앞에서 시작".into()) })
+            }),
+        };
+        let (job, reports) = convert_all(vec![Request::Convert(request)]);
+        let [report] = reports.as_slice() else { panic!("{reports:?}") };
+        assert!(report.is_good() && report.purpose == Purpose::Convert && report.archive == source, "{report:?}");
+        let done = report.result.as_ref().unwrap();
+        assert_eq!((&done.output, done.files, done.bytes, &done.original), (&output, 1, 4, &Original::Untouched));
+        let about = done.converted.as_ref().unwrap();
+        assert_eq!((&about.output, about.source_bytes, about.output_bytes, about.note.as_deref()), (&output, 10, 4, Some("앞에서 시작")));
+        // Whatever is set, other programs go first.
+        assert_eq!(*lock(&seen), [BELOW_NORMAL_PRIORITY_CLASS.0]);
+        let state = job.state();
+        assert_eq!((state.name.as_str(), state.phase, state.encoding.source_bytes, state.encoding.speed), ("여행 (구간)", Phase::Converting, 10, Some(2.4)));
+        assert_eq!((job.fraction(), dir.read("여행.mkv").as_str()), (1.0, "0123456789"));
+    }
+
+    #[test]
+    fn files_are_converted_one_after_the_other() {
+        let dir = Folder::new();
+        let sources = ["a.avi", "b.avi", "c.avi", "d.avi"].map(|name| dir.write(name, "x"));
+        let requests = vec![
+            converting(&sources[0], |_, _| converted("a.mp4", 700, 100, None)),
+            converting(&sources[1], |_, _| Err("코덱을 알 수 없습니다.".into())),
+            // Not even this one is in the way of the others.
+            converting(&sources[2], |_, _| panic!("a crash that belongs to the test")),
+            converting(&sources[3], |_, _| converted("d.mp4", 300, 50, Some("안내"))),
+        ];
+        let (told, heard) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let tell = told.clone();
+        let job = Job::start(requests, Config::default(), Waker::none(), Some(Box::new(move |report| lock(&tell).push(report.name()))));
+        lock(&heard).extend(finish(&job));
+        assert_eq!(*lock(&told), ["a.avi", "b.avi", "c.avi", "d.avi"]);
+        let reports = lock(&heard);
+        let sizes: Vec<_> = reports.iter().map(|r| r.result.as_ref().ok().and_then(|f| f.converted.as_ref()).map(|c| (c.source_bytes, c.output_bytes))).collect();
+        assert_eq!(sizes, [Some((700, 100)), None, None, Some((300, 50))]);
+        assert_eq!(reports[1].result.as_ref().unwrap_err(), &Error::Other("코덱을 알 수 없습니다.".into()));
+        assert!(matches!(&reports[2].result, Err(Error::Other(why)) if why.contains("원본은 그대로")), "{:?}", reports[2]);
+        let state = job.state();
+        assert_eq!((state.number, state.count, state.name.as_str()), (3, 4, "d.avi"));
+    }
+
+    #[test]
+    fn converting_can_be_paused_and_cancelled() {
+        let dir = Folder::new();
+        let sources = ["a.avi", "b.avi", "c.avi"].map(|name| dir.write(name, "x"));
+        let endless = |control: &Control, tell: &mut dyn FnMut(ConvertTick)| {
+            let mut done = 0;
+            while !control.is_cancelled() {
+                done += 1;
+                tell(ConvertTick { done, total: 1 << 40, ..Default::default() });
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err("FFmpeg 종료".into())
+        };
+        let requests = vec![converting(&sources[0], |_, _| converted("a.mp4", 1, 1, None)), converting(&sources[1], endless), converting(&sources[2], |_, _| panic!("too late"))];
+        let job = Job::start(requests, Config::default(), Waker::none(), None);
+        while job.state().number == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        job.control().set_paused(true);
+        // Cancelling does not wait until somebody goes on with it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!job.state().finished);
+        job.cancel();
+        let reports = finish(&job);
+        // Whatever breaks off because of that is not the fault of the file, and the last one has never begun.
+        assert!(matches!(reports.as_slice(), [Report { result: Ok(_), .. }, Report { result: Err(Error::Cancelled), .. }]), "{reports:?}");
+
+        // Paused before anything has happened, and then given up.
+        let job = Job::start(Vec::new(), Config::default(), Waker::none(), None);
+        job.cancel();
+        let Request::Convert(request) = converting(&sources[0], |_, _| panic!("too late")) else { unreachable!() };
+        assert!(matches!(job.convert(&request), Err(Error::Cancelled)));
+        // One that was finished all the same is there, so nobody says that it is not.
+        let Request::Convert(request) = converting(&sources[0], |control, _| { control.cancel(); converted("a.mp4", 1, 1, None) }) else { unreachable!() };
+        assert!(Job::start(Vec::new(), Config::default(), Waker::none(), None).convert(&request).is_ok());
+    }
+
+    #[test]
+    fn a_tick_may_say_anything() {
+        let tick = |ratio, done, total| ConvertTick { ratio, done, total, speed: None }.fraction();
+        assert_eq!([tick(0.25, 9, 10), tick(0.0, 9, 10), tick(0.0, 9, 0), tick(7.0, 0, 0), tick(-1.0, 0, 0), tick(f32::NAN, 1, 2), tick(0.0, 3, 2)], [0.25, 0.9, 0.0, 1.0, 0.0, 0.5, 1.0]);
     }
 
     #[test]
