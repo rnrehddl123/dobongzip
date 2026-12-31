@@ -40,6 +40,8 @@ pub struct JoinRequest {
     pub sources: Vec<PathBuf>,
     pub options: ConcatOptions,
     pub ffmpeg: PathBuf,
+    /// Of all of them together.
+    pub bytes: u64,
 }
 
 /// Does what was chosen. Runs in the thread of the window, outside of any frame.
@@ -158,6 +160,8 @@ pub struct ConcatForm {
     stop: Arc<Control>,
     /// Height of the rows in the list.
     list: f32,
+    /// Height of everything below it, which scrolls if the screen is too small.
+    below: f32,
     /// Where everything between the heading and the buttons ends.
     #[cfg(test)]
     content: f32,
@@ -241,6 +245,7 @@ impl ConcatForm {
             found: Found::default(),
             stop: Arc::default(),
             list: 0.0,
+            below: 0.0,
             #[cfg(test)]
             content: 0.0,
         };
@@ -442,35 +447,32 @@ impl ConcatForm {
         if self.rows.len() < 2 {
             return None;
         }
-        // Beginners get what the preset says, whatever has been chosen in the other view before. They could not see it.
-        let (quality, max_height) = match (self.config.expert, self.is_small) {
+        // Beginners get what the preset says, whatever has been chosen in the other view before. They could not see it, and neither can anybody who
+        // has chosen the fast way. If that does not work after all, the films are still made as large and as good as they are.
+        let (quality, max_height) = match (self.config.expert && !self.is_fast(), self.is_small) {
             (true, _) => (self.quality, self.max_height),
             (false, true) => (Quality::Small, MaxHeight::P1080),
             (false, false) => (Quality::Normal, MaxHeight::Original),
         };
         let options = ConcatOptions { is_small: self.is_small, quality, max_height, audio_kbps: if self.is_small { 128 } else { 192 }, fast_copy: self.is_fast(), output_dir: self.folder.clone() };
-        Some(JoinRequest { sources: self.rows.iter().map(|row| row.path.clone()).collect(), options, ffmpeg: ffmpeg.clone() })
+        let bytes = self.rows.iter().filter_map(|row| row.clip.as_ref()).map(|clip| clip.bytes).sum();
+        Some(JoinRequest { sources: self.rows.iter().map(|row| row.path.clone()).collect(), options, ffmpeg: ffmpeg.clone(), bytes })
     }
 
     // ---- how it looks ----
 
     /// Width and height that it needs. The list scrolls if it is longer than that.
     pub fn size(&self) -> (f32, f32) {
-        // There is no room for all of it on small screens.
-        let most = if self.needs_tool() { 2 } else { 5 };
-        let list = self.rows.len().clamp(2, most) as f32 * LINE + 2.0 * EDGE;
+        let list = self.rows.len().clamp(2, 5) as f32 * LINE + 2.0 * EDGE;
         (if self.config.expert { WIDE } else { WIDTH }, HEAD + self.around() + list + FOOT)
     }
 
     /// Everything between the heading and the buttons, except for the list.
     fn around(&self) -> f32 {
-        let card = if self.needs_tool() { CARD + WIDE_GAP } else { 0.0 };
-        let details = if self.has_details() { ROW + GAP } else { 0.0 };
-        4.0 + card + GAP + ROW + WIDE_GAP + TILE + WIDE_GAP + details + CHECK + MEANS + GAP + ROW + GAP + SAID + 4.0
-    }
-
-    fn has_details(&self) -> bool {
-        self.config.expert && !self.needs_tool()
+        let details = if self.config.expert { ROW + GAP } else { 0.0 };
+        // They have to get ffmpeg first, and there is no room for both on small screens.
+        let rest = if self.needs_tool() { CARD + WIDE_GAP } else { TILE + WIDE_GAP + details + CHECK + MEANS + GAP + ROW + GAP };
+        4.0 + GAP + ROW + WIDE_GAP + rest + SAID + 4.0
     }
 
     /// Not while somebody is still looking for it. Most of the time it is there, and the window would only get higher for a moment.
@@ -510,19 +512,22 @@ impl ConcatForm {
         }
         self.films(ui, body.cut_top(list, GAP));
         self.order(ui, body.cut_top(ROW, WIDE_GAP));
-        self.presets(ui, body.cut_top(TILE, WIDE_GAP));
-        if self.has_details() {
-            self.detail(ui, body.cut_top(ROW, GAP));
-        }
-        self.fast_way(ui, body.cut_top(CHECK + MEANS, GAP));
-        self.place(ui, body.cut_top(ROW, GAP));
-        let (said, color) = match self.problem() {
-            Some(problem) => (problem.text(), if problem.is_calm() { t.dim } else { t.danger }),
-            None => (ORIGINALS_STAY.get().to_string(), t.dim),
-        };
-        c.paragraph(body.cut_top(SAID, 0.0), &said, SMALL, Align::Left, color, 17.0, 2);
-        #[cfg(test)]
-        (self.content = body.y + 4.0 - card.y);
+        // The list scrolls by itself, so it is not a part of this. A little more than the rows, for what is drawn around them.
+        let view = Rect::new(card.x + 1.0, body.y - 4.0, card.w - 2.0, (card.bottom() - FOOT - body.y + 4.0).max(0.0));
+        self.below = ui.scroll_area("concat-below", view, self.below, |ui, rows| {
+            let mut body = rows.inset_xy(23.0, 4.0);
+            if !self.needs_tool() {
+                self.options(ui, &mut body);
+            }
+            let (said, color) = match self.problem() {
+                Some(problem) => (problem.text(), if problem.is_calm() { t.dim } else { t.danger }),
+                None => (ORIGINALS_STAY.get().to_string(), t.dim),
+            };
+            c.paragraph(body.cut_top(SAID, 0.0), &said, SMALL, Align::Left, color, 17.0, 2);
+            #[cfg(test)]
+            (self.content = body.y + 4.0 - card.y);
+            body.y + 4.0
+        });
 
         let mut row = Rect::new(card.x + 24.0, card.bottom() - 54.0, card.w - 48.0, 38.0);
         let is_possible = self.problem().is_none();
@@ -544,6 +549,16 @@ impl ConcatForm {
         } else {
             None
         }
+    }
+
+    /// How they are joined, and where the new file goes.
+    fn options(&mut self, ui: &mut Ui, body: &mut Rect) {
+        self.presets(ui, body.cut_top(TILE, WIDE_GAP));
+        if self.config.expert {
+            self.detail(ui, body.cut_top(ROW, GAP));
+        }
+        self.fast_way(ui, body.cut_top(CHECK + MEANS, GAP));
+        self.place(ui, body.cut_top(ROW, GAP));
     }
 
     fn keys(&mut self, ui: &mut Ui) {
@@ -829,10 +844,10 @@ pub fn launch(sources: Vec<PathBuf>, over: Option<isize>, notify: Option<Notify>
 }
 
 fn job_of(request: JoinRequest) -> Request {
-    let JoinRequest { sources, options, ffmpeg } = request;
+    let JoinRequest { sources, options, ffmpeg, bytes } = request;
     let first = sources.first().cloned().unwrap_or_default();
     let display_name = trf!("{} 외 {}개", "{} and {} more", name_of(&first), sources.len().saturating_sub(1));
-    let total_size: u64 = sources.iter().filter_map(|path| path.metadata().ok().map(|about| about.len())).sum();
+
     let runner = move |control: &Control, tick: &mut dyn FnMut(ConvertTick)| {
         let output = concat::concat(&ffmpeg, &sources, &options, control, &mut |progress| {
             let milliseconds = |seconds: f64| (seconds.max(0.0) * 1000.0) as u64;
@@ -847,7 +862,7 @@ fn job_of(request: JoinRequest) -> Request {
         let notes: Vec<&str> = notes.into_iter().flatten().collect();
         Ok(ConvertDone { output: output.path, source_bytes: output.source_bytes, output_bytes: output.bytes, note: (!notes.is_empty()).then(|| notes.join(" ")) })
     };
-    Request::Convert(ConvertRequest { source: first, size: (total_size > 0).then_some(total_size), display_name, runner: Arc::new(runner) })
+    Request::Convert(ConvertRequest { source: first, size: (bytes > 0).then_some(bytes), display_name, runner: Arc::new(runner) })
 }
 
 impl View for ConcatWindow {
@@ -1049,6 +1064,8 @@ mod tests {
     fn the_window_hands_over_what_was_chosen() {
         let expected = form(&["a.mp4", "b.mp4"]).request().unwrap();
         assert_eq!(expected.options, ConcatOptions { audio_kbps: 192, ..Default::default() });
+        // What is known about them already is enough, although they are not even there.
+        assert!(matches!(job_of(expected.clone()), Request::Convert(ConvertRequest { size: Some(2000), .. })));
         let mut desk = Desk::new(form(&["a.mp4", "b.mp4"]), Design::Default, LIGHT, 1.0);
         desk.frame();
         desk.press(VK_RETURN, false);
@@ -1091,6 +1108,13 @@ mod tests {
         assert!(form.why_not_fast().is_none() && !form.request().unwrap().options.fast_copy);
         form.fast = true;
         assert!(form.request().unwrap().options.fast_copy);
+        // Nobody sees what was chosen before that, but it comes back.
+        (form.quality, form.max_height) = (Quality::Small, MaxHeight::P480);
+        let chosen = |form: &ConcatForm| form.request().map(|r| (r.options.quality, r.options.max_height)).unwrap();
+        assert_eq!(chosen(&form), (Quality::Normal, MaxHeight::Original));
+        form.fast = false;
+        assert_eq!(chosen(&form), (Quality::Small, MaxHeight::P480));
+        form.fast = true;
         form.choose(true);
         assert_eq!((form.why_not_fast(), form.request().unwrap().options.fast_copy), (Some(NOT_SMALL.get()), false));
         let mut form = form_with(&["a.mp4", "small.mp4", "b.mp4"], false, tools());
@@ -1240,6 +1264,31 @@ mod tests {
                 }
             }
         }
+        // Windows makes it no higher than the screen: 768 lines at 150%.
+        for scale in [1.0, 1.5] {
+            for names in [&FEW[..], &MANY] {
+                for tool in [Some(Tool::Missing(None)), Some(Tool::Missing(Some("연결하지 못했습니다.\n나중에 다시 해 보세요.".into()))), None] {
+                    let (is_missing, mut form) = (tool.is_some(), form_with(names, true, tools()));
+                    if let Some(tool) = tool {
+                        form.tool = tool;
+                    }
+                    let mut desk = Desk::new(form, Design::Default, LIGHT, scale);
+                    desk.c = Canvas::offscreen(WIDE, 476.0, scale).unwrap();
+                    desk.frame();
+                    keep(&desk, format!("short-{scale}-{}-{is_missing}", names.len()));
+                    let room = 476.0 - TOP - FOOT + 0.5;
+                    if !is_missing {
+                        // There is more than fits, and the wheel brings the rest of it.
+                        assert!(desk.window.form.content > room);
+                        desk.state.input.mouse = (WIDE / 2.0, 476.0 - FOOT - 20.0);
+                        desk.state.input.wheel = 10.0;
+                        (0..3).for_each(|_| desk.frame());
+                        keep(&desk, format!("short-{scale}-{}-end", names.len()));
+                    }
+                    assert!(desk.window.form.content <= room, "{} instead of {room}", desk.window.form.content);
+                }
+            }
+        }
         window::set_design(Design::Default);
         crate::gfx::shutdown();
         if let Some(other) = other {
@@ -1284,6 +1333,28 @@ mod tests {
         }
         drop(c);
         crate::gfx::shutdown();
+    }
+
+    /// One of them has changed after somebody has looked into it, so that they have to be made anew after all.
+    #[test]
+    fn the_fast_way_never_makes_films_smaller() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = crate::stream::tests::Folder::new("concatform-fallback");
+        let make = |name: &str, how: &[&str]| crate::concat::tests::film(&tool, &folder, name, "red:s=1280x720:r=30", Some(440), 1.0, how);
+        let sources = vec![make("a.mp4", &[]), make("b.mp4", &[])];
+        let own = tool.clone();
+        let real = Tools { find: Arc::new(move || Some(own.clone())), ..Tools::new(&config(true)) };
+        let mut form = ConcatForm::with(sources.clone(), config(true), real);
+        until(&mut form, |form| form.problem().is_none());
+        (form.max_height, form.fast) = (MaxHeight::P480, true);
+        let request = form.request().unwrap();
+        assert!(request.options.fast_copy);
+        make("b.mp4", &["-preset", "slow", "-profile:v", "high"]);
+        let done = concat::concat(&tool, &sources, &request.options, &Control::default(), &mut |_| {}).unwrap();
+        assert!(!done.was_copied);
+        let mut size = None;
+        probe_clips(&[done.path], Some(&tool), &Control::default(), |_, clip| size = clip.size());
+        assert_eq!(size, Some((1280, 720)));
     }
 
     /// From the form through the job to the new file.

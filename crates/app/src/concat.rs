@@ -71,10 +71,12 @@ impl ConcatClip {
     fn of(movie: &Movie, name: &str, bytes: u64, lanes: Option<Lanes>) -> ConcatClip {
         let sounds: Vec<&Track> = movie.of(Kind::Sound).collect();
         let sound_at = sounds.iter().position(|track| track.is_default).unwrap_or(0);
+        // Pictures that begin late count from their first one, unless there is sound before that.
+        let pictures = lanes.as_ref().and_then(Lanes::pictures).map(|lane| lane.seconds).filter(|seconds| sounds.is_empty() && *seconds > 0.0);
         ConcatClip {
             name: name.to_string(),
             bytes,
-            duration: movie.duration.filter(|seconds| seconds.is_finite() && *seconds > 0.0),
+            duration: movie.duration.filter(|seconds| seconds.is_finite() && *seconds > 0.0).map(|seconds| pictures.map_or(seconds, |pictures| seconds.min(pictures))),
             video: movie.of(Kind::Video).next().cloned(),
             sound: sounds.get(sound_at).map(|track| (*track).clone()),
             sound_at,
@@ -520,8 +522,8 @@ impl<'a> ConcatPlan<'a> {
         if self.has_sound && clip.sound.is_some() {
             all += &format!("[{at}:a:{}]aresample=48000:async=1:first_pts=0,{LIKE_ALL}[a{at}];", clip.sound_at);
         } else if self.has_sound {
-            // If nobody knows how long that has to be, the filter that joins them goes on with silence by itself.
-            all += &format!("anullsrc=r=48000:cl=stereo,atrim=duration={:.6},{LIKE_ALL}[a{at}];", clip.duration.unwrap_or(0.1));
+            // Files may be wrong about how long they are. The filter that joins them goes on with silence until the pictures are over.
+            all += &format!("anullsrc=r=48000:cl=stereo,atrim=duration=0.05,{LIKE_ALL}[a{at}];");
         }
         all
     }
@@ -536,14 +538,24 @@ impl<'a> ConcatPlan<'a> {
         )
     }
 
+    /// The filter that joins them does not go on with silence after the last one, so that has to be done behind it.
+    fn ends_silent(&self) -> bool {
+        self.has_sound && self.clips.last().is_some_and(|clip| clip.sound.is_none())
+    }
+
     fn filter(&self) -> String {
         let count = self.clips.len();
         let fitted: String = (0..count).map(|at| self.fitted(at)).collect();
         let pairs: String = (0..count).map(|at| if self.has_sound { format!("[v{at}][a{at}]") } else { format!("[v{at}]") }).collect();
-        if self.has_sound { format!("{fitted}{pairs}concat=n={count}:v=1:a=1[v][a]") } else { format!("{fitted}{pairs}concat=n={count}:v=1:a=0[v]") }
+        let end = match (self.has_sound, self.ends_silent()) {
+            (false, _) => "0[v]",
+            (true, false) => "1[v][a]",
+            (true, true) => "1[v][joined];[joined]apad[a]",
+        };
+        format!("{fitted}{pairs}concat=n={count}:v=1:a={end}")
     }
 
-    /// What ffmpeg is told behind the originals, except for the name of the new file.
+    /// What ffmpeg is told behind the originals, except for the filters and the name of the new file.
     fn words(&self, copies: bool) -> Vec<String> {
         let mut words = Vec::new();
         if copies {
@@ -557,12 +569,16 @@ impl<'a> ConcatPlan<'a> {
                 add(&mut words, &["-tag:v", "hvc1"]);
             }
         } else {
-            add(&mut words, &["-filter_complex", &self.filter(), "-map", "[v]"]);
+            add(&mut words, &["-map", "[v]"]);
             // From the best one to the smallest one.
             let all = if self.options.is_small { ["18", "20", "23", "26"] } else { ["16", "18", "20", "23"] };
             add(&mut words, &["-c:v", "libx264", "-preset", "fast", "-crf", all[self.options.quality as usize], "-pix_fmt", "yuv420p"]);
             if self.has_sound {
                 add(&mut words, &["-map", "[a]", "-c:a", "aac", "-b:a", &format!("{}k", self.options.audio_kbps)]);
+            }
+            if self.ends_silent() {
+                // The silence has no end of its own. Real sound may be longer than the pictures, and is never cut off.
+                add(&mut words, &["-shortest"]);
             }
         }
         // The chapters and the title of the first one say nothing about the others.
@@ -670,28 +686,11 @@ impl Work<'_> {
     }
 
     fn attempt(&self, copies: bool, clock: &mut Clock, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<()> {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
         let addresses = self.server.addresses();
-        let mut command = ffmpeg::quiet(self.tool);
-        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
-        // The empty file that it writes to is there already, and is ours. Otherwise it is content with a film that has nothing but a header.
-        command.args(["-y", "-nostats", "-loglevel", "error", "-abort_on", "empty_output+empty_output_stream"]);
         // Goes away when ffmpeg has ended.
-        let mut list = None;
-        if copies {
-            let list = list.insert(List::new(&addresses)?);
-            command.args(["-protocol_whitelist", "file,http,tcp", "-format_whitelist", &format!("concat,{FILMS}"), "-f", "concat", "-safe", "0", "-i"]);
-            command.arg(as_file(&list.path));
-        } else {
-            for address in &addresses {
-                // Films may change their size on the way. Beginning anew with all filters would lose what has been joined already.
-                command.args(["-reinit_filter:v", "0", "-protocol_whitelist", "http,tcp", "-format_whitelist", FILMS, "-i", address]);
-            }
-        }
-        command.args(self.plan.words(copies)).args(["-progress", "pipe:1"]).arg(as_file(&self.partial.path));
+        let (command, _script) = self.command(copies, &addresses)?;
         if length_of(&command) > LONGEST_COMMAND {
-            return Err(Error::Other(too_many()));
+            return Err(Error::Other(tr("파일 경로가 너무 길어서 FFmpeg를 실행할 수 없습니다. 경로가 더 짧은 폴더에 저장해 주세요.", "FFmpeg cannot be started because a file path is too long. Please save to a folder with a shorter path.").into()));
         }
         let (is_good, said) = run(command, self.control, self.is_paused, |data| clock.feed(data, on_progress))?;
         if is_good {
@@ -700,10 +699,43 @@ impl Work<'_> {
         let said = addresses.iter().zip(self.originals).fold(said, |said, (address, original)| said.replace(address, &original.name));
         Err(Error::Other(reason(&said)))
     }
+
+    /// Together with the text that it reads, if there is one.
+    fn command(&self, copies: bool, addresses: &[String]) -> Result<(Command, Option<Script>)> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        let mut command = ffmpeg::quiet(self.tool);
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        // The empty file that it writes to is there already, and is ours. Otherwise it is content with a film that has nothing but a header.
+        command.args(["-y", "-nostats", "-loglevel", "error", "-abort_on", "empty_output+empty_output_stream"]);
+        let mut script = None;
+        if copies {
+            let list = script.insert(Script::list(addresses)?);
+            command.args(["-protocol_whitelist", "file,http,tcp", "-format_whitelist", &format!("concat,{FILMS}"), "-f", "concat", "-safe", "0", "-i"]);
+            command.arg(as_file(&list.path));
+        } else {
+            for address in addresses {
+                // Films may change their size on the way. Beginning anew with all filters would lose what has been joined already.
+                command.args(["-reinit_filter:v", "0", "-protocol_whitelist", "http,tcp", "-format_whitelist", FILMS, "-i", address]);
+            }
+            let filter = self.plan.filter();
+            if filter.len() <= LONGEST_FILTER {
+                command.args(["-filter_complex", &filter]);
+            } else {
+                let script = script.insert(Script::new("filter.txt", &filter)?);
+                command.arg("-/filter_complex").arg(as_file(&script.path));
+            }
+        }
+        command.args(self.plan.words(copies)).args(["-progress", "pipe:1"]).arg(as_file(&self.partial.path));
+        Ok((command, script))
+    }
 }
 
 /// Windows allows 32767 letters.
 const LONGEST_COMMAND: usize = 32_000;
+
+/// Longer ones go into a file. FFmpeg only reads them from there since 7.0, so older ones still get the others as they always did.
+const LONGEST_FILTER: usize = 8_000;
 
 /// Every word may get quotation marks and has a space behind it.
 fn length_of(command: &Command) -> usize {
@@ -715,20 +747,25 @@ fn as_file(path: &Path) -> OsString {
     [OsStr::new("file:"), path.as_os_str()].into_iter().collect()
 }
 
-/// A text that tells ffmpeg which films come behind each other. It knows nothing but their addresses, and goes away together with its folder.
-struct List {
+/// A text that ffmpeg reads. It goes away together with its folder.
+struct Script {
     path: PathBuf,
     _session: Session,
 }
 
-impl List {
-    fn new(addresses: &[String]) -> Result<List> {
+impl Script {
+    fn new(name: &str, text: &str) -> Result<Script> {
         let failed = |e: io::Error| Error::io(tr("임시 파일을 쓰지", "write a temporary file"), &portable::temp(), &e);
         let session = Session::new().map_err(failed)?;
-        let path = session.root.join("films.ffconcat");
+        let path = session.root.join(name);
+        File::create_new(&path).and_then(|mut file| file.write_all(text.as_bytes())).map_err(failed)?;
+        Ok(Script { path, _session: session })
+    }
+
+    /// Tells which films come behind each other, and knows nothing but their addresses.
+    fn list(addresses: &[String]) -> Result<Script> {
         let lines: String = addresses.iter().map(|address| format!("file '{address}'\n")).collect();
-        File::create_new(&path).and_then(|mut file| file.write_all(format!("ffconcat version 1.0\n{lines}").as_bytes())).map_err(failed)?;
-        Ok(List { path, _session: session })
+        Script::new("films.ffconcat", &format!("ffconcat version 1.0\n{lines}"))
     }
 }
 
@@ -994,26 +1031,35 @@ pub mod tests {
     fn ffmpeg_is_told_how_to_join_them() {
         let mut clips = [ConcatClip::sample("a", (1920, 1080), 2.0, true), ConcatClip::sample("b", (720, 1280), 1.5, false)];
         let chosen = options();
-        let words = ConcatPlan::new(&chosen, &clips).unwrap().words(false).join(" ");
+        let told = |options: &ConcatOptions, clips: &[ConcatClip]| {
+            let plan = ConcatPlan::new(options, clips).unwrap();
+            format!("{} {}", plan.filter(), plan.words(false).join(" "))
+        };
         const FIT: &str = "scale=iw*sar:ih,setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=tv,format=yuv420p,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30:start_time=0,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
         const LIKE_ALL: &str = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
         let filter = format!(
-            "[0:V:0]{FIT}[v0];[0:a:0]aresample=48000:async=1:first_pts=0,{LIKE_ALL}[a0];[1:V:0]{FIT}[v1];anullsrc=r=48000:cl=stereo,atrim=duration=1.500000,{LIKE_ALL}[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+            "[0:V:0]{FIT}[v0];[0:a:0]aresample=48000:async=1:first_pts=0,{LIKE_ALL}[a0];[1:V:0]{FIT}[v1];anullsrc=r=48000:cl=stereo,atrim=duration=0.05,{LIKE_ALL}[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v]"
         );
         let end = "-map_chapters -1 -metadata title= -movflags +faststart -f mp4";
-        assert_eq!(words, format!("-filter_complex {filter} -map [v] -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -map [a] -c:a aac -b:a 192k {end}"));
+        let made = "-map [v] -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -map [a] -c:a aac -b:a 192k";
+        assert_eq!(told(&chosen, &clips), format!("{filter}[joined];[joined]apad[a] {made} -shortest {end}"));
+        // Nothing is cut off if the last one can be heard.
+        clips.reverse();
+        let words = told(&chosen, &clips);
+        assert!(words.contains("concat=n=2:v=1:a=1[v][a] ") && !words.contains("apad") && !words.contains("-shortest"), "{words}");
+        clips.reverse();
         assert_eq!(ConcatPlan::new(&chosen, &clips).unwrap().words(true).join(" "), format!("-map 0:V:0 -map 0:a:0 -c copy {end}"));
 
         // Nobody is to be heard.
         clips[0].sound = None;
-        let words = ConcatPlan::new(&chosen, &clips).unwrap().words(false).join(" ");
-        assert!(words.contains("[v0][v1]concat=n=2:v=1:a=0[v] ") && !words.contains("[a") && !words.contains("anullsrc") && !words.contains("aac"), "{words}");
+        let words = told(&chosen, &clips);
+        assert!(words.contains("[v0][v1]concat=n=2:v=1:a=0[v] ") && !words.contains("[a") && !words.contains("anullsrc") && !words.contains("aac") && !words.contains("-shortest"), "{words}");
 
         // Colors that mean something else are changed, and pictures that nobody needs are left out at first.
         let video = clips[1].video.as_mut().unwrap();
         (video.colors, video.rate) = (Some("BT.2020 PQ (HDR)".into()), Some(120.0));
         let small = ConcatOptions { is_small: true, quality: Quality::Small, ..options() };
-        let words = ConcatPlan::new(&small, &clips).unwrap().words(false).join(" ");
+        let words = told(&small, &clips);
         assert!(words.contains("[1:V:0]fps=60:start_time=0,scale=") && words.contains("zscale=tin=smpte2084") && words.contains("-crf 26"), "{words}");
         clips[1].video.as_mut().unwrap().colors = Some("BT.601".into());
         assert!(ConcatPlan::new(&small, &clips).unwrap().filter().contains("in_color_matrix=bt601"));
@@ -1146,6 +1192,75 @@ pub mod tests {
         assert!(colors_at(&tool, &done.path, 1.5, 320, &[(4, 4), (315, 175)]).iter().all(|color| is_near(*color, [0, 0, 255])));
     }
 
+    /// What the header says about them is wrong or missing. Only the pictures themselves tell how long it has to be silent.
+    #[test]
+    fn silence_is_as_long_as_the_pictures() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("concat-silence");
+        let sound = film(&tool, &folder, "sound.mp4", "red:s=320x240:r=30", Some(440), 2.0, &[]);
+        let late = film(&tool, &folder, "late.mp4", "blue:s=320x240:r=30", None, 2.0, &["-output_ts_offset", "5"]);
+        let endless = film(&tool, &folder, "endless.mkv", "blue:s=320x240:r=30", None, 2.0, &["-live", "1"]);
+        // Longer than what ffmpeg holds back of one track while it waits for another.
+        let long = film(&tool, &folder, "long.mp4", "blue:s=320x240:r=30", None, 25.0, &[]);
+        assert_eq!((look(&tool, &late).duration, look(&tool, &endless).duration), (Some(2.0), None));
+        for (sources, seconds, parts, expected) in [
+            ([&sound, &late], 4.0, [(0.2, 1.8), (2.2, 3.8)], [true, false]),
+            ([&late, &sound], 4.0, [(0.2, 1.8), (2.2, 3.8)], [false, true]),
+            ([&sound, &endless], 4.0, [(0.2, 1.8), (2.2, 3.8)], [true, false]),
+            ([&endless, &sound], 4.0, [(0.2, 1.8), (2.2, 3.8)], [false, true]),
+            ([&sound, &long], 27.0, [(0.2, 1.8), (2.2, 26.8)], [true, false]),
+            ([&long, &sound], 27.0, [(0.2, 24.8), (25.2, 26.8)], [false, true]),
+        ] {
+            let done = join(&tool, &sources.map(PathBuf::clone), &options()).unwrap();
+            let made = look(&tool, &done.path).lanes.unwrap();
+            let (pictures, heard) = (made.pictures().unwrap().seconds, made.sound(0).unwrap().seconds);
+            // One picture, and what AAC adds at both ends.
+            assert!((pictures - seconds).abs() < 0.04 && (heard - seconds).abs() < 0.08 && !done.is_short, "{sources:?}: {pictures} {heard}");
+            assert_eq!(loudness(&tool, &done.path, &parts), expected, "{sources:?}");
+        }
+
+        // Sound that goes on after the last picture is still there.
+        let lasting = folder.0.join("lasting.mp4");
+        let made = ffmpeg::quiet(&tool).args(["-f", "lavfi", "-i", "color=c=red:s=320x240:r=30:d=1", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", "-pix_fmt", "yuv420p"]).arg(&lasting).status();
+        assert!(made.unwrap().success());
+        let done = join(&tool, &[late, lasting], &options()).unwrap();
+        let heard = look(&tool, &done.path).lanes.unwrap().sound(0).unwrap().seconds;
+        assert!((heard - 4.0).abs() < 0.08, "{heard}");
+    }
+
+    #[test]
+    fn as_many_films_as_are_allowed_can_be_joined() {
+        let folder = Folder::new("concat-many");
+        let mut clip = ConcatClip::sample("a", (3840, 2160), 1.0, false);
+        clip.video.as_mut().unwrap().colors = Some("BT.2020 PQ (HDR)".into());
+        let mut clips = vec![clip; MOST_CLIPS];
+        clips[0] = ConcatClip::sample("a", (3840, 2160), 1.0, true);
+        let chosen = options();
+        let plan = ConcatPlan::new(&chosen, &clips).unwrap();
+        assert!(plan.filter().len() > LONGEST_COMMAND);
+        let source = Arc::new(Held::of(File::open(folder.write("a.mp4", "x")).unwrap(), &Arc::default()).unwrap());
+        let server = Server::start_many((0..MOST_CLIPS).map(|_| (source.clone() as Arc<dyn Source>, "a.mp4".to_string())).collect()).unwrap();
+        let addresses = server.addresses();
+        let (control, is_paused) = (Control::default(), AtomicBool::new(false));
+        let work = Work { tool: Path::new("ffmpeg.exe"), originals: &[], server, plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &control, is_paused: &is_paused };
+        let (command, script) = work.command(false, &addresses).unwrap();
+        assert!(length_of(&command) < 20_000, "{}", length_of(&command));
+        let path = script.as_ref().unwrap().path.clone();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plan.filter());
+        drop(script);
+        assert!(!path.exists());
+        drop(work);
+
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let one = film(&tool, &folder, "one.mp4", "red:s=160x120:r=30", Some(440), 0.2, &[]);
+        let other = film(&tool, &folder, "other.mp4", "blue:s=120x160:r=30", None, 0.2, &[]);
+        let sources: Vec<PathBuf> = (0..MOST_CLIPS).map(|at| if at % 2 == 0 { one.clone() } else { other.clone() }).collect();
+        let done = join(&tool, &sources, &options()).unwrap();
+        let made = look(&tool, &done.path).lanes.unwrap();
+        let (pictures, heard) = (made.pictures().unwrap().seconds, made.sound(0).unwrap().seconds);
+        assert!((pictures - 10.0).abs() < 1.0 && (pictures - heard).abs() < 0.1, "{pictures} {heard}");
+    }
+
     #[test]
     fn hdr_films_are_joined_with_usual_ones() {
         let Some(tool) = ffmpeg::find(None) else { return };
@@ -1201,7 +1316,7 @@ pub mod tests {
 
     #[test]
     fn the_list_of_films_goes_away() {
-        let list = List::new(&["http://127.0.0.1:5/a/film.mp4".into(), "http://127.0.0.1:5/b/film.mp4".into()]).unwrap();
+        let list = Script::list(&["http://127.0.0.1:5/a/film.mp4".into(), "http://127.0.0.1:5/b/film.mp4".into()]).unwrap();
         let path = list.path.clone();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ffconcat version 1.0\nfile 'http://127.0.0.1:5/a/film.mp4'\nfile 'http://127.0.0.1:5/b/film.mp4'\n");
         drop(list);
