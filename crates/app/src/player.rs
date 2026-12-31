@@ -25,6 +25,7 @@ use crate::facts::{self, Facts};
 use crate::factsview::{self, FactsView};
 use crate::filminfo::{Movie, Track};
 use crate::gfx::{self, Align, Color, Font, Rect};
+use crate::mediaform::is_too_short;
 use crate::place::Place;
 use crate::playback::{Finder, Need, News, Origin, Playback, Status};
 use crate::prompts::HEADING;
@@ -54,8 +55,6 @@ const SETTLED: f64 = 0.6;
 /// Nobody has to find a place again in a film that is shorter than this, or so close to its beginning or its end. In seconds.
 const LONG: f64 = 60.0;
 const EDGE: f64 = 5.0;
-/// Nobody wants to cut out less than that, and a part is told in tenths of a second. In seconds.
-const SHORTEST: f64 = 0.1;
 
 /// What music is played on.
 pub const DECK: Color = Color::hex(0x0E1110);
@@ -215,7 +214,7 @@ impl Tools {
             convert: Arc::new(|launch, over| {
                 let kind = if launch.is_music { crate::mediaform::FormKind::Audio } else { crate::mediaform::FormKind::Video };
                 let trim = (launch.start.is_some() || launch.end.is_some()).then_some((launch.start, launch.end));
-                crate::mediaform::launch(vec![launch.path], kind, trim, launch.duration, over, &Config::load());
+                crate::mediaform::launch(vec![launch.path], kind, trim, launch.duration, over, None, &Config::load());
             }),
         }
     }
@@ -842,18 +841,18 @@ impl Player {
         let at = self.playback.time().clamp(0.0, whole);
         let time = clock_tenths(at);
         let text = if is_start {
-            if whole - at < SHORTEST {
+            if is_too_short(at, whole) {
                 return self.say(ui, tr("맨 끝은 시작으로 표시할 수 없습니다", "The very end cannot be the start"));
             }
             self.trim_start = Some(at);
-            self.trim_end = self.trim_end.filter(|end| end - at >= SHORTEST);
+            self.trim_end = self.trim_end.filter(|end| !is_too_short(at, *end));
             trf!("시작 {}", "Start {}", time)
         } else {
-            if at < SHORTEST {
+            if is_too_short(0.0, at) {
                 return self.say(ui, tr("맨 처음은 끝으로 표시할 수 없습니다", "The very beginning cannot be the end"));
             }
             self.trim_end = Some(at);
-            match self.trim_start.take_if(|start| at - *start < SHORTEST) {
+            match self.trim_start.take_if(|start| is_too_short(*start, at)) {
                 Some(_) => trf!("끝 {} · 시작 표시는 지웠습니다", "End {} · start mark cleared", time),
                 None => trf!("끝 {}", "End {}", time),
             }
@@ -2786,6 +2785,33 @@ mod tests {
         assert_eq!(stage.player.take(vec![other, text]), None);
         stage.until(|p| p.title() == "3.mp4");
         assert!(!stage.player.is_marked());
+        drop(stage);
+        end();
+    }
+
+    /// A tenth of a second is enough wherever it lies, although 0.3 - 0.2 is a little less than that.
+    #[test]
+    fn a_marked_part_has_at_least_a_tenth_of_a_second() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("shortest");
+        let mut stage = Stage::new(Films::around(&dir.write("1.mp4", TINY)).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(is_playing);
+        stage.press(VK_SPACE);
+        for (start, end, is_long_enough) in [(0.1, 0.2, true), (0.2, 0.3, true), (1.0, 1.05, false)] {
+            stage.press(VK_OEM_5);
+            mark_at(&mut stage, start, VK_OEM_4);
+            mark_at(&mut stage, end, VK_OEM_6);
+            let (_, first, last) = marked(&stage);
+            assert_eq!((first, last), (is_long_enough.then_some(start), Some(end)), "{start} {end}");
+            // The other way around, the end goes away instead.
+            stage.press(VK_OEM_5);
+            mark_at(&mut stage, end, VK_OEM_6);
+            mark_at(&mut stage, start, VK_OEM_4);
+            let (_, first, last) = marked(&stage);
+            assert_eq!((first, last), (Some(start), is_long_enough.then_some(end)), "{start} {end}");
+        }
         drop(stage);
         end();
     }

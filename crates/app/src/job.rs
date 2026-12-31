@@ -431,8 +431,13 @@ impl Job {
         self.desk.close();
     }
 
+    /// The window asks for the state with every frame and waits for this, so nothing in here may ask a disk for anything.
     fn change(&self, edit: impl FnOnce(&mut State)) {
+        #[cfg(test)]
+        IS_CHANGING.set(true);
         edit(&mut lock(&self.state));
+        #[cfg(test)]
+        IS_CHANGING.set(false);
         self.waker.wake();
     }
 
@@ -693,9 +698,11 @@ impl Job {
         const WHOLE: u64 = 1_000_000;
         let _gentle = Gentle::new();
         self.progress.start(WHOLE, 0);
+        // A network or a cloud may take its time to answer.
+        let source_bytes = size_of(&request.source);
         self.change(|s| {
             s.phase = Phase::Converting;
-            s.encoding = Encoding { source_bytes: size_of(&request.source), speed: None };
+            s.encoding = Encoding { source_bytes, speed: None };
         });
         if !self.control().proceed() {
             return Err(Error::Cancelled);
@@ -812,8 +819,16 @@ fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
-/// 0 if nobody knows.
+#[cfg(test)]
+thread_local! {
+    /// This thread holds the state that the window waits for.
+    static IS_CHANGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 0 if nobody knows. Asks the disk, which nobody may do while the window waits for the state.
 fn size_of(path: &Path) -> u64 {
+    #[cfg(test)]
+    assert!(!IS_CHANGING.get(), "the window has to wait for the disk");
     path.metadata().map_or(0, |meta| meta.len())
 }
 
@@ -1976,6 +1991,21 @@ pub mod tests {
         // One that was finished all the same is there, so nobody says that it is not.
         let Request::Convert(request) = converting(&sources[0], |control, _| { control.cancel(); converted("a.mp4", 1, 1, None) }) else { unreachable!() };
         assert!(Job::start(Vec::new(), Config::default(), Waker::none(), None).convert(&request).is_ok());
+    }
+
+    /// Asking for the size in there would make [`size_of`] panic, and then the job fails.
+    #[test]
+    fn the_window_never_waits_for_the_size_of_a_file() {
+        let dir = Folder::new();
+        let sources = ["a.avi", "b.avi"].map(|name| dir.write(name, "0123456789"));
+        let requests = sources.iter().map(|source| converting(source, |_, _| converted("a.mp4", 10, 1, None))).collect();
+        let (job, reports) = convert_all(requests);
+        assert!(reports.len() == 2 && reports.iter().all(Report::is_good), "{reports:?}");
+        assert_eq!(job.state().encoding.source_bytes, 10);
+        // The guard itself does what it is there for.
+        let asks_inside = catch_unwind(AssertUnwindSafe(|| job.change(|s| s.encoding.source_bytes = size_of(&sources[0]))));
+        IS_CHANGING.set(false);
+        assert!(asks_inside.is_err());
     }
 
     #[test]
