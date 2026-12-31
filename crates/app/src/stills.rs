@@ -21,7 +21,7 @@ use windows::core::Result;
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
 
 use crate::config::Config;
-use crate::decode::{decode, decode_exactly, reserve, scale_for, Decoded};
+use crate::decode::{decode, decode_exactly, reserve, scale_for, size_of, Decoded};
 use crate::drawing::Drawing;
 use crate::ffmpeg::{self, Worker, FILMS};
 use crate::gfx::Pixels;
@@ -367,20 +367,41 @@ impl Help {
 
 /// The pixels of a picture of any kind, for somebody who takes them somewhere else. See [`decode_exactly`].
 pub fn pixels(data: &[u8], name: &str, detail: Detail) -> Result<Pixels> {
-    let stop = Control::default();
+    Ok(taken(data, name, detail, &Control::default())?.frames.swap_remove(0).0)
+}
+
+/// All of the pixels of a picture of any kind, or `Ok(None)` if there are so many that it would have become smaller. Whoever makes a new
+/// file out of them has to know that.
+pub fn all_pixels(data: &[u8], name: &str, stop: &Control) -> Result<Option<Pixels>> {
+    // Most of them say so at their beginning, and then nobody has to wait for it.
+    if size_of(data).is_some_and(|(width, height)| scale_for(Detail::Full, width, height) < 1.0) {
+        return Ok(None);
+    }
+    let mut decoded = taken(data, name, Detail::Full, stop)?;
+    let is_whole = has_all_pixels(&decoded);
+    Ok(is_whole.then(|| decoded.frames.swap_remove(0).0))
+}
+
+/// The size is that of the upright original. Drawings have no pixels that could be missing.
+fn has_all_pixels(decoded: &Decoded) -> bool {
+    let pixels = &decoded.frames[0].0;
+    decoded.is_drawing || (pixels.width, pixels.height) == (decoded.width, decoded.height)
+}
+
+fn taken(data: &[u8], name: &str, detail: Detail, stop: &Control) -> Result<Decoded> {
     let decoded = if let Some(drawing) = Drawing::of_file(data) {
         // Everywhere else, as large as it is only means as sharp as possible.
         let (width, height) = drawing.whole_size();
         let detail = if detail == Detail::Full { Detail::Fit(width, height) } else { detail };
-        drawing.show(detail, &stop)
+        drawing.show(detail, stop)
     } else {
         match decode_exactly(data, detail) {
-            Err(e) if is_helped(name) && e.code() != E_OUTOFMEMORY => Help::default().decode(0, name, &Arc::new(data.to_vec()), detail, &stop).ok_or(e).map(Some)?,
-            result => return result,
+            Err(e) if is_helped(name) && e.code() != E_OUTOFMEMORY => Help::default().decode(0, name, &Arc::new(data.to_vec()), detail, stop).ok_or(e).map(Some)?,
+            result => Some(result?),
         }
     };
-    let mut decoded = decoded.ok_or(E_FAIL)?;
-    if decoded.is_short { Err(E_OUTOFMEMORY.into()) } else { Ok(decoded.frames.swap_remove(0).0) }
+    let decoded = decoded.ok_or(E_FAIL)?;
+    if decoded.is_short { Err(E_OUTOFMEMORY.into()) } else { Ok(decoded) }
 }
 
 #[cfg(test)]
@@ -391,7 +412,7 @@ pub mod tests {
     use dz_engine::create::{create, CreateOptions, Kind};
     use dz_engine::{Archive, OpenOptions};
 
-    use crate::decode::tests::with_free;
+    use crate::decode::tests::{bitmap, with_free};
     use crate::decode::ImagingThread;
     use crate::loader::Source as _;
     use crate::store::{Reach, Store};
@@ -777,6 +798,23 @@ pub mod tests {
         if ffmpeg::find(Config::load().ffmpeg_path.as_deref()).is_some() {
             assert_eq!(size(pixels(&targa(30, 10, HALF_RED), "a.tga", Detail::Full).unwrap()), (30, 10));
         }
+    }
+
+    /// Everywhere else they become smaller, and nobody minds. A file that is made of them would be a worse one.
+    #[test]
+    fn pictures_with_too_many_pixels_are_not_taken_for_whole() {
+        let _imaging = ImagingThread::new();
+        let (small, stop) = (bitmap(90, 40), Control::default());
+        assert_eq!(all_pixels(&small, "a.bmp", &stop).unwrap().map(|pixels| (pixels.width, pixels.height)), Some((90, 40)));
+        // Only its beginning, so it would be an error if anybody tried to decode it.
+        assert!(all_pixels(&bitmap(17_000, 17_000)[..62], "a.bmp", &stop).unwrap().is_none());
+        assert!(all_pixels(&small[..20], "a.bmp", &stop).is_err());
+        let mut decoded = decode(&small, Detail::Full).unwrap();
+        assert!(has_all_pixels(&decoded));
+        decoded.width += 1;
+        assert!(!has_all_pixels(&decoded));
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='1000.4' height='1.4'><rect width='40' height='20' fill='#f00'/></svg>";
+        assert!(all_pixels(svg, "a.svg", &stop).unwrap().is_some());
     }
 
     #[test]

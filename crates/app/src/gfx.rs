@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use dz_engine::lang::is_english;
 
-use windows::core::{implement, s, w, IUnknown, Interface, Result, HSTRING, PCWSTR};
+use windows::core::{implement, s, w, IUnknown, Interface, Result, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, GENERIC_WRITE, HANDLE, HMODULE, HWND};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, IAgileObject, IAgileObject_Impl, CLSCTX_INPROC_SERVER, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::WinRT::Pdf::{IPdfRendererNative, PDF_RENDER_PARAMS};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
@@ -1924,12 +1926,22 @@ pub fn draw_page(page: &IUnknown, width: u32, height: u32) -> Result<Pixels> {
 
 /// A PNG file with these pixels. COM must be initialized.
 pub fn png(pixels: &Pixels) -> Result<Vec<u8>> {
+    encoded(&GUID_ContainerFormatPng, |encoder| unsafe { write_frame(encoder, pixels) })
+}
+
+/// The same as a JPEG file, where nothing can be transparent: whatever is lies on white paper. `quality` goes from 0 to 1.
+pub fn jpeg(pixels: &Pixels, quality: f32) -> Result<Vec<u8>> {
+    encoded(&GUID_ContainerFormatJpeg, |encoder| unsafe { write_flat_frame(encoder, pixels, quality) })
+}
+
+/// A file of this kind in the memory.
+fn encoded(format: &GUID, write: impl FnOnce(&IWICBitmapEncoder) -> Result<()>) -> Result<Vec<u8>> {
     unsafe {
         let stream = SHCreateMemStream(None).ok_or(E_FAIL)?;
         let wic = wic()?;
-        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        let encoder = wic.CreateEncoder(format, std::ptr::null())?;
         encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        write_frame(&encoder, pixels)?;
+        write(&encoder)?;
         let mut about = STATSTG::default();
         stream.Stat(&mut about, STATFLAG_NONAME)?;
         stream.Seek(0, STREAM_SEEK_SET, None)?;
@@ -1979,6 +1991,38 @@ unsafe fn write_frame(encoder: &IWICBitmapEncoder, pixels: &Pixels) -> Result<()
             }
         }
         frame.WritePixels((strip.len() / row) as u32, row as u32, straight)?;
+    }
+    frame.Commit()?;
+    encoder.Commit()
+}
+
+/// The only picture of a new JPEG file.
+unsafe fn write_flat_frame(encoder: &IWICBitmapEncoder, pixels: &Pixels, quality: f32) -> Result<()> {
+    let (mut frame, mut options) = (None, None);
+    encoder.CreateNewFrame(&mut frame, &mut options)?;
+    let (frame, options) = (frame.ok_or(E_FAIL)?, options.ok_or(E_FAIL)?);
+    let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+    let option = PROPBAG2 { pstrName: PWSTR(name.as_mut_ptr()), ..Default::default() };
+    options.Write(1, &option, &VARIANT::from(quality.clamp(0.0, 1.0)))?;
+    frame.Initialize(&options)?;
+    frame.SetSize(pixels.width, pixels.height)?;
+    let mut format = GUID_WICPixelFormat24bppBGR;
+    frame.SetPixelFormat(&mut format)?;
+    if format != GUID_WICPixelFormat24bppBGR {
+        return Err(E_FAIL.into());
+    }
+    // Some rows at a time, as above.
+    let (row, flat_row) = (pixels.width as usize * 4, pixels.width as usize * 3);
+    let rows = ((1 << 20) / row.max(1)).clamp(1, pixels.height.max(1) as usize);
+    let mut flat = decode::zeroed(rows * flat_row).ok_or(E_OUTOFMEMORY)?;
+    for strip in pixels.data.chunks(rows * row) {
+        let flat = &mut flat[..strip.len() / 4 * 3];
+        for (to, from) in flat.as_chunks_mut::<3>().0.iter_mut().zip(strip.as_chunks::<4>().0) {
+            // The colors are as dark as they are transparent already, so only the paper is missing.
+            let paper = 255 - from[3];
+            *to = [from[0], from[1], from[2]].map(|c| c.saturating_add(paper));
+        }
+        frame.WritePixels((strip.len() / row) as u32, flat_row as u32, flat)?;
     }
     frame.Commit()?;
     encoder.Commit()
@@ -2094,8 +2138,21 @@ pub mod tests {
         };
         let (width, height) = (701, 1013);
         let pixels = Pixels { width, height, data: (0..width * height).flat_map(pixel).collect() };
-        let seen = decode::decode_exactly(&png(&pixels).unwrap(), crate::loader::Detail::Full).unwrap();
+        let see = |file: Vec<u8>| decode::decode_exactly(&file, crate::loader::Detail::Full).unwrap().frames.swap_remove(0).0;
+        let seen = see(png(&pixels).unwrap());
         assert!((seen.width, seen.height) == (width, height) && seen.data == pixels.data);
+        // A JPEG is never quite the same, and this one is mostly noise. Without the paper, it would be dark.
+        let (seen, light) = (see(jpeg(&pixels, 1.0).unwrap()), |data: &[u8]| data.iter().map(|b| *b as u64).sum::<u64>() / data.len() as u64);
+        let flat: Vec<u8> = pixels.data.as_chunks::<4>().0.iter().flat_map(|p| [255 - p[3] + p[0], 255 - p[3] + p[1], 255 - p[3] + p[2], 255]).collect();
+        assert!((seen.width, seen.height) == (width, height) && light(&seen.data).abs_diff(light(&flat)) <= 2, "{} {}", light(&seen.data), light(&flat));
+    }
+
+    #[test]
+    fn better_photos_take_more_room() {
+        let _imaging = decode::ImagingThread::new();
+        let pixels = Pixels { width: 320, height: 200, data: (0..320u32 * 200).flat_map(|i| [(i * 7) as u8, (i / 320) as u8, (i % 320) as u8, 255]).collect() };
+        let [poor, usual, best] = [0.3, 0.9, 1.0].map(|quality| jpeg(&pixels, quality).unwrap().len());
+        assert!(poor < usual && usual < best, "{poor} {usual} {best}");
     }
 
     #[test]

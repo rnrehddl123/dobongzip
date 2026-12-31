@@ -19,6 +19,7 @@ use crate::comic;
 use crate::command::{self, Facts, Where};
 use crate::config::{self, Config, Design, NewFolder, ViewMode};
 use crate::content::{Column, Content, Totals};
+use crate::convertform::ConvertForm;
 use crate::edit::Edit;
 use crate::epub::is_book_file;
 use crate::factsview::Copied;
@@ -2002,6 +2003,7 @@ impl Shelf {
         match &self.place {
             Place::Folder(_) => Facts {
                 archives_only: picked.archives > 0 && picked.archives == picked.entries,
+                photos_only: are_photos(picked),
                 pictures: if some { picked.pictures } else { self.content.all.pictures } > 0,
                 films: films(has_media(if some { picked } else { &self.content.all })),
                 reads: self.has_chosen_book(config),
@@ -2139,6 +2141,7 @@ impl Shelf {
             (command::COPY, Place::Archive(_)) => Some(Go::Fetch(chosen, Then::Clipboard)),
             (command::COPY, Place::Folder(folder)) => Some(Go::CopyFiles(folder.paths(&chosen))),
             (command::REMOVE, Place::Folder(folder)) => Some(Go::Recycle(folder.paths(&chosen))),
+            (command::CONVERT, Place::Folder(folder)) => Some(Go::Ask(Dialog::Convert(Box::new(ConvertForm::new(folder.paths(&chosen)))))),
             (command::RENAME, Place::Archive(bundle)) => Some(Go::Ask(Dialog::Rename(Box::new(RenameForm::new(bundle, chosen[0]))))),
             (command::REMOVE, Place::Archive(bundle)) if bundle.can_change() => {
                 let name = &self.content.tree.get(chosen[0]).name;
@@ -2208,6 +2211,9 @@ impl Shelf {
                     items.push(MenuItem::separator());
                 }
                 items.push(MenuItem::new(command::COMPRESS, Some(icon::ADD), tr("압축하기…", "Compress…")));
+                if are_photos(picked) {
+                    items.push(MenuItem::new(command::CONVERT, Some(icon::PICTURE), tr("다른 형식으로 변환…", "Convert to another format…")));
+                }
                 items.push(MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint("Ctrl+C"));
                 items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER), tr("탐색기에서 보기", "Show in Explorer")));
                 items.push(MenuItem::separator());
@@ -2529,6 +2535,11 @@ fn is_played(kind: Kind) -> bool {
 
 fn has_media(sum: &Totals) -> bool {
     sum.videos + sum.songs > 0
+}
+
+/// Pictures and nothing else.
+fn are_photos(sum: &Totals) -> bool {
+    sum.pictures > 0 && sum.pictures == sum.entries
 }
 
 /// Films or music, and nothing else. Those two are not played together either.
@@ -2976,6 +2987,28 @@ pub mod tests {
             choose(shelf, names);
             assert!(press(shelf).is_none() && (names.is_empty() || !is_offered(shelf)), "{names:?}");
         }
+    }
+
+    /// Only where the new files would have a folder to go to.
+    #[test]
+    fn photos_in_a_folder_can_become_another_format() {
+        let dir = Folder::new("shelf-convert");
+        let files = ["a.jpg", "b.heic", "c.txt", "d.mp4", "속/e.png"].map(|name| dir.write(name, "x"));
+        let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
+        let config = Config::default();
+        let look = |shelf: &mut Shelf, names: &[&str]| {
+            choose(shelf, names);
+            let is_offered = !names.is_empty() && shelf.entry_menu().iter().any(|item| item.id == command::CONVERT);
+            let is_done = matches!(shelf.command(command::CONVERT, &config), Some(Go::Ask(Dialog::Convert(_))));
+            assert_eq!((is_offered, shelf.facts(&config).why_not(command::CONVERT).is_none()), (is_done, is_done), "{names:?}");
+            is_done
+        };
+        let mut shelf = folder(&dir);
+        assert!(look(&mut shelf, &["a.jpg"]) && look(&mut shelf, &["a.jpg", "b.heic"]));
+        for others in [&[][..], &["c.txt"], &["d.mp4"], &["속"], &["a.zip"], &["a.jpg", "c.txt"], &["a.jpg", "속"], &["a.jpg", "a.zip"], &["a.jpg", "d.mp4"]] {
+            assert!(!look(&mut shelf, others), "{others:?}");
+        }
+        assert!(!look(&mut archive(&zip), &["a.jpg"]) && !look(&mut archive(&zip), &["a.jpg", "b.heic"]));
     }
 
     #[test]

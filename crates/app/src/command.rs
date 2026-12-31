@@ -54,6 +54,8 @@ pub const RENAME: u32 = 39;
 /// Shows or hides a column of the classic design. Followed by one for each of them.
 pub const COLUMN: u32 = 40;
 pub const RESET_COLUMNS: u32 = 50;
+/// Makes files of another format out of the chosen ones. The first one that comes after the columns.
+pub const CONVERT: u32 = 60;
 /// Followed by one for each of the encodings.
 pub const ENCODING: u32 = 100;
 
@@ -73,6 +75,8 @@ pub struct Facts {
     pub chosen: usize,
     /// At least one archive is chosen, and nothing else.
     pub archives_only: bool,
+    /// The same for pictures. Those in archives do not count.
+    pub photos_only: bool,
     /// The archive lies in another one.
     pub nested: bool,
     /// The archive is a book.
@@ -106,6 +110,7 @@ impl Facts {
         at: Where::Folder,
         chosen: 0,
         archives_only: false,
+        photos_only: false,
         nested: false,
         book: false,
         fixed: None,
@@ -131,6 +136,8 @@ impl Facts {
             EXTRACT_DELETE if in_archive => unless(!self.book, Text("전자책에는 쓸 수 없습니다", "Not available for e-books")),
             EXTRACT_DELETE => unless(self.archives_only, Text("압축파일을 선택하세요", "Select archives")),
             COMPRESS => unless(!in_archive, Text("폴더에서만 쓸 수 있습니다", "Only available in folders")),
+            CONVERT if in_archive => Some(tr("압축을 푼 뒤 폴더에서 쓸 수 있습니다", "Extract the files first, then use it in the folder")),
+            CONVERT => unless(self.photos_only, Text("사진 파일만 선택하세요", "Select only picture files")),
             ADD if in_archive => self.fixed.map(Text::get),
             ADD => Some(tr("압축파일에만 추가할 수 있습니다", "Files can only be added to archives")),
             REMOVE => match self.fixed.filter(|_| in_archive) {
@@ -183,6 +190,7 @@ impl Facts {
             REMOVE if in_archive => tr("압축파일에서 삭제", "Delete from archive"),
             REMOVE => tr("휴지통으로 보내기", "Move to Recycle Bin"),
             RENAME => tr("이름 바꾸기…", "Rename…"),
+            CONVERT => tr("다른 형식으로 변환…", "Convert to another format…"),
             TEST => tr("이상 없는지 검사", "Test for errors"),
             LOOK => tr("사진 보기", "View pictures"),
             WATCH => self.films.map_or(tr("재생", "Play"), Text::get),
@@ -223,7 +231,7 @@ mod tests {
 
     /// Every command there is.
     fn all() -> impl Iterator<Item = u32> {
-        (OPEN..=RENAME).chain(ENCODING..ENCODING + 6)
+        (OPEN..=RENAME).chain([CONVERT]).chain(ENCODING..ENCODING + 6)
     }
 
     fn usable(facts: Facts) -> Vec<u32> {
@@ -255,6 +263,7 @@ mod tests {
         expect(Facts { chosen: 2, archives_only: true, ..Facts::FOLDER }, &[COPY, REMOVE, EXTRACT, EXTRACT_ALL, EXTRACT_DELETE, EXTRACT_TO, MENU_EXTRACT]);
         expect(Facts { pictures: true, films: Ok(NO_FILM), ..Facts::FOLDER }, &[LOOK, WATCH]);
         expect(Facts { chosen: 1, reads: true, elsewhere: true, private: true, ..Facts::FOLDER }, &[OPEN, COPY, REMOVE, READ, ELSEWHERE, PRIVATE]);
+        expect(Facts { chosen: 2, pictures: true, photos_only: true, ..Facts::FOLDER }, &[COPY, REMOVE, LOOK, CONVERT]);
         // What only an archive has means nothing here.
         expect(Facts { locked: true, comment: true, encoding: true, nested: true, fixed: Some(FIXED), ..Facts::FOLDER }, &[]);
     }
@@ -300,6 +309,22 @@ mod tests {
         ] {
             assert_eq!(facts.why_not(RENAME), Some(why), "{facts:?}");
         }
+    }
+
+    /// A new file goes next to the old one, so there has to be a folder for it.
+    #[test]
+    fn only_photos_in_folders_become_other_formats() {
+        let photos = Facts { chosen: 2, pictures: true, photos_only: true, ..Facts::FOLDER };
+        assert_eq!((photos.why_not(CONVERT), photos.label(CONVERT)), (None, "다른 형식으로 변환…".into()));
+        for (facts, why) in [
+            (Facts { at: Where::Home, ..photos }, "먼저 폴더나 압축파일을 여세요"),
+            (Facts { at: Where::Archive, ..photos }, "압축을 푼 뒤 폴더에서 쓸 수 있습니다"),
+            (Facts { photos_only: false, ..photos }, "사진 파일만 선택하세요"),
+            (Facts::FOLDER, "사진 파일만 선택하세요"),
+        ] {
+            assert_eq!(facts.why_not(CONVERT), Some(why), "{facts:?}");
+        }
+        assert!(!(COLUMN..=RESET_COLUMNS).contains(&CONVERT) && CONVERT < ENCODING);
     }
 
     #[test]
