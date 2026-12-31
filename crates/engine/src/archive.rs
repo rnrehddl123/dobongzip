@@ -224,6 +224,10 @@ pub struct OpenOptions {
     /// soon as somebody wants to have single files, but nothing has to be written that is not one of them. Everything else
     /// is opened as always.
     pub streaming: bool,
+    /// Never unpack an inner compressed tar while listing (e.g. multi-archive search).
+    pub no_unpack: bool,
+    /// Optional predicate that must approve every file (first volume and any sibling volumes) before it is opened.
+    pub allow_file: Option<FileFilter>,
 }
 
 pub struct Archive {
@@ -264,6 +268,11 @@ impl Archive {
         }
         let joined = set.kind == VolumeKind::Numbered;
         let stream_paths = if joined { set.parts.clone() } else { vec![set.first.clone()] };
+        if let Some(allow) = &options.allow_file {
+            if set.parts.iter().any(|p| !allow(p)) {
+                return Err(Error::Cancelled);
+            }
+        }
         let files = Files::open(&stream_paths)?;
         let streams = files.identities();
         let identity = streams[0];
@@ -311,7 +320,8 @@ impl Archive {
             && set.parts.len() > 1
             && (!fills(&handler, source.size()) || handler_name == "zip" && is_complete(&set.first));
 
-        let wrapped_tar = is_stream_format(&handler_name)
+        let wrapped_tar = !options.no_unpack
+            && is_stream_format(&handler_name)
             && items.len() == 1
             && (names::is_compressed_tar(&inner_name) || items[0].path.to_lowercase().ends_with(".tar"));
         if wrapped_tar {
@@ -783,6 +793,7 @@ fn try_open(
         options.password.clone(),
         options.control.clone(),
         state.clone(),
+        options.allow_file.clone(),
     ));
     let limit_used = limit;
     let limit = limit.as_ref().map_or(std::ptr::null(), |l| l as *const u64);
@@ -790,7 +801,7 @@ fn try_open(
     let flags = if hr == S_OK { archive_property(&handler, pid::ERROR_FLAGS).as_u32().unwrap_or(0) } else { 0 };
 
     let password_asked = state.password_asked.load(Ordering::Relaxed);
-    if options.control.is_cancelled() {
+    if options.control.is_cancelled() || state.refused.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
     if password_asked && (hr != S_OK || flags & error_flags::ENCRYPTED_HEADERS_ERROR != 0) {

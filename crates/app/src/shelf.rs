@@ -571,6 +571,15 @@ impl Shelf {
         self.goal = Some(true);
     }
 
+    /// Selects an entry only if it is in the current view (e.g. matches the active search filter).
+    pub fn reveal_if_shown(&mut self, node: u32) {
+        if self.content.position(node).is_some() {
+            self.reveal(node);
+        } else {
+            self.content.clear();
+        }
+    }
+
     /// Settings have changed, and maybe where things are extracted to.
     pub fn look_ahead(&mut self) {
         self.forecast = forecast(&self.place, self.waker);

@@ -43,6 +43,7 @@ pub struct Entry<'a> {
     pub start: u64,
     pub name: &'a [u8],
     extra: &'a [u8],
+    pub comment: &'a [u8],
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> usize {
@@ -145,6 +146,7 @@ impl Directory {
             let (name_len, extra_len, comment_len) = (u16_at(entry, 28), u16_at(entry, 30), u16_at(entry, 32));
             let name = entry.get(46..46 + name_len)?;
             let extra = entry.get(46 + name_len..46 + name_len + extra_len).unwrap_or(&[]);
+            let comment = entry.get(46 + name_len + extra_len..46 + name_len + extra_len + comment_len).unwrap_or(&[]);
             at += 46 + name_len + extra_len + comment_len;
             let entry = Entry {
                 flags: u16_at(entry, 8) as u16,
@@ -156,6 +158,7 @@ impl Directory {
                 start: u32_at(entry, 42),
                 name,
                 extra,
+                comment,
             }
             .with_large_numbers();
             Some((entry, at))

@@ -1,7 +1,7 @@
 //! Looks for a name inside of all archives in a folder. None of them is unpacked: only their lists are read, on threads of their own, and
 //! what is found shows up while they are still at it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -43,6 +43,10 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn new(path: String, is_dir: bool) -> Target {
+        Target { path, is_dir }
+    }
+
     /// A file and a folder may have the same name.
     pub fn find(&self, tree: &Tree) -> Option<u32> {
         let (folder, name) = self.path.rsplit_once('/').unwrap_or(("", &self.path));
@@ -207,17 +211,17 @@ impl Errand {
         let running = Running(self.stop.clone());
         std::thread::spawn(move || {
             let errand = Arc::new(self);
-            let (queue, archives) = channel::<PathBuf>();
+            let (queue, archives) = channel::<(PathBuf, Arc<HashMap<String, bool>>)>();
             let archives = Arc::new(Mutex::new(archives));
             for _ in 0..workers(&errand.folder) {
                 let (errand, archives) = (errand.clone(), archives.clone());
                 std::thread::spawn(move || loop {
                     let next = lock(&archives).recv();
-                    let Ok(archive) = next else { return };
+                    let Ok((archive, siblings)) = next else { return };
                     if errand.stop.is_set() {
                         return;
                     }
-                    if let Some(result) = errand.look_into(&archive) {
+                    if let Some(result) = errand.look_into(&archive, &siblings) {
                         errand.tell(News::Checked(result));
                     }
                 });
@@ -228,67 +232,114 @@ impl Errand {
     }
 
     /// Finds the archives, those of the folder itself first.
-    fn walk(&self, queue: &Sender<PathBuf>) {
+    fn walk(&self, queue: &Sender<(PathBuf, Arc<HashMap<String, bool>>)>) {
         const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
         let mut folders = VecDeque::from([self.folder.clone()]);
         while let Some(folder) = folders.pop_front() {
+            if self.stop.is_set() {
+                return;
+            }
             let Ok(entries) = std::fs::read_dir(&folder) else { continue };
             let mut archives = Vec::new();
+            let mut cloud_archives = Vec::new();
+            let mut siblings: HashMap<String, bool> = HashMap::new();
             for entry in entries.flatten() {
                 if self.stop.is_set() {
                     return;
                 }
                 let (Ok(meta), Ok(file_type)) = (entry.metadata(), entry.file_type()) else { continue };
-                if meta.file_attributes() & HIDDEN_OR_SYSTEM != 0 {
+                let attrs = meta.file_attributes();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let local_file = file_type.is_file() && !file_type.is_symlink() && !is_in_cloud(attrs);
+                // Record every file's enumeration-time status (which includes RECALL_ON_OPEN) so split/dynamic siblings are checked too.
+                if !file_type.is_dir() {
+                    siblings.insert(name.to_lowercase(), local_file);
+                }
+                if attrs & HIDDEN_OR_SYSTEM != 0 {
                     continue;
                 }
                 let path = entry.path();
                 if file_type.is_dir() {
-                    // Links are none, so nobody goes around in circles.
-                    if self.subfolders {
+                    // Links are none, so nobody goes around in circles. Cloud folders are skipped so read_dir never hydrates them.
+                    if self.subfolders && !is_in_cloud(attrs) {
                         folders.push_back(path);
                     }
-                } else if kind_of(&entry.file_name().to_string_lossy()) == Kind::Archive && (!file_type.is_symlink() || path.is_file()) {
-                    archives.push(path);
+                } else if kind_of(&name) == Kind::Archive {
+                    if is_in_cloud(attrs) {
+                        cloud_archives.push(path);
+                    } else if file_type.is_symlink() {
+                        // Only follow a symlink when its target is confirmed to be a local file.
+                        let target_local = path.metadata().is_ok_and(|m| m.is_file() && !is_in_cloud(m.file_attributes()));
+                        if target_local {
+                            siblings.insert(name.to_lowercase(), true);
+                            archives.push(path);
+                        }
+                    } else {
+                        archives.push(path);
+                    }
                 }
             }
-            archives.sort_by_cached_key(|path| names::sort_key(&name_of(path)));
-            // Of all volumes, only those of RAR look like archives that have nothing to do with each other.
-            if archives.iter().any(|path| name_of(path).to_lowercase().contains(".part")) {
-                archives = names::distinct_archives(&archives);
+            if self.stop.is_set() {
+                return;
             }
-            if !archives.is_empty() {
-                self.tell(News::More(archives.len()));
+            let dedup = |mut list: Vec<PathBuf>| -> Vec<PathBuf> {
+                list.sort_by_cached_key(|path| names::sort_key(&name_of(path)));
+                // Of all volumes, only those of RAR look like archives that have nothing to do with each other.
+                if list.iter().any(|path| name_of(path).to_lowercase().contains(".part")) {
+                    list = names::distinct_archives(&list);
+                }
+                list
+            };
+            let archives = dedup(archives);
+            let cloud_archives = dedup(cloud_archives);
+            let total = archives.len() + cloud_archives.len();
+            if total > 0 {
+                self.tell(News::More(total));
             }
+            for _ in cloud_archives {
+                if self.stop.is_set() {
+                    return;
+                }
+                self.tell(News::Checked(Err(Skip::Cloud)));
+            }
+            let siblings = Arc::new(siblings);
             for archive in archives {
-                let _ = queue.send(archive);
+                if self.stop.is_set() {
+                    return;
+                }
+                let _ = queue.send((archive, siblings.clone()));
             }
         }
     }
 
     /// Reads the list of an archive, and only that. `None` if the search has ended.
-    fn look_into(&self, path: &Path) -> Option<std::result::Result<Vec<Hit>, Skip>> {
+    fn look_into(&self, path: &Path, siblings: &Arc<HashMap<String, bool>>) -> Option<std::result::Result<Vec<Hit>, Skip>> {
         if has_no_list(&name_of(path)) {
             return Some(Err(Skip::Packed));
         }
-        // Reading a single byte of such a file would download all of it.
-        let is_away = |part: &PathBuf| part.metadata().is_ok_and(|meta| is_in_cloud(meta.file_attributes()));
-        if VolumeSet::find(path).parts.iter().any(is_away) {
+        let parent = path.parent().map(Path::to_path_buf);
+        let cloud_blocked = Arc::new(AtomicBool::new(false));
+        let allow_file = {
+            let siblings = siblings.clone();
+            let cloud_blocked = cloud_blocked.clone();
+            Arc::new(move |candidate: &Path| {
+                let allowed = is_confirmed_local(candidate, parent.as_deref(), &siblings, |p| p.symlink_metadata().map(|m| (m.file_type().is_file(), m.file_attributes())));
+                if !allowed {
+                    cloud_blocked.store(true, Ordering::SeqCst);
+                }
+                allowed
+            })
+        };
+        // Reading a single byte of a cloud file would download all of it.
+        if VolumeSet::find(path).parts.iter().any(|part| !allow_file(part)) {
             return Some(Err(Skip::Cloud));
         }
         let control = self.stop.admit()?;
-        // A compressed tar may be called something else. It is left alone as soon as unpacking begins.
-        let unpacks = Arc::new(AtomicBool::new(false));
         let options = OpenOptions {
             usual_code_page: self.code_page,
             control: control.clone(),
-            on_progress: Some(Arc::new({
-                let (control, unpacks) = (control.clone(), unpacks.clone());
-                move |_, _| {
-                    unpacks.store(true, Ordering::SeqCst);
-                    control.cancel();
-                }
-            })),
+            no_unpack: true,
+            allow_file: Some(allow_file),
             ..Default::default()
         };
         let opened = Archive::open(path, &options);
@@ -297,7 +348,7 @@ impl Errand {
             return None;
         }
         Some(match opened {
-            _ if unpacks.load(Ordering::SeqCst) => Err(Skip::Packed),
+            _ if cloud_blocked.load(Ordering::SeqCst) => Err(Skip::Cloud),
             Ok(archive) if archive.info.is_single_stream() => Err(Skip::Packed),
             Ok(archive) if archive.info.items.is_empty() && archive.info.damaged => Err(Skip::Broken),
             Ok(archive) => Ok(self.matches(path, &archive)),
@@ -309,6 +360,9 @@ impl Errand {
     fn matches(&self, path: &Path, archive: &Archive) -> Vec<Hit> {
         // There is no name without a path that it is in, and sorting everything takes longer than that.
         if !archive.info.items.iter().any(|item| self.matcher.matches(&item.path)) {
+            return Vec::new();
+        }
+        if self.stop.is_set() {
             return Vec::new();
         }
         let tree = Tree::build(&archive.info);
@@ -326,6 +380,30 @@ impl Errand {
 
 fn name_of(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// True only if `candidate` is confirmed to be a local file (never a cloud placeholder, unconfirmed metadata failure, or
+/// enumeration-only `RECALL_ON_OPEN` file). Truly absent optional sibling probes (`NotFound` and not in `siblings`) return
+/// `true` so 7-Zip sees `S_FALSE` instead of falsely marking the archive as cloud-skipped.
+fn is_confirmed_local(
+    candidate: &Path,
+    parent: Option<&Path>,
+    siblings: &HashMap<String, bool>,
+    meta_of: impl Fn(&Path) -> std::io::Result<(bool, u32)>,
+) -> bool {
+    let same_dir = candidate.parent() == parent;
+    let name = name_of(candidate).to_lowercase();
+    let known = if same_dir { siblings.get(&name).copied() } else { None };
+    if known == Some(false) {
+        return false;
+    }
+    match meta_of(candidate) {
+        Ok((_, attrs)) if is_in_cloud(attrs) => false,
+        Ok((is_file, _)) if is_file => known == Some(true),
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => known.is_none(),
+        Err(_) => false,
+    }
 }
 
 /// How many archives are read at once. A disk that has to move its head gets slower with every one of them.
@@ -1025,5 +1103,42 @@ mod tests {
         assert_eq!(find("가/나", true).as_deref(), Some("가/나"));
         assert_eq!(find("가", true).as_deref(), Some("가"));
         assert!(find("가/나", false).is_none() && find("다.txt", false).is_none() && find("라/마", false).is_none());
+    }
+
+    /// Enumeration-only RECALL_ON_OPEN files, metadata failures, dynamic cloud siblings, and cloud subfolders are all blocked.
+    #[test]
+    fn cloud_checks_block_enumeration_only_and_dynamic_siblings() {
+        let parent = Path::new(r"C:\folder");
+        let mut siblings = HashMap::new();
+        siblings.insert("local.zip".into(), true);
+        siblings.insert("recall.zip".into(), false); // e.g. RECALL_ON_OPEN only visible during FindFirstFile
+        siblings.insert("disk2.cab".into(), false);
+        let normal = |_: &Path| Ok((true, 0x20));
+        let offline = |_: &Path| Ok((true, 0x1000));
+        let denied = |_: &Path| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"));
+        let missing = |_: &Path| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+
+        assert!(is_confirmed_local(&parent.join("local.zip"), Some(parent), &siblings, normal));
+        assert!(!is_confirmed_local(&parent.join("recall.zip"), Some(parent), &siblings, normal));
+        assert!(!is_confirmed_local(&parent.join("disk2.cab"), Some(parent), &siblings, normal));
+        assert!(!is_confirmed_local(&parent.join("local.zip"), Some(parent), &siblings, offline));
+        assert!(!is_confirmed_local(&parent.join("local.zip"), Some(parent), &siblings, denied));
+        // Unenumerated file that suddenly appears without enumeration-level confirmation is refused.
+        assert!(!is_confirmed_local(&parent.join("appeared.cab"), Some(parent), &siblings, normal));
+        // Non-existent optional probe (e.g. 7-Zip checking next volume) is allowed to return NotFound -> S_FALSE.
+        assert!(is_confirmed_local(&parent.join("next.r00"), Some(parent), &siblings, missing));
+        // Cloud subfolder is skipped during walk without enumerating its contents.
+        let dir = Temp::new("search-cloud-dir");
+        let sub = dir.0.join("cloud-sub");
+        std::fs::create_dir(&sub).unwrap();
+        dir.pack(&[dir.write("in.txt", "x")], "cloud-sub/hidden.zip", Format::Zip, |_| {});
+        let wide: Vec<u16> = sub.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+        unsafe {
+            use windows::Win32::Storage::FileSystem::{GetFileAttributesW, SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+            let before = GetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()));
+            SetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(before | 0x1000)).unwrap();
+        }
+        let search = look(&dir, true, "in");
+        assert_eq!((search.found.total, search.found.hits.len()), (0, 0));
     }
 }

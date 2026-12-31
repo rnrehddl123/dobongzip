@@ -91,6 +91,23 @@ impl Common {
     }
 }
 
+/// Exact target path + kind of an archive entry after renaming it to `name`, so reloading selects only that node even in search results.
+fn renamed_target(info: &dz_engine::ArchiveInfo, entry: &dz_engine::create::Entry, name: &str) -> Option<crate::archivesearch::Target> {
+    let (old_path, is_dir) = match entry {
+        dz_engine::create::Entry::File(index) => {
+            let item = info.items.iter().find(|item| item.index == *index)?;
+            (item.path.as_str(), item.is_dir)
+        }
+        dz_engine::create::Entry::Folder(path) => (path.as_str(), true),
+    };
+    let trimmed = old_path.trim_matches('/');
+    let new_path = match trimmed.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => format!("{parent}/{name}"),
+        _ => name.to_string(),
+    };
+    Some(crate::archivesearch::Target::new(new_path, is_dir))
+}
+
 #[cfg(test)]
 impl Common {
     /// For a page without a window around it. What it asks for from Windows does not get anywhere.
@@ -510,8 +527,8 @@ pub struct App {
     after: Vec<Spot>,
     loading: Option<Loading>,
     work: Option<Work>,
-    /// The new name that something in the archive gets by that work. It is selected again afterwards.
-    renamed: Option<String>,
+    /// The renamed target in the archive. Selected again afterwards by exact path and kind.
+    renamed: Option<crate::archivesearch::Target>,
     launching: Vec<Task<Option<String>>>,
     /// The installed program is starting in place of this one, or this says why not.
     replacement: Option<Task<Option<String>>>,
@@ -831,7 +848,11 @@ impl App {
                 }
                 let folder = same_folder(shelf.content.folder);
                 shelf.refresh(place, folder);
-                if !arrival.memory.selected.is_empty() {
+                if let Some(target) = arrival.target {
+                    if let Some(node) = target.find(&tree) {
+                        shelf.reveal_if_shown(node);
+                    }
+                } else if !arrival.memory.selected.is_empty() {
                     shelf.point_out(&arrival.memory.selected);
                 }
                 ui.s.animating = true;
@@ -1679,7 +1700,7 @@ impl App {
             }
             _ => return,
         };
-        self.renamed = new_name.as_ref().map(|(_, name)| name.clone());
+        self.renamed = new_name.as_ref().and_then(|(entry, name)| renamed_target(&bundle.info, entry, name));
         let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
         let (own, info, password, leave_out) = (progress.clone(), bundle.info.clone(), bundle.password.clone(), left_out(&self.common.config));
         let control = progress.control.clone();
@@ -1746,8 +1767,8 @@ impl App {
                 }
                 self.renew(ui);
                 // Unless something else goes first.
-                if let (Some(name), false, Some(loading)) = (renamed, self.outdated, &mut self.loading) {
-                    loading.arrival.memory.selected = vec![name];
+                if let (Some(target), false, Some(loading)) = (renamed, self.outdated, &mut self.loading) {
+                    loading.arrival.target = Some(target);
                 }
             }
             Doing::Recycle(task, count) => {
@@ -3315,9 +3336,10 @@ mod tests {
             (app.start, app.has_looked) = (None, true);
             app.ask_no_more();
             let mut state = State::default();
-            // Does something and waits until nothing is on its way any more.
-            let mut perform = |app: &mut App, go: Go| {
+            // Does something and waits until nothing is on its way any more. Returns whether a toast appeared during the work.
+            let mut perform = |app: &mut App, go: Go| -> bool {
                 let mut go = Some(go);
+                let mut saw_toast = false;
                 until(|| {
                     (state.time, state.dt) = (state.time + 0.02, 0.02);
                     c.begin(Color::BLACK);
@@ -3326,10 +3348,12 @@ mod tests {
                         app.perform(&mut ui, go);
                     }
                     app.frame(&mut ui);
+                    saw_toast |= app.toast.is_some();
                     ui.end();
                     c.end(false).unwrap();
                     app.loading.is_none() && app.work.is_none() && !app.outdated
                 });
+                saw_toast
             };
             perform(&mut app, Go::Path(path.clone()));
             let folder = app.shelf.as_ref().unwrap().place.tree().find("모음").unwrap();
@@ -3342,8 +3366,13 @@ mod tests {
             let Place::Archive(bundle) = &a else { panic!() };
             let a = bundle.info.items.iter().find(|item| item.path == "모음/a.txt").unwrap().index;
             for (entry, name) in [(Entry::File(a), "z.txt"), (Entry::Folder("모음/속".into()), "새 폴더")] {
-                perform(&mut app, Go::Rename(entry, name.into()));
-                assert!(app.dialog.is_none() && app.toast.is_some());
+                let saw_toast = perform(&mut app, Go::Rename(entry, name.into()));
+                assert_eq!(
+                    (app.dialog.is_none(), saw_toast),
+                    (true, true),
+                    "rename failed or toast missed for {archive} ({name}): dialog={}",
+                    app.dialog.is_some()
+                );
                 assert_eq!(shown(&app), ("모음".to_string(), vec![format!("모음/{name}")]), "{archive}");
             }
             let tree = open_place(&path).tree().clone();
@@ -3355,6 +3384,49 @@ mod tests {
             assert!(std::fs::read(&path).unwrap() == before);
             assert_eq!(shown(&app), ("모음".to_string(), vec!["모음/새 폴더".to_string()]), "{archive}");
         }
+
+        // M1 regression: renaming A/a.txt -> b.txt during search must select ONLY A/b.txt (never B/b.txt),
+        // and renaming it out of the search filter must not select any unrelated entry.
+        let a_file = dir.write("검색/A/a.txt", "a");
+        let _b_file = dir.write("검색/B/b.txt", "b");
+        let search_zip = dir.pack(&[a_file.parent().unwrap().parent().unwrap().to_path_buf()], "search-rename.zip", Format::Zip, |_| {});
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        (app.start, app.has_looked) = (None, true);
+        app.ask_no_more();
+        let mut state = State::default();
+        let mut perform = |app: &mut App, go: Go| {
+            let mut go = Some(go);
+            until(|| {
+                (state.time, state.dt) = (state.time + 0.02, 0.02);
+                c.begin(Color::BLACK);
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                if let Some(go) = go.take() {
+                    app.perform(&mut ui, go);
+                }
+                app.frame(&mut ui);
+                ui.end();
+                c.end(false).unwrap();
+                app.loading.is_none() && app.work.is_none() && !app.outdated
+            });
+        };
+        perform(&mut app, Go::Path(search_zip.clone()));
+        app.shelf.as_mut().unwrap().content.search(".txt");
+        let place = open_place(&search_zip);
+        let Place::Archive(bundle) = &place else { panic!() };
+        let a_idx = bundle.info.items.iter().find(|item| item.path == "검색/A/a.txt").unwrap().index;
+        perform(&mut app, Go::Rename(Entry::File(a_idx), "b.txt".into()));
+        let chosen: Vec<_> = {
+            let content = &app.shelf.as_ref().unwrap().content;
+            content.chosen.iter().map(|node| content.tree.path(*node)).collect()
+        };
+        assert_eq!(chosen, vec!["검색/A/b.txt".to_string()]);
+        // Now rename it out of the ".txt" search filter -> nothing should be selected.
+        let place2 = open_place(&search_zip);
+        let Place::Archive(bundle2) = &place2 else { panic!() };
+        let ab_idx = bundle2.info.items.iter().find(|item| item.path == "검색/A/b.txt").unwrap().index;
+        perform(&mut app, Go::Rename(Entry::File(ab_idx), "c.log".into()));
+        assert!(app.shelf.as_ref().unwrap().content.chosen.is_empty());
+
         drop(c);
         gfx::shutdown();
     }

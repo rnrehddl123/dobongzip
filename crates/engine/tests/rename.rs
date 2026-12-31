@@ -288,3 +288,27 @@ fn a_password_is_still_right_afterwards() {
     read_all(&path);
     assert!(open_with(&path, "no").unwrap().read(0, 10).is_err());
 }
+
+/// H1 regression: renaming a ZIP item with a non-ASCII comment is refused before touching the archive so UTF-8 comments are never corrupted.
+#[test]
+fn non_ascii_zip_item_comments_are_not_corrupted() {
+    let dir = TempDir::new("rename-utf8-comment");
+    let emoji = RawEntry { flags: 0x0800, comment: "😀".as_bytes(), ..RawEntry::new("한글.txt".as_bytes(), b"hello") };
+    let nested = RawEntry { flags: 0x0800, comment: "도봉산".as_bytes(), ..RawEntry::new("폴더/été.txt".as_bytes(), b"world") };
+    let ascii = RawEntry { flags: 0x0800, comment: b"plain ascii", ..RawEntry::new("plain.txt".as_bytes(), b"ok") };
+    let path = dir.write("x.zip", RawZip::default().add(emoji).add(nested).add(ascii).build());
+    let original = fs::read(&path).unwrap();
+
+    // Direct file rename and parent folder rename with non-ASCII item comments are both refused, leaving the archive byte-for-byte identical.
+    for (entry, new_name) in [(Entry::File(0), "changed.txt"), (folder("폴더"), "renamed")] {
+        let err = reason(change(open(&path).unwrap(), &entry, new_name));
+        assert!(err.contains("설명") || err.contains("comment"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    // ASCII item comments still rename normally and preserve their comment bytes.
+    change(open(&path).unwrap(), &Entry::File(2), "ascii.txt").unwrap();
+    let comments = made_by_and_comment(&fs::read(&path).unwrap());
+    assert_eq!(comments[0].2, "😀".as_bytes());
+    assert_eq!(comments[1].2, "도봉산".as_bytes());
+    assert_eq!(comments[2].2, b"plain ascii");
+}

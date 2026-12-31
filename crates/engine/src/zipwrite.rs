@@ -591,7 +591,10 @@ impl<'a> Job<'a> {
                     let count = opened.size.div_ceil(CHUNK as u64);
                     for number in 0..count {
                         self.proceed()?;
-                        let data = opened.read(number * CHUNK as u64, CHUNK)?;
+                        let data = {
+                            let _seat = if self.settings.one_reader { self.seats.every() } else { self.seats.one() };
+                            opened.read(number * CHUNK as u64, CHUNK)?
+                        };
                         if number == 0 {
                             compressed = packer.is_worth_it(&opened, &data, None)?;
                             parts.push(self.begin(&opened, compressed)?);

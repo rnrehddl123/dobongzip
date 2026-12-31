@@ -14,8 +14,8 @@ param([switch]$Full, [switch]$Portable)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot\..
 # In bytes. Speed comes before size, so there is room to grow, but it takes a good reason to do so. If something large like the
-# font got in by mistake, this would notice.
-$most = 10000000
+# font got in by mistake, this would notice. Raised from 10 MB for 2.0.0 (~10.01 MB with 6 new tracks).
+$most = 11000000
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 # Messages about crashes contain names of source files. Folder names of this computer have no place in there.
 $flags = '-C', 'target-feature=+crt-static', '--remap-path-prefix', "$cargo=cargo", '--remap-path-prefix', "$PWD=dobongzip"

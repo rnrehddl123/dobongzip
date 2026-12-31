@@ -65,8 +65,9 @@ pub struct Unfinished(PathBuf);
 
 impl Unfinished {
     pub fn write(folder: &Path, date: Option<SystemTime>, data: &[u8]) -> io::Result<Unfinished> {
-        let unfinished = Unfinished(folder.join(format!("~dz-{}.tmp", util::unique_id())));
-        let mut file = fs::File::create_new(&unfinished.0)?;
+        let path = folder.join(format!("~dz-{}.tmp", util::unique_id()));
+        let mut file = fs::File::create_new(&path)?;
+        let unfinished = Unfinished(path);
         file.write_all(data)?;
         if let Some(date) = date {
             // Better the wrong date than no picture.

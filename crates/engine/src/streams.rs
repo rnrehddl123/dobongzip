@@ -589,6 +589,9 @@ impl IArchiveRequestMemoryUseCallback_Impl for ExtractCallback_Impl {
     }
 }
 
+/// Predicate that must approve a file before it is opened (e.g. refusing cloud placeholders during search).
+pub type FileFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// Supplies further volumes and the password while an archive is being opened.
 #[implement(IArchiveOpenCallback, IArchiveOpenVolumeCallback, ICryptoGetTextPassword)]
 pub struct OpenCallback {
@@ -597,11 +600,14 @@ pub struct OpenCallback {
     password: Option<String>,
     control: Arc<Control>,
     state: Arc<OpenState>,
+    allow_file: Option<FileFilter>,
 }
 
 #[derive(Default)]
 pub struct OpenState {
     pub password_asked: AtomicBool,
+    /// Set when `allow_file` refused to open a sibling volume (e.g. cloud-only placeholder during search).
+    pub refused: AtomicBool,
     /// Files 7-Zip asked for and got, besides the first one. The archive names them, so they can be anything.
     offered: Mutex<Vec<(PathBuf, Weak<Files>)>>,
     pub missing: Mutex<Option<String>>,
@@ -617,8 +623,15 @@ impl OpenState {
 }
 
 impl OpenCallback {
-    pub fn new(path: &Path, size: u64, password: Option<String>, control: Arc<Control>, state: Arc<OpenState>) -> Self {
-        OpenCallback { path: path.to_path_buf(), size, password, control, state }
+    pub fn new(
+        path: &Path,
+        size: u64,
+        password: Option<String>,
+        control: Arc<Control>,
+        state: Arc<OpenState>,
+        allow_file: Option<FileFilter>,
+    ) -> Self {
+        OpenCallback { path: path.to_path_buf(), size, password, control, state, allow_file }
     }
 
     fn check(&self) -> HRESULT {
@@ -630,6 +643,12 @@ impl OpenCallback {
         // Only siblings of the first volume are acceptable. A colon would lead to a hidden stream of one.
         let sibling = Path::new(&name).file_name().filter(|f| f.to_str() == Some(&name) && !name.contains(':'));
         let path = self.path.with_file_name(sibling.ok_or(S_FALSE)?);
+        if let Some(allow) = &self.allow_file {
+            if !allow(&path) {
+                self.state.refused.store(true, Ordering::Relaxed);
+                return Err(E_ABORT);
+            }
+        }
         if !path.is_file() {
             lock(&self.state.missing).get_or_insert(name);
             return Err(S_FALSE);
@@ -794,7 +813,7 @@ mod tests {
             std::fs::write(dir.join(name), "x").unwrap();
         }
         let state = Arc::new(OpenState::default());
-        let callback = OpenCallback::new(&dir.join("a.cab"), 1, None, Arc::default(), state.clone());
+        let callback = OpenCallback::new(&dir.join("a.cab"), 1, None, Arc::default(), state.clone(), None);
         for name in ["b.cab:hidden", "b.cab::$DATA", "sub\\c.cab", "sub/c.cab", "..", "", "C:b.cab"] {
             assert_eq!(callback.open_sibling(name.into()).err(), Some(S_FALSE), "{name}");
         }
@@ -806,6 +825,12 @@ mod tests {
         assert!(state.volumes_in_use().is_empty());
         assert_eq!(callback.open_sibling("gone.cab".into()).err(), Some(S_FALSE));
         assert_eq!(lock(&state.missing).as_deref(), Some("gone.cab"));
+
+        // B2 regression: allow_file can refuse a dynamic sibling (e.g. cloud placeholder CAB volume) before opening it.
+        let state2 = Arc::new(OpenState::default());
+        let guarded = OpenCallback::new(&dir.join("a.cab"), 1, None, Arc::default(), state2.clone(), Some(Arc::new(|p| p.file_name().is_some_and(|n| n != "b.cab"))));
+        assert_eq!(guarded.open_sibling("b.cab".into()).err(), Some(E_ABORT));
+        assert!(state2.refused.load(Ordering::Relaxed) && state2.volumes_in_use().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
