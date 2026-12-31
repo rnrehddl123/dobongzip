@@ -125,8 +125,11 @@ impl Pictures {
         self.times.partition_point(|own| *own <= time + SLIGHTLY).checked_sub(1)
     }
 
-    /// When the picture begins that is there at `time`, and how long it stays. `None` before the first one.
+    /// When the picture begins that is there at `time`, and how long it stays. `None` before the first one or after the last one ends.
     pub fn at(&self, time: f64) -> Option<(f64, f64)> {
+        if time >= self.end() - SLIGHTLY {
+            return None;
+        }
         let number = self.number_at(time)?;
         let begin = self.times[number];
         Some((begin, self.times.get(number + 1).map_or(self.rest, |next| next - begin)))
@@ -135,13 +138,24 @@ impl Pictures {
     /// When the one after that begins, or the one before it.
     pub fn beside(&self, time: f64, forward: bool) -> Option<f64> {
         let number = self.number_at(time);
-        let other = if forward { number.map_or(0, |number| number + 1) } else { number?.checked_sub(1)? };
+        let other = if forward {
+            number.map_or(0, |number| number + 1)
+        } else if time >= self.end() - SLIGHTLY {
+            self.times.len() - 1
+        } else {
+            number?.checked_sub(1)?
+        };
         self.times.get(other).copied()
     }
 
     /// When the last one of all begins.
     pub fn last(&self) -> f64 {
         self.times[self.times.len() - 1]
+    }
+
+    /// When the last one of all ends.
+    pub fn end(&self) -> f64 {
+        self.last() + self.rest
     }
 }
 
@@ -161,8 +175,6 @@ pub struct Straight {
 #[derive(Default)]
 struct Found {
     pictures: Option<Pictures>,
-    /// For how many seconds there is nothing to be seen before that.
-    late: f64,
     /// What has to be read instead of what is there, and where.
     changes: Vec<(u64, Vec<u8>)>,
 }
@@ -175,13 +187,6 @@ impl Straight {
     /// `None` as long as nobody has read anything, and if the file does not tell.
     pub fn pictures(&self) -> Option<&Pictures> {
         self.found.get()?.pictures.as_ref()
-    }
-
-    /// The film is so many seconds further than Windows says, as far as that is known. Where there is only something to be heard at first,
-    /// Windows begins with the first picture nevertheless. If it was told to wait, it would go to the wrong pictures: it looks for the
-    /// ones that can be drawn alone as if there was no such delay.
-    pub fn late(&self) -> f64 {
-        self.found.get().map_or(0.0, |found| found.late)
     }
 
     /// Whoever reads first has to wait for the header, which he needs anyway.
@@ -427,12 +432,16 @@ fn look_for_pictures(source: &dyn Source) -> Option<Found> {
         // The film is at zero when the track is there, which may be before it begins.
         let zero = track.first - track.delay + (start * track.scale).round() as i64;
         let late = (track.first - zero).clamp(0, track.delay);
+        // When an empty edit delays the pictures noticeably behind earlier sound, leave the file untouched:
+        // stripping the empty edit would desync them or make the sound-only intro unreachable.
+        if late as f64 / track.scale > 0.05 {
+            continue;
+        }
         let change = if track.is_straight(zero + late) { None } else { track.change(zero + late) };
         // Otherwise, Windows would show them at other times than these.
         let is_right = change.is_some() || track.is_straight(zero + late);
         found.changes.extend(change);
         if found.pictures.is_none() && !track.is_cut && is_right {
-            found.late = late as f64 / track.scale;
             let times: Vec<f64> = track.ticks.iter().map(|tick| (tick - zero) as f64 / track.scale).collect();
             let rest = if track.rest > 0 { track.rest as f64 / track.scale } else { 1.0 / 30.0 };
             let pictures = Pictures { times, rest };
@@ -1135,7 +1144,7 @@ pub mod tests {
         // The usual one: the same with a list that Windows follows, and nothing else is different.
         let film = film_of(&[video(edit(&[500, 20, ONE])), sound.clone()]);
         let (read, straight) = straightened(&film);
-        assert_eq!((times(&straight), straight.late()), (Some(vec![0, 10, 20, 40]), 0.0));
+        assert_eq!(times(&straight), Some(vec![0, 10, 20, 40]));
         assert_eq!(read, film_of(&[video(edit(&[0, 20, ONE])), sound.clone()]));
         // What is not shown any more is no picture. One tick of the film may have been rounded.
         for (length, expected) in [(400, vec![0, 10, 20]), (401, vec![0, 10, 20]), (410, vec![0, 10, 20, 40]), (200, vec![0, 10])] {
@@ -1149,14 +1158,13 @@ pub mod tests {
         assert_eq!(times(&straight), Some(vec![0, 10, 20, 40]));
         assert_eq!(simple_edit(&read[read.windows(4).position(|name| name == b"elst").unwrap() + 4..]), Some((0, 20, 0)));
 
-        // There is only something to be heard at first. Windows is not told about that, but whoever asks.
+        // There is only something to be heard at first. Leave the edit list untouched so the sound-only intro stays reachable and in sync.
         let film = film_of(&[video(edit(&[500, -1, ONE, 900, 20, ONE])), sound.clone()]);
         let (read, straight) = straightened(&film);
-        assert_eq!((times(&straight), straight.late()), (Some(vec![50, 60, 70, 90]), 0.5));
-        assert_eq!(simple_edit(&read[read.windows(4).position(|name| name == b"elst").unwrap() + 4..]), Some((0, 20, 0)));
+        assert_eq!((times(&straight), read), (None, film));
         // Without that sound, the film begins with the pictures.
         let (_, straight) = straightened(&film_of(&[video(edit(&[500, -1, ONE, 900, 20, ONE]))]));
-        assert_eq!((times(&straight), straight.late()), (Some(vec![0, 10, 20, 40]), 0.0));
+        assert_eq!(times(&straight), Some(vec![0, 10, 20, 40]));
 
         // Without a list, they really begin later than the sound. Alone, they are the beginning, and only the offsets can say so.
         let film = film_of(&[video(None), sound.clone()]);
@@ -1193,7 +1201,7 @@ pub mod tests {
         ];
         for (number, film) in films.iter().enumerate() {
             let (read, straight) = straightened(film);
-            assert!(read == *film && straight.pictures().is_none() && straight.late() == 0.0, "{number}");
+            assert!(read == *film && straight.pictures().is_none(), "{number}");
         }
         // Without any delay there is nothing to change, but everything is known.
         let plain = film_of(&[timed(b"vide", edit(&[400, 0, ONE]), &LENGTHS, &[])]);
@@ -1212,10 +1220,13 @@ pub mod tests {
     #[test]
     fn the_picture_beside_another_one_is_found() {
         let pictures = Pictures { times: vec![0.5, 0.6, 0.65, 1.0], rest: 0.2 };
-        assert_eq!([0.4, 0.5, 0.59, 0.6, 0.99995, 9.0].map(|time| pictures.at(time).map(|(begin, _)| begin)), [None, Some(0.5), Some(0.5), Some(0.6), Some(1.0), Some(1.0)]);
-        assert_eq!([0.4, 0.5, 0.62, 1.0].map(|time| pictures.beside(time, true)), [Some(0.5), Some(0.6), Some(0.65), None]);
-        assert_eq!([0.4, 0.55, 0.62, 1.1].map(|time| pictures.beside(time, false)), [None, None, Some(0.5), Some(0.65)]);
-        assert!((pictures.at(0.6).unwrap().1 - 0.05).abs() < 1e-9 && pictures.at(1.0) == Some((1.0, 0.2)) && pictures.last() == 1.0);
+        assert_eq!(
+            [0.4, 0.5, 0.59, 0.6, 0.99995, 1.19, 1.2, 9.0].map(|time| pictures.at(time).map(|(begin, _)| begin)),
+            [None, Some(0.5), Some(0.5), Some(0.6), Some(1.0), Some(1.0), None, None]
+        );
+        assert_eq!([0.4, 0.5, 0.62, 1.0, 1.5].map(|time| pictures.beside(time, true)), [Some(0.5), Some(0.6), Some(0.65), None, None]);
+        assert_eq!([0.4, 0.55, 0.62, 1.1, 1.5].map(|time| pictures.beside(time, false)), [None, None, Some(0.5), Some(0.65), Some(1.0)]);
+        assert!((pictures.at(0.6).unwrap().1 - 0.05).abs() < 1e-9 && pictures.at(1.0) == Some((1.0, 0.2)) && pictures.last() == 1.0 && (pictures.end() - 1.2).abs() < 1e-9);
     }
 
     #[test]

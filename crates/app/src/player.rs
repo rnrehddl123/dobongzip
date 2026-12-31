@@ -3270,7 +3270,8 @@ mod tests {
             assert_eq!(both(&mut stage), (30, 30), "{what}");
             for next in [31, 32] {
                 stage.press_ctrl(VK_RIGHT);
-                assert_eq!((both(&mut stage), stage.note().ends_with("(+1프레임)")), ((next, next), true), "{what}: {}", stage.note());
+                let note = stage.note().to_string();
+                assert_eq!((both(&mut stage), note.ends_with("(+1프레임)")), ((next, next), true), "{what}: {note}");
             }
             stage.press_ctrl(VK_LEFT);
             assert_eq!(both(&mut stage), (31, 31), "{what}");
@@ -3281,9 +3282,110 @@ mod tests {
             jump(&mut stage, "4");
             assert_eq!(number(&mut stage), 119, "{what}");
             stage.press_ctrl(VK_RIGHT);
-            assert_eq!((number(&mut stage), stage.note()), (119, "0:03.967"), "{what}");
+            let note = stage.note().to_string();
+            assert_eq!((number(&mut stage), note.as_str()), (119, "0:03.967"), "{what}");
             stage.press_ctrl(VK_LEFT);
             assert_eq!(number(&mut stage), 118, "{what}");
+        }
+        end();
+    }
+
+    /// Only with ffmpeg on this computer. Sound that begins before the first picture or goes on after the last one stays reachable.
+    #[test]
+    fn sound_before_or_after_pictures_can_still_be_marked() {
+        use std::process::Command;
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("sound-edges");
+        let make = |name: &str, args: &[&str]| {
+            let out = dir.write(name, b"");
+            let status = Command::new(&tool).args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).arg(&out).status().ok()?;
+            status.success().then_some(out)
+        };
+        let numbers = numbers("30", 4);
+        let cut_m4a_duration = |film: &Path, start: f64| {
+            let mut opts = crate::encode::EncodeOptions::new(crate::encode::Preset::AudioM4a);
+            opts.trim = Some(crate::encode::Trim { start: Some(start), end: None });
+            let out = crate::encode::encode(&tool, film, &opts, &dz_engine::Control::default(), &mut |_| {}).unwrap();
+            crate::encode::probe_media_with(&out.path, &dz_engine::Control::default()).duration.unwrap()
+        };
+        let jump = |stage: &mut Stage, text: &str| {
+            stage.press_ctrl(VK_G);
+            stage.write(text);
+            stage.press(VK_RETURN);
+            assert!(stage.player.jump.is_none(), "{text}");
+            stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+            (0..10).for_each(|_| stage.frame());
+        };
+
+        for bf in ["0", "3"] {
+            // 6s audio (0..6s), 4s video delayed by 1.5s (1.5..5.5s).
+            let Some(late_video) = make(
+                &format!("late-{bf}/1.mp4"),
+                &[
+                    "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6",
+                    "-itsoffset", "1.5", "-f", "lavfi", "-i", &numbers,
+                    "-map", "1:v", "-map", "0:a", "-fps_mode", "passthrough",
+                    "-c:v", "libx264", "-bf", bf, "-c:a", "aac",
+                ],
+            ) else {
+                return;
+            };
+            // 7s audio (0..7s), 4s video (0..4s).
+            let Some(long_sound) = make(
+                &format!("tail-{bf}/1.mp4"),
+                &[
+                    "-f", "lavfi", "-i", "sine=f=440:r=48000:d=7",
+                    "-f", "lavfi", "-i", &numbers,
+                    "-map", "1:v", "-map", "0:a",
+                    "-c:v", "libx264", "-bf", bf, "-c:a", "aac",
+                ],
+            ) else {
+                return;
+            };
+
+            // Front audio-only intro: Ctrl+G 0.2 and normal seek(0.2) -> [ stays at 0.2s, M4A is ~5.8s.
+            let mut stage = Stage::new(Films::around(&late_video).unwrap().0, 0, &quiet(), no_tools());
+            stage.until(is_playing);
+            stage.press(VK_SPACE);
+            jump(&mut stage, "0.2");
+            stage.press(VK_OEM_4);
+            let start = stage.player.trim_start.unwrap();
+            assert!((start - 0.2).abs() < 0.05, "bf={bf} late video start was {start}");
+            let dur = cut_m4a_duration(&late_video, start);
+            assert!((dur - 5.8).abs() < 0.12, "bf={bf} late video M4A duration was {dur}");
+
+            stage.player.playback.seek(0.2);
+            stage.until(|p| !p.playback.is_waiting());
+            (0..10).for_each(|_| stage.frame());
+            stage.press(VK_OEM_4);
+            let sought = stage.player.trim_start.unwrap();
+            assert!((sought - 0.2).abs() < 0.15, "bf={bf} late video seek start was {sought}");
+            drop(stage);
+
+            // Trailing audio-only tail: Ctrl+G 6 and normal seek(6.0) -> [ stays at 6.0s, M4A is ~1.0s.
+            let mut stage = Stage::new(Films::around(&long_sound).unwrap().0, 0, &quiet(), no_tools());
+            stage.until(is_playing);
+            stage.press(VK_SPACE);
+            jump(&mut stage, "6");
+            stage.press(VK_OEM_4);
+            let start = stage.player.trim_start.unwrap();
+            assert!((start - 6.0).abs() < 0.05, "bf={bf} tail jump start was {start}");
+            let dur = cut_m4a_duration(&long_sound, start);
+            assert!((dur - 1.0).abs() < 0.12, "bf={bf} tail M4A duration was {dur}");
+
+            stage.player.playback.seek(6.0);
+            stage.until(|p| !p.playback.is_waiting());
+            (0..10).for_each(|_| stage.frame());
+            stage.press(VK_OEM_4);
+            let sought = stage.player.trim_start.unwrap();
+            assert!((sought - 6.0).abs() < 0.15, "bf={bf} tail seek start was {sought}");
+
+            // Inside the video range, [ still snaps to the displayed frame (frame 30 = 1.0s).
+            jump(&mut stage, "1.0");
+            stage.press(VK_OEM_4);
+            let inside = stage.player.trim_start.unwrap();
+            assert!((inside - 1.0).abs() < 0.001 && first_of_cut(&tool, &long_sound, inside) == 30, "bf={bf} inside={inside}");
+            drop(stage);
         }
         end();
     }
