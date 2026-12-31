@@ -1,0 +1,1493 @@
+//! Asks what films, music and moving pictures are to become: a small window of its own, because the one with the music has no room for it.
+//! What is chosen goes to whoever has opened it as a [`MediaRequest`]. Nothing of that is written down anywhere.
+
+// Nobody opens it yet. This line goes away together with that.
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use dz_engine::lang::{tr, Text};
+use dz_engine::trf;
+use dz_engine::util::format_size;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+use crate::compress::{draw_ground, TOP};
+use crate::config::{Config, WindowSize};
+use crate::edit::Edit;
+use crate::ffmpeg::{self, Worker};
+use crate::gfx::{Align, Rect};
+use crate::options;
+use crate::playback::Finder;
+use crate::prompts::HEADING;
+use crate::shell;
+use crate::task::Task;
+use crate::theme::{icon, BODY, SMALL, STRONG};
+use crate::ui::{id, Cursor, Look, Ui};
+use crate::update::{self, Progress};
+use crate::window::{self, View, Waker};
+
+// ---- what goes in ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormKind {
+    Video,
+    Audio,
+    /// A GIF that moves.
+    AnimatedGif,
+}
+
+/// Where a part begins and ends, in seconds. `None` is the beginning or the end of the file.
+pub type Trim = (Option<f64>, Option<f64>);
+
+#[derive(Clone, Debug)]
+pub struct MediaInput {
+    pub sources: Vec<PathBuf>,
+    pub kind: FormKind,
+    /// In seconds, for a single file.
+    pub duration: Option<f64>,
+    /// It is a single film whose pictures and sound can go into an MP4 file as they are.
+    pub can_fast_copy: bool,
+    /// What was marked in the player.
+    pub initial_trim: Option<Trim>,
+    /// "mp3". Without it, the name of the file has to tell.
+    pub original_audio_ext: Option<String>,
+}
+
+/// What the ffmpeg on this computer can write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncoderSupport {
+    pub libx264: bool,
+    pub aac: bool,
+    pub libmp3lame: bool,
+    pub flac: bool,
+    pub libwebp: bool,
+    pub gif: bool,
+}
+
+impl EncoderSupport {
+    pub const ALL: EncoderSupport = EncoderSupport { libx264: true, aac: true, libmp3lame: true, flac: true, libwebp: true, gif: true };
+
+    /// Asks ffmpeg, which takes a moment. `None` if it does not answer.
+    pub fn ask(tool: &Path) -> Option<EncoderSupport> {
+        const MOST: u64 = 1 << 20;
+        let mut command = ffmpeg::quiet(tool);
+        command.arg("-encoders").stdout(Stdio::piped());
+        let mut worker = Worker::start(command).ok()?;
+        let mut said = Vec::new();
+        worker.child.stdout.take()?.take(MOST).read_to_end(&mut said).ok()?;
+        Some(EncoderSupport::read(&String::from_utf8_lossy(&said))).filter(|found| *found != EncoderSupport::default())
+    }
+
+    /// " V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)"
+    fn read(text: &str) -> EncoderSupport {
+        let mut found = EncoderSupport::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(flags), Some(name)) = (words.next(), words.next()) else { continue };
+            if flags.len() != 6 || !flags.starts_with(['V', 'A']) {
+                continue;
+            }
+            match name {
+                "libx264" => found.libx264 = true,
+                "aac" => found.aac = true,
+                "libmp3lame" => found.libmp3lame = true,
+                "flac" => found.flac = true,
+                "libwebp" => found.libwebp = true,
+                "gif" => found.gif = true,
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// The encoder that is missing for this, if any.
+    fn lacks(&self, preset: Preset, kind: FormKind) -> Option<&'static str> {
+        let needed: &[(bool, &str)] = match preset {
+            // There is nothing to be heard in a GIF.
+            Preset::Mp4 | Preset::Mp4Small if kind == FormKind::AnimatedGif => &[(self.libx264, "libx264")],
+            Preset::Mp4 | Preset::Mp4Small => &[(self.libx264, "libx264"), (self.aac, "aac")],
+            Preset::SoundMp3 | Preset::Mp3 => &[(self.libmp3lame, "libmp3lame")],
+            Preset::SoundM4a | Preset::M4a => &[(self.aac, "aac")],
+            Preset::Gif => &[(self.gif, "gif")],
+            Preset::WebP => &[(self.libwebp, "libwebp")],
+            Preset::Flac => &[(self.flac, "flac")],
+            // Every ffmpeg can do that.
+            Preset::Wav => &[],
+        };
+        needed.iter().find(|(is_there, _)| !is_there).map(|(_, name)| *name)
+    }
+}
+
+// ---- what comes out ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    Mp4,
+    Mp4Small,
+    /// Only the sound of a film.
+    SoundMp3,
+    SoundM4a,
+    Gif,
+    WebP,
+    Mp3,
+    M4a,
+    Flac,
+    Wav,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Good,
+    Usual,
+    Small,
+}
+
+impl Preset {
+    /// The first one is the usual one.
+    pub fn all(kind: FormKind) -> &'static [Preset] {
+        match kind {
+            FormKind::Video => &[Preset::Mp4, Preset::Mp4Small, Preset::SoundMp3, Preset::SoundM4a, Preset::Gif, Preset::WebP],
+            FormKind::Audio => &[Preset::Mp3, Preset::M4a, Preset::Flac, Preset::Wav],
+            FormKind::AnimatedGif => &[Preset::Mp4, Preset::Mp4Small, Preset::WebP],
+        }
+    }
+
+    /// The same format as music with this ending has. MP3 for what is not written here, such as WMA and APE.
+    fn like(ending: &str) -> Preset {
+        match ending.trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "m4a" | "m4b" | "aac" => Preset::M4a,
+            "flac" => Preset::Flac,
+            "wav" => Preset::Wav,
+            _ => Preset::Mp3,
+        }
+    }
+
+    /// What it is called, and what is good about it.
+    fn texts(self) -> (Text, Text) {
+        match self {
+            Preset::Mp4 => (Text("MP4 · 어디서나 재생", "MP4 · plays anywhere"), Text("거의 모든 기기에서 열립니다", "Opens on almost any device")),
+            Preset::Mp4Small => (Text("MP4 · 작게", "MP4 · smaller"), Text("1080p까지, 용량을 줄입니다", "Up to 1080p, smaller files")),
+            Preset::SoundMp3 => (Text("소리만 꺼내기 (MP3)", "Sound only (MP3)"), Text("어디서나 들을 수 있습니다", "Plays anywhere")),
+            Preset::SoundM4a => (Text("소리만 꺼내기 (M4A)", "Sound only (M4A)"), Text("같은 용량에 소리가 더 좋습니다", "Sounds better at the same size")),
+            Preset::Gif => (Text("움짤 (GIF)", "Animation (GIF)"), Text("60초까지, 어디에나 올라갑니다", "Up to 60 s, works anywhere")),
+            Preset::WebP => (Text("움짤 (WebP)", "Animation (WebP)"), Text("60초까지, GIF보다 작습니다", "Up to 60 s, smaller than GIF")),
+            Preset::Mp3 => (Text::same("MP3"), Text("어디서나 들을 수 있습니다", "Plays anywhere")),
+            Preset::M4a => (Text::same("M4A"), Text("같은 용량에 소리가 더 좋습니다", "Sounds better at the same size")),
+            Preset::Flac => (Text::same("FLAC"), Text("소리 그대로, WAV보다 작습니다", "Lossless, smaller than WAV")),
+            Preset::Wav => (Text::same("WAV"), Text("소리 그대로, 용량이 큽니다", "Lossless, large files")),
+        }
+    }
+
+    fn is_film(self) -> bool {
+        matches!(self, Preset::Mp4 | Preset::Mp4Small)
+    }
+
+    fn is_animation(self) -> bool {
+        matches!(self, Preset::Gif | Preset::WebP)
+    }
+
+    /// The others that are only heard lose nothing, so there is nothing to choose.
+    fn has_bitrate(self) -> bool {
+        matches!(self, Preset::SoundMp3 | Preset::SoundM4a | Preset::Mp3 | Preset::M4a)
+    }
+}
+
+/// What only experts get to choose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Details {
+    quality: Quality,
+    max_height: Option<u32>,
+    audio_kbps: u32,
+    fps: u32,
+    max_width: Option<u32>,
+}
+
+impl Details {
+    /// What a preset means as long as nobody has changed anything about it.
+    fn of(preset: Preset) -> Details {
+        let (quality, max_height) = if preset == Preset::Mp4Small { (Quality::Small, Some(1080)) } else { (Quality::Usual, None) };
+        Details { quality, max_height, audio_kbps: 192, fps: 15, max_width: Some(480) }
+    }
+}
+
+/// Everything that is to be known for the work itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaRequest {
+    pub sources: Vec<PathBuf>,
+    pub kind: FormKind,
+    /// Of the whole file, for a single one.
+    pub duration: Option<f64>,
+    pub preset: Preset,
+    pub quality: Quality,
+    /// 1080 for "1080p". Always `None` unless it becomes an MP4 file.
+    pub max_height: Option<u32>,
+    /// Kilobits per second, for sound that is not stored without loss.
+    pub audio_kbps: u32,
+    /// `None` takes all of it. At least one end is there otherwise, and neither is beyond the file.
+    pub trim: Option<Trim>,
+    /// Cuts without encoding anything again. Only together with `trim`.
+    pub fast_copy: bool,
+    /// Pictures per second and largest width of a GIF or WebP file.
+    pub fps: u32,
+    pub max_width: Option<u32>,
+    /// `None` puts every new file next to its original.
+    pub folder: Option<PathBuf>,
+    pub ffmpeg: PathBuf,
+}
+
+/// Does what was chosen. Runs in the thread of the window, outside of any frame.
+pub type OnStart = Arc<dyn Fn(MediaRequest) + Send + Sync>;
+
+// ---- times ----
+
+/// "83", "1:23", "1:23.5" or "1:02:03" in seconds. Nothing is written for the beginning or the end, which is `Some(None)`, and `None`
+/// is what makes no sense.
+fn read_time(text: &str) -> Option<Option<f64>> {
+    const MOST: f64 = 1e7;
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(None);
+    }
+    let is_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let parts: Vec<&str> = whole.split(':').collect();
+    if parts.len() > 3 || !is_digits(fraction) || !parts.iter().all(|part| !part.is_empty() && is_digits(part)) {
+        return None;
+    }
+    let mut seconds = 0.0;
+    for (i, part) in parts.iter().enumerate() {
+        let part: f64 = part.parse().ok()?;
+        if i > 0 && part >= 60.0 {
+            return None;
+        }
+        seconds = seconds * 60.0 + part;
+    }
+    seconds += format!("0.{fraction}0").parse::<f64>().ok()?;
+    (seconds <= MOST).then_some(Some(seconds))
+}
+
+/// "1:02:03.4" with this many digits at the end.
+fn write_time(seconds: f64, digits: u32) -> String {
+    let unit = 10u64.pow(digits);
+    let all = (seconds.max(0.0) * unit as f64).round() as u64;
+    let (whole, rest) = (all / unit, all % unit);
+    let (hours, minutes, seconds) = (whole / 3600, whole / 60 % 60, whole % 60);
+    let clock = if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") };
+    format!("{clock}.{rest:0width$}", width = digits as usize)
+}
+
+/// What is written into a field: as exact as the player knows it, and no longer than it has to be.
+fn time_for_field(seconds: Option<f64>) -> String {
+    seconds.map_or(String::new(), |s| write_time(s, 3).trim_end_matches('0').trim_end_matches('.').to_string())
+}
+
+// ---- the form ----
+
+/// The longest GIF or WebP, in seconds.
+const LONGEST: f64 = 60.0;
+
+/// Why it cannot begin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Problem {
+    /// There is no ffmpeg, or it has not told yet what it can do.
+    NoTool,
+    Asking,
+    NoEncoder,
+    Start,
+    End,
+    Order,
+    Beyond,
+    /// An animation is made of a single film only, because nobody can choose a part of several.
+    Several,
+    UnknownLength,
+    TooLong,
+}
+
+impl Problem {
+    fn is_about_time(self) -> bool {
+        matches!(self, Problem::Start | Problem::End | Problem::Order | Problem::Beyond)
+    }
+
+    fn text(self, kind: FormKind) -> Text {
+        match self {
+            Problem::NoTool => Text("먼저 위에서 FFmpeg를 받아 주세요.", "Get FFmpeg above first."),
+            Problem::Asking => Text("FFmpeg를 확인하는 중…", "Checking FFmpeg…"),
+            Problem::NoEncoder => Text("이 컴퓨터의 FFmpeg로는 이 형식을 만들 수 없습니다.", "The FFmpeg on this computer cannot make this format."),
+            Problem::Start => Text("시작 시각은 83, 1:23.5, 1:02:03처럼 적어 주세요. 비워 두면 처음부터입니다.", "Write the start like 83, 1:23.5 or 1:02:03. Empty means from the beginning."),
+            Problem::End => Text("끝 시각은 83, 1:23.5, 1:02:03처럼 적어 주세요. 비워 두면 끝까지입니다.", "Write the end like 83, 1:23.5 or 1:02:03. Empty means up to the end."),
+            Problem::Order => Text("끝 시각은 시작 시각보다 뒤여야 합니다.", "The end has to be later than the start."),
+            Problem::Beyond => Text("시작 시각이 파일의 길이를 넘습니다.", "The start is beyond the end of the file."),
+            Problem::Several => Text("움짤은 한 번에 동영상 하나로만 만들 수 있습니다.", "Animations can only be made from one video at a time."),
+            Problem::UnknownLength => Text("파일의 길이를 알 수 없습니다. 구간에 끝 시각을 적어 주세요. 움짤은 60초까지입니다.", "The length of the file is unknown. Enter where the part ends. Animations can have up to 60 seconds."),
+            // There is no part to choose.
+            Problem::TooLong if kind == FormKind::AnimatedGif => Text("움짤은 60초 이하만 만들 수 있습니다. MP4로 바꿔 주세요.", "Animations can have no more than 60 seconds. Choose MP4 instead."),
+            Problem::TooLong => Text("움짤은 60초 이하 구간만 만들 수 있습니다. 구간을 골라 주세요.", "Animations can have no more than 60 seconds. Choose a part of the video."),
+        }
+    }
+}
+
+type Outcome = Task<Result<(), String>>;
+type Bring = Arc<dyn Fn(&Progress) -> Result<(), String> + Send + Sync>;
+type Ask = Arc<dyn Fn(&Path) -> Option<EncoderSupport> + Send + Sync>;
+
+/// What there is to work with.
+enum Tool {
+    /// And why it could not be brought here.
+    Missing(Option<String>),
+    Bringing(Outcome, Arc<Progress>),
+    /// Nobody has asked it yet.
+    Found(PathBuf),
+    Asking(PathBuf, Task<Option<EncoderSupport>>),
+    Ready(PathBuf, EncoderSupport),
+}
+
+/// What reaches out of the form. Tests bring something else.
+#[derive(Clone)]
+struct Tools {
+    find: Finder,
+    bring: Bring,
+    ask: Ask,
+}
+
+impl Tools {
+    fn new(config: &Config) -> Tools {
+        let chosen = config.ffmpeg_path.clone();
+        Tools { find: Arc::new(move || ffmpeg::find(chosen.as_deref())), bring: Arc::new(update::bring_ffmpeg), ask: Arc::new(EncoderSupport::ask) }
+    }
+}
+
+impl Tool {
+    fn look(tools: &Tools) -> Tool {
+        (tools.find)().map_or(Tool::Missing(None), Tool::Found)
+    }
+}
+
+pub struct MediaForm {
+    input: MediaInput,
+    config: Config,
+    preset: Preset,
+    details: Details,
+    /// Only a part of it.
+    is_part: bool,
+    start: Edit,
+    end: Edit,
+    fast: bool,
+    /// Another one than that of the originals.
+    folder: Option<PathBuf>,
+    /// Answer of the folder dialog, which runs outside of any frame.
+    picked: Rc<RefCell<Option<PathBuf>>>,
+    tools: Tools,
+    tool: Tool,
+    /// Height of everything between the heading and the buttons.
+    content: f32,
+}
+
+/// Whoever closes the window does not wait for ffmpeg any more.
+impl Drop for MediaForm {
+    fn drop(&mut self) {
+        self.stop_bringing();
+    }
+}
+
+const WIDTH: f32 = 500.0;
+const HEAD: f32 = 74.0;
+const FOOT: f32 = 66.0;
+/// What is said about them stands in front of the rows.
+const LABEL: f32 = 82.0;
+/// The card about ffmpeg.
+const CARD: f32 = 108.0;
+const TILE: f32 = 48.0;
+const ROW: f32 = 36.0;
+const CHECK: f32 = 26.0;
+/// Two lines that say what is wrong.
+const SAID: f32 = 36.0;
+const GAP: f32 = 8.0;
+const WIDE_GAP: f32 = 14.0;
+
+/// How wide it is in the middle of a window that is as wide as [`WIDTH`].
+const INNER: f32 = WIDTH - 48.0;
+
+const FAST: Text = Text("화질 그대로 빠르게 (앞에 몇 초가 더 들어갈 수 있습니다)", "Fast, same quality (may add a few seconds at the start)");
+const ORIGINALS_STAY: Text = Text("새 파일로 저장합니다. 원본은 그대로 둡니다.", "Saved as a new file. The original stays as it is.");
+
+impl MediaForm {
+    pub fn new(input: MediaInput, config: Config) -> MediaForm {
+        let tools = Tools::new(&config);
+        MediaForm::with(input, config, tools)
+    }
+
+    fn with(input: MediaInput, config: Config, tools: Tools) -> MediaForm {
+        let input = MediaInput { duration: input.duration.filter(|d| d.is_finite() && *d > 0.0), ..input };
+        let own_ending = || input.sources.first().and_then(|s| s.extension()).map(|e| e.to_string_lossy().into_owned());
+        let preset = match input.kind {
+            // A part of a song is most likely wanted as what the song is.
+            FormKind::Audio if input.initial_trim.is_some() => Preset::like(&input.original_audio_ext.clone().or_else(own_ending).unwrap_or_default()),
+            kind => Preset::all(kind)[0],
+        };
+        let (start, end) = input.initial_trim.unwrap_or_default();
+        MediaForm {
+            is_part: input.initial_trim.is_some() && can_trim(&input),
+            start: Edit::new(&time_for_field(start)),
+            end: Edit::new(&time_for_field(end)),
+            input,
+            config,
+            preset,
+            details: Details::of(preset),
+            fast: false,
+            folder: None,
+            picked: Rc::default(),
+            tool: Tool::look(&tools),
+            tools,
+            content: 0.0,
+        }
+    }
+
+    fn bring(&mut self, waker: Waker) {
+        let (Tools { find, bring, .. }, progress) = (self.tools.clone(), Arc::<Progress>::default());
+        let own = progress.clone();
+        // It may have come in the meantime.
+        let get = move || if find().is_some() { Ok(()) } else { bring(&own) };
+        self.tool = Tool::Bringing(Task::start(waker, get), progress);
+    }
+
+    fn stop_bringing(&mut self) {
+        if let Tool::Bringing(_, progress) = &self.tool {
+            progress.stop.cancel();
+            self.tool = Tool::Missing(None);
+        }
+    }
+
+    /// Goes on with what has come. True if something is different now.
+    fn update(&mut self, waker: Waker) -> bool {
+        match &self.tool {
+            Tool::Found(path) => {
+                let (ask, own) = (self.tools.ask.clone(), path.clone());
+                self.tool = Tool::Asking(path.clone(), Task::start(waker, move || ask(&own)));
+            }
+            Tool::Asking(path, task) => {
+                let Some(answer) = task.poll() else { return false };
+                // If it does not answer, the work itself can tell more about it than this form.
+                let support = answer.ok().flatten().unwrap_or(EncoderSupport::ALL);
+                self.tool = Tool::Ready(path.clone(), support);
+                let kind = self.input.kind;
+                let is_possible = |preset: &Preset| support.lacks(*preset, kind).is_none();
+                if !is_possible(&self.preset) {
+                    if let Some(other) = Preset::all(kind).iter().find(|preset| is_possible(preset)) {
+                        self.choose(*other);
+                    }
+                }
+            }
+            Tool::Bringing(task, _) => {
+                let Some(result) = task.poll() else { return false };
+                match result.unwrap_or_else(|_| Err(tr("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.").into())) {
+                    Ok(()) => {
+                        self.tool = Tool::look(&self.tools);
+                        if matches!(self.tool, Tool::Missing(_)) {
+                            self.tool = Tool::Missing(Some(tr("받은 FFmpeg를 찾지 못했습니다.", "The downloaded FFmpeg could not be found.").into()));
+                        }
+                    }
+                    Err(reason) => self.tool = Tool::Missing(Some(reason)),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn choose(&mut self, preset: Preset) {
+        self.preset = preset;
+        self.details = Details::of(preset);
+    }
+
+    /// Beginners get what the preset says, whatever has been chosen in the other view before. They could not see it.
+    fn details(&self) -> Details {
+        if self.config.expert { self.details } else { Details::of(self.preset) }
+    }
+
+    fn lacks(&self, preset: Preset) -> Option<&'static str> {
+        if let Tool::Ready(_, support) = &self.tool { support.lacks(preset, self.input.kind) } else { None }
+    }
+
+    /// The part that is wanted, or what is wrong with it. Whatever reaches the beginning or the end anyway is left out.
+    fn trim(&self) -> Result<Option<Trim>, Problem> {
+        if !self.is_part {
+            return Ok(None);
+        }
+        let start = read_time(&self.start.text()).ok_or(Problem::Start)?;
+        let end = read_time(&self.end.text()).ok_or(Problem::End)?;
+        let duration = self.input.duration;
+        if end.is_some_and(|end| start.unwrap_or(0.0) >= end) {
+            return Err(Problem::Order);
+        }
+        if start.zip(duration).is_some_and(|(start, duration)| start >= duration) {
+            return Err(Problem::Beyond);
+        }
+        let trim = (start.filter(|s| *s > 0.0), end.filter(|end| duration.is_none_or(|duration| *end < duration)));
+        Ok(Some(trim).filter(|trim| *trim != (None, None)))
+    }
+
+    /// In seconds, as far as that is known.
+    fn length(&self) -> Option<f64> {
+        let (start, end) = self.trim().ok()?.unwrap_or_default();
+        Some(end.or(self.input.duration)? - start.unwrap_or(0.0))
+    }
+
+    /// Whether the check box for cutting without encoding is there.
+    fn offers_fast(&self) -> bool {
+        self.may_offer_fast() && self.preset == Preset::Mp4
+    }
+
+    /// With another preset it might be.
+    fn may_offer_fast(&self) -> bool {
+        self.is_part && self.input.kind == FormKind::Video && self.input.can_fast_copy
+    }
+
+    fn is_fast(&self) -> bool {
+        self.fast && self.offers_fast()
+    }
+
+    fn problem(&self) -> Option<Problem> {
+        // These can be answered while ffmpeg is still on its way.
+        if let Err(problem) = self.trim() {
+            return Some(problem);
+        }
+        if self.preset.is_animation() {
+            let is_gif = self.input.kind == FormKind::AnimatedGif;
+            match self.length() {
+                _ if self.input.sources.len() > 1 && !is_gif => return Some(Problem::Several),
+                // A little more than nothing, because 143.4 - 83.4 is not quite 60.
+                Some(length) if length > LONGEST + 0.0005 => return Some(Problem::TooLong),
+                None if !is_gif => return Some(Problem::UnknownLength),
+                _ => {}
+            }
+        }
+        match &self.tool {
+            Tool::Missing(_) | Tool::Bringing(..) => Some(Problem::NoTool),
+            Tool::Found(_) | Tool::Asking(..) => Some(Problem::Asking),
+            Tool::Ready(..) => self.lacks(self.preset).map(|_| Problem::NoEncoder),
+        }
+    }
+
+    /// What is to be done. Nothing as long as something is wrong.
+    pub fn request(&self) -> Option<MediaRequest> {
+        let (None, Tool::Ready(ffmpeg, _), Ok(trim)) = (self.problem(), &self.tool, self.trim()) else { return None };
+        if self.input.sources.is_empty() {
+            return None;
+        }
+        let details = self.details();
+        Some(MediaRequest {
+            sources: self.input.sources.clone(),
+            kind: self.input.kind,
+            duration: self.input.duration,
+            preset: self.preset,
+            quality: details.quality,
+            max_height: details.max_height.filter(|_| self.preset.is_film()),
+            audio_kbps: details.audio_kbps,
+            trim,
+            fast_copy: self.is_fast() && trim.is_some(),
+            fps: details.fps,
+            max_width: details.max_width,
+            folder: self.folder.clone(),
+            ffmpeg: ffmpeg.clone(),
+        })
+    }
+
+    /// Width and height that it needs. Choosing another preset changes nothing about that, so that the buttons stay where they are.
+    pub fn size(&self) -> (f32, f32) {
+        let mut rows = 4.0;
+        if self.needs_tool() {
+            rows += CARD + WIDE_GAP;
+        }
+        let tiles = Preset::all(self.input.kind).len().div_ceil(2) as f32;
+        rows += tiles * TILE + (tiles - 1.0) * GAP + WIDE_GAP;
+        if can_trim(&self.input) {
+            rows += ROW + GAP;
+            if self.is_part {
+                rows += ROW + GAP;
+            }
+            if self.may_offer_fast() {
+                rows += CHECK + GAP;
+            }
+        }
+        rows += self.detail_rows() * (ROW + GAP);
+        rows += ROW + GAP + SAID + 4.0;
+        (WIDTH, HEAD + rows + FOOT)
+    }
+
+    fn detail_rows(&self) -> f32 {
+        match self.input.kind {
+            _ if !self.config.expert => 0.0,
+            FormKind::Audio => 1.0,
+            _ => 2.0,
+        }
+    }
+
+    fn needs_tool(&self) -> bool {
+        matches!(self.tool, Tool::Missing(_) | Tool::Bringing(..))
+    }
+
+    /// Draws the form. `Some` when the user has decided: with a request, or without after "cancel".
+    pub fn body(&mut self, ui: &mut Ui, card: Rect, waker: Waker) -> Option<Option<MediaRequest>> {
+        let (c, t) = (ui.c, ui.t);
+        // Unlike other folders, this one is not remembered.
+        if let Some(folder) = self.picked.take() {
+            self.folder = Some(folder);
+        }
+        ui.s.animating |= self.update(waker);
+        let mut head = card.inset_xy(24.0, 20.0);
+        // Below the buttons of the window.
+        let switch = Rect::new(head.right() - 176.0, card.y + 29.0, 176.0, 30.0);
+        let before = self.config.expert;
+        options::mode(ui, switch, &mut self.config.expert);
+        let expert = self.config.expert;
+        if expert != before {
+            write_down(|c| c.expert = expert);
+            ui.s.animating = true;
+        }
+        head.w -= switch.w + 16.0;
+        let title = match self.input.kind {
+            FormKind::Video => tr("동영상 변환", "Convert video"),
+            FormKind::Audio => tr("음악 변환", "Convert music"),
+            FormKind::AnimatedGif => tr("움직이는 GIF 변환", "Convert animated GIF"),
+        };
+        c.text(head.cut_top(24.0, 2.0), title, HEADING, Align::Left, t.text);
+        let first = self.input.sources.first().map(|s| s.file_name().unwrap_or(s.as_os_str()).to_string_lossy().into_owned()).unwrap_or_default();
+        let count = self.input.sources.len();
+        let what = if count > 1 { trf!("{first} 외 {}개", "{first} and {} more", count - 1) } else { first };
+        c.text(head.cut_top(18.0, 0.0), &what, SMALL, Align::Left, t.dim);
+
+        let view = Rect::new(card.x + 1.0, card.y + HEAD, card.w - 2.0, card.h - HEAD - FOOT);
+        let mut enter = false;
+        self.content = ui.scroll_area("media-rows", view, self.content, |ui, rows| {
+            let mut body = rows.inset_xy(23.0, 4.0);
+            enter = self.rows(ui, &mut body, waker);
+            body.y + 4.0
+        });
+
+        let mut row = Rect::new(card.x + 24.0, card.bottom() - 54.0, card.w - 48.0, 38.0);
+        let is_possible = self.problem().is_none();
+        let (label, look) = (tr("변환하기", "Convert"), if is_possible { Look::Primary } else { Look::Normal });
+        let place = row.cut_right(ui.button_width(label, false).max(92.0), 8.0);
+        let go = if is_possible {
+            ui.button("media-go", place, None, label, look)
+        } else {
+            c.fill(place, ui.style.control, t.text.fade(0.055));
+            c.text(place, label, STRONG, Align::Center, t.faint);
+            false
+        };
+        let cancel = ui.button("media-cancel", row.cut_right(76.0, 0.0), None, tr("취소", "Cancel"), Look::Normal);
+        // Only now, because Enter belongs to the button that has the keyboard.
+        if cancel || ui.key(VK_ESCAPE) {
+            Some(None)
+        } else if go || enter || ui.key(VK_RETURN) {
+            self.request().map(Some)
+        } else {
+            None
+        }
+    }
+
+    /// Everything between the heading and the buttons. True when Enter was pressed in a field.
+    fn rows(&mut self, ui: &mut Ui, body: &mut Rect, waker: Waker) -> bool {
+        if self.needs_tool() {
+            self.tool_card(ui, body.cut_top(CARD, WIDE_GAP), waker);
+        }
+        self.presets(ui, body);
+        let enter = can_trim(&self.input) && self.part(ui, body);
+        if self.config.expert {
+            let end = body.y + self.detail_rows() * (ROW + GAP);
+            self.detail(ui, *body);
+            body.y = end;
+        }
+        self.place(ui, body.cut_top(ROW, GAP));
+        let row = body.cut_top(SAID, 0.0);
+        let (said, color) = match self.problem() {
+            Some(problem @ (Problem::NoTool | Problem::Asking)) => (problem.text(self.input.kind), ui.t.dim),
+            Some(problem) => (problem.text(self.input.kind), ui.t.danger),
+            None => (ORIGINALS_STAY, ui.t.dim),
+        };
+        ui.c.paragraph(row, said.get(), SMALL, Align::Left, color, 17.0, 2);
+        enter
+    }
+
+    /// Tells what ffmpeg is good for, and brings it here.
+    fn tool_card(&mut self, ui: &mut Ui, card: Rect, waker: Waker) {
+        const SOURCE: Text = Text("공식 출처 ffmpeg.org", "Official source: ffmpeg.org");
+        let (c, t, style) = (ui.c, ui.t, ui.style);
+        c.fill(card, style.panel, t.tint);
+        let mut body = card.inset_xy(16.0, 13.0);
+        let badge = Rect { h: 32.0, ..body.cut_left(32.0, 12.0) };
+        let is_failed = matches!(&self.tool, Tool::Missing(Some(_)));
+        c.icon(badge, if is_failed { icon::WARNING } else { icon::DOWNLOAD }, 20.0, if is_failed { t.warn } else { t.accent });
+        if let Tool::Bringing(_, progress) = &self.tool {
+            let (done, whole) = (progress.done.load(Ordering::Relaxed), progress.whole.load(Ordering::Relaxed));
+            let mut row = body.cut_top(34.0, 8.0);
+            let stop = ui.button("media-tool-stop", row.cut_right(76.0, 12.0), None, tr("그만두기", "Stop"), Look::Normal);
+            c.text(row, tr("FFmpeg를 받는 중입니다", "Downloading FFmpeg"), STRONG, Align::Left, t.text);
+            let line = body.cut_top(5.0, 7.0);
+            c.fill(line, 2.5, t.text.fade(0.12));
+            let part = if whole > 0 { (done as f32 / whole as f32).min(1.0) } else { 0.0 };
+            let filled = Rect { w: (line.w * part).max(5.0), ..line };
+            style.blend(c, filled, 2.5, (line.x, 0.0), (line.right(), 0.0), [t.glow1, t.glow2], t.accent);
+            let said = match done {
+                0 => tr("연결하는 중…", "Connecting…").to_string(),
+                done if done < whole => format!("{} / {}", format_size(done), format_size(whole)),
+                _ => tr("압축을 푸는 중…", "Unpacking…").to_string(),
+            };
+            c.text(body.cut_top(18.0, 0.0), &said, SMALL.tabular(), Align::Left, t.dim);
+            // Nobody else tells when some more of it has come.
+            ui.wake_in(0.1);
+            if stop {
+                self.stop_bringing();
+                ui.s.animating = true;
+            }
+            return;
+        }
+        let mut upper = body.cut_top(58.0, 4.0);
+        let label = if is_failed { tr("다시 받기", "Try again") } else { tr("받기", "Download") };
+        let width = ui.button_width(label, true);
+        let get = ui.button("media-tool", upper.cut_right(width, 12.0).center(width, 36.0), Some(icon::DOWNLOAD), label, Look::Primary);
+        let (title, text) = match &self.tool {
+            Tool::Missing(Some(reason)) => (tr("FFmpeg를 받지 못했습니다", "Could not download FFmpeg"), reason.as_str()),
+            _ => (tr("변환하려면 FFmpeg가 필요합니다", "FFmpeg is needed to convert"), TOOL_IS.get()),
+        };
+        c.text(upper.cut_top(22.0, 2.0), title, STRONG, Align::Left, t.text);
+        c.paragraph(upper, text, SMALL, Align::Left, t.dim, 17.0, 2);
+        let mut line = body.cut_top(20.0, 0.0);
+        if ui.link("media-tool-source", line.x, line.y, line.h, SOURCE.get(), SMALL) {
+            ui.later(|_| shell::open_address(update::FFMPEG_PAGE));
+        }
+        line.cut_left(c.text_width(SOURCE.get(), SMALL), 8.0);
+        c.text(line, &format!("·  {}", update::about_ffmpeg()), SMALL, Align::Left, t.dim);
+        if get {
+            self.bring(waker);
+            ui.s.animating = true;
+        }
+    }
+
+    fn presets(&mut self, ui: &mut Ui, body: &mut Rect) {
+        let all = Preset::all(self.input.kind);
+        for (i, pair) in all.chunks(2).enumerate() {
+            let is_last = (i + 1) * 2 >= all.len();
+            let mut row = body.cut_top(TILE, if is_last { WIDE_GAP } else { GAP });
+            let width = (row.w - GAP) / 2.0;
+            for preset in pair {
+                if self.tile(ui, row.cut_left(width, GAP), *preset) && self.preset != *preset {
+                    self.choose(*preset);
+                    ui.s.animating = true;
+                }
+            }
+        }
+    }
+
+    /// True when it was clicked, which is only possible if ffmpeg can make it.
+    fn tile(&self, ui: &mut Ui, rect: Rect, preset: Preset) -> bool {
+        let (c, t, style) = (ui.c, ui.t, ui.style);
+        let own = id(("media-preset", preset as u8));
+        let (title, detail) = preset.texts();
+        let mut lines = rect.inset_xy(12.0, 5.0);
+        if let Some(encoder) = self.lacks(preset) {
+            c.border(rect, style.control, t.line, style.edge(c));
+            c.text(lines.cut_top(20.0, 0.0), title.get(), STRONG, Align::Left, t.faint);
+            c.text(lines, NOT_POSSIBLE.get(), SMALL, Align::Left, t.faint);
+            ui.tip(own, rect, ui.is_over(rect), &trf!("이 FFmpeg에는 {encoder} 인코더가 없습니다", "This FFmpeg has no {encoder} encoder"));
+            return false;
+        }
+        let touch = ui.touch(own, rect);
+        let (_, by_key) = ui.focusable(own, rect, style.control);
+        let hover = ui.glide(own, touch.hovered as u8 as f32, 0.14);
+        let lit = ui.glide(own ^ 1, (self.preset == preset) as u8 as f32, 0.16);
+        if touch.hovered {
+            ui.s.cursor = Cursor::Hand;
+        }
+        c.fill(rect, style.control, t.raised.fade(1.0 - lit));
+        c.fill(rect, style.control, t.tint.fade(lit));
+        c.fill(rect, style.control, t.hover.fade(hover));
+        c.border(rect, style.control, t.raised_line.mix(t.accent, lit), style.edge(c) + 0.5 * lit);
+        c.text(lines.cut_top(20.0, 0.0), title.get(), STRONG, Align::Left, t.text);
+        c.text(lines, detail.get(), SMALL, Align::Left, t.dim);
+        touch.clicked || by_key
+    }
+
+    /// Which part of it is wanted. True when Enter was pressed.
+    fn part(&mut self, ui: &mut Ui, body: &mut Rect) -> bool {
+        const FIELD: f32 = 92.0;
+        let (c, t) = (ui.c, ui.t);
+        let problem = self.problem();
+        let mut row = labelled(ui, body.cut_top(ROW, GAP), tr("구간", "Part"));
+        let mut at = self.is_part as usize;
+        if ui.segments("media-part", row.cut_left(200.0, 14.0), &[tr("전체", "All of it"), tr("일부만", "Only a part")], &mut at) {
+            self.is_part = at == 1;
+            if self.is_part {
+                ui.s.focus = Some(id("media-start"));
+            }
+        }
+        if let Some(length) = self.length() {
+            let length = write_time(length, 1);
+            let color = if problem == Some(Problem::TooLong) { t.danger } else { t.dim };
+            c.text(row, &trf!("길이 {length}", "Length {length}"), BODY.tabular(), Align::Left, color);
+        }
+        if !self.is_part {
+            return false;
+        }
+        let mut row = labelled(ui, body.cut_top(ROW, GAP), tr("시작", "Start"));
+        let (_, first) = ui.field("media-start", row.cut_left(FIELD, 14.0), &mut self.start, None, tr("처음", "Beginning"), false);
+        let label = tr("끝", "End");
+        c.text(row.cut_left(c.text_width(label, BODY), 10.0), label, BODY, Align::Left, t.dim);
+        let (_, second) = ui.field("media-end", row.cut_left(FIELD, 12.0), &mut self.end, None, tr("끝까지", "End"), false);
+        // What exactly is written above the buttons.
+        if self.trim().is_err_and(Problem::is_about_time) {
+            c.icon(row.cut_left(15.0, 6.0), icon::WARNING, 13.0, t.danger);
+            c.text(row, tr("확인해 주세요", "Please check"), SMALL, Align::Left, t.danger);
+        }
+        if self.may_offer_fast() {
+            let row = body.cut_top(CHECK, GAP);
+            if self.offers_fast() {
+                ui.checkbox("media-fast", row, FAST.get(), &mut self.fast);
+            }
+        }
+        first || second
+    }
+
+    /// Rows for experts.
+    fn detail(&mut self, ui: &mut Ui, mut body: Rect) {
+        const QUALITIES: [Quality; 3] = [Quality::Good, Quality::Usual, Quality::Small];
+        const HEIGHTS: [Option<u32>; 3] = [None, Some(1080), Some(720)];
+        const RATES: [u32; 3] = [128, 192, 320];
+        const SPEEDS: [u32; 3] = [10, 15, 20];
+        const WIDTHS: [Option<u32>; 3] = [None, Some(720), Some(480)];
+        let (preset, original) = (self.preset, tr("원본", "Original"));
+        if self.is_fast() {
+            ui.c.text(body.cut_top(ROW, GAP), tr("화질과 해상도는 원본 그대로입니다.", "Quality and resolution stay as they are."), BODY, Align::Left, ui.t.dim);
+            return;
+        }
+        if preset.is_film() || preset.is_animation() {
+            let row = labelled(ui, body.cut_top(ROW, GAP), tr("품질", "Quality"));
+            pick(ui, "media-quality", row, &[tr("좋게", "Good"), tr("보통", "Normal"), tr("작게", "Small")], &QUALITIES, &mut self.details.quality);
+        }
+        if preset.is_film() {
+            let row = labelled(ui, body.cut_top(ROW, GAP), tr("해상도 상한", "Resolution"));
+            pick(ui, "media-height", row, &[original, "1080p", "720p"], &HEIGHTS, &mut self.details.max_height);
+        }
+        if preset.has_bitrate() {
+            let row = labelled(ui, body.cut_top(ROW, GAP), tr("음질", "Sound"));
+            pick(ui, "media-rate", row, &["128k", "192k", "320k"], &RATES, &mut self.details.audio_kbps);
+        }
+        if preset.is_animation() {
+            let mut row = labelled(ui, body.cut_top(ROW, GAP), tr("초당 프레임", "Frames/s"));
+            pick(ui, "media-fps", row.cut_left(126.0, 14.0), &["10", "15", "20"], &SPEEDS, &mut self.details.fps);
+            let label = tr("가로 상한", "Width");
+            ui.c.text(row.cut_left(ui.c.text_width(label, BODY), 10.0), label, BODY, Align::Left, ui.t.dim);
+            pick(ui, "media-width", row, &[original, "720", "480"], &WIDTHS, &mut self.details.max_width);
+        }
+    }
+
+    /// Where the new files go.
+    fn place(&mut self, ui: &mut Ui, row: Rect) {
+        let mut row = labelled(ui, row, tr("저장할 곳", "Save in"));
+        let label = tr("바꾸기…", "Change…");
+        if ui.button("media-folder", row.cut_right(ui.button_width(label, false), 8.0), None, label, Look::Normal) {
+            let beside = self.input.sources.first().and_then(|s| s.parent()).map(Path::to_path_buf);
+            let (picked, folder) = (self.picked.clone(), self.folder.clone().or(beside));
+            ui.later(move |hwnd| *picked.borrow_mut() = shell::pick_folder(hwnd, tr("변환한 파일을 저장할 폴더", "Folder for the converted files"), folder.as_deref()));
+        }
+        if self.folder.is_some() && ui.icon_button("media-folder-reset", row.cut_right(34.0, 8.0), icon::CANCEL, tr("원본과 같은 폴더로", "Same folder as the original"), true) {
+            self.folder = None;
+        }
+        let path = self.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned());
+        ui.c.text(row, path.as_deref().unwrap_or(tr("원본과 같은 폴더", "Same folder as the original")), BODY, Align::Left, ui.t.text);
+        if let Some(path) = path.filter(|path| ui.c.text_width(path, BODY) > row.w) {
+            ui.tip(id("media-folder-path"), row, ui.is_over(row), &path);
+        }
+    }
+}
+
+const TOOL_IS: Text = Text("동영상과 음악을 바꾸는 무료 프로그램입니다. 한 번만 받으면 됩니다.", "A free program that converts videos and music. It only has to be downloaded once.");
+const NOT_POSSIBLE: Text = Text("이 FFmpeg로는 못 만듭니다", "Not possible with this FFmpeg");
+
+/// Only one part of a single file. A GIF is short enough as it is.
+fn can_trim(input: &MediaInput) -> bool {
+    input.sources.len() == 1 && input.kind != FormKind::AnimatedGif
+}
+
+/// Tests must not change the settings of whoever runs them.
+fn write_down(change: impl FnOnce(&mut Config)) {
+    if cfg!(not(test)) {
+        Config::update(change);
+    }
+}
+
+/// Writes the label of a row and returns the rest of it.
+fn labelled(ui: &Ui, mut row: Rect, label: &str) -> Rect {
+    ui.c.text(row.cut_left(LABEL, 0.0), label, BODY, Align::Left, ui.t.dim);
+    row
+}
+
+fn pick<T: PartialEq + Copy>(ui: &mut Ui, key: &str, row: Rect, names: &[&str], values: &[T], value: &mut T) {
+    let mut at = values.iter().position(|v| v == value).unwrap_or(0);
+    if ui.segments(key, row, names, &mut at) {
+        *value = values[at];
+    }
+}
+
+// ---- the window ----
+
+struct ConvertWindow {
+    form: MediaForm,
+    size: (f32, f32),
+    waker: Waker,
+    on_start: OnStart,
+}
+
+impl ConvertWindow {
+    fn new(form: MediaForm, waker: Waker, on_start: OnStart) -> ConvertWindow {
+        ConvertWindow { size: ConvertWindow::size(&form), form, waker, on_start }
+    }
+
+    fn size(form: &MediaForm) -> (f32, f32) {
+        let (width, height) = form.size();
+        (width, height + TOP)
+    }
+}
+
+/// Asks what these files are to become, in the middle of the screen.
+pub fn open(input: MediaInput, on_start: OnStart) {
+    open_with(input, Config::load(), None, on_start);
+}
+
+/// The same with these settings, and in front of the window `over`, even if that one stays above all others.
+pub fn open_with(input: MediaInput, config: Config, over: Option<isize>, on_start: OnStart) {
+    let form = MediaForm::new(input, config);
+    let (width, height) = ConvertWindow::size(&form);
+    let options = window::Options {
+        title: tr("변환하기 - 도봉집", "Convert - DobongZip").into(),
+        width,
+        height,
+        min: (440.0, 320.0),
+        resizable: false,
+        place: None,
+        on_place: None,
+        size: WindowSize::AsBefore,
+        over,
+        small: None,
+    };
+    let _ = window::open(options, |waker| Box::new(ConvertWindow::new(form, waker, on_start)));
+}
+
+impl View for ConvertWindow {
+    fn frame(&mut self, ui: &mut Ui) {
+        let window = ui.window();
+        draw_ground(ui);
+        ui.drag_area(Rect { h: 40.0, ..window });
+        ui.caption_buttons(40.0, true, false);
+        if let Some(request) = self.form.body(ui, Rect { y: TOP, h: window.h - TOP, ..window }, self.waker) {
+            if let Some(request) = request {
+                let start = self.on_start.clone();
+                ui.later(move |_| start(request));
+            }
+            ui.s.close = true;
+        }
+        let size = ConvertWindow::size(&self.form);
+        if std::mem::replace(&mut self.size, size) != size {
+            ui.later(move |hwnd| window::set_size(hwnd, size.0, size.1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use crate::config::Design;
+    use crate::gfx::Canvas;
+    use crate::theme::{Theme, DARK, LIGHT};
+    use crate::ui::{Key, State};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+
+    const KINDS: [FormKind; 3] = [FormKind::Video, FormKind::Audio, FormKind::AnimatedGif];
+
+    fn input(kind: FormKind) -> MediaInput {
+        let name = match kind {
+            FormKind::Video => "여행.mp4",
+            FormKind::Audio => "노래.flac",
+            FormKind::AnimatedGif => "고양이.gif",
+        };
+        MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name)], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, original_audio_ext: None }
+    }
+
+    /// Nothing reaches out of these tests.
+    fn tools(support: EncoderSupport) -> Tools {
+        Tools { find: Arc::new(|| Some(r"C:\tools\ffmpeg.exe".into())), bring: Arc::new(|_| Err("연결 없음".into())), ask: Arc::new(move |_| Some(support)) }
+    }
+
+    fn without_ffmpeg() -> Tools {
+        Tools { find: Arc::new(|| None), ..tools(EncoderSupport::ALL) }
+    }
+
+    fn config(expert: bool) -> Config {
+        Config { expert, ..Config::default() }
+    }
+
+    fn form_with(input: MediaInput, expert: bool, support: EncoderSupport) -> MediaForm {
+        let mut form = MediaForm::with(input, config(expert), tools(support));
+        until(&mut form, |form| matches!(form.tool, Tool::Ready(..)));
+        form
+    }
+
+    fn form(input: MediaInput) -> MediaForm {
+        form_with(input, false, EncoderSupport::ALL)
+    }
+
+    fn until(form: &mut MediaForm, is_so: impl Fn(&MediaForm) -> bool) {
+        let since = Instant::now();
+        while !is_so(form) {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            form.update(Waker::none());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn part(form: &mut MediaForm, start: &str, end: &str) {
+        form.is_part = true;
+        form.start.set(start);
+        form.end.set(end);
+    }
+
+    /// A window that nobody sees.
+    struct Desk {
+        c: Canvas,
+        state: State,
+        window: ConvertWindow,
+        theme: Theme,
+        started: Arc<Mutex<Vec<MediaRequest>>>,
+    }
+
+    impl Desk {
+        fn new(form: MediaForm, design: Design, theme: Theme, scale: f32) -> Desk {
+            window::set_design(design);
+            let started = Arc::<Mutex<Vec<MediaRequest>>>::default();
+            let own = started.clone();
+            let window = ConvertWindow::new(form, Waker::none(), Arc::new(move |request| own.lock().unwrap().push(request)));
+            let c = Canvas::offscreen(window.size.0, window.size.1, scale).unwrap();
+            let mut state = State::default();
+            (state.style, state.active_window) = (design.style(), true);
+            Desk { c, state, window, theme, started }
+        }
+
+        fn frame(&mut self) {
+            self.state.time += 1.0;
+            self.state.dt = 1.0;
+            self.c.begin(self.theme.base);
+            let mut ui = Ui::begin(&self.c, self.theme, &mut self.state);
+            self.window.frame(&mut ui);
+            ui.end();
+            self.c.finish().unwrap();
+        }
+
+        fn press(&mut self, code: VIRTUAL_KEY) {
+            self.state.input.keys.push(Key { code: code.0, ctrl: false, shift: false, alt: false, again: false });
+            self.frame();
+        }
+
+        /// What the window does after a frame.
+        fn go_on(&mut self) {
+            for action in std::mem::take(&mut self.state.later) {
+                action(Default::default());
+            }
+        }
+
+        /// Everything has exactly the room that the window has for it.
+        fn check_height(&self) {
+            let form = &self.window.form;
+            let room = form.size().1 - HEAD - FOOT;
+            assert!((form.content - room).abs() < 0.01, "{:?} {:?}: {} instead of {room}", form.input.kind, form.preset, form.content);
+        }
+    }
+
+    #[test]
+    fn every_kind_has_its_own_formats() {
+        use Preset::*;
+        assert_eq!(Preset::all(FormKind::Video), [Mp4, Mp4Small, SoundMp3, SoundM4a, Gif, WebP]);
+        assert_eq!(Preset::all(FormKind::Audio), [Mp3, M4a, Flac, Wav]);
+        assert_eq!(Preset::all(FormKind::AnimatedGif), [Mp4, Mp4Small, WebP]);
+        assert_eq!(KINDS.map(|kind| form(input(kind)).preset), [Mp4, Mp3, Mp4]);
+
+        // A part of a song stays what the song is.
+        let part_of = |ending: Option<&str>, name: &str| {
+            let sources = vec![PathBuf::from(name)];
+            form(MediaInput { sources, initial_trim: Some((Some(1.0), None)), original_audio_ext: ending.map(str::to_string), ..input(FormKind::Audio) }).preset
+        };
+        for (ending, expected) in [("mp3", Mp3), ("M4A", M4a), (".aac", M4a), ("flac", Flac), ("WAV", Wav), ("wma", Mp3), ("ape", Mp3)] {
+            assert_eq!(part_of(Some(ending), "a.xyz"), expected, "{ending}");
+        }
+        assert_eq!(part_of(None, "a.Flac"), Flac);
+        assert_eq!(form(MediaInput { original_audio_ext: Some("flac".into()), ..input(FormKind::Audio) }).preset, Mp3);
+    }
+
+    #[test]
+    fn times_can_be_written_in_many_ways() {
+        let good = [("83", 83.0), ("1:23", 83.0), ("1:23.5", 83.5), ("1:02:03", 3723.0), (" 0:07 ", 7.0), ("90:00", 5400.0), ("5.", 5.0), ("0", 0.0), ("1:02:03.25", 3723.25)];
+        for (text, seconds) in good {
+            assert_eq!(read_time(text), Some(Some(seconds)), "{text}");
+        }
+        assert_eq!((read_time(""), read_time("  ")), (Some(None), Some(None)));
+        for wrong in ["-5", "1:-3", "1:75", "1:60:00", "1:2:3:4", ":30", "1:", "1e3", "inf", "NaN", "+3", ".", "1.2.3", "1:2.5:3", "1분", "99999999999999999999"] {
+            assert_eq!(read_time(wrong), None, "{wrong}");
+        }
+        assert_eq!([(42.0, 1), (59.96, 1), (3723.25, 2), (0.0, 1)].map(|(s, digits)| write_time(s, digits)), ["0:42.0", "1:00.0", "1:02:03.25", "0:00.0"]);
+        for (seconds, text) in [(83.0, "1:23"), (83.4, "1:23.4"), (83.4333, "1:23.433"), (3600.0, "1:00:00"), (100.0, "1:40"), (0.0, "0:00")] {
+            assert_eq!(time_for_field(Some(seconds)), text);
+            assert!((read_time(text).unwrap().unwrap() - seconds).abs() < 0.001);
+        }
+        assert_eq!(time_for_field(None), "");
+    }
+
+    #[test]
+    fn a_part_is_checked_and_measured() {
+        let mut form = form(input(FormKind::Video));
+        assert_eq!((form.trim(), form.length(), form.is_part), (Ok(None), Some(200.0), false));
+        let cases = [
+            ("1:00", "1:42", Ok(Some((Some(60.0), Some(102.0)))), Some(42.0)),
+            ("", "0:30", Ok(Some((None, Some(30.0)))), Some(30.0)),
+            ("0", "30", Ok(Some((None, Some(30.0)))), Some(30.0)),
+            ("3:00", "", Ok(Some((Some(180.0), None))), Some(20.0)),
+            // It ends where the film ends.
+            ("3:00", "9:00", Ok(Some((Some(180.0), None))), Some(20.0)),
+            // That is all of it.
+            ("", "", Ok(None), Some(200.0)),
+            ("1:42", "1:00", Err(Problem::Order), None),
+            ("1:00", "1:00", Err(Problem::Order), None),
+            ("", "0", Err(Problem::Order), None),
+            ("3:20", "", Err(Problem::Beyond), None),
+            ("-1", "", Err(Problem::Start), None),
+            ("", "x", Err(Problem::End), None),
+        ];
+        for (start, end, trim, length) in cases {
+            part(&mut form, start, end);
+            assert_eq!((form.trim(), form.length()), (trim, length), "{start} {end}");
+            assert_eq!(form.request().map(|r| r.trim), trim.ok(), "{start} {end}");
+        }
+        // What is written there does not matter any more.
+        form.is_part = false;
+        assert_eq!(form.request().unwrap().trim, None);
+
+        // Nobody knows where the film ends.
+        form.input.duration = None;
+        part(&mut form, "9:00", "");
+        assert_eq!((form.request().unwrap().trim, form.length()), (Some((Some(540.0), None)), None));
+    }
+
+    #[test]
+    fn what_was_marked_in_the_player_is_there_already() {
+        let marked = |trim, kind| form(MediaInput { initial_trim: Some(trim), ..input(kind) });
+        let form = marked((Some(83.4), Some(125.0)), FormKind::Video);
+        assert_eq!((form.is_part, form.start.text(), form.end.text()), (true, "1:23.4".into(), "2:05".into()));
+        assert_eq!(form.request().unwrap().trim, Some((Some(83.4), Some(125.0))));
+        let form = marked((None, Some(5.0)), FormKind::Audio);
+        assert_eq!((form.is_part, form.start.text(), form.end.text()), (true, String::new(), "0:05".into()));
+        // There is no part of a GIF, and none of several files.
+        assert!(!marked((Some(1.0), None), FormKind::AnimatedGif).is_part);
+        let several = MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], initial_trim: Some((Some(1.0), None)), ..input(FormKind::Video) };
+        assert!(!super::tests::form(several).is_part);
+    }
+
+    #[test]
+    fn animations_have_no_more_than_a_minute() {
+        let mut film = form(input(FormKind::Video));
+        for preset in [Preset::Gif, Preset::WebP] {
+            film.choose(preset);
+            film.is_part = false;
+            assert_eq!((film.problem(), film.request()), (Some(Problem::TooLong), None));
+            for (start, end, problem) in [("1:00", "2:00", None), ("83.4", "143.4", None), ("1:00", "2:00.1", Some(Problem::TooLong)), ("2:20", "", None), ("2:19", "", Some(Problem::TooLong))] {
+                part(&mut film, start, end);
+                assert_eq!((film.problem(), film.request().is_some()), (problem, problem.is_none()), "{start} {end}");
+            }
+        }
+        assert_eq!(Problem::TooLong.text(FormKind::Video).0, "움짤은 60초 이하 구간만 만들 수 있습니다. 구간을 골라 주세요.");
+        // Everything else may be as long as it is.
+        film.choose(Preset::Mp4);
+        film.is_part = false;
+        assert!(film.request().is_some());
+
+        // As long as nobody knows how long it is, somebody has to say where it ends.
+        let mut film = form(MediaInput { duration: None, ..input(FormKind::Video) });
+        film.choose(Preset::Gif);
+        assert_eq!(film.problem(), Some(Problem::UnknownLength));
+        part(&mut film, "5", "");
+        assert_eq!(film.problem(), Some(Problem::UnknownLength));
+        part(&mut film, "5", "15");
+        assert_eq!(film.problem(), None);
+
+        let mut several = form(MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], duration: None, ..input(FormKind::Video) });
+        assert!(several.request().is_some());
+        several.choose(Preset::Gif);
+        assert_eq!(several.problem(), Some(Problem::Several));
+
+        // A GIF is an animation already, but a part of it cannot be chosen.
+        let gif = |duration| {
+            let mut form = form(MediaInput { duration, ..input(FormKind::AnimatedGif) });
+            form.choose(Preset::WebP);
+            form.problem()
+        };
+        assert_eq!([None, Some(3.0), Some(61.0)].map(gif), [None, None, Some(Problem::TooLong)]);
+    }
+
+    #[test]
+    fn cutting_without_encoding_is_offered_where_it_can_be_done() {
+        let film = || MediaInput { can_fast_copy: true, initial_trim: Some((Some(10.0), Some(20.0))), ..input(FormKind::Video) };
+        let mut film_form = form(film());
+        // Being exact is the usual way.
+        assert!(film_form.offers_fast() && !film_form.request().unwrap().fast_copy);
+        film_form.fast = true;
+        assert!(film_form.request().unwrap().fast_copy);
+        for preset in &Preset::all(FormKind::Video)[1..] {
+            film_form.choose(*preset);
+            assert!(!film_form.offers_fast() && !film_form.request().unwrap().fast_copy, "{preset:?}");
+        }
+        film_form.choose(Preset::Mp4);
+        film_form.is_part = false;
+        assert!(!film_form.offers_fast() && !film_form.request().unwrap().fast_copy);
+        // There is nothing to cut.
+        part(&mut film_form, "", "");
+        assert!(film_form.offers_fast() && !film_form.request().unwrap().fast_copy);
+
+        assert!(!form(MediaInput { can_fast_copy: false, ..film() }).offers_fast());
+        assert!(!form(MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], ..film() }).offers_fast());
+        assert!(!form(MediaInput { kind: FormKind::Audio, ..film() }).offers_fast());
+    }
+
+    #[test]
+    fn beginners_get_what_the_preset_says() {
+        for kind in KINDS {
+            let [few, all] = [false, true].map(|expert| form_with(input(kind), expert, EncoderSupport::ALL));
+            assert_eq!(all.size().1 - few.size().1, if kind == FormKind::Audio { 1.0 } else { 2.0 } * (ROW + GAP));
+            assert_eq!(few.request(), all.request());
+        }
+        let mut form = form_with(input(FormKind::Video), true, EncoderSupport::ALL);
+        let chosen = |form: &MediaForm| form.request().map(|r| (r.quality, r.max_height, r.audio_kbps, r.fps, r.max_width)).unwrap();
+        form.choose(Preset::Mp4Small);
+        assert_eq!(chosen(&form), (Quality::Small, Some(1080), 192, 15, Some(480)));
+        form.details = Details { quality: Quality::Good, max_height: Some(720), audio_kbps: 320, fps: 20, max_width: None };
+        assert_eq!(chosen(&form), (Quality::Good, Some(720), 320, 20, None));
+        // They do not see any of that.
+        form.config.expert = false;
+        assert_eq!(chosen(&form), (Quality::Small, Some(1080), 192, 15, Some(480)));
+        form.choose(Preset::Mp4);
+        assert_eq!(chosen(&form), (Quality::Usual, None, 192, 15, Some(480)));
+        // Sound has no height.
+        form.config.expert = true;
+        form.choose(Preset::SoundMp3);
+        form.details.max_height = Some(720);
+        assert_eq!(form.request().unwrap().max_height, None);
+
+        assert_eq!(form.request().unwrap().folder, None);
+        form.folder = Some(r"D:\다른 곳".into());
+        assert_eq!(form.request().unwrap().folder, Some(r"D:\다른 곳".into()));
+    }
+
+    #[test]
+    fn a_format_that_ffmpeg_does_not_know_cannot_be_chosen() {
+        let said = " Encoders:\r\n V..... = Video\r\n A..... = Audio\r\n ------\r\n V....D gif                  GIF (Graphics Interchange Format)\r\n V....D libx264rgb           libx264 H.264 RGB (codec h264)\r\n V....D libx264              libx264 H.264 (codec h264)\r\n A....D aac                  AAC (Advanced Audio Coding)\r\n A....D flac                 FLAC\r\n S..... ass                  libmp3lame\r\n";
+        let some = EncoderSupport::read(said);
+        assert_eq!(some, EncoderSupport { libmp3lame: false, libwebp: false, ..EncoderSupport::ALL });
+        assert_eq!(EncoderSupport::read("Unrecognized option 'encoders'."), EncoderSupport::default());
+
+        // The first one that can be made is taken instead.
+        let mut form = form_with(input(FormKind::Audio), false, some);
+        assert_eq!((form.preset, form.lacks(Preset::Mp3)), (Preset::M4a, Some("libmp3lame")));
+        form.choose(Preset::Mp3);
+        assert_eq!((form.problem(), form.request()), (Some(Problem::NoEncoder), None));
+
+        // A GIF makes no sound.
+        let only = EncoderSupport { libx264: true, ..EncoderSupport::default() };
+        assert_eq!((only.lacks(Preset::Mp4, FormKind::AnimatedGif), only.lacks(Preset::Mp4, FormKind::Video)), (None, Some("aac")));
+        let form = form_with(input(FormKind::Audio), false, EncoderSupport::default());
+        assert_eq!(form.preset, Preset::Wav);
+        let form = form_with(input(FormKind::Video), false, EncoderSupport::default());
+        assert_eq!((form.preset, form.problem()), (Preset::Mp4, Some(Problem::NoEncoder)));
+
+        // The real one, if there is one.
+        if let Some(tool) = ffmpeg::find(None) {
+            assert!(EncoderSupport::ask(&tool).is_some_and(|found| found.aac && found.flac && found.gif));
+        }
+    }
+
+    #[test]
+    fn ffmpeg_can_be_brought_from_here() {
+        let (is_there, may_come) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let (find, free, there) = (is_there.clone(), may_come.clone(), is_there.clone());
+        let bring = move |progress: &Progress| {
+            progress.whole.store(100 << 20, Ordering::Relaxed);
+            progress.done.store(25 << 20, Ordering::Relaxed);
+            while !free.load(Ordering::Relaxed) {
+                if progress.stop.is_cancelled() {
+                    return Err("그만둠".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            there.store(true, Ordering::Relaxed);
+            Ok(())
+        };
+        let find: Finder = Arc::new(move || find.load(Ordering::Relaxed).then(|| r"C:\tools\ffmpeg.exe".into()));
+        let tools = Tools { find, bring: Arc::new(bring), ..tools(EncoderSupport::ALL) };
+        let form = MediaForm::with(input(FormKind::Video), config(false), tools);
+        assert_eq!((form.problem(), form.request()), (Some(Problem::NoTool), None));
+        let high = form.size().1;
+
+        let mut desk = Desk::new(form, Design::Default, LIGHT, 1.0);
+        let press = |desk: &mut Desk, button: &str| {
+            desk.frame();
+            desk.state.focus = Some(id(button));
+            desk.press(VK_RETURN);
+        };
+        // Enter does not begin what cannot be done.
+        desk.press(VK_RETURN);
+        assert!(!desk.state.close && matches!(desk.window.form.tool, Tool::Missing(None)));
+        press(&mut desk, "media-tool");
+        let Tool::Bringing(_, progress) = &desk.window.form.tool else { panic!() };
+        let first = progress.clone();
+        let since = Instant::now();
+        while first.done.load(Ordering::Relaxed) == 0 && since.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        desk.frame();
+        desk.check_height();
+        // The bar moves on without anybody touching the mouse.
+        assert!(desk.state.wake_at.is_some());
+        press(&mut desk, "media-tool-stop");
+        assert!(first.stop.is_cancelled() && matches!(desk.window.form.tool, Tool::Missing(None)));
+
+        press(&mut desk, "media-tool");
+        may_come.store(true, Ordering::Relaxed);
+        until(&mut desk.window.form, |form| matches!(form.tool, Tool::Ready(..)));
+        assert!(desk.window.form.size().1 < high && desk.window.form.problem().is_none());
+        // The window gets lower together with it.
+        desk.state.later.clear();
+        desk.frame();
+        assert_eq!(desk.state.later.len(), 1);
+        desk.state.later.clear();
+        desk.press(VK_RETURN);
+        desk.go_on();
+        assert!(desk.state.close && desk.started.lock().unwrap().len() == 1);
+
+        // The reason is told, and it can be tried again.
+        let mut form = MediaForm::with(input(FormKind::Audio), config(true), without_ffmpeg());
+        form.bring(Waker::none());
+        until(&mut form, |form| matches!(&form.tool, Tool::Missing(Some(reason)) if reason == "연결 없음"));
+        assert!(form.needs_tool());
+
+        // Whoever closes the window does not want it any more.
+        let wait = |progress: &Progress| {
+            while !progress.stop.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(String::new())
+        };
+        let mut form = MediaForm::with(input(FormKind::Video), config(false), Tools { bring: Arc::new(wait), ..without_ffmpeg() });
+        form.bring(Waker::none());
+        let Tool::Bringing(_, progress) = &form.tool else { panic!() };
+        let progress = progress.clone();
+        drop(form);
+        assert!(progress.stop.is_cancelled());
+        drop(desk);
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn the_window_hands_over_what_was_chosen() {
+        let film = MediaInput { initial_trim: Some((Some(10.0), Some(20.0))), ..input(FormKind::Video) };
+        let expected = form(film.clone()).request().unwrap();
+        let mut desk = Desk::new(form(film.clone()), Design::Default, LIGHT, 1.0);
+        desk.frame();
+        // Also out of a field.
+        desk.state.focus = Some(id("media-end"));
+        desk.press(VK_RETURN);
+        desk.go_on();
+        assert!(desk.state.close);
+        assert_eq!(*desk.started.lock().unwrap(), [expected]);
+
+        let mut desk = Desk::new(form(film.clone()), Design::Default, LIGHT, 1.0);
+        desk.frame();
+        desk.press(VK_ESCAPE);
+        desk.go_on();
+        assert!(desk.state.close && desk.started.lock().unwrap().is_empty());
+
+        let mut desk = Desk::new(form(MediaInput { initial_trim: Some((Some(20.0), Some(10.0))), ..film }), Design::Default, LIGHT, 1.0);
+        desk.frame();
+        desk.press(VK_RETURN);
+        assert!(!desk.state.close && desk.state.later.is_empty());
+        drop(desk);
+        crate::gfx::shutdown();
+    }
+
+    /// Every state in both designs and both modes, on usual and on fine screens.
+    #[test]
+    fn everything_has_the_room_that_it_needs() {
+        for (design, theme, scale) in [(Design::Default, LIGHT, 1.0), (Design::Default, DARK, 1.5), (Design::Classic, LIGHT, 1.25), (Design::Classic, DARK, 2.0)] {
+            for (kind, expert) in KINDS.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+                for is_part in [false, true] {
+                    let initial_trim = is_part.then_some((Some(83.4), Some(125.0)));
+                    let input = MediaInput { can_fast_copy: true, initial_trim, ..input(kind) };
+                    let mut desk = Desk::new(form_with(input.clone(), expert, EncoderSupport::ALL), design, theme, scale);
+                    for preset in Preset::all(kind) {
+                        desk.window.form.choose(*preset);
+                        desk.window.form.fast = !desk.window.form.fast;
+                        desk.frame();
+                        desk.check_height();
+                        // It never changes its size only because of that.
+                        assert!(desk.state.later.is_empty());
+                    }
+                    desk.window.form.start.set("x");
+                    desk.frame();
+                    desk.check_height();
+                    for tool in [Tool::Missing(None), Tool::Missing(Some("연결하지 못했습니다.\n나중에 다시 해 보세요.".into()))] {
+                        let mut form = MediaForm::with(input.clone(), config(expert), without_ffmpeg());
+                        form.tool = tool;
+                        let mut desk = Desk::new(form, design, theme, scale);
+                        desk.frame();
+                        desk.check_height();
+                    }
+                    let mut desk = Desk::new(form_with(input, expert, EncoderSupport::default()), design, theme, scale);
+                    desk.frame();
+                    desk.check_height();
+                }
+            }
+        }
+        window::set_design(Design::Default);
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn texts_fit_in_both_languages() {
+        let c = Canvas::offscreen(WIDTH, 100.0, 1.0).unwrap();
+        let both = |text: Text| [text.0, text.1];
+        let tile = (INNER - GAP) / 2.0 - 24.0;
+        for preset in KINDS.into_iter().flat_map(Preset::all) {
+            let (title, detail) = preset.texts();
+            assert!(both(title).iter().all(|text| c.text_width(text, STRONG) <= tile), "{title:?}");
+            assert!(both(detail).iter().all(|text| c.text_width(text, SMALL) <= tile), "{detail:?}");
+        }
+        assert!(both(NOT_POSSIBLE).iter().all(|text| c.text_width(text, SMALL) <= tile));
+        assert!(both(FAST).iter().all(|text| c.text_width(text, BODY) <= INNER - 27.0));
+        use Problem::*;
+        for problem in [NoTool, Asking, NoEncoder, Start, End, Order, Beyond, Several, UnknownLength, TooLong] {
+            for text in KINDS.into_iter().flat_map(|kind| both(problem.text(kind))) {
+                assert!(c.paragraph_height(INNER, text, SMALL, 17.0, 9) <= SAID, "{text}");
+            }
+        }
+        // Next to the button for it, which is the widest in English.
+        for text in both(TOOL_IS) {
+            assert!(c.paragraph_height(INNER - 76.0 - 12.0 - 120.0, text, SMALL, 17.0, 9) <= 34.0, "{text}");
+        }
+        drop(c);
+        crate::gfx::shutdown();
+    }
+}
