@@ -23,6 +23,7 @@ use crate::chrome;
 use crate::comic;
 use crate::command::ConvertKind;
 use crate::compress::{left_out, CompressForm};
+use crate::concatform;
 use crate::config::{self, Config, Design, WindowSize};
 use crate::convert;
 use crate::convert::ConvertInput;
@@ -179,6 +180,8 @@ pub enum Go {
     ConvertMedia(Vec<PathBuf>, ConvertKind),
     /// The same for GIF files, which are only pictures unless they move. Nobody has looked into them yet.
     ConvertCheckGif(Vec<PathBuf>),
+    /// Films in a folder are to become a single one, in this order.
+    ConcatVideos(Vec<PathBuf>),
     CopyFiles(Vec<PathBuf>),
     Recycle(Vec<PathBuf>),
     Launch(PathBuf),
@@ -1580,6 +1583,11 @@ impl App {
                     let failed = convertform::open_media_convert(paths, kind, over, Some(notify), &config).err()?;
                     Some(Go::Ask(Dialog::notice(tr("변환하지 못했습니다", "Could not convert"), &failed)))
                 });
+            }
+            Go::ConcatVideos(paths) => {
+                // Like the window that converts them. It writes nothing down, so there is nothing to keep secret.
+                let (config, notify) = (self.common.config.clone(), self.listen());
+                ui.later(move |hwnd| concatform::launch(paths, (!hwnd.0.is_null()).then_some(hwnd.0 as isize), Some(notify), &config));
             }
             Go::ConvertCheckGif(paths) => {
                 if self.is_busy(ui) {

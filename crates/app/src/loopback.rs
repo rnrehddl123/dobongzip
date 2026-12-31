@@ -27,6 +27,8 @@ struct Shared {
     source: Arc<dyn Source>,
     /// Behind the slash.
     path: String,
+    /// Other films at the same door, each with an address of its own.
+    others: Vec<(String, Arc<dyn Source>)>,
     stop: AtomicBool,
     open: Mutex<Vec<Arc<Guest>>>,
     /// So many bytes were handed out.
@@ -60,17 +62,23 @@ const POLITE: Duration = Duration::from_secs(10);
 impl Server {
     /// Of the name, only the ending gets into the address. Everybody can see which programs run with which words.
     pub fn start(source: Arc<dyn Source>, name: &str) -> io::Result<Server> {
-        let mut token = [0; 16];
-        unsafe { BCryptGenRandom(None, &mut token, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
-        let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
-        let ending = name.rsplit_once('.').map(|(_, e)| e).filter(|e| (1..=5).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()));
-        let path = format!("{token}/film.{}", ending.unwrap_or("bin"));
+        Server::open(source, address_of(name)?, Vec::new())
+    }
 
+    /// Several films at once. [`Server::addresses`] has them in the same order.
+    pub fn start_many(films: Vec<(Arc<dyn Source>, String)>) -> io::Result<Server> {
+        let mut films = films.into_iter().map(|(source, name)| Ok((address_of(&name)?, source))).collect::<io::Result<Vec<_>>>()?.into_iter();
+        let (path, source) = films.next().ok_or(io::ErrorKind::InvalidInput)?;
+        Server::open(source, path, films.collect())
+    }
+
+    fn open(source: Arc<dyn Source>, path: String, others: Vec<(String, Arc<dyn Source>)>) -> io::Result<Server> {
         let door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = door.local_addr()?.port();
         let shared = Arc::new(Shared {
             source,
             path,
+            others,
             stop: AtomicBool::new(false),
             open: Mutex::default(),
             served: AtomicU64::new(0),
@@ -91,7 +99,15 @@ impl Server {
     }
 
     pub fn address(&self) -> String {
-        format!("http://127.0.0.1:{}/{}", self.port, self.shared.path)
+        self.address_with(&self.shared.path)
+    }
+
+    pub fn addresses(&self) -> Vec<String> {
+        std::iter::once(&self.shared.path).chain(self.shared.others.iter().map(|(path, _)| path)).map(|path| self.address_with(path)).collect()
+    }
+
+    fn address_with(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/{path}", self.port)
     }
 
     /// How much it has handed out so far. As long as that changes, somebody is at work.
@@ -103,6 +119,15 @@ impl Server {
     pub fn failures(&self) -> u64 {
         self.shared.failures.load(Ordering::Acquire)
     }
+}
+
+/// What stands behind the slash: something that nobody can guess, and the ending of the name.
+fn address_of(name: &str) -> io::Result<String> {
+    let mut token = [0; 16];
+    unsafe { BCryptGenRandom(None, &mut token, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
+    let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
+    let ending = name.rsplit_once('.').map(|(_, e)| e).filter(|e| (1..=5).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    Ok(format!("{token}/film.{}", ending.unwrap_or("bin")))
 }
 
 impl Drop for Server {
@@ -170,7 +195,7 @@ impl Shared {
     /// have left somebody behind who goes on waiting there, and the first of those makes room.
     fn let_in(&self, stream: TcpStream) -> Option<Arc<Guest>> {
         let mut open = lock(&self.open);
-        if open.len() >= MOST_GUESTS {
+        if open.len() >= MOST_GUESTS * (1 + self.others.len()) {
             let oldest = open.iter().position(|guest| guest.is_waiting.load(Ordering::Acquire))?;
             open.remove(oldest).send_away();
         }
@@ -209,12 +234,13 @@ impl Shared {
         let Some(request) = std::str::from_utf8(&head[..end]).ok().and_then(read_request) else {
             return guest.write_all(answer("400 Bad Request", nothing).as_bytes());
         };
-        if request.path != self.path {
+        let source = if request.path == self.path { Some(&self.source) } else { self.others.iter().find(|(path, _)| *path == request.path).map(|(_, source)| source) };
+        let Some(source) = source else {
             return guest.write_all(answer("403 Forbidden", nothing).as_bytes());
-        }
+        };
         // Without a size, everything comes from the beginning until there is no more.
         let kind = "Content-Type: application/octet-stream\r\n";
-        let (status, more, from, to) = match (self.source.size(), request.range) {
+        let (status, more, from, to) = match (source.size(), request.range) {
             (None, _) => ("200 OK", kind.to_string(), 0, u64::MAX),
             (Some(size), None) => ("200 OK", format!("{kind}Accept-Ranges: bytes\r\nContent-Length: {size}\r\n"), 0, size),
             (Some(size), Some(range)) => match range.within(size) {
@@ -241,7 +267,7 @@ impl Shared {
         while at < to {
             let wanted = (to - at).min(piece as u64) as usize;
             own.is_waiting.store(true, Ordering::Release);
-            let read = self.source.read_at(&mut data[..wanted], at, &own.stop);
+            let read = source.read_at(&mut data[..wanted], at, &own.stop);
             own.is_waiting.store(false, Ordering::Release);
             if self.stop.load(Ordering::Acquire) || own.stop.load(Ordering::Acquire) {
                 return Err(stopped());
@@ -313,6 +339,23 @@ mod tests {
         }
         // No two films have the same.
         assert_ne!(Server::start(Arc::new(film), "a.mkv").unwrap().shared.path, server.shared.path);
+    }
+
+    #[test]
+    fn several_films_have_one_door() {
+        let films = [700, 90_000, 5].map(crate::stream::tests::film);
+        let named = films.iter().zip(["a.mp4", "b.MKV", "이름 없음"]).map(|(film, name)| (Arc::new(film.clone()) as Arc<dyn Source>, name.to_string()));
+        let server = Server::start_many(named.collect()).unwrap();
+        let addresses = server.addresses();
+        assert_eq!((addresses.len(), &addresses[0]), (3, &server.address()));
+        let door = format!("http://127.0.0.1:{}", server.port);
+        for ((address, film), ending) in addresses.iter().zip(&films).zip([".mp4", ".MKV", ".bin"]) {
+            let path = address.strip_prefix(&door).unwrap();
+            assert!(address.ends_with(ending) && ask(&server, path, "").1 == *film);
+            assert!(ask(&server, path, "Range: bytes=2-3\r\n").1 == film[2..4]);
+            assert!(ask(&server, &format!("{path}x"), "").0.starts_with("HTTP/1.1 403 "));
+        }
+        assert!(addresses[0] != addresses[1] && Server::start_many(Vec::new()).is_err());
     }
 
     #[test]

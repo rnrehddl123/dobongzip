@@ -13,6 +13,8 @@ mod columns;
 mod comic;
 mod command;
 mod compress;
+mod concat;
+mod concatform;
 mod config;
 mod containers;
 mod content;

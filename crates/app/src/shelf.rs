@@ -2151,6 +2151,7 @@ impl Shelf {
             (command::COPY, Place::Folder(folder)) => Some(Go::CopyFiles(folder.paths(&chosen))),
             (command::REMOVE, Place::Folder(folder)) => Some(Go::Recycle(folder.paths(&chosen))),
             (command::CONVERT, Place::Folder(folder)) => convertible_kind(&self.content.picked).map(|kind| convert(folder.paths(&chosen), kind)),
+            (command::CONCAT, Place::Folder(folder)) => can_join(&self.content.picked).then(|| Go::ConcatVideos(folder.paths(&chosen))),
             (command::RENAME, Place::Archive(bundle)) => Some(Go::Ask(Dialog::Rename(Box::new(RenameForm::new(bundle, chosen[0]))))),
             (command::REMOVE, Place::Archive(bundle)) if bundle.can_change() => {
                 let name = &self.content.tree.get(chosen[0]).name;
@@ -2227,6 +2228,9 @@ impl Shelf {
                         ConvertKind::Audio => icon::MUSIC,
                     };
                     items.push(MenuItem::new(command::CONVERT, Some(glyph), tr("다른 형식으로 변환…", "Convert to another format…")));
+                }
+                if can_join(picked) {
+                    items.push(MenuItem::new(command::CONCAT, Some(icon::ADD), tr("동영상 이어 붙이기…", "Join videos…")));
                 }
                 items.push(MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint("Ctrl+C"));
                 items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER), tr("탐색기에서 보기", "Show in Explorer")));
@@ -2561,6 +2565,11 @@ fn convertible_kind(sum: &Totals) -> Option<ConvertKind> {
         all if sum.songs == all => Some(ConvertKind::Audio),
         _ => None,
     }
+}
+
+/// Whether there are several films and nothing else, which can become a single one.
+fn can_join(sum: &Totals) -> bool {
+    sum.entries > 1 && convertible_kind(sum) == Some(ConvertKind::Video)
 }
 
 /// Goes by the names alone as well. Only GIF files may move, and [`Go::ConvertCheckGif`] looks into them without holding up the window.
@@ -3084,6 +3093,36 @@ pub mod tests {
         for names in [&["a.jpg"][..], &["a.jpg", "b.heic"], &["d.mp4"], &["f.mp3", "g.flac"]] {
             assert_eq!(look(&mut archive(&zip), names), None, "{names:?}");
         }
+    }
+
+    #[test]
+    fn several_films_in_a_folder_can_be_joined() {
+        let dir = Folder::new("shelf-join");
+        let files = ["a.jpg", "b.mp4", "c.mkv", "d.mov", "e.mp3", "f.mp3", "속/g.mp4"].map(|name| dir.write(name, "x"));
+        let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
+        let config = Config::default();
+        let look = |shelf: &mut Shelf, names: &[&str]| {
+            choose(shelf, names);
+            let menu: Vec<u32> = if names.is_empty() { Vec::new() } else { shelf.entry_menu().iter().map(|item| item.id).collect() };
+            // Right below the other one.
+            let is_offered = menu.iter().position(|id| *id == command::CONCAT).inspect(|at| assert_eq!(menu[at - 1], command::CONVERT)).is_some();
+            let opened = match shelf.command(command::CONCAT, &config) {
+                Some(Go::ConcatVideos(files)) => Some(files),
+                Some(_) => panic!("{names:?}"),
+                None => None,
+            };
+            assert_eq!((is_offered, shelf.facts(&config).why_not(command::CONCAT).is_none()), (opened.is_some(), opened.is_some()), "{names:?}");
+            opened
+        };
+        let mut shelf = folder(&dir);
+        for names in [&["b.mp4", "c.mkv"][..], &["b.mp4", "c.mkv", "d.mov"]] {
+            // In the order in which they are shown.
+            assert_eq!(look(&mut shelf, names), Some(names.iter().map(|name| dir.0.join(name)).collect()));
+        }
+        for others in [&[][..], &["b.mp4"], &["a.jpg", "b.mp4"], &["a.jpg", "b.mp4", "c.mkv"], &["b.mp4", "e.mp3"], &["e.mp3", "f.mp3"], &["b.mp4", "c.mkv", "속"], &["b.mp4", "a.zip"]] {
+            assert_eq!(look(&mut shelf, others), None, "{others:?}");
+        }
+        assert_eq!(look(&mut archive(&zip), &["b.mp4", "c.mkv"]), None);
     }
 
     #[test]
