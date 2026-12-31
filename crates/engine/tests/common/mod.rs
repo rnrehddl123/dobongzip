@@ -131,42 +131,55 @@ pub struct RawEntry<'a> {
     pub made_by: u16,
     pub external: u32,
     pub bad_crc: bool,
+    pub comment: &'a [u8],
+    /// What `data` is without its encryption.
+    pub plain: Option<&'a [u8]>,
+    /// The sizes and the checksum are not known yet in front of the data. They come after it, as the flag 8 says.
+    pub sizes_behind: bool,
 }
 
 impl<'a> RawEntry<'a> {
     pub fn new(name: &'a [u8], data: &'a [u8]) -> Self {
-        RawEntry { name, data, flags: 0, made_by: 20, external: 0, bad_crc: false }
+        RawEntry { name, data, flags: 0, made_by: 20, external: 0, bad_crc: false, comment: b"", plain: None, sizes_behind: false }
     }
 }
 
 impl RawZip {
     pub fn add(mut self, entry: RawEntry) -> Self {
         let offset = self.data.len() as u32;
-        let crc = crc32(entry.data) ^ if entry.bad_crc { 0x55 } else { 0 };
-        let size = entry.data.len() as u32;
-        let mut shared = Vec::new();
-        shared.extend(20u16.to_le_bytes());
-        shared.extend(entry.flags.to_le_bytes());
-        shared.extend(0u16.to_le_bytes()); // stored
-        shared.extend([0x00, 0x60, 0x99, 0x59]); // 2024-12-25 12:00
-        shared.extend(crc.to_le_bytes());
-        shared.extend(size.to_le_bytes());
-        shared.extend(size.to_le_bytes());
-        shared.extend((entry.name.len() as u16).to_le_bytes());
-        shared.extend(0u16.to_le_bytes());
+        let plain = entry.plain.unwrap_or(entry.data);
+        let crc = crc32(plain) ^ if entry.bad_crc { 0x55 } else { 0 };
+        let sizes = [crc, entry.data.len() as u32, plain.len() as u32].map(u32::to_le_bytes).concat();
+        let shared = |sizes: &[u8]| {
+            let mut shared = Vec::new();
+            shared.extend(20u16.to_le_bytes());
+            shared.extend((entry.flags | (entry.sizes_behind as u16) << 3).to_le_bytes());
+            shared.extend(0u16.to_le_bytes()); // stored
+            shared.extend([0x00, 0x60, 0x99, 0x59]); // 2024-12-25 12:00
+            shared.extend(sizes);
+            shared.extend((entry.name.len() as u16).to_le_bytes());
+            shared.extend(0u16.to_le_bytes());
+            shared
+        };
 
         self.data.extend(b"PK\x03\x04");
-        self.data.extend(&shared);
+        self.data.extend(shared(if entry.sizes_behind { &[0; 12] } else { &sizes }));
         self.data.extend(entry.name);
         self.data.extend(entry.data);
+        if entry.sizes_behind {
+            self.data.extend(b"PK\x07\x08");
+            self.data.extend(&sizes);
+        }
 
         self.directory.extend(b"PK\x01\x02");
         self.directory.extend(entry.made_by.to_le_bytes());
-        self.directory.extend(&shared);
-        self.directory.extend([0; 6]); // comment, disk, internal attributes
+        self.directory.extend(shared(&sizes));
+        self.directory.extend((entry.comment.len() as u16).to_le_bytes());
+        self.directory.extend([0; 4]); // disk, internal attributes
         self.directory.extend(entry.external.to_le_bytes());
         self.directory.extend(offset.to_le_bytes());
         self.directory.extend(entry.name);
+        self.directory.extend(entry.comment);
         self.count += 1;
         self
     }

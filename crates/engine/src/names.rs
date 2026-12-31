@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 pub use crate::platform::text::sort_key;
 
 use crate::error::{Error, Result};
-use crate::lang::tr;
+use crate::lang::{tr, Text};
 use crate::trf;
 use crate::streams::Control;
 
@@ -98,6 +98,20 @@ fn is_reserved(name: &str) -> bool {
                 && chars.next().is_none()
         }
     }
+}
+
+/// Why Windows would not have a file or folder with this name, or would call it something else.
+pub fn name_problem(name: &str) -> Option<Text> {
+    let is_forbidden = |c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c);
+    Some(match name {
+        _ if name.trim().is_empty() => Text("이름을 입력하세요", "Enter a name"),
+        _ if name.contains(is_forbidden) => Text("이름에 \\ / : * ? \" < > | 문자는 쓸 수 없습니다", "A name cannot contain \\ / : * ? \" < > |"),
+        // This includes "." and "..".
+        _ if name.ends_with(['.', ' ']) => Text("이름은 마침표나 공백으로 끝날 수 없습니다", "A name cannot end with a period or a space"),
+        _ if is_reserved(name) => Text("Windows가 쓰는 이름이라 쓸 수 없습니다", "Windows keeps this name for itself"),
+        _ if name.encode_utf16().count() > LONGEST => Text("이름이 너무 깁니다", "The name is too long"),
+        _ => return None,
+    })
 }
 
 /// Limits a name to `max` UTF-16 units and keeps its extension.

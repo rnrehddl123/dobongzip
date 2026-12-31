@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dz_engine::create::{free_name_in, modify, Modified};
+use dz_engine::create::{free_name_in, modify, rename, Entry, Modified};
 use dz_engine::error::{os_message, Error, Result};
 use dz_engine::extract::{extract, ExtractOptions, Layout, Problem, Progress, Selection};
 use dz_engine::lang::{many, tr, Text};
@@ -147,6 +147,8 @@ pub enum Go {
     /// The same for a picture without a file: what it is called and what is in it.
     AddPicture(String, Bytes),
     Remove(Vec<u32>),
+    /// Another name for something in the archive.
+    Rename(Entry, String),
     Jobs(Vec<Request>),
     Compress(Vec<PathBuf>),
     CopyFiles(Vec<PathBuf>),
@@ -174,7 +176,7 @@ impl Go {
     fn is_about_the_list(&self) -> bool {
         match self {
             Go::Look { nodes, .. } => !nodes.is_empty(),
-            Go::Watch { .. } | Go::Fetch(..) | Go::Drag(_) | Go::Remove(_) | Go::Add(_) | Go::AddPicture(..) => true,
+            Go::Watch { .. } | Go::Fetch(..) | Go::Drag(_) | Go::Remove(_) | Go::Rename(..) | Go::Add(_) | Go::AddPicture(..) => true,
             Go::Unlock(then) => then.as_ref().is_some_and(|go| go.is_about_the_list()),
             _ => false,
         }
@@ -503,6 +505,8 @@ pub struct App {
     after: Vec<Spot>,
     loading: Option<Loading>,
     work: Option<Work>,
+    /// The new name that something in the archive gets by that work. It is selected again afterwards.
+    renamed: Option<String>,
     launching: Vec<Task<Option<String>>>,
     /// The installed program is starting in place of this one, or this says why not.
     replacement: Option<Task<Option<String>>>,
@@ -574,6 +578,7 @@ impl App {
             after: Vec::new(),
             loading: None,
             work: None,
+            renamed: None,
             launching: Vec::new(),
             replacement: None,
             dialog: None,
@@ -1472,7 +1477,7 @@ impl App {
                 _ => {}
             },
             Go::Drag(nodes) => self.drag(ui, nodes),
-            Go::Add(_) | Go::AddPicture(..) | Go::Remove(_) => self.change(ui, go),
+            Go::Add(_) | Go::AddPicture(..) | Go::Remove(_) | Go::Rename(..) => self.change(ui, go),
 
             Go::Jobs(requests) => {
                 self.produced.clear();
@@ -1622,7 +1627,7 @@ impl App {
         }
     }
 
-    /// Adds files or a picture to the archive, or removes entries.
+    /// Adds files or a picture to the archive, removes entries, or gives one of them another name.
     fn change(&mut self, ui: &mut Ui, go: Go) {
         let Some(shelf) = &self.shelf else { return };
         let Place::Archive(bundle) = shelf.place.clone() else { return };
@@ -1642,7 +1647,7 @@ impl App {
         if let Some(shelf) = &mut self.shelf {
             shelf.release();
         }
-        let (mut gone, mut add, mut picture) = (HashSet::new(), Vec::new(), None);
+        let (mut gone, mut add, mut picture, mut new_name) = (HashSet::new(), Vec::new(), None, None);
         let adding = |count: usize| (tr("넣는 중", "Adding"), trf!("{count}개 넣었습니다"; "Added {}", many(count as u64, "item")));
         let (label, done) = match go {
             Go::Remove(nodes) => {
@@ -1658,8 +1663,13 @@ impl App {
                 picture = Some((name, contents, Session::new()));
                 adding(1)
             }
+            Go::Rename(entry, name) => {
+                new_name = Some((entry, name));
+                (tr("이름 바꾸는 중", "Renaming"), tr("이름을 바꿨습니다", "Renamed").to_string())
+            }
             _ => return,
         };
+        self.renamed = new_name.as_ref().map(|(_, name)| name.clone());
         let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
         let (own, info, password, leave_out) = (progress.clone(), bundle.info.clone(), bundle.password.clone(), left_out(&self.common.config));
         let control = progress.control.clone();
@@ -1668,6 +1678,9 @@ impl App {
             // The file of the picture goes away when this is over, whatever comes of it, and before anybody hears of it.
             let (_alive, _unfinished, picture, mut lent) = (alive, unfinished, picture, None);
             let archive = Archive::reopen(&info, password, &own.control)?;
+            if let Some((entry, name)) = new_name {
+                return rename(archive, &entry, &name, &own).map(|()| Modified::default());
+            }
             if let Some((name, contents, session)) = picture {
                 let session = lent.insert(session.map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &portable::temp(), &e))?);
                 // Half of the pictures in the web have the same name, and nobody has chosen a file to be replaced.
@@ -1715,12 +1728,17 @@ impl App {
                 let Some(result) = task.poll() else { return };
                 let (result, done, progress) = (outcome(result), done.clone(), work.progress.clone());
                 self.work = None;
+                let renamed = self.renamed.take().filter(|_| result.is_ok());
                 match trouble_with(&result, &progress) {
                     Some((title, text)) => self.fail(title, &text),
                     None if result.is_ok() => self.say(ui, done, None),
                     None => {}
                 }
                 self.renew(ui);
+                // Unless something else goes first.
+                if let (Some(name), false, Some(loading)) = (renamed, self.outdated, &mut self.loading) {
+                    loading.arrival.memory.selected = vec![name];
+                }
             }
             Doing::Recycle(task, count) => {
                 let Some(result) = task.poll() else { return };
@@ -2008,7 +2026,12 @@ fn is_out_of_date(old: &Place, new: &Place, then: &mut Option<Go>, dialog: &mut 
         return false;
     }
     let was_next = then.take_if(|go| go.is_about_the_list()).is_some();
-    let was_asked = dialog.take_if(|d| matches!(d, Dialog::Confirm { go: Some(go), .. } if go.is_about_the_list())).is_some();
+    let is_about_the_list = |dialog: &mut Dialog| match dialog {
+        Dialog::Confirm { go, .. } => go.as_ref().is_some_and(|go| go.is_about_the_list()),
+        Dialog::Rename(_) => true,
+        _ => false,
+    };
+    let was_asked = dialog.take_if(is_about_the_list).is_some();
     was_next || was_asked
 }
 
@@ -2459,6 +2482,7 @@ impl View for App {
 mod tests {
     use super::*;
     use crate::gfx::{self, Canvas};
+    use crate::renameform::RenameForm;
     use crate::shell::tests::SAID;
     use crate::store::Store;
     use crate::stream::tests::Folder as Temp;
@@ -2487,6 +2511,7 @@ mod tests {
         let all = || -> Vec<Go> {
             vec![
                 Go::Remove(vec![1]),
+                Go::Rename(Entry::File(1), "c".into()),
                 Go::Fetch(vec![1], Then::Document),
                 Go::Look { nodes: vec![1], begin: Begin::At(0) },
                 film(),
@@ -2508,6 +2533,9 @@ mod tests {
             assert!(is_out_of_date(&old, &new, &mut then, &mut dialog) && then.is_none());
         }
         let (mut then, mut dialog) = (None, Some(Dialog::confirm("", "", "", true, Go::Remove(vec![1]))));
+        assert!(is_out_of_date(&old, &new, &mut then, &mut dialog) && dialog.is_none());
+        let Place::Archive(bundle) = &old else { panic!() };
+        dialog = Some(Dialog::Rename(Box::new(RenameForm::new(bundle, 1))));
         assert!(is_out_of_date(&old, &new, &mut then, &mut dialog) && dialog.is_none());
         // What means all of it, or something else, goes on.
         let others = [Go::Look { nodes: Vec::new(), begin: Begin::Resume }, Go::Read(Begin::Resume), Go::Reload, Go::Unlock(None)];
@@ -3147,6 +3175,63 @@ mod tests {
             drop(c);
             gfx::shutdown();
         });
+    }
+
+    /// The list is read again after that, still shows the same folder, and what has another name is selected in it.
+    #[test]
+    fn what_has_a_new_name_is_selected_again() {
+        let _com = shell::ShellThread::new();
+        let dir = Temp::new("app-rename");
+        let files = [dir.write("모음/a.txt", "a"), dir.write("모음/b.txt", "b"), dir.write("모음/속/c.txt", "c")];
+        let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+        for (archive, kind) in [("x.zip", Format::Zip), ("x.7z", Format::SevenZip)] {
+            let path = dir.pack(&[files[0].parent().unwrap().to_path_buf()], archive, kind, |_| {});
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            (app.start, app.has_looked) = (None, true);
+            app.ask_no_more();
+            let mut state = State::default();
+            // Does something and waits until nothing is on its way any more.
+            let mut perform = |app: &mut App, go: Go| {
+                let mut go = Some(go);
+                until(|| {
+                    (state.time, state.dt) = (state.time + 0.02, 0.02);
+                    c.begin(Color::BLACK);
+                    let mut ui = Ui::begin(&c, DARK, &mut state);
+                    if let Some(go) = go.take() {
+                        app.perform(&mut ui, go);
+                    }
+                    app.frame(&mut ui);
+                    ui.end();
+                    c.end(false).unwrap();
+                    app.loading.is_none() && app.work.is_none() && !app.outdated
+                });
+            };
+            perform(&mut app, Go::Path(path.clone()));
+            let folder = app.shelf.as_ref().unwrap().place.tree().find("모음").unwrap();
+            perform(&mut app, Go::Inside(folder));
+            let shown = |app: &App| {
+                let content = &app.shelf.as_ref().unwrap().content;
+                (content.tree.path(content.folder), content.chosen.iter().map(|node| content.tree.path(*node)).collect::<Vec<_>>())
+            };
+            let a = open_place(&path);
+            let Place::Archive(bundle) = &a else { panic!() };
+            let a = bundle.info.items.iter().find(|item| item.path == "모음/a.txt").unwrap().index;
+            for (entry, name) in [(Entry::File(a), "z.txt"), (Entry::Folder("모음/속".into()), "새 폴더")] {
+                perform(&mut app, Go::Rename(entry, name.into()));
+                assert!(app.dialog.is_none() && app.toast.is_some());
+                assert_eq!(shown(&app), ("모음".to_string(), vec![format!("모음/{name}")]), "{archive}");
+            }
+            let tree = open_place(&path).tree().clone();
+            assert!(["모음/z.txt", "모음/b.txt", "모음/새 폴더/c.txt"].iter().all(|path| (0..tree.nodes.len() as u32).any(|node| tree.path(node) == *path)));
+            // Somebody else was faster with that name.
+            let before = std::fs::read(&path).unwrap();
+            perform(&mut app, Go::Rename(Entry::Folder("모음/새 폴더".into()), "B.TXT".into()));
+            assert!(matches!(&app.dialog, Some(Dialog::Notice { text, .. }) if text.contains("이미")) && app.renamed.is_none());
+            assert!(std::fs::read(&path).unwrap() == before);
+            assert_eq!(shown(&app), ("모음".to_string(), vec!["모음/새 폴더".to_string()]), "{archive}");
+        }
+        drop(c);
+        gfx::shutdown();
     }
 
     /// Waits for something that is on its way, but not forever.

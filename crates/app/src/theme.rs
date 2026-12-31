@@ -142,6 +142,7 @@ pub mod icon {
     pub const TEST: char = '\u{E9D5}';
     pub const DRIVE: char = '\u{EDA2}';
     pub const REMOVE: char = '\u{E738}';
+    pub const RENAME: char = '\u{E8AC}';
     pub const LETTERS: char = '\u{E8D2}';
     pub const SMALLER: char = '\u{E8E7}';
     pub const LARGER: char = '\u{E8E8}';

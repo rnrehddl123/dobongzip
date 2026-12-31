@@ -1088,26 +1088,7 @@ pub fn modify(
     progress: &Arc<Progress>,
 ) -> Result<Modified> {
     let info = archive.info.clone();
-    let kind = match info.format.as_str() {
-        "zip" => Kind::Zip,
-        "7z" => Kind::SevenZip,
-        _ => return Err(Error::Other(tr("ZIP과 7z 파일만 수정할 수 있습니다.", "Only ZIP and 7z files can be changed.").into())),
-    };
-    if info.is_split() {
-        return Err(Error::Other(tr("분할 압축파일은 수정할 수 없습니다.", "Split archives cannot be changed.").into()));
-    }
-    // Otherwise this would only turn out at the very end.
-    if info.path.metadata().is_ok_and(|m| m.permissions().readonly()) {
-        return Err(Error::Other(tr("읽기 전용 파일입니다. 파일 속성에서 '읽기 전용'을 풀고 다시 시도하세요.", "The file is read-only. Turn off ‘Read-only’ in its properties and try again.").into()));
-    }
-    // Two windows that change the same archive take turns. The second one then finds out that its list is out of date.
-    let place = info.path.canonicalize().unwrap_or_else(|_| info.path.clone()).to_string_lossy().to_lowercase();
-    let turn = util::Exclusive::take(&format!("edit-{:x}", util::fnv1a(place.as_bytes())), || progress.control.proceed());
-    let Some(_turn) = turn else {
-        return Err(if progress.control.is_cancelled() { Error::Cancelled } else { Error::Other(tr("압축파일을 바꿀 차례를 얻지 못했습니다.", "The archive is busy, so it could not be changed.").into()) });
-    };
-    archive.check_file()?;
-    archive.check_items()?;
+    let (kind, _turn) = begin_change(&archive, progress)?;
     let folder = folder.trim_matches('/');
     let prefix = if folder.is_empty() { String::new() } else { format!("{}\\", folder.replace('/', "\\")) };
     let mut itself = Itself { place: Protected::default(), size: info.packed_size };
@@ -1130,7 +1111,7 @@ pub fn modify(
 
     let writer = Writer::SevenZip(handler);
     let changes = Arc::new(changes);
-    let Written { mut parts, taken } = write_archive(&writer, changes.clone(), &options, progress, &mut failures)?;
+    let Written { parts, taken } = write_archive(&writer, changes.clone(), &options, progress, &mut failures)?;
     drop(writer);
     let changed: Vec<Problem> = changed_files(&changes, &taken).into_iter().map(|file| file.problem).collect();
     let is_replacement = |file: &&Problem| replacements.contains(&file.path);
@@ -1145,6 +1126,39 @@ pub fn modify(
         discard(parts, progress);
         return Err(Error::Other(reason));
     }
+    finish_change(archive, parts, progress)?;
+    Ok(Modified { failures, changed })
+}
+
+/// Makes sure that an archive can be changed and still is the one that its list was made of. Nobody else from here changes it until the
+/// result is dropped.
+fn begin_change(archive: &Archive, progress: &Progress) -> Result<(Kind, util::Exclusive)> {
+    let info = &archive.info;
+    let kind = match info.format.as_str() {
+        "zip" => Kind::Zip,
+        "7z" => Kind::SevenZip,
+        _ => return Err(Error::Other(tr("ZIP과 7z 파일만 수정할 수 있습니다.", "Only ZIP and 7z files can be changed.").into())),
+    };
+    if info.is_split() {
+        return Err(Error::Other(tr("분할 압축파일은 수정할 수 없습니다.", "Split archives cannot be changed.").into()));
+    }
+    // Otherwise this would only turn out at the very end.
+    if info.path.metadata().is_ok_and(|m| m.permissions().readonly()) {
+        return Err(Error::Other(tr("읽기 전용 파일입니다. 파일 속성에서 '읽기 전용'을 풀고 다시 시도하세요.", "The file is read-only. Turn off ‘Read-only’ in its properties and try again.").into()));
+    }
+    // Two windows that change the same archive take turns. The second one then finds out that its list is out of date.
+    let place = info.path.canonicalize().unwrap_or_else(|_| info.path.clone()).to_string_lossy().to_lowercase();
+    let turn = util::Exclusive::take(&format!("edit-{:x}", util::fnv1a(place.as_bytes())), || progress.control.proceed());
+    let Some(turn) = turn else {
+        return Err(if progress.control.is_cancelled() { Error::Cancelled } else { Error::Other(tr("압축파일을 바꿀 차례를 얻지 못했습니다.", "The archive is busy, so it could not be changed.").into()) });
+    };
+    archive.check_file()?;
+    archive.check_items()?;
+    Ok((kind, turn))
+}
+
+/// Puts what has been written for an archive in its place.
+fn finish_change(archive: Archive, mut parts: Vec<(File, PathBuf)>, progress: &Progress) -> Result<()> {
     // Nobody waits until all of it is on the disk. For a large archive, that takes several times as long as everything else, and it would
     // only help if the power fails in the next few seconds.
     let mut new = finish(parts.remove(0));
@@ -1152,7 +1166,138 @@ pub fn modify(
         progress.leave(take_back(vec![new]));
         return Err(error);
     }
-    Ok(Modified { failures, changed })
+    Ok(())
+}
+
+/// Something in an archive that can get another name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// By the number of its item. Several files can have the same path.
+    File(u32),
+    /// By its path with `/` separators, because not every folder has an item of its own.
+    Folder(String),
+}
+
+/// What belongs to an [`Entry`].
+struct Named<'a> {
+    /// The folders that it is in.
+    parents: Vec<&'a str>,
+    name: &'a str,
+    /// The file, or the folder with everything in it.
+    items: Vec<&'a Item>,
+}
+
+fn parts_of(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|part| !part.is_empty())
+}
+
+impl<'a> Named<'a> {
+    /// `None` if there is no such thing in the archive.
+    fn find(info: &'a ArchiveInfo, entry: &'a Entry) -> Option<Named<'a>> {
+        let (path, items) = match entry {
+            Entry::File(index) => {
+                let item = info.items.iter().find(|item| item.index == *index && !item.is_dir)?;
+                (item.path.as_str(), vec![item])
+            }
+            Entry::Folder(path) => {
+                let is_inside = |item: &&Item| {
+                    let mut parts = parts_of(&item.path);
+                    // A file can have the same name as the folder, and it is not a part of it.
+                    parts_of(path).all(|part| parts.next() == Some(part)) && (item.is_dir || parts.next().is_some())
+                };
+                (path.as_str(), info.items.iter().filter(is_inside).collect())
+            }
+        };
+        let mut parents: Vec<&str> = parts_of(path).collect();
+        let name = parents.pop().filter(|_| !items.is_empty())?;
+        Some(Named { parents, name, items })
+    }
+
+    /// Whether something else in the same folder is called that already. For Windows, capital letters make no difference.
+    fn is_taken(&self, info: &ArchiveInfo, name: &str) -> bool {
+        // Those from a Mac may be written in another way.
+        let key = |name: &str| names::compose_hangul(name.to_string()).to_lowercase();
+        let own: HashSet<u32> = self.items.iter().map(|item| item.index).collect();
+        let (parents, name): (Vec<String>, String) = (self.parents.iter().map(|part| key(part)).collect(), key(name));
+        info.items.iter().filter(|item| !own.contains(&item.index)).any(|item| {
+            let mut parts = parts_of(&item.path);
+            let is_near = parents.iter().zip(&self.parents).all(|(key_of_it, part)| parts.next().is_some_and(|other| other == *part || key(other) == *key_of_it));
+            is_near && parts.next().is_some_and(|other| key(other) == name)
+        })
+    }
+
+    /// The path of one of its items, with backslashes, as soon as this one has another name. The rest is written as before.
+    fn renamed(&self, path: &str, name: &str) -> String {
+        let mut depth = 0;
+        let part = |part| {
+            depth += !str::is_empty(part) as usize;
+            if !part.is_empty() && depth == self.parents.len() + 1 { name } else { part }
+        };
+        path.split('/').map(part).collect::<Vec<_>>().join("\\")
+    }
+}
+
+/// Why something in an archive cannot be called `name`. It may differ from the old name only in its capital letters.
+pub fn rename_problem(info: &ArchiveInfo, entry: &Entry, name: &str) -> Option<Text> {
+    const TAKEN: Text = Text("같은 이름의 항목이 이미 있습니다", "Something else already has this name");
+    names::name_problem(name).or_else(|| Named::find(info, entry).is_some_and(|named| named.is_taken(info, name)).then_some(TAKEN))
+}
+
+/// Gives a file or a folder in an archive another name. Nothing is compressed again, and everything else that is known about it stays.
+/// The original is only replaced once the new version is complete, with the same precautions as in [`modify`].
+pub fn rename(archive: Archive, entry: &Entry, name: &str, progress: &Arc<Progress>) -> Result<()> {
+    let info = archive.info.clone();
+    if let Some(why) = rename_problem(&info, entry, name) {
+        return Err(Error::Other(format!("{}.\n{name}", why.get())));
+    }
+    if info.damaged || info.missing_volume.is_some() {
+        return Err(Error::Other(tr("손상된 압축파일은 수정할 수 없습니다.", "Damaged archives cannot be changed.").into()));
+    }
+    let (kind, _turn) = begin_change(&archive, progress)?;
+    let named = Named::find(&info, entry).ok_or(Error::Changed)?;
+    if named.name == name {
+        return Ok(());
+    }
+    if kind == Kind::Zip && loses_password_check(&archive, &named.items) {
+        return Err(Error::Other(tr("다른 프로그램이 옛 방식(ZipCrypto)으로 암호화한 파일이라 이름을 바꾸면 암호를 확인할 수 없게 됩니다. 압축파일을 바꾸지 않았습니다.", "Another program has encrypted this with the old method (ZipCrypto) in a way that its password could not be checked any more under another name. The archive was not changed.").into()));
+    }
+    let mut renamed: HashMap<u32, Renamed> = named.items.iter().map(|item| (item.index, Renamed::new(&archive, item, named.renamed(&item.path, name)))).collect();
+    let options = CreateOptions {
+        // Nothing gets encrypted but the list.
+        password: archive.password.clone().filter(|_| info.headers_encrypted),
+        encrypt_names: info.headers_encrypted,
+        // A 7z file keeps those that it has by itself.
+        all_times: kind == Kind::Zip && named.items.iter().any(|item| item.created.or(item.accessed).is_some()),
+        ..CreateOptions::new(info.path.clone(), kind)
+    };
+    let handler: IOutArchive = archive.handler().cast().map_err(|e| Error::from_hresult(e.code()))?;
+    configure(&handler, &options, compression_level(Level::Auto, kind, &[]))?;
+    // Not everything that 7-Zip counts is in the list, and that has to stay as well.
+    let mut count = 0;
+    let hr = unsafe { archive.handler().GetNumberOfItems(&mut count) };
+    if hr != S_OK {
+        return Err(Error::from_hresult(hr));
+    }
+    let changes = (0..count).map(|index| renamed.remove(&index).map_or(Change::Keep(index), Change::Rename)).collect();
+    let writer = Writer::SevenZip(handler);
+    let Written { parts, .. } = write_archive(&writer, Arc::new(changes), &options, progress, &mut Vec::new())?;
+    drop(writer);
+    finish_change(archive, parts, progress)
+}
+
+/// 7-Zip writes the length and the checksum of a renamed file in front of it, and no longer behind it. With the old encryption, that also
+/// says what a password is checked against: the checksum, or otherwise the time. So it would refuse the right one from then on.
+fn loses_password_check(archive: &Archive, items: &[&Item]) -> bool {
+    const ENCRYPTED: u16 = 1;
+    const SIZES_BEHIND: u16 = 1 << 3;
+    if !items.iter().any(|item| item.encrypted && !item.method.contains("AES")) {
+        return false;
+    }
+    // If nobody can tell, it is better to leave it alone.
+    let Some(directory) = archive.zip_directory() else { return true };
+    let flags: Vec<u16> = directory.entries().map(|entry| entry.flags).collect();
+    let is_affected = |item: &&Item| item.encrypted && !item.method.contains("AES") && flags.get(item.index as usize).is_none_or(|flags| flags & (ENCRYPTED | SIZES_BEHIND) == ENCRYPTED | SIZES_BEHIND);
+    items.iter().any(is_affected)
 }
 
 /// Puts the new version in the place of the old one.
@@ -1238,7 +1383,53 @@ fn find_replaced(present: &[&Item], found: &[Source]) -> Result<(HashSet<u32>, H
 
 enum Change {
     Keep(u32),
+    Rename(Renamed),
     Add(Source),
+}
+
+/// An item with another path. 7-Zip takes over the data, but asks for everything else again. Whatever it does not hear is gone.
+struct Renamed {
+    index: u32,
+    /// With backslashes.
+    path: String,
+    is_dir: bool,
+    attributes: Option<u32>,
+    created: Option<u64>,
+    accessed: Option<u64>,
+    modified: Option<u64>,
+    comment: Option<String>,
+}
+
+impl Renamed {
+    fn new(archive: &Archive, item: &Item, path: String) -> Renamed {
+        Renamed {
+            index: item.index,
+            path,
+            is_dir: item.is_dir,
+            // The list does not tell none from zero.
+            attributes: archive.property(item.index, pid::ATTRIB).as_u32(),
+            created: item.created,
+            accessed: item.accessed,
+            modified: item.modified,
+            comment: archive.property(item.index, pid::COMMENT).as_string().filter(|text| !text.is_empty()),
+        }
+    }
+
+    fn property(&self, id: u32) -> PropVar {
+        let time = |time: Option<u64>| time.map(PropVar::from_filetime);
+        let value = match id {
+            pid::PATH => Some(PropVar::from_text(&self.path)),
+            pid::IS_DIR => Some(PropVar::from_bool(self.is_dir)),
+            pid::ATTRIB => self.attributes.map(PropVar::from_u32),
+            pid::CTIME => time(self.created),
+            pid::ATIME => time(self.accessed),
+            pid::MTIME => time(self.modified),
+            pid::COMMENT => self.comment.as_deref().map(PropVar::from_text),
+            pid::IS_ANTI => Some(PropVar::from_bool(false)),
+            _ => None,
+        };
+        value.unwrap_or_default()
+    }
 }
 
 struct Written {
@@ -1682,13 +1873,14 @@ impl IArchiveUpdateCallback_Impl for UpdateCallback_Impl {
     unsafe fn GetUpdateItemInfo(&self, index: u32, new_data: *mut i32, new_props: *mut i32, in_archive: *mut u32) -> HRESULT {
         self.failure.guard_code(|| {
             let Some(change) = self.changes.get(index as usize) else { return E_INVALIDARG };
-            let (new, source) = match change {
-                Change::Keep(index) => (0, *index),
-                Change::Add(_) => (1, u32::MAX),
+            let (data, props, source) = match change {
+                Change::Keep(index) => (0, 0, *index),
+                Change::Rename(item) => (0, 1, item.index),
+                Change::Add(_) => (1, 1, u32::MAX),
             };
-            for target in [new_data, new_props] {
+            for (target, is_new) in [(new_data, data), (new_props, props)] {
                 if !target.is_null() {
-                    *target = new;
+                    *target = is_new;
                 }
             }
             if !in_archive.is_null() {
@@ -1701,6 +1893,7 @@ impl IArchiveUpdateCallback_Impl for UpdateCallback_Impl {
     unsafe fn GetProperty(&self, index: u32, prop: u32, value: *mut PropVar) -> HRESULT {
         self.failure.guard_code(|| {
             let result = match (self.changes.get(index as usize), prop) {
+                (Some(Change::Rename(item)), _) => item.property(prop),
                 (Some(Change::Add(source)), pid::PATH) => PropVar::from_text(&source.name),
                 (Some(Change::Add(source)), pid::IS_DIR) => PropVar::from_bool(source.is_dir),
                 (Some(Change::Add(source)), pid::SIZE) => PropVar::from_u64(source.size),
@@ -2451,6 +2644,36 @@ mod tests {
         // The second time, it is too late to cancel.
         assert_eq!(change(OLD_DRIVE, 2, |_, progress| progress.control.cancel()), (Ok(Modified::default()), both));
         assert_eq!(listing(&path).len(), 2);
+    }
+
+    /// The same goes for another name.
+    #[test]
+    fn a_name_that_comes_too_late_changes_nothing() {
+        let dir = Folder::new("late-rename");
+        let source = dir.write("in.bin", noise(50_000, 3));
+        for kind in [Kind::Zip, Kind::SevenZip] {
+            let path = create(std::slice::from_ref(&source), &CreateOptions::new(dir.0.join("x"), kind), &Arc::default()).unwrap().output;
+            let old = fs::read(&path).unwrap();
+            let change = |intruder: fn(&Path, &Progress)| {
+                let progress = Arc::<Progress>::default();
+                let (watched, at) = (progress.clone(), path.clone());
+                let archive = Archive::open(&path, &ArchiveOptions::default()).unwrap();
+                let intruder = move |name: &Path| if name == at { intruder(name, &watched) };
+                let result = with_intruder(intruder, || rename(archive, &Entry::File(0), "new.bin", &progress));
+                assert_eq!(*lock(&progress.left), []);
+                (result, dir.names())
+            };
+            let both = ["in.bin", "x"].map(str::to_string).to_vec();
+            assert_eq!(change(|_, progress| progress.control.cancel()), (Err(Error::Cancelled), both.clone()));
+            assert!(fs::read(&path).unwrap() == old);
+            let others = ["in.bin", "moved.bin", "x"].map(str::to_string).to_vec();
+            assert_eq!(change(|path, _| put_another(path, move_away)), (Err(Error::Changed), others));
+            assert!(fs::read(&path).unwrap().iter().all(|byte| *byte == b'x') && fs::read(dir.0.join("moved.bin")).unwrap() == old);
+            fs::rename(dir.0.join("moved.bin"), &path).unwrap();
+            assert_eq!(change(|_, _| ()), (Ok(()), both));
+            assert!(listing(&path)[0].starts_with("new.bin "));
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     /// What was empty when somebody looked into it can be a document a moment later.

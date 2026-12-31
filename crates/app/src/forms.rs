@@ -19,6 +19,7 @@ use crate::job::{extract_options, ExtractRequest, Request};
 use crate::licenses::Licenses;
 use crate::options::{For::Experts, Page};
 use crate::partsform::PartsForm;
+use crate::renameform::RenameForm;
 use crate::prompts::{choice_row, confirm, designs, notice, HEADING};
 use crate::settings::{Settings, Tab, SAME_NAMES};
 use crate::setupform::SetupForm;
@@ -44,6 +45,8 @@ pub enum Dialog {
     Licenses(Licenses),
     /// What is known about an archive.
     Info(Box<InfoForm>),
+    /// Another name for something in an archive.
+    Rename(Box<RenameForm>),
     /// Comes once, as long as nobody has chosen one.
     Design,
 }
@@ -88,6 +91,7 @@ impl Dialog {
             Dialog::Parts(form) => form.frame(ui, common.waker),
             Dialog::Licenses(licenses) => licenses.frame(ui).then_some(None),
             Dialog::Info(form) => form.frame(ui).then_some(None),
+            Dialog::Rename(form) => form.frame(ui),
             Dialog::Design => {
                 let (chosen, done) = designs(ui, common.config.design);
                 if chosen != common.config.design {
