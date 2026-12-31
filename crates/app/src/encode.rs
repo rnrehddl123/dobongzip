@@ -1,5 +1,5 @@
-//! Makes films, music and moving pictures of another format out of files in a folder, or cuts one piece out of them. ffmpeg does all of
-//! the work, and nothing in here knows anything about windows.
+//! Makes films, music and moving pictures of another format out of files in a folder or in an archive, or cuts one piece out of them. ffmpeg does
+//! all of the work, and nothing in here knows anything about windows.
 //!
 //! The original is only ever read, and ffmpeg gets it from [`Server`] without hearing its name. A new file has a name that means nothing until it
 //! is complete. Nothing that is there already is replaced, and nothing in here is written down anywhere.
@@ -10,14 +10,14 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use crate::chan::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dz_engine::error::os_message;
 use dz_engine::lang::tr;
 use dz_engine::streams::{lock, open_shared, Files, ReadAt};
-use dz_engine::{names, trf, util, Control, Error, Result};
+use dz_engine::{names, trf, util, ArchiveInfo, Control, Error, Result};
 
 use crate::config::Config;
 use crate::containers::{boxes, bytes};
@@ -28,9 +28,113 @@ use crate::gfx::Pixels;
 use crate::imageinfo::Found;
 use crate::loopback::Server;
 use crate::session::Session;
-use crate::stream::{stopped, Source, HEARS_AFTER, PATIENT};
+use crate::stream::{stopped, MediaStream, Source, HEARS_AFTER, PATIENT};
 #[cfg(test)]
 use crate::tree;
+
+// ---- where it comes from ----
+
+/// What is made into something else.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaSource {
+    File(PathBuf),
+    /// It is unpacked while it is read, and never has to be extracted before.
+    Archive(ArchiveSource),
+}
+
+/// A file in an archive.
+#[derive(Clone)]
+pub struct ArchiveSource {
+    pub archive: Arc<ArchiveInfo>,
+    pub index: u32,
+    /// Without the folders in front of it.
+    pub name: String,
+    /// As far as the archive knows it.
+    pub size: Option<u64>,
+    /// Never leaves the memory.
+    pub password: Option<String>,
+    /// So much of it stays in memory at most, see [`MediaStream::of_item`].
+    pub memory_limit: u64,
+    /// Where the new file goes if nobody says anything else. That is next to the archive, unless the archive itself lies in another one.
+    pub folder: PathBuf,
+}
+
+impl ArchiveSource {
+    /// `None` if there is no such file in there.
+    pub fn new(archive: Arc<ArchiveInfo>, index: u32, password: Option<String>, memory_limit: u64) -> Option<ArchiveSource> {
+        let item = archive.items.iter().find(|item| item.index == index && !item.is_dir)?;
+        let (name, size) = (item.name().to_string(), item.size);
+        let folder = archive.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        Some(ArchiveSource { archive, index, name, size, password, memory_limit, folder })
+    }
+
+    fn date(&self) -> Option<SystemTime> {
+        const TO_1970: u64 = 116_444_736_000_000_000;
+        let since = self.archive.items.iter().find(|item| item.index == self.index)?.modified?.checked_sub(TO_1970)?;
+        UNIX_EPOCH.checked_add(Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100))
+    }
+}
+
+/// Says nothing about the password but that there is one, because nobody knows where this is written to.
+impl std::fmt::Debug for ArchiveSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut all = f.debug_struct("ArchiveSource");
+        all.field("archive", &self.archive.path).field("index", &self.index).field("name", &self.name).field("size", &self.size);
+        all.field("has_password", &self.password.is_some()).field("memory_limit", &self.memory_limit).field("folder", &self.folder).finish()
+    }
+}
+
+/// The same file in the same archive as somebody has looked at it.
+impl PartialEq for ArchiveSource {
+    fn eq(&self, other: &ArchiveSource) -> bool {
+        let rest = |own: &ArchiveSource| (own.index, own.size, own.memory_limit);
+        Arc::ptr_eq(&self.archive, &other.archive) && rest(self) == rest(other) && self.name == other.name && self.password == other.password && self.folder == other.folder
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for MediaSource {
+    fn from(path: &str) -> MediaSource {
+        MediaSource::File(path.into())
+    }
+}
+
+impl From<PathBuf> for MediaSource {
+    fn from(path: PathBuf) -> MediaSource {
+        MediaSource::File(path)
+    }
+}
+
+impl MediaSource {
+    /// What people call it, without any folder.
+    pub fn name(&self) -> String {
+        match self {
+            MediaSource::File(path) => path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+            MediaSource::Archive(packed) => packed.name.clone(),
+        }
+    }
+
+    /// Where it lies, for whoever wants to read that. A file in an archive has the name of the archive in front of its own.
+    pub fn path(&self) -> PathBuf {
+        match self {
+            MediaSource::File(path) => path.clone(),
+            MediaSource::Archive(packed) => {
+                let mut path = packed.archive.path.clone().into_os_string();
+                path.push("\\");
+                path.push(&packed.name);
+                path.into()
+            }
+        }
+    }
+
+    /// Where the new file goes if nobody says anything else. Never into the archive.
+    pub fn folder(&self) -> Option<&Path> {
+        match self {
+            MediaSource::File(path) => path.parent(),
+            MediaSource::Archive(packed) => Some(&packed.folder),
+        }
+    }
+}
 
 // ---- what somebody can choose ----
 
@@ -541,8 +645,14 @@ pub struct ProbeInfo {
 
 /// Looks into a file. Most of them say enough about themselves. ffmpeg is only asked about the others, if it is there. May take a
 /// moment, so this belongs on a thread of its own. After `stop` was cancelled, nothing of what it says counts.
+pub fn probe_source_with(source: &MediaSource, stop: &Control) -> ProbeInfo {
+    Original::of(source, stop).map(|original| original.look_with(&|| ffmpeg::find(Config::load().ffmpeg_path.as_deref()), stop)).unwrap_or_default()
+}
+
+/// The same for a file in a folder.
+#[cfg(test)]
 pub fn probe_media_with(path: &Path, stop: &Control) -> ProbeInfo {
-    Original::open(path).map(|original| original.look_with(&|| ffmpeg::find(Config::load().ffmpeg_path.as_deref()), stop)).unwrap_or_default()
+    probe_source_with(&MediaSource::File(path.into()), stop)
 }
 
 impl ProbeInfo {
@@ -680,29 +790,38 @@ fn is_wave(start: &[u8; 12]) -> bool {
     matches!(start, [b'R', b'I' | b'F', b'F' | b'6', b'F' | b'4', _, _, _, _, b'W', b'A', b'V', b'E'])
 }
 
-/// The file that is made into something else. As long as it is open, nobody can write to it.
+/// The file that is made into something else. As long as it is open, nobody can write to it, or to the archive that it is read from.
 struct Original {
     source: Arc<Held>,
+    /// Windows takes it as the name of a file, whatever an archive says.
     name: String,
     bytes: u64,
     date: Option<SystemTime>,
 }
 
 struct Held {
-    file: Files,
+    body: Body,
     /// Without anything to read, ffmpeg has nothing to do.
     is_paused: AtomicBool,
 }
 
+enum Body {
+    File(Files),
+    Packed(MediaStream),
+}
+
 impl Held {
     fn of(file: File) -> io::Result<Held> {
-        Ok(Held { file: Files::from_file(file)?, is_paused: AtomicBool::new(false) })
+        Ok(Held { body: Body::File(Files::from_file(file)?), is_paused: AtomicBool::new(false) })
     }
 }
 
 impl Source for Held {
     fn size(&self) -> Option<u64> {
-        Some(self.file.size())
+        match &self.body {
+            Body::File(file) => Some(file.size()),
+            Body::Packed(stream) => stream.size(),
+        }
     }
 
     fn read_at(&self, buffer: &mut [u8], at: u64, stop: &AtomicBool) -> io::Result<usize> {
@@ -712,9 +831,13 @@ impl Source for Held {
             }
             std::thread::sleep(HEARS_AFTER);
         }
+        let file = match &self.body {
+            Body::File(file) => file,
+            Body::Packed(stream) => return stream.read_at(buffer, at, stop),
+        };
         let mut done = 0;
         while done < buffer.len() {
-            match self.file.read_at(&mut buffer[done..], at + done as u64) {
+            match file.read_at(&mut buffer[done..], at + done as u64) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -725,7 +848,65 @@ impl Source for Held {
     }
 }
 
+/// What is still on its way out of an archive is only waited for until somebody cancels `stop`.
+struct Awaited<'a> {
+    source: &'a Held,
+    stop: &'a Control,
+}
+
+/// So long, one waits before looking again whether there is more.
+const NAP: Duration = Duration::from_millis(5);
+
+impl Source for Awaited<'_> {
+    fn size(&self) -> Option<u64> {
+        self.source.size()
+    }
+
+    fn read_at(&self, buffer: &mut [u8], at: u64, stop: &AtomicBool) -> io::Result<usize> {
+        if let Body::Packed(stream) = &self.source.body {
+            let end = at.saturating_add(buffer.len() as u64).min(stream.size().unwrap_or(u64::MAX));
+            while stream.available() < end && !stream.is_complete() {
+                if self.stop.is_cancelled() {
+                    return Err(stopped());
+                }
+                std::thread::sleep(NAP);
+            }
+        }
+        self.source.read_at(buffer, at, stop)
+    }
+}
+
 impl Original {
+    fn of(source: &MediaSource, stop: &Control) -> Result<Original> {
+        let packed = match source {
+            MediaSource::File(path) => return Original::open(path),
+            MediaSource::Archive(packed) => packed,
+        };
+        let stream = MediaStream::of_item(&packed.archive, packed.index, packed.password.clone(), packed.memory_limit);
+        // Nobody can go to another place in a film without an end, and some archives only know it when everything is unpacked.
+        let bytes = loop {
+            match stream.size() {
+                Some(bytes) => break bytes,
+                None if stop.is_cancelled() => return Err(Error::Cancelled),
+                None => std::thread::sleep(NAP),
+            }
+        };
+        let name = Some(names::safe_components(&packed.name).join("_")).filter(|name| !name.is_empty()).unwrap_or("media".into());
+        let source = Arc::new(Held { body: Body::Packed(stream), is_paused: AtomicBool::new(false) });
+        Ok(Original { source, name, bytes, date: packed.date() })
+    }
+
+    /// Why not everything has come out of the archive, as far as that is known by now. What nobody has needed is only waited for with
+    /// `to_the_end`.
+    fn trouble(&self, to_the_end: bool, stop: &Control) -> Option<Error> {
+        let Body::Packed(stream) = &self.source.body else { return None };
+        // Only behind the last byte, it shows whether all of them were right.
+        while !stream.is_complete() && !stop.is_cancelled() && (to_the_end || stream.available() >= self.bytes) {
+            std::thread::sleep(NAP);
+        }
+        stream.failure()
+    }
+
     fn open(path: &Path) -> Result<Original> {
         let failed = |e: io::Error| Error::io(tr("파일을 열지", "open the file"), path, &e);
         let file = open_shared(path).map_err(failed)?;
@@ -747,7 +928,7 @@ impl Original {
 
     /// Whoever cancels `stop` does not have to wait for ffmpeg, and gets less than there is.
     fn look_with(&self, find: &dyn Fn() -> Option<PathBuf>, stop: &Control) -> ProbeInfo {
-        let source = &*self.source;
+        let source = &Awaited { source: &self.source, stop };
         let start: [u8; 12] = bytes(source, 0).unwrap_or_default();
         let mut info = if start.starts_with(b"GIF8") {
             let mut data = util::try_vec(self.bytes as usize).unwrap_or_default();
@@ -1647,30 +1828,40 @@ pub struct EncodeOutput {
 }
 
 /// Makes the new file. Whoever stops it with `control` gets [`Error::Cancelled`], and nothing is left of it then.
-pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
-    encode_with(tool, source, options, &|| working_gpu(tool, options.codec, control), control, on_progress)
+pub fn encode_source(tool: &Path, source: &MediaSource, options: &EncodeOptions, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
+    encode_source_with(tool, source, options, &|| working_gpu(tool, options.codec, control), control, on_progress)
 }
 
 /// `gpu` says which encoder of the graphics card there is, and is only asked if one is wanted.
-fn encode_with(tool: &Path, source: &Path, options: &EncodeOptions, gpu: &dyn Fn() -> Option<&'static str>, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
+fn encode_source_with(tool: &Path, source: &MediaSource, options: &EncodeOptions, gpu: &dyn Fn() -> Option<&'static str>, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
     if control.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let original = Original::open(source)?;
+    let original = Original::of(source, control)?;
     let info = original.look_with(&|| Some(tool.to_path_buf()), control);
+    // With a wrong password, or if the archive is damaged, nobody can recognize what comes out of it.
+    let trouble = original.trouble(info.kind.is_none(), control);
     if control.is_cancelled() {
         return Err(Error::Cancelled);
+    }
+    if let Some(e) = trouble {
+        return Err(e);
     }
     let plan = Plan::new(options, &info).map_err(Error::Other)?;
-    let folder = options.output_dir.as_deref().or(source.parent()).unwrap_or(Path::new("."));
+    let folder = options.output_dir.as_deref().or(source.folder()).unwrap_or(Path::new("."));
     let work = Work { tool, original: &original, server: original.serve()?, plan: &plan, partial: Partial::new(folder)?, control };
     let may_copy = plan.may_copy();
-    let (made, was_copied) = match may_copy.then(|| work.make(Way { copies: true, ..Default::default() }, on_progress)) {
-        Some(Ok(made)) => (made, !plan.packs_only_sound(Way { copies: true, ..Default::default() })),
-        Some(Err(e)) if work.is_hopeless(&e) => return Err(e),
+    let result = match may_copy.then(|| work.make(Way { copies: true, ..Default::default() }, on_progress)) {
+        Some(Ok(made)) => Ok((made, !plan.packs_only_sound(Way { copies: true, ..Default::default() }))),
+        Some(Err(e)) if work.is_hopeless(&e) => Err(e),
         // Some old files cannot be copied into a new one, because their pictures have no times.
-        _ => (work.anew(if plan.may_use_gpu() { gpu() } else { None }, on_progress)?, false),
+        _ => work.anew(if plan.may_use_gpu() { gpu() } else { None }, on_progress).map(|made| (made, false)),
     };
+    // ffmpeg takes what is missing for the end, or complains about something that only follows from it.
+    if let Some(e) = original.trouble(false, control).filter(|_| !control.is_cancelled()) {
+        return Err(e);
+    }
+    let (made, was_copied) = result?;
     let Work { partial, server, .. } = work;
     drop(server);
     let bytes = partial.path.metadata().map_or(0, |about| about.len());
@@ -1693,6 +1884,17 @@ fn encode_with(tool: &Path, source: &Path, options: &EncodeOptions, gpu: &dyn Fn
 fn too_large(options: &EncodeOptions, bytes: u64) -> Option<String> {
     let most = options.target_mb.filter(|most| options.preset.is_mp4() && bytes > megabytes(*most))?;
     Some(trf!("{most} MB에 맞추려고 했지만 조금 넘었습니다. 꼭 맞춰야 하면 더 작은 용량으로 다시 변환해 주세요.", "It was meant to have {most} MB at most, but is a little larger. If that matters, convert it again with a smaller size."))
+}
+
+/// The same for a file in a folder.
+#[cfg(test)]
+pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
+    encode_source(tool, &MediaSource::File(source.into()), options, control, on_progress)
+}
+
+#[cfg(test)]
+fn encode_with(tool: &Path, source: &Path, options: &EncodeOptions, gpu: &dyn Fn() -> Option<&'static str>, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
+    encode_source_with(tool, &MediaSource::File(source.into()), options, gpu, control, on_progress)
 }
 
 struct Work<'a> {
@@ -2126,6 +2328,9 @@ fn straighten(pixels: &mut [u8]) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    use dz_engine::create::{CreateOptions, Kind as Format, Level};
+    use dz_engine::{Archive, OpenOptions};
 
     use crate::stream::tests::Folder;
 
@@ -3642,6 +3847,209 @@ pub mod tests {
         assert!(work.make(Way::default(), &mut |_| {}).unwrap_err().to_string().contains("끝까지 읽지"));
         drop(work);
         assert_eq!(names_in(&folder), ["a.mkv"]);
+    }
+
+    // ---- out of archives ----
+
+    /// The file with this name in the archive, whatever folder it is in.
+    pub fn packed(path: &Path, name: &str, password: Option<&str>) -> ArchiveSource {
+        let info = Archive::open(path, &OpenOptions { password: password.map(String::from), ..Default::default() }).unwrap().info.clone();
+        let index = info.items.iter().find(|item| item.name() == name).unwrap().index;
+        ArchiveSource::new(info, index, password.map(String::from), 1 << 30).unwrap()
+    }
+
+    fn convert_packed(tool: &Path, source: &ArchiveSource, options: &EncodeOptions) -> Result<EncodeOutput> {
+        encode_source(tool, &MediaSource::Archive(source.clone()), options, &Control::default(), &mut |_| {})
+    }
+
+    /// Films and music, all of them and parts of them, just as if they lay in a folder.
+    fn check_packed(name: &str, kind: Format, password: Option<&str>, is_direct: bool, change: impl FnOnce(&mut CreateOptions)) {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let (plain, folder) = (Folder::new("encode-plain"), Folder::new("encode-packed"));
+        let film = sample(&tool, &plain, "도봉산.mkv");
+        // The list of what is in it stands at its end.
+        let late = make(&tool, &plain, "late.mp4", &format!("-i {} -c copy", film.display())).unwrap();
+        let song = make(&tool, &plain, "노래.flac", &format!("{SOUND} -ar 44100 -ac 2")).unwrap();
+        let sources = [&film, &late, &song].map(|file| folder.write(&format!("속/{}", file.file_name().unwrap().to_str().unwrap()), std::fs::read(file).unwrap()));
+        let path = folder.pack(&[sources[0].parent().unwrap().to_path_buf()], name, kind, |o| {
+            o.password = password.map(String::from);
+            change(o);
+        });
+        util::remove_tree(&folder.0.join("속")).unwrap();
+        let (before, date) = (std::fs::read(&path).unwrap(), path.metadata().unwrap().modified().unwrap());
+        let other = folder.0.join("다른 곳");
+        std::fs::create_dir(&other).unwrap();
+
+        let of = |preset, trim, fast_copy, output_dir: Option<&PathBuf>| EncodeOptions { trim, fast_copy, output_dir: output_dir.cloned(), ..EncodeOptions::new(preset) };
+        let cases = [
+            (&film, of(Preset::Mp4Compat, None, false, None), 12.0),
+            (&film, of(Preset::Mp4Compat, cut(6.5, 9.5), false, Some(&other)), 3.0),
+            (&film, of(Preset::AudioMp3, cut(2.0, None), false, None), 10.0),
+            (&film, of(Preset::Gif, cut(1.0, 2.0), false, None), 1.0),
+            (&late, of(Preset::Mp4Compat, cut(6.0, 9.0), true, Some(&other)), 5.0),
+            (&song, of(Preset::AudioMp3, None, false, Some(&other)), 12.0),
+            (&song, of(Preset::AudioM4a, cut(3.0, 7.0), false, None), 4.0),
+        ];
+        let mut expected = [Vec::new(), Vec::new()];
+        for (file, options, seconds) in cases {
+            let source = packed(&path, file.file_name().unwrap().to_str().unwrap(), password);
+            let stream = MediaStream::of_item(&source.archive, source.index, source.password.clone(), 1 << 30);
+            assert_eq!(stream.is_direct(), is_direct, "{name}");
+            drop(stream);
+            let found = Original::of(&MediaSource::Archive(source.clone()), &Control::default()).unwrap().look(&|| Some(tool.clone()));
+            let (wanted, plain) = (info(&tool, file), convert(&tool, file, &EncodeOptions { output_dir: None, ..options.clone() }).unwrap());
+            assert_eq!((found.kind, found.duration, found.video_codec, found.audio_codec, found.can_fast_copy, found.bytes), (wanted.kind, wanted.duration, wanted.video_codec, wanted.audio_codec, wanted.can_fast_copy, wanted.bytes));
+            let done = convert_packed(&tool, &source, &options).unwrap_or_else(|e| panic!("{name} {options:?}: {e}"));
+            // The same name, the same contents, and next to the archive unless somebody has chosen another place.
+            let made = done.path.file_name().unwrap().to_str().unwrap().to_string();
+            assert_eq!((done.path.parent().unwrap(), Some(made.as_str())), (options.output_dir.as_deref().unwrap_or(&folder.0), plain.path.file_name().unwrap().to_str()));
+            assert_eq!((done.source_bytes, done.was_copied, done.keyframe_note, done.is_short), (plain.source_bytes, plain.was_copied, plain.keyframe_note, false), "{name} {options:?}");
+            assert_eq!(done.bytes, done.path.metadata().unwrap().len());
+            lasts(&tool, &done.path, seconds, 0.15);
+            if !options.preset.is_sound() {
+                assert!(difference(&picture(&tool, &done.path, 0.5), &picture(&tool, &plain.path, 0.5)) < 1.0, "{name} {options:?}");
+            }
+            let old = |path: &Path| path.metadata().unwrap().modified().unwrap();
+            let apart = old(&done.path).max(old(file)).duration_since(old(&done.path).min(old(file))).unwrap();
+            assert!(done.path.is_file() && apart < Duration::from_secs(60), "{apart:?}");
+            expected[options.output_dir.is_some() as usize].push(made);
+        }
+        // Nothing was written into the archive, and nothing else was left behind.
+        assert!(std::fs::read(&path).unwrap() == before && path.metadata().unwrap().modified().unwrap() == date);
+        expected[0].extend([name.to_string(), "다른 곳".into()]);
+        expected.iter_mut().for_each(|names| names.sort());
+        let there = |folder: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!([there(&folder.0), there(&other)], expected);
+        // Nobody holds on to it any more.
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn what_a_zip_file_stores_is_converted_in_place() {
+        check_packed("stored.zip", Format::Zip, None, true, |o| o.level = Level::Store);
+    }
+
+    #[test]
+    fn what_a_zip_file_has_packed_is_converted_as_well() {
+        check_packed("deflated.zip", Format::Zip, None, false, |o| o.level = Level::Fast);
+    }
+
+    #[test]
+    fn what_a_zip_file_hides_is_converted_with_its_password() {
+        check_packed("secret.zip", Format::Zip, Some("key1"), false, |o| o.level = Level::Store);
+    }
+
+    #[test]
+    fn what_lies_behind_other_files_is_converted_as_well() {
+        check_packed("solid.7z", Format::SevenZip, Some("key1"), false, |o| o.level = Level::Fast);
+    }
+
+    #[test]
+    fn gifs_in_archives_become_films_if_they_move() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-packed-gif");
+        let gifs = [("moving.gif", "-f lavfi -i testsrc2=s=101x75:r=10:d=2"), ("still.gif", "-f lavfi -i color=s=64x48 -frames:v 1")].map(|(name, how)| make(&tool, &folder, name, how).unwrap());
+        for (name, level) in [("a.zip", Level::Store), ("b.zip", Level::Fast)] {
+            let path = folder.pack(&gifs, name, Format::Zip, |o| o.level = level);
+            let moving = packed(&path, "moving.gif", None);
+            let found = probe_source_with(&MediaSource::Archive(moving.clone()), &Control::default());
+            assert!(found.is_animated_gif && found.size == Some((100, 74)) && (found.duration.unwrap() - 2.0).abs() < 0.01, "{found:?}");
+            let done = convert_packed(&tool, &moving, &EncodeOptions::new(Preset::Mp4Compat)).unwrap();
+            lasts(&tool, &done.path, 2.0, 0.11);
+            let still = packed(&path, "still.gif", None);
+            assert!(convert_packed(&tool, &still, &EncodeOptions::new(Preset::Mp4Compat)).unwrap_err().to_string().contains("변환할 수 있는"));
+        }
+        assert_eq!(names_in(&folder), ["a.zip", "b.zip", "moving (2).mp4", "moving.gif", "moving.mp4", "still.gif"]);
+    }
+
+    /// Whoever hears of it can do something about it, instead of being told that it is no film.
+    #[test]
+    fn it_is_told_what_is_wrong_with_an_archive() {
+        let folder = Folder::new("encode-packed-wrong");
+        let data = [b"\x1A\x45\xDF\xA3", &crate::stream::tests::film(300_000)[..]].concat();
+        let film = folder.write("a.mkv", &data);
+        let nobody = Path::new(r"Q:\ffmpeg.exe");
+        let options = EncodeOptions::new(Preset::Mp4Compat);
+        let secret = folder.pack(std::slice::from_ref(&film), "secret.zip", Format::Zip, |o| o.password = Some("right".into()));
+        let source = packed(&secret, "a.mkv", Some("right"));
+        for (password, wanted) in [(Some("wrong"), Error::WrongPassword), (None, Error::PasswordRequired)] {
+            let error = convert_packed(nobody, &ArchiveSource { password: password.map(String::from), ..source.clone() }, &options).unwrap_err();
+            assert!(error == wanted || error == Error::WrongPassword, "{password:?}: {error:?}");
+        }
+        let mut broken = std::fs::read(folder.pack(std::slice::from_ref(&film), "good.zip", Format::Zip, |o| o.level = Level::Fast)).unwrap();
+        broken[100_000] ^= 0x55;
+        assert_eq!(convert_packed(nobody, &packed(&folder.write("broken.zip", broken), "a.mkv", None), &options), Err(Error::Corrupt));
+        // Another archive has taken its place since somebody has looked at the list.
+        let old = packed(&folder.0.join("good.zip"), "a.mkv", None);
+        std::fs::rename(folder.pack(&[folder.write("b.mkv", "x")], "new.zip", Format::Zip, |_| {}), folder.0.join("good.zip")).unwrap();
+        assert_eq!(convert_packed(nobody, &old, &options), Err(Error::Changed));
+        assert_eq!(names_in(&folder), ["a.mkv", "b.mkv", "broken.zip", "good.zip", "secret.zip"]);
+    }
+
+    #[test]
+    fn a_damaged_archive_makes_no_short_film() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-packed-torn");
+        let film = sample(&tool, &folder, "a.mkv");
+        let mut broken = std::fs::read(folder.pack(&[film], "a.zip", Format::Zip, |o| o.level = Level::Fast)).unwrap();
+        let middle = broken.len() * 2 / 3;
+        broken[middle..middle + 64].fill(0xA5);
+        let path = folder.write("a.zip", broken);
+        for preset in [Preset::Mp4Compat, Preset::Mp4Small, Preset::AudioMp3] {
+            assert_eq!(convert_packed(&tool, &packed(&path, "a.mkv", None), &EncodeOptions::new(preset)), Err(Error::Corrupt), "{preset:?}");
+        }
+        assert_eq!(names_in(&folder), ["a.mkv", "a.zip"]);
+    }
+
+    /// The film only begins at the end of what has to be unpacked, and nobody has to wait for that.
+    #[test]
+    fn unpacking_can_be_stopped() {
+        let folder = Folder::new("encode-packed-stop");
+        let film = [&16u32.to_be_bytes()[..], b"ftypisom\0\0\0\0", &60_000_000u32.to_be_bytes(), b"mdat", &crate::stream::tests::film(60_000_000)].concat();
+        let path = folder.pack(&[folder.write("a.mp4", film)], "a.7z", Format::SevenZip, |o| o.level = Level::Fast);
+        let source = MediaSource::Archive(packed(&path, "a.mp4", None));
+        for is_probe in [true, false] {
+            let (control, began) = (Control::default(), Instant::now());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(60));
+                    control.cancel();
+                });
+                if is_probe {
+                    assert_eq!(probe_source_with(&source, &control).kind, None);
+                } else {
+                    let result = encode_source(Path::new(r"Q:\ffmpeg.exe"), &source, &EncodeOptions::new(Preset::Mp4Compat), &control, &mut |_| panic!());
+                    assert_eq!(result, Err(Error::Cancelled));
+                }
+            });
+            assert!((Duration::from_millis(50)..Duration::from_millis(1500)).contains(&began.elapsed()), "{:?}", began.elapsed());
+        }
+        assert_eq!(names_in(&folder), ["a.7z", "a.mp4"]);
+    }
+
+    #[test]
+    fn a_file_in_an_archive_says_where_it_goes_and_keeps_its_password() {
+        let folder = Folder::new("encode-packed-names");
+        let path = folder.pack(&[folder.write("속/여행.mkv", "x").parent().unwrap().to_path_buf()], "묶음.zip", Format::Zip, |o| o.password = Some("hidden1".into()));
+        let packed = packed(&path, "여행.mkv", Some("hidden1"));
+        let source = MediaSource::Archive(packed.clone());
+        assert_eq!((source.name().as_str(), source.folder(), source.path()), ("여행.mkv", Some(folder.0.as_path()), path.join("여행.mkv")));
+        assert_eq!((packed.size, packed.password.as_deref()), (Some(1), Some("hidden1")));
+        assert!(!format!("{source:?}").contains("hidden1") && format!("{source:?}").contains("has_password: true"));
+        assert!(source == source.clone() && source != MediaSource::File(path.clone()) && source != MediaSource::Archive(ArchiveSource { password: None, ..packed.clone() }));
+        let folder_in_it = packed.archive.items.iter().find(|item| item.is_dir).map(|item| item.index);
+        assert!([folder_in_it, Some(999)].into_iter().flatten().all(|index| ArchiveSource::new(packed.archive.clone(), index, None, 1).is_none()));
+        // Whatever it is called in there, the new file gets a name that Windows can do something with.
+        for (name, wanted) in [("가:나?.mkv", "가_나_.mkv"), (r"..\..\밖.mkv", "밖.mkv"), ("..", "media"), ("CON.mkv", "_CON.mkv")] {
+            let source = MediaSource::Archive(ArchiveSource { name: name.into(), ..packed.clone() });
+            assert_eq!(Original::of(&source, &Control::default()).unwrap().name, wanted);
+        }
+        let plain = MediaSource::from("a.mp4");
+        assert_eq!((plain.name().as_str(), plain.folder(), plain.path()), ("a.mp4", Some(Path::new("")), PathBuf::from("a.mp4")));
     }
 
     #[test]

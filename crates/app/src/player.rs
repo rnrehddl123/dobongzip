@@ -6,7 +6,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use crate::chan::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use dz_engine::lang::{tr, Text};
@@ -22,6 +22,7 @@ use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watc
 use crate::config::{self, Config, Controls, MiddleClick};
 use crate::decode::ImagingThread;
 use crate::edit::Edit;
+use crate::encode::{ArchiveSource, MediaSource};
 use crate::facts::{self, Facts};
 use crate::factsview::{self, FactsView};
 use crate::filminfo::{Movie, Track};
@@ -119,6 +120,8 @@ pub struct Films {
     /// The archive that they are in, and whether that one lies in another archive itself.
     archive: Option<PathBuf>,
     is_inside: bool,
+    /// The folder of that archive, or of the outermost one around it.
+    home: Option<PathBuf>,
 }
 
 impl Films {
@@ -138,11 +141,11 @@ impl Films {
             };
             Some(Entry { name: found.name.clone(), size: found.size.unwrap_or(0), has_checksum, node: Some(*node), origin })
         };
-        let (archive, is_inside) = match place {
-            Place::Folder(_) => (None, false),
-            Place::Archive(bundle) => (Some(bundle.info.path.clone()), bundle.inside.is_some()),
+        let (archive, is_inside, home) = match place {
+            Place::Folder(_) => (None, false, None),
+            Place::Archive(bundle) => (Some(bundle.info.path.clone()), bundle.inside.is_some(), Some(bundle.home())),
         };
-        Films { entries: nodes.iter().filter_map(entry).collect(), archive, is_inside }
+        Films { entries: nodes.iter().filter_map(entry).collect(), archive, is_inside, home }
     }
 
     /// All films next to this one, and its position among them. If it is music, that is all music instead.
@@ -168,7 +171,7 @@ impl Films {
         entries.sort_by_cached_key(|entry| names::sort_key(&entry.name));
         let same = entries.iter().position(|entry| entry.name == opened);
         let at = same.or_else(|| entries.iter().position(|entry| entry.name.to_lowercase() == loosely)).ok_or(io::ErrorKind::NotFound)?;
-        Ok((Films { entries, archive: None, is_inside: false }, at))
+        Ok((Films { entries, archive: None, is_inside: false, home: None }, at))
     }
 }
 
@@ -188,7 +191,7 @@ type Outcome = Task<Result<(), String>>;
 /// it begins with the file or ends with it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvertLaunch {
-    pub path: PathBuf,
+    pub source: MediaSource,
     /// There are no pictures in it, whatever the file is called.
     pub is_music: bool,
     pub duration: Option<f64>,
@@ -227,7 +230,7 @@ impl Tools {
             convert: Arc::new(|launch, over| {
                 let kind = if launch.is_music { crate::mediaform::FormKind::Audio } else { crate::mediaform::FormKind::Video };
                 let trim = (launch.start.is_some() || launch.end.is_some()).then_some((launch.start, launch.end));
-                crate::mediaform::launch(vec![launch.path], kind, trim, launch.duration, over, None, &Config::load());
+                crate::mediaform::launch(vec![launch.source], kind, trim, launch.duration, over, None, &Config::load());
             }),
         }
     }
@@ -1096,17 +1099,26 @@ impl Player {
         }
     }
 
-    /// Something in an archive has to come out of it first.
+    /// What can be made into something else, whether it lies in a folder or in an archive. `None` if there is nothing to play at all.
+    fn source(&self) -> Option<MediaSource> {
+        match &self.entry().origin {
+            Origin::File(path) => (!path.as_os_str().is_empty()).then(|| MediaSource::File(path.clone())),
+            Origin::Item { info, index, password } => {
+                let packed = ArchiveSource::new(info.clone(), *index, password.clone(), self.config.video_room())?;
+                let folder = self.films.home.clone().unwrap_or(packed.folder);
+                Some(MediaSource::Archive(ArchiveSource { folder, ..packed }))
+            }
+        }
+    }
+
     fn can_convert(&self) -> bool {
-        self.path().is_some_and(|path| !path.as_os_str().is_empty())
+        self.source().is_some()
     }
 
     fn convert(&mut self, ui: &mut Ui) {
-        let Some(path) = self.path().filter(|_| self.can_convert()).map(Path::to_path_buf) else {
-            return self.say(ui, tr("압축을 푼 뒤 폴더에서 쓸 수 있습니다", "Extract it first, then use this in the folder"));
-        };
+        let Some(source) = self.source() else { return };
         self.playback.pause();
-        let launch = ConvertLaunch { path, is_music: self.is_song(), duration: self.playback.duration(), start: self.trim_start, end: self.trim_end };
+        let launch = ConvertLaunch { source, is_music: self.is_song(), duration: self.playback.duration(), start: self.trim_start, end: self.trim_end };
         let open = self.tools.convert.clone();
         ui.later(move |hwnd| open(launch, (!hwnd.0.is_null()).then_some(hwnd.0 as isize)));
     }
@@ -1771,17 +1783,12 @@ impl Player {
             items.push(MenuItem::new(command::FRAME_NEXT, None, next).hint("Ctrl+→").enabled(is_open));
         }
         items.push(MenuItem::separator());
-        // Something in an archive only says why it cannot be done.
         let can_convert = self.can_convert();
         if can_convert {
             items.push(MenuItem::new(command::MARK_START, None, tr("구간 시작 지정", "Set trim start")).hint("[").enabled(is_open));
             items.push(MenuItem::new(command::MARK_END, None, tr("구간 끝 지정", "Set trim end")).hint("]").enabled(is_open));
         }
-        let hint = match (can_convert, self.is_marked()) {
-            (false, _) => tr("압축을 푼 뒤에", "extract it first").to_string(),
-            (true, true) => self.marked_part(),
-            (true, false) => "[ · ]".to_string(),
-        };
+        let hint = if self.is_marked() { self.marked_part() } else { "[ · ]".to_string() };
         items.push(MenuItem::new(command::CONVERT, Some(icon::SAVE), tr("변환·구간 저장…", "Convert / Trim…")).hint(&hint).enabled(can_convert));
         if self.is_marked() {
             items.push(MenuItem::new(command::CLEAR_TRIM, None, tr("구간 표시 지우기", "Clear trim marks")).hint("\\"));
@@ -2599,9 +2606,14 @@ mod tests {
     }
 
     fn films_in(path: &Path) -> Films {
-        let info = Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
+        locked_films_in(path, None)
+    }
+
+    fn locked_films_in(path: &Path, password: Option<&str>) -> Films {
+        let password = password.map(String::from);
+        let info = Archive::open(path, &OpenOptions { password: password.clone(), ..Default::default() }).unwrap().info.clone();
         let (tree, store) = (Arc::new(Tree::build(&info)), Arc::new(Store::files(Vec::new())));
-        let bundle = Bundle { info, tree: tree.clone(), store, password: None, code_page: None, way: Vec::new(), inside: None, book: None };
+        let bundle = Bundle { info, tree: tree.clone(), store, password, code_page: None, way: Vec::new(), inside: None, book: None };
         // Never both of them, and films come first.
         let nodes = [tree.videos_below(0), tree.songs_below(0)].into_iter().find(|nodes| !nodes.is_empty()).unwrap_or_default();
         Films::of(&Place::Archive(Rc::new(bundle)), &nodes)
@@ -2848,7 +2860,7 @@ mod tests {
         if !ready() {
             return;
         }
-        let none = Films { entries: Vec::new(), archive: None, is_inside: false };
+        let none = Films { entries: Vec::new(), archive: None, is_inside: false, home: None };
         let mut stage = Stage::new(none, 3, &quiet(), no_tools());
         stage.until(|p| p.card().is_some());
         assert_eq!(stage.title_of_card(), "재생하지 못했습니다");
@@ -3690,11 +3702,11 @@ mod tests {
             stage.click(right - 40.0, top + 12.0 + 28.0 + 17.0);
             assert!(stage.player.jump.is_none() && stage.time() == 1.5, "{size:?}");
         }
-        // What is still packed only says so once.
+        // What is still packed has the same.
         let mut stage = Stage::new(packed(&dir, "모음"), 0, &quiet(), no_tools());
         stage.until(is_playing);
         let menu = menu_of(&mut stage);
-        assert_eq!([command::GO_TIME, command::CONVERT, command::MARK_START, command::MARK_END].map(|id| menu.has(id)), [true, true, false, false]);
+        assert_eq!([command::GO_TIME, command::CONVERT, command::MARK_START, command::MARK_END].map(|id| menu.has(id)), [true; 4]);
         drop(stage);
         end();
     }
@@ -3726,6 +3738,7 @@ mod tests {
         end();
     }
 
+    /// The same goes for one in an archive, which nobody has to extract for that.
     #[test]
     fn a_film_in_a_folder_can_be_converted() {
         if !ready() {
@@ -3743,35 +3756,80 @@ mod tests {
             std::mem::take(&mut *launched.lock().unwrap())
         };
 
-        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), tools.clone());
-        stage.until(is_playing);
-        let menu = menu_of(&mut stage);
-        assert!(menu.has(command::CONVERT) && !menu.has(command::CLEAR_TRIM) && stage.player.can_convert());
-        send(&mut stage, command::CONVERT);
-        assert!(stage.player.playback.is_paused());
-        let duration = stage.player.playback.duration();
-        let all = ConvertLaunch { path: film, is_music: false, duration, start: None, end: None };
-        assert_eq!((duration.is_some(), take(&mut stage)), (true, vec![all.clone()]));
-        mark_at(&mut stage, 0.5, VK_OEM_4);
-        mark_at(&mut stage, 1.5, VK_OEM_6);
-        assert!(menu_of(&mut stage).has(command::CLEAR_TRIM));
-        // It does not go on because of that if it stands still already.
-        send(&mut stage, command::CONVERT);
-        assert!(stage.player.playback.is_paused());
-        assert_eq!(take(&mut stage), [ConvertLaunch { start: Some(0.5), end: Some(1.5), ..all }]);
-        send(&mut stage, command::CLEAR_TRIM);
-        assert_eq!(marked(&stage), (Some("구간 표시를 지웠습니다"), None, None));
+        dir.write("노래/1.wav", tone(2));
+        let song = dir.0.join("노래/1.wav");
+        let secret = dir.pack(&[dir.0.join("모음")], "비밀.zip", Format::Zip, |o| (o.level, o.password) = (Level::Store, Some("key1".into())));
+        let cases = [
+            (Films::around(&film).unwrap().0, Some(film), false, None),
+            (packed(&dir, "모음"), None, false, None),
+            (locked_films_in(&secret, Some("key1")), None, false, Some("key1")),
+            (Films::around(&song).unwrap().0, Some(song), true, None),
+            (packed(&dir, "노래"), None, true, None),
+        ];
+        for (films, file, is_music, password) in cases {
+            let mut stage = Stage::new(films, 0, &quiet(), tools.clone());
+            stage.until(is_playing);
+            let menu = menu_of(&mut stage);
+            assert_eq!([command::CONVERT, command::MARK_START, command::MARK_END, command::CLEAR_TRIM].map(|id| menu.has(id)), [true, true, true, false]);
+            assert!(stage.player.can_convert());
+            send(&mut stage, command::CONVERT);
+            assert!(stage.player.playback.is_paused());
+            let duration = stage.player.playback.duration();
+            let launched = take(&mut stage);
+            let [all] = launched.as_slice() else { panic!("{launched:?}") };
+            assert_eq!((all.is_music, all.duration, all.start, all.end), (is_music, duration.filter(|d| *d > 1.5), None, None));
+            match (&all.source, file) {
+                (MediaSource::File(path), Some(file)) => assert_eq!(*path, file),
+                (MediaSource::Archive(packed), None) => {
+                    let item = packed.archive.items.iter().find(|item| item.index == packed.index).unwrap();
+                    assert_eq!((packed.name.as_str(), item.name(), packed.size, packed.password.as_deref()), (if is_music { "1.wav" } else { "1.mp4" }, packed.name.as_str(), item.size, password));
+                    // Next to the archive, and with as much memory as the player itself has.
+                    assert_eq!((&packed.folder, packed.memory_limit), (&dir.0, quiet().video_room()));
+                }
+                other => panic!("{other:?}"),
+            }
+            mark_at(&mut stage, 0.5, VK_OEM_4);
+            mark_at(&mut stage, 1.5, VK_OEM_6);
+            assert!(menu_of(&mut stage).has(command::CLEAR_TRIM));
+            // It does not go on because of that if it stands still already.
+            send(&mut stage, command::CONVERT);
+            assert!(stage.player.playback.is_paused());
+            let (_, start, end) = marked(&stage);
+            assert!(start.is_some_and(|start| (start - 0.5).abs() < 0.05) && end == Some(1.5), "{start:?} {end:?}");
+            assert_eq!(take(&mut stage), [ConvertLaunch { start, end, ..all.clone() }]);
+            send(&mut stage, command::CLEAR_TRIM);
+            assert_eq!(marked(&stage), (Some("구간 표시를 지웠습니다"), None, None));
+        }
 
-        // Out of an archive it has to come out first, and goes on until then.
-        let mut stage = Stage::new(packed(&dir, "모음"), 0, &quiet(), tools);
-        stage.until(is_playing);
-        assert!(menu_of(&mut stage).has(command::CONVERT) && !stage.player.can_convert());
+        // Without anything to play, there is nothing to convert either.
+        let none = Films { entries: Vec::new(), archive: None, is_inside: false, home: None };
+        let mut stage = Stage::new(none, 0, &quiet(), tools);
+        stage.until(|p| p.card().is_some());
+        assert!(!stage.player.can_convert());
         send(&mut stage, command::CONVERT);
-        let note = marked(&stage).0.map(str::to_owned);
-        assert_eq!((note.as_deref(), take(&mut stage)), (Some("압축을 푼 뒤 폴더에서 쓸 수 있습니다"), Vec::new()));
-        assert!(!stage.player.playback.is_paused());
+        assert_eq!(take(&mut stage), []);
         drop(stage);
         end();
+    }
+
+    /// Something in an archive that lies in another one goes to where the outer one is, and not to where the inner one has been put for a moment.
+    #[test]
+    fn what_is_converted_never_goes_to_a_temporary_folder() {
+        use crate::place::Inside;
+        use crate::session::{Session, WindowSession};
+        let dir = Folder::new("nested-convert");
+        let bundle = |path: &Path| {
+            let info = Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
+            Bundle { tree: Arc::new(Tree::build(&info)), info, store: Arc::new(Store::files(Vec::new())), password: None, code_page: None, way: Vec::new(), inside: None, book: None }
+        };
+        let outer = dir.pack(&[dir.write("a.mp4", "x")], "outer.zip", Format::Zip, |_| {});
+        let inner = dir.pack(&[dir.write("temp/a.mp4", "x")], "temp/inner.zip", Format::Zip, |_| {});
+        let inside = Inside { outer: Rc::new(bundle(&outer)), member: "inner.zip".into(), session: WindowSession::new(Session::new().unwrap()) };
+        for (bundle, folder) in [(bundle(&inner), dir.0.join("temp")), (Bundle { inside: Some(Rc::new(inside)), ..bundle(&inner) }, dir.0.clone())] {
+            assert_eq!(bundle.media(bundle.info.items[0].index, 1).unwrap().folder(), Some(folder.as_path()));
+            let nodes = bundle.tree.videos_below(0);
+            assert_eq!(Films::of(&Place::Archive(Rc::new(bundle)), &nodes).home, Some(folder));
+        }
     }
 
     /// What the line at the bottom looks like at that time, as red, green and blue.

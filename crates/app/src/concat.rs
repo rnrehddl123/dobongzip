@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use crate::chan::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -631,6 +631,7 @@ pub fn concat(tool: &Path, sources: &[PathBuf], options: &ConcatOptions, control
         was_copied,
         keyframe_note: false,
         is_short: plan.total.is_some_and(|total| seconds < total * 0.98 - 1.0),
+        note: None,
     })
 }
 

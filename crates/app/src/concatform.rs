@@ -832,6 +832,7 @@ fn job_of(request: JoinRequest) -> Request {
     let JoinRequest { sources, options, ffmpeg } = request;
     let first = sources.first().cloned().unwrap_or_default();
     let display_name = trf!("{} 외 {}개", "{} and {} more", name_of(&first), sources.len().saturating_sub(1));
+    let total_size: u64 = sources.iter().filter_map(|path| path.metadata().ok().map(|about| about.len())).sum();
     let runner = move |control: &Control, tick: &mut dyn FnMut(ConvertTick)| {
         let output = concat::concat(&ffmpeg, &sources, &options, control, &mut |progress| {
             let milliseconds = |seconds: f64| (seconds.max(0.0) * 1000.0) as u64;
@@ -846,7 +847,7 @@ fn job_of(request: JoinRequest) -> Request {
         let notes: Vec<&str> = notes.into_iter().flatten().collect();
         Ok(ConvertDone { output: output.path, source_bytes: output.source_bytes, output_bytes: output.bytes, note: (!notes.is_empty()).then(|| notes.join(" ")) })
     };
-    Request::Convert(ConvertRequest { source: first, display_name, runner: Arc::new(runner) })
+    Request::Convert(ConvertRequest { source: first, size: (total_size > 0).then_some(total_size), display_name, runner: Arc::new(runner) })
 }
 
 impl View for ConcatWindow {

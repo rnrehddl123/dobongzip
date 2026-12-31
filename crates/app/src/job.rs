@@ -137,10 +137,18 @@ pub struct ConvertDone {
 pub type ConvertRunner = Arc<dyn Fn(&Control, &mut dyn FnMut(ConvertTick)) -> std::result::Result<ConvertDone, String> + Send + Sync>;
 
 pub struct ConvertRequest {
-    /// Is only read.
+    /// Is only read. The name of a file in an archive stands behind that of the archive, so there is no such path on the disk.
     pub source: PathBuf,
+    /// Of a file in an archive, as far as that knows it. All others are asked themselves.
+    pub size: Option<u64>,
     pub display_name: String,
     pub runner: ConvertRunner,
+}
+
+impl ConvertRequest {
+    fn bytes(&self) -> u64 {
+        self.size.unwrap_or_else(|| size_of(&self.source))
+    }
 }
 
 pub enum Request {
@@ -181,7 +189,7 @@ impl Request {
     fn weight(&self) -> f64 {
         match self {
             Request::Create(_) => 1.0,
-            Request::Convert(c) => size_of(&c.source).max(64 << 10) as f64,
+            Request::Convert(c) => c.bytes().max(64 << 10) as f64,
             _ => VolumeSet::find(self.path()).total_size().max(64 << 10) as f64,
         }
     }
@@ -700,7 +708,7 @@ impl Job {
         let _gentle = Gentle::new();
         self.progress.start(WHOLE, 0);
         // A network or a cloud may take its time to answer.
-        let source_bytes = size_of(&request.source);
+        let source_bytes = request.bytes();
         self.change(|s| {
             s.phase = Phase::Converting;
             s.encoding = Encoding { source_bytes, speed: None };
@@ -1876,7 +1884,7 @@ pub mod tests {
 
     /// A file that is converted by whatever `runner` does.
     pub fn converting(source: &Path, runner: impl Fn(&Control, &mut dyn FnMut(ConvertTick)) -> std::result::Result<ConvertDone, String> + Send + Sync + 'static) -> Request {
-        Request::Convert(ConvertRequest { source: source.to_path_buf(), display_name: file_name(source), runner: Arc::new(runner) })
+        Request::Convert(ConvertRequest { source: source.to_path_buf(), size: None, display_name: file_name(source), runner: Arc::new(runner) })
     }
 
     /// Says that there is a new file, without making one.
@@ -1909,6 +1917,7 @@ pub mod tests {
         let path = output.clone();
         let request = ConvertRequest {
             source: source.clone(),
+            size: None,
             display_name: "여행 (구간)".into(),
             runner: Arc::new(move |control, tell| {
                 assert!(!control.is_cancelled());
@@ -1930,6 +1939,18 @@ pub mod tests {
         let state = job.state();
         assert_eq!((state.name.as_str(), state.phase, state.encoding.source_bytes, state.encoding.speed), ("여행 (구간)", Phase::Converting, 10, Some(2.4)));
         assert_eq!((job.fraction(), dir.read("여행.mkv").as_str()), (1.0, "0123456789"));
+    }
+
+    #[test]
+    fn a_file_in_an_archive_counts_for_as_much_as_it_is_itself() {
+        let dir = Folder::new();
+        let archive = dir.write("묶음.zip", &"x".repeat(1 << 20));
+        let large = |size| ConvertRequest { source: archive.join("여행.mkv"), size, display_name: "여행.mkv".into(), runner: Arc::new(|_, _| converted("여행.mp4", 5 << 20, 1, None)) };
+        assert_eq!([Some(5 << 20), None].map(|size| Request::Convert(large(size)).weight()), [(5 << 20) as f64, (64 << 10) as f64]);
+        let (job, reports) = convert_all(vec![Request::Convert(large(Some(5 << 20)))]);
+        assert_eq!((job.state().name.as_str(), job.state().encoding.source_bytes), ("여행.mkv", 5 << 20));
+        // Whoever hears of it does not take it for something that has happened to the archive.
+        assert_eq!((reports[0].name().as_str(), reports[0].archive == archive, reports[0].is_good()), ("여행.mkv", false, true));
     }
 
     #[test]
