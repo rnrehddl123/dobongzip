@@ -3306,7 +3306,18 @@ mod tests {
             let mut opts = crate::encode::EncodeOptions::new(crate::encode::Preset::AudioM4a);
             opts.trim = Some(crate::encode::Trim { start: Some(start), end: None });
             let out = crate::encode::encode(&tool, film, &opts, &dz_engine::Control::default(), &mut |_| {}).unwrap();
-            crate::encode::probe_media_with(&out.path, &dz_engine::Control::default()).duration.unwrap()
+            let dur = crate::encode::probe_media_with(&out.path, &dz_engine::Control::default()).duration.unwrap();
+            (out.path, dur)
+        };
+        let pcm_peak = |path: &Path| {
+            let out = Command::new(&tool)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(path)
+                .args(["-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b).unsigned_abs()).max().unwrap_or(0)
         };
         let jump = |stage: &mut Stage, text: &str| {
             stage.press_ctrl(VK_G);
@@ -3316,13 +3327,20 @@ mod tests {
             stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
             (0..10).for_each(|_| stage.frame());
         };
+        let play_for = |stage: &mut Stage, ms: u64| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(ms) {
+                stage.frame();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
 
         for bf in ["0", "3"] {
-            // 6s audio (0..6s), 4s video delayed by 1.5s (1.5..5.5s).
+            // 6s audio (0..6s, 880 Hz beep only around 0.95..1.05s), 4s video delayed by 1.5s (1.5..5.5s).
             let Some(late_video) = make(
                 &format!("late-{bf}/1.mp4"),
                 &[
-                    "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6",
+                    "-f", "lavfi", "-i", "sine=r=48000:d=6:frequency=880,volume=0:enable='not(between(t,0.95,1.05))'",
                     "-itsoffset", "1.5", "-f", "lavfi", "-i", &numbers,
                     "-map", "1:v", "-map", "0:a", "-fps_mode", "passthrough",
                     "-c:v", "libx264", "-bf", bf, "-c:a", "aac",
@@ -3352,8 +3370,8 @@ mod tests {
             stage.press(VK_OEM_4);
             let start = stage.player.trim_start.unwrap();
             assert!((start - 0.2).abs() < 0.05, "bf={bf} late video start was {start}");
-            let dur = cut_m4a_duration(&late_video, start);
-            assert!((dur - 5.8).abs() < 0.12, "bf={bf} late video M4A duration was {dur}");
+            let (m4a, dur) = cut_m4a_duration(&late_video, start);
+            assert!((dur - 5.8).abs() < 0.12 && pcm_peak(&m4a) > 1000, "bf={bf} late video M4A duration was {dur}");
 
             stage.player.playback.seek(0.2);
             stage.until(|p| !p.playback.is_waiting());
@@ -3361,6 +3379,37 @@ mod tests {
             stage.press(VK_OEM_4);
             let sought = stage.player.trim_start.unwrap();
             assert!((sought - 0.2).abs() < 0.15, "bf={bf} late video seek start was {sought}");
+
+            // Playing through the intro (resume from 0.2s, Ctrl+G while playing, seek while playing) keeps advancing from 0.2s and preserves the 1s beep.
+            jump(&mut stage, "0.2");
+            stage.press(VK_SPACE);
+            play_for(&mut stage, 300);
+            stage.press(VK_OEM_4);
+            stage.press(VK_SPACE);
+            let resumed = stage.player.trim_start.unwrap();
+            assert!((0.35..0.85).contains(&resumed), "bf={bf} resumed intro start was {resumed}");
+            let (m4a, dur) = cut_m4a_duration(&late_video, resumed);
+            assert!((dur - (6.0 - resumed)).abs() < 0.15 && pcm_peak(&m4a) > 1000, "bf={bf} resumed dur={dur}");
+
+            stage.press(VK_SPACE);
+            stage.press_ctrl(VK_G);
+            stage.write("0.2");
+            stage.press(VK_RETURN);
+            play_for(&mut stage, 300);
+            stage.press(VK_OEM_4);
+            let jumped_playing = stage.player.trim_start.unwrap();
+            assert!((0.35..0.85).contains(&jumped_playing), "bf={bf} playing Ctrl+G start was {jumped_playing}");
+            let (m4a, dur) = cut_m4a_duration(&late_video, jumped_playing);
+            assert!((dur - (6.0 - jumped_playing)).abs() < 0.15 && pcm_peak(&m4a) > 1000, "bf={bf} playing Ctrl+G dur={dur}");
+
+            stage.player.playback.seek(0.2);
+            play_for(&mut stage, 300);
+            stage.press(VK_OEM_4);
+            stage.press(VK_SPACE);
+            let sought_playing = stage.player.trim_start.unwrap();
+            assert!((0.35..0.85).contains(&sought_playing), "bf={bf} playing seek start was {sought_playing}");
+            let (m4a, dur) = cut_m4a_duration(&late_video, sought_playing);
+            assert!((dur - (6.0 - sought_playing)).abs() < 0.15 && pcm_peak(&m4a) > 1000, "bf={bf} playing seek dur={dur}");
 
             // Once pictures begin (1.5..5.5s), both displayed frame and exact cut match at 2.5s (30), +1 (31), +2 (32), 3.5s (60), and normal seek(2.5).
             jump(&mut stage, "2.5");
@@ -3425,7 +3474,7 @@ mod tests {
             stage.press(VK_OEM_4);
             let start = stage.player.trim_start.unwrap();
             assert!((start - 6.0).abs() < 0.05, "bf={bf} tail jump start was {start}");
-            let dur = cut_m4a_duration(&long_sound, start);
+            let (_, dur) = cut_m4a_duration(&long_sound, start);
             assert!((dur - 1.0).abs() < 0.12, "bf={bf} tail M4A duration was {dur}");
 
             stage.player.playback.seek(6.0);

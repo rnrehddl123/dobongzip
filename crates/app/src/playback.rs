@@ -123,6 +123,34 @@ enum Way {
     WithoutSound,
 }
 
+/// Progress through a sound-only intro `[0, begins)` before the first picture.
+#[derive(Clone, Copy)]
+struct Intro {
+    at: f64,
+    /// When advancing through the intro: `(started_at, playback_speed)`.
+    running: Option<(Instant, f64)>,
+}
+
+impl Intro {
+    fn paused(at: f64) -> Intro {
+        Intro { at, running: None }
+    }
+
+    fn time(self) -> f64 {
+        self.at + self.running.map_or(0.0, |(since, speed)| since.elapsed().as_secs_f64() * speed)
+    }
+
+    fn pause(&mut self) {
+        self.at = self.time();
+        self.running = None;
+    }
+
+    fn run(&mut self, speed: f64) {
+        self.at = self.time();
+        self.running = Some((Instant::now(), speed));
+    }
+}
+
 /// One attempt at playing it.
 struct Reel {
     /// Goes before the other one, because it reads from it.
@@ -131,8 +159,8 @@ struct Reel {
     /// Where in the whole film somebody wants to be, and where this one begins.
     from: f64,
     begins: f64,
-    /// A place in the sound-only intro before `begins` that Windows cannot seek to directly.
-    before: Option<f64>,
+    /// Position in the sound-only intro before `begins` that Windows cannot seek to directly.
+    before: Option<Intro>,
     opened: Instant,
     /// Since when it is known what there is in it.
     loaded: Option<Instant>,
@@ -166,7 +194,7 @@ impl Reel {
 
     fn time(&self) -> f64 {
         if let Some(before) = self.before {
-            return before;
+            return before.time().min(self.begins);
         }
         self.film.as_ref().map_or(self.from, |film| (self.begins + film.time()).max(0.0))
     }
@@ -589,9 +617,6 @@ impl Playback {
     /// From the beginning again, if it is over.
     pub fn play(&mut self) {
         (self.is_paused, self.aimed) = (false, None);
-        if let Some(now) = &mut self.now {
-            now.before = None;
-        }
         if self.is_over {
             self.seek(0.0);
         } else if self.now.as_ref().is_some_and(|now| now.is_dead) && self.next.is_none() {
@@ -690,6 +715,11 @@ impl Playback {
     pub fn set_speed(&mut self, speed: f64) {
         let before = self.speed;
         self.speed = speed;
+        if let Some(intro) = self.now.as_mut().and_then(|now| now.before.as_mut()) {
+            if intro.running.is_some() {
+                intro.run(speed);
+            }
+        }
         for film in self.films() {
             film.set_speed(speed);
         }
@@ -855,6 +885,9 @@ impl Playback {
             // Some of them do not say when they are over.
             wake(((self.end().unwrap_or(f64::MAX) - now.time()) / self.speed).clamp(0.0, 60.0) as f32 + TOO_FAR as f32);
         }
+        if let (true, Some(intro), Some(begins)) = (self.is_running(), self.now.as_ref().and_then(|now| now.before), self.now.as_ref().map(|now| now.begins)) {
+            wake(((begins - intro.time()) / self.speed).clamp(0.01, 1.0 / 30.0) as f32);
+        }
         if self.asking.is_some() {
             wake(1.0);
         }
@@ -892,9 +925,23 @@ impl Playback {
         !self.is_paused && !self.is_held && !self.is_over && !is_going_elsewhere && !matches!(self.stage, Stage::NeedsTool)
     }
 
-    fn run(&self) {
-        if let Some(film) = self.now.as_ref().and_then(|now| now.film.as_ref()) {
-            if self.should_run() {
+    fn run(&mut self) {
+        let should_run = self.should_run();
+        let speed = self.speed;
+        let Some(now) = &mut self.now else { return };
+        if let Some(intro) = &mut now.before {
+            if should_run {
+                intro.run(speed);
+            } else {
+                intro.pause();
+            }
+            if let Some(film) = &now.film {
+                film.pause();
+            }
+            return;
+        }
+        if let Some(film) = &now.film {
+            if should_run {
                 film.play();
             } else {
                 film.pause();
@@ -957,7 +1004,7 @@ impl Playback {
         let name = format!("film.{}", names::extension(&self.origin.name()));
         let late = self.straight.as_ref().map_or(0.0, |straight| straight.late());
         let film = self.straight.clone().and_then(|source| self.film(source, &name, (from - late).max(0.0)));
-        Reel { begins: late, before: (self.is_paused && from < late).then_some(from), ..Reel::new(film, None, from) }
+        Reel { begins: late, before: (from < late).then(|| Intro::paused(from)), ..Reel::new(film, None, from) }
     }
 
     /// With the help of ffmpeg.
@@ -1166,7 +1213,7 @@ impl Playback {
                     // Its header has been read by now.
                     let late = self.straight.as_ref().map_or(0.0, |straight| straight.late());
                     next.begins = late;
-                    next.before = (self.is_paused && next.from < late).then_some(next.from);
+                    next.before = (next.from < late).then(|| Intro::paused(next.from));
                     if self.by_windows.is_empty() {
                         self.by_windows = film.sounds();
                     }
@@ -1269,8 +1316,20 @@ impl Playback {
             is_lost |= event == Event::Lost;
             has_failed |= matches!(event, Event::Failed(_) | Event::Lost);
         }
-        if running && now.before.is_some() && now.film.as_ref().is_some_and(|film| film.time() > 0.05) {
-            now.before = None;
+        if let Some(intro) = now.before {
+            let t = intro.time();
+            if t >= now.begins {
+                now.before = None;
+                if running {
+                    let overshoot = (t - now.begins).max(0.0);
+                    if overshoot > 0.02 {
+                        now.go(overshoot);
+                    }
+                    if let Some(film) = &now.film {
+                        film.play();
+                    }
+                }
+            }
         }
         // It stands still already, and only stays until there is something else to be seen.
         if self.next.is_some() || self.wanted.is_some() || now.is_dead || self.is_over {
@@ -1322,7 +1381,7 @@ impl Playback {
                 let went = self.now.as_mut().filter(|now| self.next.is_none() && now.is_free()).is_some_and(|now| {
                     let ok = now.go((time - now.begins).max(0.0));
                     if ok {
-                        now.before = (time < now.begins).then_some(time);
+                        now.before = (time < now.begins).then(|| Intro::paused(time));
                     }
                     ok
                 });
