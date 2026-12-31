@@ -100,8 +100,18 @@ impl Preset {
     }
 }
 
+/// How the pictures of an MP4 file are packed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    /// Smaller, but not everything plays it. The pictures are always made anew.
+    Hevc,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quality {
+    Best,
     High,
     #[default]
     Normal,
@@ -115,6 +125,7 @@ pub enum MaxHeight {
     Original,
     P1080,
     P720,
+    P480,
 }
 
 impl MaxHeight {
@@ -123,24 +134,75 @@ impl MaxHeight {
             MaxHeight::Original => None,
             MaxHeight::P1080 => Some(1080),
             MaxHeight::P720 => Some(720),
+            MaxHeight::P480 => Some(480),
+        }
+    }
+}
+
+/// Pictures per second of an MP4 file. Whatever has fewer keeps them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaxFps {
+    #[default]
+    Original,
+    F60,
+    F30,
+    F24,
+}
+
+impl MaxFps {
+    fn pictures(self) -> Option<u32> {
+        match self {
+            MaxFps::Original => None,
+            MaxFps::F60 => Some(60),
+            MaxFps::F30 => Some(30),
+            MaxFps::F24 => Some(24),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioBitrate {
+    K96,
     K128,
     #[default]
     K192,
+    K256,
     K320,
 }
 
 impl AudioBitrate {
     fn kilobits(self) -> u32 {
         match self {
+            AudioBitrate::K96 => 96,
             AudioBitrate::K128 => 128,
             AudioBitrate::K192 => 192,
+            AudioBitrate::K256 => 256,
             AudioBitrate::K320 => 320,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioChannels {
+    #[default]
+    Original,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SampleRate {
+    #[default]
+    Original,
+    K44,
+    K48,
+}
+
+impl SampleRate {
+    fn hertz(self) -> Option<u32> {
+        match self {
+            SampleRate::Original => None,
+            SampleRate::K44 => Some(44_100),
+            SampleRate::K48 => Some(48_000),
         }
     }
 }
@@ -155,10 +217,18 @@ pub struct Trim {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncodeOptions {
     pub preset: Preset,
+    /// Of an MP4 file, like [`EncodeOptions::max_height`], [`EncodeOptions::max_fps`] and [`EncodeOptions::mute`].
+    pub codec: VideoCodec,
     pub quality: Quality,
     /// [`Preset::Mp4Small`] never has more than 1080 lines.
     pub max_height: MaxHeight,
+    pub max_fps: MaxFps,
+    /// Leaves out the sound of a film.
+    pub mute: bool,
     pub audio_bitrate: AudioBitrate,
+    /// What is asked for here and in the next one is never copied unless it is like that already.
+    pub channels: AudioChannels,
+    pub sample_rate: SampleRate,
     pub trim: Option<Trim>,
     /// Cuts without making the pictures anew, so that a few seconds more may stand at the beginning. Only counts for
     /// [`Preset::Mp4Compat`], and only if [`ProbeInfo::can_fast_copy`] says so. Otherwise the piece is cut exactly.
@@ -166,6 +236,8 @@ pub struct EncodeOptions {
     pub gif_fps: u32,
     /// In pixels, or 0 for that of the original.
     pub gif_width: u32,
+    /// A moving picture stands still after the first time.
+    pub loop_once: bool,
     /// `None` is the folder of the original.
     pub output_dir: Option<PathBuf>,
 }
@@ -177,13 +249,19 @@ impl EncodeOptions {
         let is_small = preset == Preset::Mp4Small;
         EncodeOptions {
             preset,
+            codec: VideoCodec::H264,
             quality: if is_small { Quality::Small } else { Quality::Normal },
             max_height: if is_small { MaxHeight::P1080 } else { MaxHeight::Original },
+            max_fps: MaxFps::Original,
+            mute: false,
             audio_bitrate: if is_small { AudioBitrate::K128 } else { AudioBitrate::K192 },
+            channels: AudioChannels::Original,
+            sample_rate: SampleRate::Original,
             trim: None,
             fast_copy: false,
             gif_fps: 15,
             gif_width: 480,
+            loop_once: false,
             output_dir: None,
         }
     }
@@ -370,6 +448,8 @@ pub struct ProbeInfo {
     /// Files like this have no list of the places where pictures begin, so one has to begin looking a little earlier.
     pub needs_coarse_seek: bool,
     pub is_animated_gif: bool,
+    /// Its pictures play everywhere, whatever its sound is.
+    has_plain_pictures: bool,
     is_wav: bool,
     /// Which of its tracks with sound is meant, counted from zero.
     audio_at: usize,
@@ -415,6 +495,7 @@ impl ProbeInfo {
             can_fast_copy: can_copy && !needs_coarse_seek,
             is_hdr: colors.contains("(HDR)"),
             needs_coarse_seek,
+            has_plain_pictures: video.is_some_and(is_plain),
             audio_at,
             audio_bits: audio.and_then(|track| track.bits),
             channels: audio.and_then(|track| track.channels),
@@ -735,25 +816,60 @@ impl<'a> Plan<'a> {
     /// Whether what is packed already can stay as it is.
     fn may_copy(&self) -> bool {
         let (options, info, is_cut) = (self.options, self.info, self.span.is_cut());
-        // Sound that somebody wants to be smaller has to be packed again. It never hits its bitrate exactly. If nobody knows what that is,
-        // only those who have asked for less than usual want it to be smaller.
-        let is_small_enough = || {
-            let wanted = options.audio_bitrate.kilobits() as u64 * 1000;
-            info.audio_bitrate.map_or(options.audio_bitrate != AudioBitrate::K128, |rate| rate <= wanted + wanted / 8)
-        };
         match options.preset {
+            Preset::Mp4Compat if options.codec == VideoCodec::Hevc => false,
             // Whoever wants it to be fast gets the pictures as they are, however large they are.
-            Preset::Mp4Compat if is_cut => options.fast_copy && info.can_fast_copy,
+            Preset::Mp4Compat if is_cut => {
+                let can_copy = if options.mute { info.has_plain_pictures && !info.needs_coarse_seek } else { info.can_fast_copy };
+                options.fast_copy && can_copy
+            }
             Preset::Mp4Compat => {
                 let fits = options.most_lines().is_none_or(|most| info.size.is_some_and(|(width, height)| width.min(height) <= most));
-                fits && info.can_remux_mp4 && options.quality != Quality::Small
+                let can_copy = if options.mute { info.has_plain_pictures } else { info.can_remux_mp4 };
+                fits && can_copy && self.fewer_pictures(options.max_fps.pictures()).is_none() && options.quality != Quality::Small
             }
-            Preset::AudioMp3 => info.audio_codec.as_deref() == Some("MP3") && is_small_enough(),
-            Preset::AudioM4a => info.is_aac() && is_small_enough(),
+            Preset::AudioMp3 => info.audio_codec.as_deref() == Some("MP3") && self.is_sound_small_enough() && self.keeps_samples(),
+            Preset::AudioM4a => info.is_aac() && self.is_sound_small_enough() && self.keeps_samples(),
             // Copying goes by packets of thousands of samples, and a piece has to begin and end at the right one.
-            Preset::AudioWav => !is_cut && info.is_wav && info.audio_codec.as_deref() == Some("PCM"),
+            Preset::AudioWav => !is_cut && info.is_wav && info.audio_codec.as_deref() == Some("PCM") && self.keeps_samples(),
             // A piece of a FLAC file would still say how long the whole was.
             Preset::AudioFlac | Preset::Mp4Small | Preset::Gif | Preset::AnimWebp => false,
+        }
+    }
+
+    /// Sound that somebody wants to be smaller has to be packed again. It never hits its bitrate exactly. If nobody knows what that is,
+    /// only those who have asked for less than usual want it to be smaller.
+    fn is_sound_small_enough(&self) -> bool {
+        let wanted = self.options.audio_bitrate.kilobits() as u64 * 1000;
+        self.info.audio_bitrate.map_or(!self.wants_less_sound(), |rate| rate <= wanted + wanted / 8)
+    }
+
+    fn wants_less_sound(&self) -> bool {
+        self.options.audio_bitrate.kilobits() < AudioBitrate::default().kilobits()
+    }
+
+    /// Whether the sound already has the channels and the samples that somebody has asked for.
+    fn keeps_samples(&self) -> bool {
+        let (options, info) = (self.options, self.info);
+        (options.channels == AudioChannels::Original || info.channels == Some(1)) && options.sample_rate.hertz().is_none_or(|wanted| info.samples == Some(wanted))
+    }
+
+    fn has_sound(&self, way: Way) -> bool {
+        self.info.audio_codec.is_some() && !way.is_silent && !self.options.mute
+    }
+
+    /// Whether only the sound of a film is made anew while its pictures are copied. The usual bitrate is nothing that anybody has asked for. A piece
+    /// begins earlier than wanted if it is copied, and its sound has to do the same.
+    fn packs_only_sound(&self, way: Way) -> bool {
+        way.copies && self.has_sound(way) && !self.span.is_cut() && self.wants_less_sound() && !self.is_sound_small_enough()
+    }
+
+    /// The filter that leaves out pictures if there are more than that. It must not make any others up, also if only ffmpeg knows how many there are.
+    fn fewer_pictures(&self, most: Option<u32>) -> Option<String> {
+        let most = most?;
+        match self.info.rate.filter(|rate| *rate > 0.0) {
+            Some(rate) => (rate > most as f64 + 0.01).then(|| format!("fps={most}")),
+            None => Some(format!("fps=min(source_fps\\,{most})")),
         }
     }
 
@@ -783,7 +899,8 @@ impl<'a> Plan<'a> {
         }
         let Some(pictures) = made.pictures else { return true };
         let rate = self.info.rate.filter(|rate| *rate > 0.0).unwrap_or(10.0);
-        let rate = if self.options.preset.is_moving_picture() { rate.min(self.options.gif_fps.clamp(1, 50) as f64) } else { rate };
+        let most = if self.options.preset.is_moving_picture() { Some(self.options.gif_fps.clamp(1, 50)) } else { self.options.max_fps.pictures() };
+        let rate = most.map_or(rate, |most| rate.min(most as f64));
         // One of them may be missing at either end. Sound often goes on for a moment after the last one of the film.
         let (allowed, at_end) = (0.1 + 2.0 / rate, if self.span.end.is_none() { 1.0 } else { 0.0 });
         pictures.begins > allowed || self.span.length().is_some_and(|length| pictures.seconds < length - allowed - at_end)
@@ -812,25 +929,35 @@ impl<'a> Plan<'a> {
     fn film(&self, way: Way, words: &mut Vec<String>) {
         // A large V leaves out the covers of albums.
         add(words, &["-map", "0:V:0"]);
-        let has_sound = self.info.audio_codec.is_some() && !way.is_silent;
+        let has_sound = self.has_sound(way);
         if has_sound {
             add(words, &["-map", &self.track()]);
         }
         if way.copies {
-            add(words, &["-c", "copy"]);
+            if self.packs_only_sound(way) {
+                add(words, &["-c:v", "copy"]);
+                self.packed("aac", words);
+            } else {
+                add(words, &["-c", "copy"]);
+            }
             if self.span.is_cut() {
                 add(words, &["-avoid_negative_ts", "make_zero"]);
             }
         } else {
-            let crf = match (self.options.preset == Preset::Mp4Small, self.options.quality) {
-                (false, Quality::High) => "18",
-                (false, Quality::Normal) => "20",
-                (false, Quality::Small) => "23",
-                (true, Quality::High) => "20",
-                (true, Quality::Normal) => "23",
-                (true, Quality::Small) => "26",
+            let is_hevc = self.options.codec == VideoCodec::Hevc;
+            // From the best one to the smallest one. With HEVC, a higher number looks the same.
+            let all = match (is_hevc, self.options.preset == Preset::Mp4Small) {
+                (false, false) => ["16", "18", "20", "23"],
+                (false, true) => ["18", "20", "23", "26"],
+                (true, false) => ["20", "22", "24", "28"],
+                (true, true) => ["22", "24", "26", "30"],
             };
-            add(words, &["-c:v", "libx264", "-preset", "fast", "-crf", crf, "-pix_fmt", "yuv420p", "-vf", &self.film_filter()]);
+            add(words, &["-c:v", if is_hevc { "libx265" } else { "libx264" }, "-preset", "fast", "-crf", all[self.options.quality as usize]]);
+            if is_hevc {
+                // Apple and Windows do not play it under any other name. Some versions of the encoder talk even if nothing is wrong.
+                add(words, &["-tag:v", "hvc1", "-x265-params", "log-level=error"]);
+            }
+            add(words, &["-pix_fmt", "yuv420p", "-vf", &self.film_filter()]);
             if has_sound {
                 self.packed("aac", words);
             }
@@ -847,7 +974,7 @@ impl<'a> Plan<'a> {
             Some(most) => format!("scale='if(gte(iw,ih),-2,trunc(min(iw,{most})/2)*2)':'if(gte(iw,ih),trunc(min(ih,{most})/2)*2,-2)'"),
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
         };
-        [Some(scale), self.to_usual_light()].into_iter().flatten().collect::<Vec<_>>().join(",")
+        [self.fewer_pictures(self.options.max_fps.pictures()), Some(scale), self.to_usual_light()].into_iter().flatten().collect::<Vec<_>>().join(",")
     }
 
     /// Makes the brightness of HDR films into what every screen can show. They must not go on saying that they are something else.
@@ -864,12 +991,23 @@ impl<'a> Plan<'a> {
     /// Sound that loses something.
     fn packed(&self, encoder: &str, words: &mut Vec<String>) {
         add(words, &["-c:a", encoder, "-b:a", &format!("{}k", self.options.audio_bitrate.kilobits())]);
+        self.resampled(words);
         // So many bits are meant for two channels.
-        if self.info.channels.is_some_and(|channels| channels > 2) {
+        if self.options.channels == AudioChannels::Original && self.info.channels.is_some_and(|channels| channels > 2) {
             add(words, &["-ac", "2"]);
         }
-        if self.info.samples.is_some_and(|samples| samples > 48_000) {
+        if self.options.sample_rate == SampleRate::Original && self.info.samples.is_some_and(|samples| samples > 48_000) {
             add(words, &["-ar", "48000"]);
+        }
+    }
+
+    /// The channels and samples that somebody has asked for.
+    fn resampled(&self, words: &mut Vec<String>) {
+        if self.options.channels == AudioChannels::Mono {
+            add(words, &["-ac", "1"]);
+        }
+        if let Some(hertz) = self.options.sample_rate.hertz() {
+            add(words, &["-ar", &hertz.to_string()]);
         }
     }
 
@@ -884,6 +1022,9 @@ impl<'a> Plan<'a> {
             Preset::AudioFlac if bits > 24 => add(words, &["-c:a", "flac", "-strict", "-2", "-sample_fmt", "s32", "-bits_per_raw_sample", "32"]),
             Preset::AudioFlac => add(words, &["-c:a", "flac", "-sample_fmt", if bits > 16 { "s32" } else { "s16" }]),
             _ => add(words, &["-c:a", plain_samples(self.info.is_float, bits)]),
+        }
+        if !copies && matches!(self.options.preset, Preset::AudioFlac | Preset::AudioWav) {
+            self.resampled(words);
         }
         match self.options.preset {
             // Windows does not read the texts of the newer version.
@@ -916,7 +1057,7 @@ impl<'a> Plan<'a> {
         let filters = [
             (rest > 0.0).then(|| format!("trim=start={rest:.3}{end},setpts=PTS-STARTPTS")),
             // More pictures than there are would only take up room.
-            self.info.rate.is_none_or(|rate| rate > fps as f64 + 0.01).then(|| format!("fps={fps}")),
+            self.fewer_pictures(Some(fps)),
             scale,
             self.to_usual_light(),
         ];
@@ -927,6 +1068,8 @@ impl<'a> Plan<'a> {
     /// How the best colors are looked for, and how the pictures are drawn with them.
     fn colors(&self) -> (&'static str, &'static str) {
         match self.options.quality {
+            // Looks smoothest, and takes the most room.
+            Quality::Best => ("palettegen=max_colors=256:stats_mode=full", "paletteuse=dither=sierra2_4a:diff_mode=rectangle"),
             Quality::High => ("palettegen=max_colors=256:stats_mode=diff", "paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"),
             Quality::Normal => ("palettegen=max_colors=192:stats_mode=diff", "paletteuse=dither=bayer:bayer_scale=2:diff_mode=rectangle"),
             // Dots of other colors take up most of the room.
@@ -937,14 +1080,17 @@ impl<'a> Plan<'a> {
     fn webp(&self, way: Way) -> Words {
         let (before, filter) = self.moving(way);
         let quality = match self.options.quality {
-            Quality::High => "85",
+            Quality::Best => "90",
+            Quality::High => "82",
             Quality::Normal => "75",
-            Quality::Small => "60",
+            Quality::Small => "55",
         };
+        // Unlike in a GIF, this is how often it is shown altogether.
+        let times = if self.options.loop_once { "1" } else { "0" };
         // Only a GIF can be transparent.
         let pixels = if self.info.is_animated_gif { "yuva420p" } else { "yuv420p" };
         let mut after = Vec::new();
-        add(&mut after, &["-map", "0:V:0", "-an", "-vf", &filter, "-c:v", "libwebp", "-quality", quality, "-pix_fmt", pixels, "-loop", "0", "-f", "webp"]);
+        add(&mut after, &["-map", "0:V:0", "-an", "-vf", &filter, "-c:v", "libwebp", "-quality", quality, "-pix_fmt", pixels, "-loop", times, "-f", "webp"]);
         Words { before, after }
     }
 }
@@ -1221,7 +1367,7 @@ pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Con
     let work = Work { tool, original: &original, server: original.serve()?, plan: &plan, partial: Partial::new(folder)?, control };
     let may_copy = plan.may_copy();
     let (made, was_copied) = match may_copy.then(|| work.make(true, on_progress)) {
-        Some(Ok(made)) => (made, true),
+        Some(Ok(made)) => (made, !plan.packs_only_sound(Way { copies: true, ..Default::default() })),
         Some(Err(e)) if work.is_hopeless(&e) => return Err(e),
         // Some old files cannot be copied into a new one, because their pictures have no times.
         _ => (work.make(false, on_progress)?, false),
@@ -1331,9 +1477,11 @@ impl Work<'_> {
                 if palette.is_empty() {
                     return Err(Trouble::Nothing);
                 }
+                // How often it is shown once more. Only without that number it stands still at the end.
+                let again = if self.plan.options.loop_once { "-1" } else { "0" };
                 let mut command = self.command(&before);
                 command.args(["-protocol_whitelist", "pipe", "-f", "png_pipe", "-i", "pipe:0", "-progress", "pipe:1"]);
-                command.args(["-filter_complex", &format!("[0:V:0]{filter}[s];[s][1:v]{draw}"), "-loop", "0", "-f", "gif"]);
+                command.args(["-filter_complex", &format!("[0:V:0]{filter}[s];[s][1:v]{draw}"), "-loop", again, "-f", "gif"]);
                 command.arg(self.partial.argument());
                 self.run(command, Some(&|input: &mut dyn Write| input.write_all(&palette)), &mut follow)
             }
@@ -1804,12 +1952,59 @@ mod tests {
         assert!(!small.0 && small.2.contains("-crf 26") && small.2.contains("min(ih,1080)") && small.2.contains("-b:a 128k"), "{small:?}");
         // It is a small one whatever else is said.
         assert!(line(&EncodeOptions { max_height: MaxHeight::Original, ..options(Preset::Mp4Small, None) }, &plain).2.contains("min(ih,1080)"));
-        for (preset, all) in [(Preset::Mp4Compat, ["18", "20", "23"]), (Preset::Mp4Small, ["20", "23", "26"])] {
-            for (quality, crf) in [Quality::High, Quality::Normal, Quality::Small].into_iter().zip(all) {
-                let (copies, _, after) = line(&EncodeOptions { quality, ..options(preset, None) }, &hevc);
-                assert!(!copies && after.contains(&format!("-crf {crf} ")), "{preset:?} {quality:?}: {after}");
+        use VideoCodec::{Hevc, H264};
+        for (preset, codec, all) in [
+            (Preset::Mp4Compat, H264, ["16", "18", "20", "23"]),
+            (Preset::Mp4Small, H264, ["18", "20", "23", "26"]),
+            (Preset::Mp4Compat, Hevc, ["20", "22", "24", "28"]),
+            (Preset::Mp4Small, Hevc, ["22", "24", "26", "30"]),
+        ] {
+            for (quality, crf) in [Quality::Best, Quality::High, Quality::Normal, Quality::Small].into_iter().zip(all) {
+                let (copies, _, after) = line(&EncodeOptions { quality, codec, ..options(preset, None) }, &hevc);
+                assert!(!copies && after.contains(&format!("-crf {crf} ")), "{preset:?} {codec:?} {quality:?}: {after}");
             }
         }
+        // Not even what is HEVC already is copied, however fast it is to be.
+        let packed = "-c:v libx265 -preset fast -crf 24 -tag:v hvc1 -x265-params log-level=error -pix_fmt yuv420p";
+        for info in [&plain, &hevc] {
+            for options in [options(Preset::Mp4Compat, None), fast.clone()] {
+                let (copies, _, after) = line(&EncodeOptions { codec: Hevc, ..options }, info);
+                assert!(!copies && after.contains(packed), "{after}");
+            }
+        }
+        let low = line(&EncodeOptions { max_height: MaxHeight::P480, ..options(Preset::Mp4Compat, None) }, &plain);
+        assert!(!low.0 && low.2.contains("min(ih,480)"));
+
+        // Films only ever lose pictures, and are copied if they need not.
+        for (rate, max_fps, filter) in [
+            (Some(60.0), MaxFps::F30, Some("fps=30,")),
+            (Some(30.0), MaxFps::F24, Some("fps=24,")),
+            (Some(59.94), MaxFps::F60, None),
+            (Some(30.0), MaxFps::F30, None),
+            (Some(10.0), MaxFps::F24, None),
+            (Some(240.0), MaxFps::Original, None),
+            (None, MaxFps::F30, Some("fps=min(source_fps\\,30),")),
+        ] {
+            let info = ProbeInfo { rate, ..plain.clone() };
+            let film = EncodeOptions { max_fps, ..options(Preset::Mp4Compat, None) };
+            assert_eq!(line(&film, &info).0, filter.is_none(), "{rate:?} {max_fps:?}");
+            let anew = line(&EncodeOptions { quality: Quality::Small, ..film }, &info).2;
+            assert_eq!((anew.contains("fps="), anew.contains(filter.unwrap_or("-vf scale"))), (filter.is_some(), true), "{anew}");
+        }
+
+        // Without its sound, a film is copied whatever that sound was.
+        let odd = info("H.264", "AC-3");
+        let mute = |options: &EncodeOptions| EncodeOptions { mute: true, ..options.clone() };
+        let whole = options(Preset::Mp4Compat, None);
+        assert_eq!(line(&mute(&whole), &odd), said(true, "", "-map 0:V:0 -c copy -an -movflags +faststart -f mp4"));
+        assert_eq!(line(&mute(&fast), &odd), said(true, "-ss 6.500", "-t 3.000 -map 0:V:0 -c copy -avoid_negative_ts make_zero -an -movflags +faststart -f mp4"));
+        assert!(!line(&whole, &odd).0 && !line(&mute(&fast), &stream).0 && !line(&mute(&whole), &hevc).0);
+        assert!(line(&mute(&whole), &hevc).2.contains(" -an ") && !line(&mute(&whole), &hevc).2.contains("aac"));
+        // Whoever wants less sound does not lose anything of the pictures. The usual bitrate changes nothing.
+        let loud = ProbeInfo { audio_bitrate: Some(320_000), ..plain.clone() };
+        assert_eq!(line(&EncodeOptions { audio_bitrate: AudioBitrate::K128, ..whole.clone() }, &loud), said(true, "", "-map 0:V:0 -map 0:a:0 -c:v copy -c:a aac -b:a 128k -movflags +faststart -f mp4"));
+        assert_eq!(line(&whole, &loud), line(&whole, &plain));
+        assert!(line(&EncodeOptions { audio_bitrate: AudioBitrate::K128, ..fast.clone() }, &loud).2.contains("-c copy "));
 
         // Sound that is copied out of a film is looked for behind the original.
         assert_eq!(line(&options(Preset::AudioM4a, cut(6.5, 9.5)), &plain), said(true, "", "-ss 6.500 -t 3.000 -map 0:a:0 -vn -c:a copy -movflags +faststart -f ipod"));
@@ -1838,6 +2033,25 @@ mod tests {
                 assert_eq!([K128, K192, K320].map(|wanted| copies(None, wanted)), [false, true, true], "{codec} {trim:?}");
             }
         }
+
+        // Channels and samples that somebody has asked for are never copied, unless they are like that already.
+        let as_it_is = |codec: &str| ProbeInfo { channels: Some(2), samples: Some(44_100), ..music(codec, Some(16), Some(128_000)) };
+        for (preset, codec) in [(Preset::AudioMp3, "MP3"), (Preset::AudioM4a, "AAC"), (Preset::AudioWav, "PCM"), (Preset::AudioFlac, "FLAC")] {
+            let of = |channels, sample_rate, info: &ProbeInfo| line(&EncodeOptions { channels, sample_rate, ..options(preset, None) }, info);
+            let (info, may_copy) = (as_it_is(codec), preset != Preset::AudioFlac);
+            let one = ProbeInfo { channels: Some(1), ..info.clone() };
+            use {AudioChannels::*, SampleRate::*};
+            assert_eq!([of(AudioChannels::Original, SampleRate::Original, &info).0, of(AudioChannels::Original, K44, &info).0, of(Mono, K44, &one).0], [may_copy; 3], "{codec}");
+            for (channels, sample_rate, info, words) in [(Mono, SampleRate::Original, &info, " -ac 1 "), (AudioChannels::Original, K48, &info, " -ar 48000 "), (Mono, K48, &one, " -ac 1 -ar 48000 ")] {
+                let (copies, _, after) = of(channels, sample_rate, info);
+                assert!(!copies && after.contains(words) && !after.contains("copy"), "{codec}: {after}");
+            }
+            // Nobody knows what it has.
+            assert!(!of(Mono, SampleRate::Original, &ProbeInfo { channels: None, ..info.clone() }).0 && !of(AudioChannels::Original, K44, &ProbeInfo { samples: None, ..info }).0);
+        }
+        let wide = ProbeInfo { channels: Some(6), samples: Some(96_000), ..music("FLAC", Some(24), None) };
+        let after = line(&EncodeOptions { channels: AudioChannels::Mono, sample_rate: SampleRate::K44, ..options(Preset::AudioMp3, None) }, &wide).2;
+        assert!(after.contains("-b:a 192k -ac 1 -ar 44100 -id3v2") && !after.contains("-ac 2"), "{after}");
 
         // Only films with more light than usual are made darker.
         let bright = ProbeInfo { is_hdr: true, light: ("bt2020", "smpte2084"), ..hevc.clone() };
@@ -2298,12 +2512,175 @@ mod tests {
         let Some(tool) = ffmpeg::find(None) else { return };
         let folder = Folder::new("encode-gifs");
         let film = make(&tool, &folder, "a.mp4", "-f lavfi -i mandelbrot=s=320x240:r=15 -t 2 -c:v libx264 -pix_fmt yuv420p").unwrap();
-        let sizes = [Quality::High, Quality::Normal, Quality::Small].map(|quality| {
+        let [best, sizes @ ..] = [Quality::Best, Quality::High, Quality::Normal, Quality::Small].map(|quality| {
             let done = convert(&tool, &film, &EncodeOptions { quality, ..EncodeOptions::new(Preset::Gif) }).unwrap();
             assert!((Made::read(&done.path, Preset::Gif).unwrap().seconds() - 2.0).abs() < 0.1);
             done.bytes
         });
-        assert!(sizes[2] < sizes[1] && sizes[1] < sizes[0] && sizes[2] * 10 < sizes[0] * 9, "{sizes:?}");
+        assert!(sizes[2] < sizes[1] && sizes[1] < sizes[0] && sizes[2] * 10 < sizes[0] * 9 && sizes[0] < best, "{best} {sizes:?}");
+    }
+
+    /// How many tracks with sound there are.
+    fn sounds(tool: &Path, path: &Path) -> usize {
+        let output = Command::new(tool).args(["-hide_banner", "-i"]).arg(path).output().unwrap();
+        String::from_utf8_lossy(&output.stderr).lines().filter(|line| line.contains(": Audio: ")).count()
+    }
+
+    #[test]
+    fn experts_get_hevc_that_plays_on_apple_devices() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-hevc");
+        let film = make(&tool, &folder, "a.mp4", &format!("{PICTURES} {SOUND} -t 2 -c:v libx264 -pix_fmt yuv420p -c:a aac")).unwrap();
+        if make(&tool, &folder, "try.mp4", "-f lavfi -i testsrc2=s=64x64:r=5:d=1 -c:v libx265").is_none() {
+            return;
+        }
+        let mut sizes = Vec::new();
+        for (preset, quality) in [(Preset::Mp4Compat, Quality::Best), (Preset::Mp4Compat, Quality::Normal), (Preset::Mp4Small, Quality::Small)] {
+            let done = convert(&tool, &film, &EncodeOptions { codec: VideoCodec::Hevc, quality, ..EncodeOptions::new(preset) }).unwrap();
+            let made = info(&tool, &done.path);
+            assert_eq!((done.was_copied, made.video_codec.as_deref(), made.bits, made.chroma, made.size), (false, Some("HEVC"), Some(8), "4:2:0", Some((322, 242))), "{preset:?}");
+            let file = std::fs::read(&done.path).unwrap();
+            assert!(file.windows(4).any(|w| w == b"hvc1") && !file.windows(4).any(|w| w == b"hev1"));
+            assert!(difference(&picture(&tool, &done.path, 1.0), &picture(&tool, &film, 1.0)) < 6.0);
+            lasts(&tool, &done.path, 2.0, 0.1);
+            sizes.push(done.bytes);
+        }
+        assert!(sizes.windows(2).all(|pair| pair[0] > pair[1]), "{sizes:?}");
+        // A piece as well, although it was to be fast.
+        let options = EncodeOptions { codec: VideoCodec::Hevc, trim: cut(0.5, 1.5), fast_copy: true, ..EncodeOptions::new(Preset::Mp4Compat) };
+        let piece = convert(&tool, &film, &options).unwrap();
+        assert!(!piece.was_copied && !piece.keyframe_note);
+        lasts(&tool, &piece.path, 1.0, 0.1);
+    }
+
+    #[test]
+    fn films_have_no_more_pictures_than_somebody_wants() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-fps");
+        let film = |rate: u32| make(&tool, &folder, &format!("{rate}.mp4"), &format!("-f lavfi -i testsrc2=s=1280x720:r={rate}:d=2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p")).unwrap();
+        let (fast, slow) = (film(60), film(10));
+        for (source, max_fps, expected, was_copied) in [(&fast, MaxFps::F60, 60.0, true), (&fast, MaxFps::F30, 30.0, false), (&fast, MaxFps::F24, 24.0, false), (&slow, MaxFps::F30, 10.0, true)] {
+            let done = convert(&tool, source, &EncodeOptions { max_fps, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+            let rate = info(&tool, &done.path).rate.unwrap();
+            assert!(done.was_copied == was_copied && (rate - expected).abs() < 0.1, "{max_fps:?}: {rate}");
+            lasts(&tool, &done.path, 2.0, 0.11);
+        }
+        // The same when it has to be made anew, and with fewer lines.
+        let done = convert(&tool, &slow, &EncodeOptions { max_fps: MaxFps::F30, max_height: MaxHeight::P480, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+        let made = info(&tool, &done.path);
+        assert!(!done.was_copied && made.size == Some((854, 480)) && (made.rate.unwrap() - 10.0).abs() < 0.1, "{made:?}");
+
+        // Also if only ffmpeg knows how many there are.
+        for (source, expected) in [(&fast, 30.0), (&slow, 10.0)] {
+            let options = EncodeOptions { max_fps: MaxFps::F30, ..EncodeOptions::new(Preset::Mp4Compat) };
+            let (held, about) = (Original::open(source).unwrap(), ProbeInfo { rate: None, ..info(&tool, source) });
+            let plan = Plan::new(&options, &about).unwrap();
+            assert!(!plan.may_copy());
+            let work = Work { tool: &tool, original: &held, server: held.serve().unwrap(), plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &Control::default() };
+            work.make(false, &mut |_| {}).unwrap();
+            let rate = info(&tool, &work.partial.path).rate.unwrap();
+            assert!((rate - expected).abs() < 0.1, "{rate}");
+        }
+    }
+
+    #[test]
+    fn films_can_do_without_their_sound() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-mute");
+        let mkv = sample(&tool, &folder, "a.mkv");
+        // Its sound could not be copied, but nobody wants that.
+        let other = make(&tool, &folder, "b.mkv", &format!("-i {} -c:v copy -c:a ac3", mkv.display())).unwrap();
+        assert_eq!([sounds(&tool, &mkv), sounds(&tool, &other)], [1, 1]);
+        let mute = |preset| EncodeOptions { mute: true, ..EncodeOptions::new(preset) };
+        for source in [&mkv, &other] {
+            for (options, was_copied, seconds) in [
+                (mute(Preset::Mp4Compat), true, 12.0),
+                (EncodeOptions { trim: cut(6.5, 9.5), fast_copy: true, ..mute(Preset::Mp4Compat) }, true, 5.5),
+                (EncodeOptions { trim: cut(6.5, 9.5), ..mute(Preset::Mp4Compat) }, false, 3.0),
+                (EncodeOptions { trim: cut(6.5, 9.5), ..mute(Preset::Mp4Small) }, false, 3.0),
+            ] {
+                let done = convert(&tool, source, &options).unwrap();
+                assert_eq!((done.was_copied, sounds(&tool, &done.path), info(&tool, &done.path).audio_codec, done.is_short), (was_copied, 0, None, false), "{options:?}");
+                lasts(&tool, &done.path, seconds, 0.3);
+            }
+        }
+        // Less sound, but the same pictures.
+        let loud = make(&tool, &folder, "c.mp4", "-f lavfi -i testsrc2=s=160x120:r=10:d=5 -f lavfi -i anoisesrc=r=44100:d=5:a=0.5:seed=1 -c:v libx264 -pix_fmt yuv420p -ac 2 -c:a aac -b:a 256k").unwrap();
+        let done = convert(&tool, &loud, &EncodeOptions { audio_bitrate: AudioBitrate::K128, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+        let made = info(&tool, &done.path);
+        assert!(!done.was_copied && made.audio_bitrate.unwrap() < 145_000 && difference(&picture(&tool, &loud, 2.0), &picture(&tool, &done.path, 2.0)) == 0.0, "{made:?}");
+    }
+
+    /// How often it is shown stands in the file itself: nothing at all in a GIF that is shown once, and a 1 in a WebP file.
+    #[test]
+    fn moving_pictures_can_stand_still_at_the_end() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-loop");
+        let film = make(&tool, &folder, "a.mp4", "-f lavfi -i testsrc2=s=1920x1080:r=60:d=1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p").unwrap();
+        let times = |path: &Path| {
+            let file = std::fs::read(path).unwrap();
+            let behind = |name: &[u8], skip: usize| file.windows(name.len()).position(|w| w == name).map(|at| u16::from_le_bytes([file[at + skip], file[at + skip + 1]]));
+            if file.starts_with(b"GIF8") { behind(b"NETSCAPE2.0", 13) } else { behind(b"ANIM", 12) }
+        };
+        for (preset, loop_once, expected) in [(Preset::Gif, false, Some(0)), (Preset::Gif, true, None), (Preset::AnimWebp, false, Some(0)), (Preset::AnimWebp, true, Some(1))] {
+            for (gif_fps, gif_width, height) in [(24, 360, 202), (30, 1080, 606)] {
+                let done = convert(&tool, &film, &EncodeOptions { loop_once, gif_fps, gif_width, ..EncodeOptions::new(preset) }).unwrap();
+                assert_eq!(times(&done.path), expected, "{preset:?} {loop_once}");
+                let file = std::fs::read(&done.path).unwrap();
+                let (pictures, size) = if preset == Preset::Gif {
+                    let made = info(&tool, &done.path);
+                    ((made.rate.unwrap() * made.duration.unwrap()).round() as usize, made.size.unwrap())
+                } else {
+                    // The size stands in its first part, less one.
+                    let number = |at: usize| u32::from_le_bytes([file[at], file[at + 1], file[at + 2], 0]) + 1;
+                    (file.windows(4).filter(|w| *w == b"ANMF").count(), (number(24), number(27)))
+                };
+                assert_eq!((pictures, size), (gif_fps as usize, (gif_width, height)), "{preset:?}");
+                assert!((Made::read(&done.path, preset).unwrap().seconds() - 1.0).abs() < 0.05);
+            }
+        }
+        let sizes = [Quality::Best, Quality::High, Quality::Normal, Quality::Small].map(|quality| convert(&tool, &film, &EncodeOptions { quality, ..EncodeOptions::new(Preset::AnimWebp) }).unwrap().bytes);
+        assert!(sizes.windows(2).all(|pair| pair[0] > pair[1]), "{sizes:?}");
+    }
+
+    #[test]
+    fn sound_has_the_channels_and_samples_that_somebody_wants() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-samples");
+        let noise = "-f lavfi -i anoisesrc=r=44100:d=5:a=0.5:seed=1 -ac 2";
+        for (name, how, preset) in [
+            ("a.mp3", "-c:a libmp3lame -b:a 128k", Preset::AudioMp3),
+            ("a.m4a", "-c:a aac -b:a 128k", Preset::AudioM4a),
+            ("a.flac", "-c:a flac -sample_fmt s16", Preset::AudioFlac),
+            ("a.wav", "-c:a pcm_s16le", Preset::AudioWav),
+        ] {
+            let source = make(&tool, &folder, name, &format!("{noise} {how}")).unwrap();
+            for (channels, sample_rate, expected) in [
+                (AudioChannels::Original, SampleRate::Original, (2, 44_100)),
+                (AudioChannels::Original, SampleRate::K44, (2, 44_100)),
+                (AudioChannels::Mono, SampleRate::Original, (1, 44_100)),
+                (AudioChannels::Original, SampleRate::K48, (2, 48_000)),
+                (AudioChannels::Mono, SampleRate::K48, (1, 48_000)),
+            ] {
+                let done = convert(&tool, &source, &EncodeOptions { channels, sample_rate, ..EncodeOptions::new(preset) }).unwrap();
+                let made = info(&tool, &done.path);
+                assert_eq!((made.channels, made.samples), (Some(expected.0), Some(expected.1)), "{name} {channels:?} {sample_rate:?}");
+                assert_eq!(done.was_copied, expected == (2, 44_100) && preset != Preset::AudioFlac, "{name} {channels:?} {sample_rate:?}");
+                assert_eq!(made.audio_bits, info(&tool, &source).audio_bits, "{name}");
+                lasts(&tool, &done.path, 5.0, 0.1);
+            }
+        }
+        // What is like that already stays as it is.
+        let one = make(&tool, &folder, "one.mp3", &format!("{noise} -ac 1 -ar 48000 -c:a libmp3lame -b:a 96k")).unwrap();
+        assert!(convert(&tool, &one, &EncodeOptions { channels: AudioChannels::Mono, sample_rate: SampleRate::K48, ..EncodeOptions::new(Preset::AudioMp3) }).unwrap().was_copied);
+
+        for preset in [Preset::AudioMp3, Preset::AudioM4a] {
+            for (audio_bitrate, kilobits) in [(AudioBitrate::K96, 96), (AudioBitrate::K256, 256)] {
+                let done = convert(&tool, &folder.0.join("a.wav"), &EncodeOptions { audio_bitrate, ..EncodeOptions::new(preset) }).unwrap();
+                let rate = info(&tool, &done.path).audio_bitrate.unwrap() / 1000;
+                assert!(rate.abs_diff(kilobits) < kilobits / 8, "{preset:?} {audio_bitrate:?}: {rate}");
+            }
+        }
     }
 
     /// Nobody has to wait for an ffmpeg that does not answer.
