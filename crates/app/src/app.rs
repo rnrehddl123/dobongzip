@@ -21,8 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_W};
 use crate::archivesearch::Target;
 use crate::chrome;
 use crate::comic;
+use crate::command::ConvertKind;
 use crate::compress::{left_out, CompressForm};
 use crate::config::{self, Config, Design, WindowSize};
+use crate::convertform;
 use crate::dragdrop::{Dropped, Outgoing, Prepare};
 use crate::epub::{is_book_file, Fault};
 use crate::forms::Dialog;
@@ -171,6 +173,8 @@ pub enum Go {
     Rename(Entry, String),
     Jobs(Vec<Request>),
     Compress(Vec<PathBuf>),
+    /// Films, music or animated pictures in a folder are to have another format.
+    ConvertMedia(Vec<PathBuf>, ConvertKind),
     CopyFiles(Vec<PathBuf>),
     Recycle(Vec<PathBuf>),
     Launch(PathBuf),
@@ -1520,6 +1524,14 @@ impl App {
                 ui.later(move |_| jobview::open(requests, waker.owner(), Some(Box::new(notify))));
             }
             Go::Compress(sources) => self.dialog = Some(Dialog::Compress(Box::new(CompressForm::new(sources)))),
+            Go::ConvertMedia(paths, kind) => {
+                // It gets a window of its own, and those are only opened after the frame.
+                let config = self.common.config.clone();
+                self.common.ask_outside(ui, move |_| {
+                    let failed = convertform::open_media_convert(paths, kind, &config).err()?;
+                    Some(Go::Ask(Dialog::notice(tr("변환하지 못했습니다", "Could not convert"), &failed)))
+                });
+            }
             Go::CopyFiles(paths) => {
                 let count = paths.len();
                 ui.later(move |_| {

@@ -1251,7 +1251,12 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
         failed: vec![("IMG_2301.heic".into(), "이 컴퓨터의 Windows가 읽지 못하는 형식입니다. FFmpeg가 있어야 변환할 수 있습니다.".into())],
         was_stopped: false,
     };
-    for (name, form) in [("dialog-convert", ConvertForm::new(photos())), ("dialog-convert-done", ConvertForm::new(photos()).done(outcome))] {
+    let forms = [
+        ("dialog-convert", ConvertForm::new(photos())),
+        ("dialog-convert-ffmpeg", ConvertForm::new(photos()).lacking()),
+        ("dialog-convert-done", ConvertForm::new(photos()).done(outcome)),
+    ];
+    for (name, form) in forms {
         stage.app.ask(Dialog::Convert(Box::new(form)));
         stage.run(0.8);
         stage.save(file(name));

@@ -67,6 +67,16 @@ pub enum Where {
     Archive,
 }
 
+/// What kind of files are to become others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertKind {
+    Photo,
+    Video,
+    Audio,
+    /// Pictures by their names, but more like films. That is only known once somebody has looked into the files, so [`Facts`] never says it.
+    AnimatedGif,
+}
+
 /// Everything that decides about the commands. It is put together in every frame, so nothing in here takes any time.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
@@ -75,8 +85,8 @@ pub struct Facts {
     pub chosen: usize,
     /// At least one archive is chosen, and nothing else.
     pub archives_only: bool,
-    /// The same for pictures. Those in archives do not count.
-    pub photos_only: bool,
+    /// At least one file is chosen that can become another format, and nothing of another kind. Those in archives do not count.
+    pub convert_kind: Option<ConvertKind>,
     /// The archive lies in another one.
     pub nested: bool,
     /// The archive is a book.
@@ -110,7 +120,7 @@ impl Facts {
         at: Where::Folder,
         chosen: 0,
         archives_only: false,
-        photos_only: false,
+        convert_kind: None,
         nested: false,
         book: false,
         fixed: None,
@@ -137,7 +147,7 @@ impl Facts {
             EXTRACT_DELETE => unless(self.archives_only, Text("압축파일을 선택하세요", "Select archives")),
             COMPRESS => unless(!in_archive, Text("폴더에서만 쓸 수 있습니다", "Only available in folders")),
             CONVERT if in_archive => Some(tr("압축을 푼 뒤 폴더에서 쓸 수 있습니다", "Extract the files first, then use it in the folder")),
-            CONVERT => unless(self.photos_only, Text("사진 파일만 선택하세요", "Select only picture files")),
+            CONVERT => unless(self.convert_kind.is_some(), Text("같은 종류의 사진·동영상·음악 파일만 선택하세요", "Select files of one kind: pictures, videos, or music")),
             ADD if in_archive => self.fixed.map(Text::get),
             ADD => Some(tr("압축파일에만 추가할 수 있습니다", "Files can only be added to archives")),
             REMOVE => match self.fixed.filter(|_| in_archive) {
@@ -263,7 +273,8 @@ mod tests {
         expect(Facts { chosen: 2, archives_only: true, ..Facts::FOLDER }, &[COPY, REMOVE, EXTRACT, EXTRACT_ALL, EXTRACT_DELETE, EXTRACT_TO, MENU_EXTRACT]);
         expect(Facts { pictures: true, films: Ok(NO_FILM), ..Facts::FOLDER }, &[LOOK, WATCH]);
         expect(Facts { chosen: 1, reads: true, elsewhere: true, private: true, ..Facts::FOLDER }, &[OPEN, COPY, REMOVE, READ, ELSEWHERE, PRIVATE]);
-        expect(Facts { chosen: 2, pictures: true, photos_only: true, ..Facts::FOLDER }, &[COPY, REMOVE, LOOK, CONVERT]);
+        expect(Facts { chosen: 2, pictures: true, convert_kind: Some(ConvertKind::Photo), ..Facts::FOLDER }, &[COPY, REMOVE, LOOK, CONVERT]);
+        expect(Facts { chosen: 2, films: Ok(NO_FILM), convert_kind: Some(ConvertKind::Video), ..Facts::FOLDER }, &[COPY, REMOVE, WATCH, CONVERT]);
         // What only an archive has means nothing here.
         expect(Facts { locked: true, comment: true, encoding: true, nested: true, fixed: Some(FIXED), ..Facts::FOLDER }, &[]);
     }
@@ -313,16 +324,20 @@ mod tests {
 
     /// A new file goes next to the old one, so there has to be a folder for it.
     #[test]
-    fn only_photos_in_folders_become_other_formats() {
-        let photos = Facts { chosen: 2, pictures: true, photos_only: true, ..Facts::FOLDER };
-        assert_eq!((photos.why_not(CONVERT), photos.label(CONVERT)), (None, "다른 형식으로 변환…".into()));
-        for (facts, why) in [
-            (Facts { at: Where::Home, ..photos }, "먼저 폴더나 압축파일을 여세요"),
-            (Facts { at: Where::Archive, ..photos }, "압축을 푼 뒤 폴더에서 쓸 수 있습니다"),
-            (Facts { photos_only: false, ..photos }, "사진 파일만 선택하세요"),
-            (Facts::FOLDER, "사진 파일만 선택하세요"),
-        ] {
-            assert_eq!(facts.why_not(CONVERT), Some(why), "{facts:?}");
+    fn only_files_of_one_kind_in_folders_become_other_formats() {
+        for kind in [ConvertKind::Photo, ConvertKind::Video, ConvertKind::Audio, ConvertKind::AnimatedGif] {
+            let files = Facts { chosen: 2, convert_kind: Some(kind), ..Facts::FOLDER };
+            assert_eq!((files.why_not(CONVERT), files.label(CONVERT)), (None, "다른 형식으로 변환…".into()), "{kind:?}");
+            assert_eq!(Facts { at: Where::Home, ..files }.why_not(CONVERT), Some("먼저 폴더나 압축파일을 여세요"));
+            assert_eq!(Facts { at: Where::Archive, ..files }.why_not(CONVERT), Some("압축을 푼 뒤 폴더에서 쓸 수 있습니다"));
+        }
+        // Nothing at all, a folder, or files of several kinds. Whatever else is known about them does not matter.
+        let mixed = Facts { chosen: 2, pictures: true, films: Ok(NO_FILM), ..Facts::FOLDER };
+        for facts in [Facts::FOLDER, Facts { chosen: 1, ..Facts::FOLDER }, mixed, Facts { chosen: 1, archives_only: true, ..Facts::FOLDER }] {
+            assert_eq!(facts.why_not(CONVERT), Some("같은 종류의 사진·동영상·음악 파일만 선택하세요"), "{facts:?}");
+        }
+        for (at, why) in [(Where::Home, "먼저 폴더나 압축파일을 여세요"), (Where::Archive, "압축을 푼 뒤 폴더에서 쓸 수 있습니다")] {
+            assert_eq!(Facts { at, ..Facts::FOLDER }.why_not(CONVERT), Some(why));
         }
         assert!(!(COLUMN..=RESET_COLUMNS).contains(&CONVERT) && CONVERT < ENCODING);
     }
