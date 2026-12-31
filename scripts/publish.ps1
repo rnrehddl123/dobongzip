@@ -10,6 +10,7 @@
 # The codec is always released next to the program. Whoever has the program alone and wants the full version gets it from there.
 # It stops if something from others has a newer version, or if that cannot be found out (see updates.ps1). -KeepOld goes on.
 # It also stops if the codec is another one than that of the version before. -NewCodec goes on.
+# -Draft uploads everything, but nobody gets it yet. publish-draft.yml releases it later, and then: scripts\publish.ps1 -Check
 [CmdletBinding(DefaultParameterSetName = 'Make')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Make')][string[]]$Notes,
@@ -18,6 +19,7 @@ param(
     [Parameter(ParameterSetName = 'Make')][switch]$Portable,
     [Parameter(ParameterSetName = 'Make')][switch]$KeepOld,
     [Parameter(ParameterSetName = 'Make')][switch]$NewCodec,
+    [Parameter(ParameterSetName = 'Make')][switch]$Draft,
     [Parameter(ParameterSetName = 'Make')][string]$KeyPath = "$env:USERPROFILE\.dobongzip\update-key.pem",
     [Parameter(Mandatory, ParameterSetName = 'Check')][switch]$Check
 )
@@ -207,6 +209,12 @@ $guide = @('**하나만 받으면 됩니다.**', '') + $choices + '' + "``$libra
 if (-not (Get-Command gh -ErrorAction Ignore)) {
     "Everything is in $out. Upload $(($files | Split-Path -Leaf) -join ', ') as version v${version}: $address/new?tag=v$version"
     'The text for it is in notes.md. Then run: scripts\publish.ps1 -Check'
+    return
+}
+if ($Draft) {
+    gh release create "v$version" @files --draft --repo rnrehddl123/dobongzip --target (git rev-parse HEAD) --title "v$version" --notes-file "$out\notes.md"
+    Test-Exit 'Uploading the draft'
+    "v$version is a draft. To release it: gh workflow run publish-draft.yml -f tag=v$version"
     return
 }
 # Installed programs only see it once all files are there, because gh publishes a release after uploading them.
