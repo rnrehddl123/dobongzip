@@ -23,6 +23,7 @@ mod decode;
 mod dragdrop;
 mod drawing;
 mod edit;
+mod encode;
 mod epub;
 mod exif;
 mod facts;
