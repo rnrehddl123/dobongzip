@@ -478,6 +478,8 @@ struct Fetched {
 struct Surfaces {
     size: (u32, u32),
     picture: ID3D11Texture2D,
+    /// Fills `picture` with a color.
+    paint: ID3D11RenderTargetView,
     copy: ID3D11Texture2D,
 }
 
@@ -1009,11 +1011,15 @@ impl Film {
             *surfaces = None;
             let onto = target(size.0, size.1);
             let back = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..onto };
-            *surfaces = Some(Surfaces { size, picture: texture(device, &onto)?, copy: texture(device, &back)? });
+            let (picture, mut paint) = (texture(device, &onto)?, None);
+            device.CreateRenderTargetView(&picture, None, Some(&mut paint))?;
+            *surfaces = Some(Surfaces { size, picture, paint: paint.ok_or(E_FAIL)?, copy: texture(device, &back)? });
         }
-        let Some(Surfaces { picture, copy, .. }) = surfaces else { return Err(E_FAIL.into()) };
-        self.engine.TransferVideoFrame(&*picture, None, area, Some(&BLACK))?;
+        let Some(Surfaces { picture, paint, copy, .. }) = surfaces else { return Err(E_FAIL.into()) };
         let context = device.GetImmediateContext()?;
+        // Without this, what comes out is now and then a picture of another film that is open at the same time.
+        context.ClearRenderTargetView(&*paint, &[0.0, 0.0, 0.0, 1.0]);
+        self.engine.TransferVideoFrame(&*picture, None, area, Some(&BLACK))?;
         context.CopyResource(&*copy, &*picture);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context.Map(&*copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;

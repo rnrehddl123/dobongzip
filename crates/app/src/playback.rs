@@ -708,7 +708,7 @@ impl Playback {
     }
 
     /// Goes exactly there, also to the last moments of it. `frame` is how long a picture stays, in seconds, unless the file says more
-    /// about that. False if it stays where it is, because ffmpeg cannot begin so close to the end.
+    /// about that. False if it stays where it is, because ffmpeg cannot begin so close to the end, or Windows does not go there.
     pub fn seek_exactly(&mut self, time: f64, frame: f64) -> bool {
         let last = match (self.pictures(), self.duration()) {
             // If sound continues past the last picture (beyond AAC end padding), the whole duration stays reachable.
@@ -728,6 +728,12 @@ impl Playback {
         let place = if at_picture.is_some() { time + 0.0001 } else { time };
         if self.is_helped() && place > self.last_place() {
             let Some(now) = self.now.as_mut().filter(|now| self.next.is_none() && now.is_free() && now.film.is_some()) else { return false };
+            // If ffmpeg was done before Windows has opened the film, Windows takes the beginning of the last piece for its end. Whoever is sent
+            // further than that ends up there, and the clock would say something else than what he was told.
+            let end = now.film.as_ref().and_then(Film::duration).unwrap_or(f64::MAX);
+            if place - now.begins > end + 0.01 {
+                return false;
+            }
             let there = now.bridge.as_ref().and_then(|bridge| bridge.seek_place(place, now.time()));
             if !there.is_some_and(|there| now.go(there)) {
                 return false;
@@ -2699,7 +2705,16 @@ pub mod tests {
         let frame = 1.0 / show.playback.frame_rate().unwrap();
         assert!((frame - 0.1).abs() < 0.001);
         assert!(show.playback.seek_exactly(1.0, frame));
+        // Windows does not always know about the last piece, see `seek_exactly`. Then it says so, and stays where it is.
+        let known = show.playback.now.as_ref().and_then(|now| now.film.as_ref()?.duration()).unwrap_or(f64::MAX);
+        assert!(known > 1.9, "{known}");
         for at in 11..=25 {
+            if at as f64 / 10.0 > known + 0.05 {
+                let time = show.playback.time();
+                assert!(!show.playback.seek_exactly(time + frame, frame), "{at} of {known}");
+                assert!(show.rests_at() == time && (time - (at - 1) as f64 / 10.0).abs() < 0.001, "{time} at {at} of {known}");
+                break;
+            }
             assert!(show.playback.seek_exactly(show.playback.time() + frame, frame), "{at}: {:?}", show.news);
             show.rests_at();
             assert!((show.playback.time() - at as f64 / 10.0).abs() < 0.001, "{} at {at}", show.playback.time());
