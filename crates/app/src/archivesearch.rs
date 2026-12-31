@@ -386,10 +386,13 @@ pub struct ArchiveSearch {
 impl ArchiveSearch {
     /// Only for folders on disk. It is off until somebody turns it on.
     pub fn of(place: &Place, waker: Waker) -> Option<ArchiveSearch> {
+        if let Place::Folder(folder) = place { Some(ArchiveSearch::at(folder.path.clone(), waker)) } else { None }
+    }
+
+    fn at(folder: PathBuf, waker: Waker) -> ArchiveSearch {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let Place::Folder(folder) = place else { return None };
-        Some(ArchiveSearch {
-            folder: folder.path.clone(),
+        ArchiveSearch {
+            folder,
             waker,
             is_on: false,
             subfolders: false,
@@ -403,7 +406,7 @@ impl ArchiveSearch {
             is_goal: false,
             page: 1,
             key: id(("archive-search", COUNTER.fetch_add(1, Ordering::Relaxed))),
-        })
+        }
     }
 
     pub fn is_on(&self) -> bool {
@@ -740,13 +743,12 @@ mod tests {
 
     use dz_engine::create::Kind as Format;
 
-    use crate::place::Folder;
     use crate::stream::tests::Folder as Temp;
     use crate::tree::tests::{is_away, put_in_cloud};
 
     fn search(dir: &Temp, subfolders: bool) -> ArchiveSearch {
-        let place = Place::Folder(Rc::new(Folder::read(&dir.0).unwrap()));
-        let mut search = ArchiveSearch::of(&place, Waker::none()).unwrap();
+        let mut search = ArchiveSearch::at(dir.0.clone(), Waker::none());
+        assert!(!search.is_on && !search.subfolders);
         (search.is_on, search.subfolders) = (true, subfolders);
         search
     }
@@ -832,7 +834,6 @@ mod tests {
     fn subfolders_are_only_searched_if_somebody_wants_that() {
         let dir = library("search-deep");
         let mut search = search(&dir, false);
-        assert!(!ArchiveSearch::of(&Place::Folder(Rc::new(Folder::read(&dir.0).unwrap())), Waker::none()).unwrap().subfolders);
         finish(&mut search, "정상");
         assert_eq!((search.found.total, search.found.hits.len()), (14, 2));
         search.subfolders = true;

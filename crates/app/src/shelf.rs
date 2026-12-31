@@ -3435,72 +3435,78 @@ mod tests {
     /// Both designs make room for what is in the archives of a folder, and a click leads there.
     #[test]
     fn the_archives_of_a_folder_are_searched_in_both_designs() {
-        let dir = Folder::new("in-archives");
-        let zip = dir.pack(&[dir.write("속/도봉산.txt", "x").parent().unwrap().to_path_buf()], "a.zip", Format::Zip, |_| {});
-        dir.write("b.tar.gz", "x");
-        let press = |desk: &mut Desk, code: VIRTUAL_KEY, both: bool| {
-            desk.state.input.keys.push(Key { code: code.0, ctrl: both, shift: both, alt: false, again: false });
-            desk.frame()
-        };
-        let designs = [(Design::Classic, &UiStyle::CLASSIC, SLIM + TOOLS + ADDRESS + 34.0), (Design::Default, &UiStyle::DEFAULT, BAR + HEAD + 1.0 + 44.0 + 6.0)];
-        for ((design, style, top), width) in designs.into_iter().flat_map(|design| [(design, 1040.0), (design, 640.0)]) {
-            let mut desk = Desk::new(folder(&dir), width);
-            (desk.common.config.design, desk.state.style) = (design, style);
-            choose(&mut desk.shelf, &["a.zip"]);
-            press(&mut desk, VK_F, true);
-            // As long as nothing is typed, the folder is there as always.
-            assert!(desk.shelf.in_archives.as_ref().unwrap().is_on() && desk.shelf.content.chosen.len() == 1, "{design:?}");
-            desk.state.input.text = "ㄷㅂㅅ".into();
-            desk.frame();
-            let mut frames = 0;
-            while desk.shelf.is_loading() {
-                assert!(frames < 5000, "this takes too long");
-                (frames, desk.state.time) = (frames + 1, desk.state.time + 0.1);
-                std::thread::sleep(std::time::Duration::from_millis(2));
+        // Windows leaves keys of its own in the registry when somebody opens a folder. Another test would take them for ours.
+        crate::setup::tests::with_own_registry(|_| {
+            let dir = Folder::new("in-archives");
+            let zip = dir.pack(&[dir.write("속/도봉산.txt", "x").parent().unwrap().to_path_buf()], "a.zip", Format::Zip, |_| {});
+            dir.write("b.tar.gz", "x");
+            let press = |desk: &mut Desk, code: VIRTUAL_KEY, both: bool| {
+                desk.state.input.keys.push(Key { code: code.0, ctrl: both, shift: both, alt: false, again: false });
+                desk.frame()
+            };
+            let designs = [(Design::Classic, &UiStyle::CLASSIC, SLIM + TOOLS + ADDRESS + 34.0), (Design::Default, &UiStyle::DEFAULT, BAR + HEAD + 1.0 + 44.0 + 6.0)];
+            for ((design, style, top), width) in designs.into_iter().flat_map(|design| [(design, 1040.0), (design, 640.0)]) {
+                let mut desk = Desk::new(folder(&dir), width);
+                (desk.common.config.design, desk.state.style) = (design, style);
+                choose(&mut desk.shelf, &["a.zip"]);
+                press(&mut desk, VK_F, true);
+                // As long as nothing is typed, the folder is there as always.
+                assert!(desk.shelf.in_archives.as_ref().unwrap().is_on() && desk.shelf.content.chosen.len() == 1, "{design:?}");
+                desk.state.input.text = "ㄷㅂㅅ".into();
                 desk.frame();
+                let mut frames = 0;
+                while desk.shelf.is_loading() {
+                    assert!(frames < 5000, "this takes too long");
+                    (frames, desk.state.time) = (frames + 1, desk.state.time + 0.1);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    desk.frame();
+                }
+                assert_eq!((desk.shelf.in_archives.as_ref().unwrap().count(), desk.shelf.summary().as_str()), (Some(1), "압축파일 안에서 1개"), "{design:?}");
+                // Nothing is selected that nobody can see, and no key brings that about.
+                press(&mut desk, VK_APPS, false);
+                assert!(desk.shelf.content.chosen.is_empty() && desk.shelf.menu.is_none(), "{design:?}");
+
+                desk.state.input.mouse = (300.0, top + 20.0);
+                desk.frame();
+                desk.frame();
+                desk.button(true, false);
+                (desk.state.input.down, desk.state.input.pressed, desk.state.input.released) = (false, false, true);
+                assert!(matches!(desk.frame(), Some(Go::Found(path, _)) if path == zip), "{design:?}, {width}");
+                assert!(matches!(press(&mut desk, VK_RETURN, false), Some(Go::Found(path, _)) if path == zip), "{design:?}");
+
+                assert!(press(&mut desk, VK_ESCAPE, false).is_none());
+                desk.frame();
+                assert!(desk.shelf.in_archives.as_ref().unwrap().count().is_none() && desk.shelf.content.rows.len() == 3, "{design:?}");
+                press(&mut desk, VK_F, true);
+                assert!(!desk.shelf.in_archives.as_ref().unwrap().is_on());
             }
-            assert_eq!((desk.shelf.in_archives.as_ref().unwrap().count(), desk.shelf.summary().as_str()), (Some(1), "압축파일 안에서 1개"), "{design:?}");
-            // Nothing is selected that nobody can see, and no key brings that about.
-            press(&mut desk, VK_APPS, false);
-            assert!(desk.shelf.content.chosen.is_empty() && desk.shelf.menu.is_none(), "{design:?}");
-
-            desk.state.input.mouse = (300.0, top + 20.0);
-            desk.frame();
-            desk.frame();
-            desk.button(true, false);
-            (desk.state.input.down, desk.state.input.pressed, desk.state.input.released) = (false, false, true);
-            assert!(matches!(desk.frame(), Some(Go::Found(path, _)) if path == zip), "{design:?}, {width}");
-            assert!(matches!(press(&mut desk, VK_RETURN, false), Some(Go::Found(path, _)) if path == zip), "{design:?}");
-
-            assert!(press(&mut desk, VK_ESCAPE, false).is_none());
-            desk.frame();
-            assert!(desk.shelf.in_archives.as_ref().unwrap().count().is_none() && desk.shelf.content.rows.len() == 3, "{design:?}");
-            press(&mut desk, VK_F, true);
-            assert!(!desk.shelf.in_archives.as_ref().unwrap().is_on());
-        }
-        // An archive is searched all the way down anyway.
-        assert!(archive(&zip).in_archives.is_none());
-        gfx::shutdown();
+            // An archive is searched all the way down anyway.
+            assert!(archive(&zip).in_archives.is_none());
+            gfx::shutdown();
+        });
     }
 
     /// What was found opens with one click. Whoever clicks twice does not mean the row that is there by then.
     #[test]
     fn both_clicks_of_a_double_click_belong_to_the_same_row() {
-        let dir = Folder::new("two-clicks");
-        dir.pack(&[dir.write("a.txt", "x")], "a.zip", Format::Zip, |_| {});
-        let mut desk = Desk::new(folder(&dir), 640.0);
-        desk.state.input.mouse = (100.0, SLIM + TOOLS + ADDRESS + LINE * 2.5);
-        desk.frame();
-        desk.frame();
-        let mut press = |double: bool| {
-            let input = &mut desk.state.input;
-            (input.down, input.pressed, input.double) = (true, true, double);
-            let go = desk.frame();
-            desk.button(false, false);
-            go.is_some()
-        };
-        assert!(!press(true) && press(true));
-        gfx::shutdown();
+        // Windows leaves keys of its own in the registry when somebody opens a folder. Another test would take them for ours.
+        crate::setup::tests::with_own_registry(|_| {
+            let dir = Folder::new("two-clicks");
+            dir.pack(&[dir.write("a.txt", "x")], "a.zip", Format::Zip, |_| {});
+            let mut desk = Desk::new(folder(&dir), 640.0);
+            desk.state.input.mouse = (100.0, SLIM + TOOLS + ADDRESS + LINE * 2.5);
+            desk.frame();
+            desk.frame();
+            let mut press = |double: bool| {
+                let input = &mut desk.state.input;
+                (input.down, input.pressed, input.double) = (true, true, double);
+                let go = desk.frame();
+                desk.button(false, false);
+                go.is_some()
+            };
+            assert!(!press(true) && press(true));
+            gfx::shutdown();
+        });
     }
     /// It may be held down since it has closed something else.
     #[test]
