@@ -1,12 +1,15 @@
-//! Makes files of another format out of files in a folder. So far these are pictures, and Windows does all of the work.
+//! Makes files of another format out of files in a folder. So far these are pictures. Windows does all of the work, except that it cannot
+//! write WebP. That is left to ffmpeg, which only gets to see the pixels.
 //!
 //! A new file lies next to the one it comes from, which is only ever read. Nothing that is there already is replaced, and nothing in here is
 //! written down anywhere.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::SystemTime;
 
 use dz_engine::error::os_message;
@@ -15,31 +18,42 @@ use dz_engine::{names, Control};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
 use crate::decode::tiff_pages;
+use crate::ffmpeg::{self, Worker};
 use crate::gfx::{self, Pixels};
-use crate::imageinfo::Found;
+use crate::imageinfo::{small, Found};
 use crate::keep::Unfinished;
 use crate::stills::{self, Help};
+use crate::stream::HEARS_AFTER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhotoFormat {
     Jpg,
     Png,
+    /// Only with ffmpeg.
+    Webp,
 }
 
 impl PhotoFormat {
-    pub const ALL: [PhotoFormat; 2] = [PhotoFormat::Jpg, PhotoFormat::Png];
+    pub const ALL: [PhotoFormat; 3] = [PhotoFormat::Jpg, PhotoFormat::Png, PhotoFormat::Webp];
 
     pub fn label(self) -> &'static str {
         match self {
             PhotoFormat::Jpg => "JPG",
             PhotoFormat::Png => "PNG",
+            PhotoFormat::Webp => "WebP",
         }
+    }
+
+    /// Whether Windows cannot write it by itself.
+    pub fn needs_ffmpeg(self) -> bool {
+        self == PhotoFormat::Webp
     }
 
     fn extension(self) -> &'static str {
         match self {
             PhotoFormat::Jpg => "jpg",
             PhotoFormat::Png => "png",
+            PhotoFormat::Webp => "webp",
         }
     }
 
@@ -48,36 +62,161 @@ impl PhotoFormat {
         let extension = names::extension(name);
         match self {
             PhotoFormat::Jpg => ["jpg", "jpeg", "jpe", "jfif"].contains(&extension.as_str()),
-            PhotoFormat::Png => extension == "png",
+            PhotoFormat::Png | PhotoFormat::Webp => extension == self.extension(),
         }
     }
 }
 
 /// What is to become of the pictures.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PhotoPlan {
     pub format: PhotoFormat,
     /// From 0 to 1. Only for formats that leave something out.
     pub quality: f32,
+    /// Where ffmpeg is. Only for formats that need it.
+    pub ffmpeg: Option<PathBuf>,
 }
 
 impl PhotoPlan {
+    /// With the ffmpeg that is found without asking the settings. See [`PhotoPlan::with_ffmpeg`] for another one.
     pub fn new(format: PhotoFormat) -> PhotoPlan {
-        PhotoPlan { format, quality: 0.9 }
+        let quality = if format == PhotoFormat::Webp { 0.85 } else { 0.9 };
+        PhotoPlan { format, quality, ffmpeg: format.needs_ffmpeg().then(|| ffmpeg::find(None)).flatten() }
     }
 
-    fn encode(&self, pixels: &Pixels) -> Result<Vec<u8>, String> {
+    pub fn with_ffmpeg(self, ffmpeg: Option<PathBuf>) -> PhotoPlan {
+        PhotoPlan { ffmpeg, ..self }
+    }
+
+    fn encode(&self, pixels: &Pixels, stop: &Control) -> Result<Vec<u8>, String> {
         /// The format itself has room for a few more, but Windows does not write them.
         const LONGEST_JPG: u32 = 65_500;
-        if self.format == PhotoFormat::Jpg && pixels.width.max(pixels.height) > LONGEST_JPG {
-            return Err(tr("JPG로 저장하기에는 가로나 세로가 너무 깁니다. PNG로 변환해 보세요.", "It is too wide or too high for a JPG file. Try PNG instead.").into());
-        }
+        /// This is all that fits into the format.
+        const LONGEST_WEBP: u32 = 16_383;
+        let longest = pixels.width.max(pixels.height);
         let file = match self.format {
+            PhotoFormat::Jpg if longest > LONGEST_JPG => {
+                return Err(tr("JPG로 저장하기에는 가로나 세로가 너무 깁니다. PNG로 변환해 보세요.", "It is too wide or too high for a JPG file. Try PNG instead.").into());
+            }
+            PhotoFormat::Webp if longest > LONGEST_WEBP => {
+                return Err(tr("WebP로 저장하기에는 가로나 세로가 너무 깁니다. PNG로 변환해 보세요.", "It is too wide or too high for a WebP file. Try PNG instead.").into());
+            }
+            PhotoFormat::Webp => {
+                let tool = self.ffmpeg.as_deref().ok_or(tr("WebP로 변환하려면 FFmpeg가 필요합니다.", "FFmpeg is needed to convert to WebP."))?;
+                return webp(tool, pixels, self.quality, stop);
+            }
             PhotoFormat::Jpg => gfx::jpeg(pixels, self.quality),
             PhotoFormat::Png => gfx::png(pixels),
         };
         file.map_err(|e| if e.code() == E_OUTOFMEMORY { no_memory() } else { e.message() })
     }
+}
+
+/// Lets ffmpeg make the file. It hears nothing but the size of the picture, and hands over what it has made without writing it anywhere.
+/// Whoever stops it does not have to wait for its end.
+fn webp(tool: &Path, pixels: &Pixels, quality: f32, stop: &Control) -> Result<Vec<u8>, String> {
+    /// What it says if something goes wrong is not any longer.
+    const MOST_SAID: u64 = 16 << 10;
+    let failed = || tr("FFmpeg가 WebP 파일을 만들지 못했습니다.", "FFmpeg could not make the WebP file.").to_string();
+    let mut command = ffmpeg::quiet(tool);
+    command.args(["-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{}", pixels.width, pixels.height), "-i", "pipe:0"]);
+    command.args(["-frames:v", "1", "-c:v", "libwebp", "-quality", &format!("{:.0}", quality * 100.0), "-f", "webp", "pipe:1"]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    std::thread::scope(|scope| {
+        // It ends with this closure, whatever happens in here. Then the pipes break, and nobody waits for the threads for long.
+        let mut worker = Worker::start(command).map_err(|_| tr("FFmpeg를 실행하지 못했습니다.", "Could not start FFmpeg."))?;
+        let (Some(input), Some(mut output), Some(complaints)) = (worker.child.stdin.take(), worker.child.stdout.take(), worker.child.stderr.take()) else { return Err(failed()) };
+        let writer = scope.spawn(move || write_straight(input, pixels));
+        let listener = scope.spawn(move || {
+            let (mut said, mut complaints) = (Vec::new(), complaints);
+            let _ = complaints.by_ref().take(MOST_SAID).read_to_end(&mut said);
+            // It would stand still if nobody listened to the rest.
+            let _ = io::copy(&mut complaints, &mut io::sink());
+            said
+        });
+        let (sender, receiver) = channel();
+        scope.spawn(move || {
+            let mut file = Vec::new();
+            let _ = sender.send(output.read_to_end(&mut file).map(|_| file));
+        });
+        let file = loop {
+            if stop.is_cancelled() {
+                return Err(failed());
+            }
+            match receiver.recv_timeout(HEARS_AFTER) {
+                Ok(file) => break file.map_err(|_| failed())?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(failed()),
+            }
+        };
+        let has_ended_well = worker.child.wait().is_ok_and(|status| status.success());
+        drop(worker);
+        let has_seen_all = writer.join().is_ok_and(|written| written.is_ok());
+        if has_ended_well && has_seen_all && is_whole_webp(&file) {
+            return Ok(file);
+        }
+        let said = String::from_utf8_lossy(&listener.join().unwrap_or_default()).to_lowercase();
+        Err(match () {
+            _ if said.contains("unknown encoder") => tr("이 FFmpeg에는 WebP를 만드는 기능이 없습니다.", "This FFmpeg cannot make WebP files.").into(),
+            _ if said.contains("cannot allocate memory") => no_memory(),
+            _ => failed(),
+        })
+    })
+}
+
+/// Here, colors are darker the more transparent they are. In files they are not, so that is taken back on the way.
+fn write_straight(mut to: impl Write, pixels: &Pixels) -> io::Result<()> {
+    /// A multiple of the four bytes that a pixel has.
+    const PART: usize = 256 << 10;
+    let mut part = Vec::with_capacity(PART);
+    for piece in pixels.data.chunks(PART) {
+        part.clear();
+        part.extend_from_slice(piece);
+        for pixel in part.as_chunks_mut::<4>().0 {
+            let alpha = pixel[3] as u32;
+            if (1..255).contains(&alpha) {
+                pixel[..3].iter_mut().for_each(|color| *color = ((*color as u32 * 255 + alpha / 2) / alpha).min(255) as u8);
+            }
+        }
+        to.write_all(&part)?;
+    }
+    Ok(())
+}
+
+/// It says at its beginning how long it is.
+fn is_whole_webp(file: &[u8]) -> bool {
+    file.starts_with(b"RIFF") && file.get(8..12) == Some(b"WEBP") && small(file, 4, 4).is_some_and(|length| length + 8 == file.len())
+}
+
+/// Whether there is more than one picture in a GIF file. It is read, but only as far as the second one, so this is nothing for every frame.
+pub fn is_animated_gif(path: &Path) -> bool {
+    /// If the second one is not over by then, nobody finds out here. Whoever converts the file reads all of it and does.
+    const MOST: usize = 16 << 20;
+    let Ok(file) = File::open(path) else { return false };
+    let (mut data, mut wanted) = (Vec::new(), 256 << 10);
+    loop {
+        if (&file).take((wanted - data.len()) as u64).read_to_end(&mut data).is_err() {
+            return false;
+        }
+        // Many files of other kinds are called like that.
+        if !data.starts_with(b"GIF8") {
+            return false;
+        }
+        if Found::read(&data).frames.is_some() {
+            return true;
+        }
+        if data.len() < wanted || wanted >= MOST {
+            return false;
+        }
+        wanted *= 4;
+    }
+}
+
+/// Whether all of these are GIF files by their names and one of the first few is animated.
+pub fn are_animated_gifs(paths: &[PathBuf]) -> bool {
+    /// Whoever has chosen thousands of them does not want to wait for an answer.
+    const FEW: usize = 32;
+    paths.iter().all(|path| names::extension(&path.to_string_lossy()) == "gif") && paths.iter().take(FEW).any(|path| is_animated_gif(path))
 }
 
 /// What has become of one file.
@@ -166,7 +305,7 @@ fn make(source: &Path, name: &str, plan: &PhotoPlan, stop: &Control) -> Result<O
     if stop.is_cancelled() {
         return Ok(None);
     }
-    let file = plan.encode(&pixels)?;
+    let file = plan.encode(&pixels, stop)?;
     drop(pixels);
     if stop.is_cancelled() {
         return Ok(None);
@@ -223,7 +362,7 @@ fn why_not_one(data: &[u8], name: &str) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::time::Duration;
 
@@ -261,6 +400,10 @@ mod tests {
         convert_photo(source, &PhotoPlan::new(format), &Control::default())
     }
 
+    fn to_webp(source: &Path, ffmpeg: Option<PathBuf>) -> Converted {
+        convert_photo(source, &PhotoPlan::new(PhotoFormat::Webp).with_ffmpeg(ffmpeg), &Control::default())
+    }
+
     fn failure(converted: Converted) -> String {
         if let Converted::Failed(reason) = converted { reason } else { panic!("{converted:?}") }
     }
@@ -282,7 +425,7 @@ mod tests {
     }
 
     /// One pixel that changes its color as many times as asked for.
-    fn gif(frames: usize) -> Vec<u8> {
+    pub fn gif(frames: usize) -> Vec<u8> {
         let mut file = b"GIF89a\x01\0\x01\0\x80\0\0\xFF\0\0\0\xFF\0".to_vec();
         (0..frames).for_each(|_| file.extend(b"\x21\xF9\x04\x04\x14\0\0\0\x2C\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0"));
         file.push(0x3B);
@@ -395,6 +538,107 @@ mod tests {
             Converted::Done(jpg) => near(&see(&jpg), 30, 20, [127, 127, 255, 255]),
             other => assert!(!Help::default().has_tool() && failure(other).contains("FFmpeg")),
         }
+    }
+
+    #[test]
+    fn colors_are_as_bright_in_files_as_they_were() {
+        let write = |data: Vec<u8>| {
+            let mut file = Vec::new();
+            write_straight(&mut file, &Pixels { width: data.len() as u32 / 4, height: 1, data }).unwrap();
+            file
+        };
+        assert_eq!(write(vec![128, 0, 64, 128, 9, 8, 7, 255, 0, 0, 0, 0, 1, 0, 0, 1]), [255, 0, 128, 128, 9, 8, 7, 255, 0, 0, 0, 0, 255, 0, 0, 1]);
+        // More than goes into one part.
+        let long = write([100, 0, 0, 100].repeat(200_000));
+        assert!(long.len() == 800_000 && long.chunks(4).all(|pixel| pixel == [255, 0, 0, 100]));
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn webp_keeps_what_is_transparent() {
+        let _imaging = ImagingThread::new();
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("convert-webp");
+        let png = folder.write("도봉산.가을.png", sample(64, 48));
+        let old = SystemTime::now() - Duration::from_secs(1_000_000);
+        File::options().write(true).open(&png).unwrap().set_modified(old).unwrap();
+        let webp = folder.0.join("도봉산.가을.webp");
+        assert_eq!(to_webp(&png, Some(tool.clone())), Converted::Done(webp.clone()));
+        let data = std::fs::read(&webp).unwrap();
+        assert!(data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" && is_whole_webp(&data) && !is_whole_webp(&data[..data.len() - 1]));
+        assert_eq!((size_of(&data), webp.metadata().unwrap().modified().unwrap()), (Some((64, 48)), png.metadata().unwrap().modified().unwrap()));
+        let seen = see(&webp);
+        for (x, y, wanted) in [(10, 24, [0, 0, 255, 255]), (54, 8, [0; 4]), (54, 40, [128, 0, 0, 128])] {
+            near(&seen, x, y, wanted);
+        }
+        // It has this format now, and the next one gets another name.
+        assert_eq!(to_webp(&webp, Some(tool.clone())), Converted::Same);
+        assert_eq!(to_webp(&png, Some(tool.clone())), Converted::Done(folder.0.join("도봉산.가을 (2).webp")));
+
+        // As long as it can be, and one more.
+        let (longest, longer) = (folder.write("a.bmp", bitmap(4, 16_383)), folder.write("b.bmp", bitmap(4, 16_384)));
+        assert!(matches!(to_webp(&longest, Some(tool.clone())), Converted::Done(_)));
+        assert!(failure(to_webp(&longer, Some(tool))).starts_with("WebP로 저장하기에는"));
+        assert_eq!(names_in(&folder), ["a.bmp", "a.webp", "b.bmp", "도봉산.가을 (2).webp", "도봉산.가을.png", "도봉산.가을.webp"]);
+    }
+
+    #[test]
+    fn without_ffmpeg_there_is_no_webp() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("convert-no-webp");
+        let png = folder.write("a.png", sample(20, 20));
+        assert_eq!(failure(to_webp(&png, None)), "WebP로 변환하려면 FFmpeg가 필요합니다.");
+        assert_eq!(failure(to_webp(&png, Some(folder.0.join("gone.exe")))), "FFmpeg를 실행하지 못했습니다.");
+        // Something else that is called like that. It ends without having made anything.
+        let other = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\where.exe");
+        assert_eq!(failure(to_webp(&png, Some(other))), "FFmpeg가 WebP 파일을 만들지 못했습니다.");
+        assert_eq!(names_in(&folder), ["a.png"]);
+        // The others do not look for it.
+        assert!([PhotoFormat::Jpg, PhotoFormat::Png].iter().all(|format| PhotoPlan::new(*format).ffmpeg.is_none()));
+    }
+
+    /// Whoever stops it does not wait until a large one is ready.
+    #[test]
+    fn webp_can_be_stopped_in_the_middle() {
+        let _imaging = ImagingThread::new();
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let noise = |i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8 | 1;
+        let pixels = Pixels { width: 8000, height: 6000, data: (0..8000 * 6000 * 4).map(|i| if i % 4 == 3 { 255 } else { noise(i) }).collect() };
+        let (stop, since) = (Control::default(), std::time::Instant::now());
+        let stopped = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                stop.cancel();
+                std::time::Instant::now()
+            });
+            webp(&tool, &pixels, 0.85, &stop).is_err()
+        });
+        let took = since.elapsed();
+        assert!(stopped && took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn animated_pictures_are_told_from_still_ones() {
+        let folder = Folder::new("convert-gif");
+        let (still, moving) = (folder.write("still.gif", gif(1)), folder.write("moving.GIF", gif(2)));
+        assert!(!is_animated_gif(&still) && is_animated_gif(&moving) && !is_animated_gif(&folder.0.join("gone.gif")));
+        assert!(!is_animated_gif(&folder.write("text.gif", "x")) && !is_animated_gif(&folder.write("empty.gif", "")));
+        // The second picture comes after much else, which is more than what is read at first.
+        let mut long = gif(1);
+        long.pop();
+        (0..200).for_each(|_| {
+            long.extend(b"\x21\xFE");
+            (0..10).for_each(|_| long.extend([&[255][..], &[b'a'; 255]].concat()));
+            long.push(0);
+        });
+        assert!(long.len() > 256 << 10 && !is_animated_gif(&folder.write("long.gif", &long)));
+        long.extend(&gif(2)[19..]);
+        assert!(is_animated_gif(&folder.write("late.gif", &long)));
+
+        let photo = folder.write("a.png", sample(4, 4));
+        let are = |paths: &[&PathBuf]| are_animated_gifs(&paths.iter().map(|path| path.to_path_buf()).collect::<Vec<_>>());
+        assert!(are(&[&moving]) && are(&[&still, &moving]));
+        assert!(!are(&[]) && !are(&[&still]) && !are(&[&moving, &photo]) && !are(&[&photo]));
     }
 
     #[test]

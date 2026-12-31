@@ -16,9 +16,10 @@ use crate::app::{crumb_row, slim_title_bar, title_bar, Common, Go, Step, Then, B
 use crate::archivesearch::{ArchiveSearch, Kept};
 use crate::columns::{self, is_hidden, own_columns, Resizing};
 use crate::comic;
-use crate::command::{self, Facts, Where};
+use crate::command::{self, ConvertKind, Facts, Where};
 use crate::config::{self, Config, Design, NewFolder, ViewMode};
 use crate::content::{Column, Content, Totals};
+use crate::convert;
 use crate::convertform::ConvertForm;
 use crate::edit::Edit;
 use crate::epub::is_book_file;
@@ -2012,7 +2013,7 @@ impl Shelf {
         match &self.place {
             Place::Folder(_) => Facts {
                 archives_only: picked.archives > 0 && picked.archives == picked.entries,
-                photos_only: are_photos(picked),
+                convert_kind: convertible_kind(picked),
                 pictures: if some { picked.pictures } else { self.content.all.pictures } > 0,
                 films: films(has_media(if some { picked } else { &self.content.all })),
                 reads: self.has_chosen_book(config),
@@ -2150,7 +2151,7 @@ impl Shelf {
             (command::COPY, Place::Archive(_)) => Some(Go::Fetch(chosen, Then::Clipboard)),
             (command::COPY, Place::Folder(folder)) => Some(Go::CopyFiles(folder.paths(&chosen))),
             (command::REMOVE, Place::Folder(folder)) => Some(Go::Recycle(folder.paths(&chosen))),
-            (command::CONVERT, Place::Folder(folder)) => Some(Go::Ask(Dialog::Convert(Box::new(ConvertForm::new(folder.paths(&chosen)))))),
+            (command::CONVERT, Place::Folder(folder)) => convertible_kind(&self.content.picked).map(|kind| convert(folder.paths(&chosen), kind)),
             (command::RENAME, Place::Archive(bundle)) => Some(Go::Ask(Dialog::Rename(Box::new(RenameForm::new(bundle, chosen[0]))))),
             (command::REMOVE, Place::Archive(bundle)) if bundle.can_change() => {
                 let name = &self.content.tree.get(chosen[0]).name;
@@ -2220,8 +2221,13 @@ impl Shelf {
                     items.push(MenuItem::separator());
                 }
                 items.push(MenuItem::new(command::COMPRESS, Some(icon::ADD), tr("압축하기…", "Compress…")));
-                if are_photos(picked) {
-                    items.push(MenuItem::new(command::CONVERT, Some(icon::PICTURE), tr("다른 형식으로 변환…", "Convert to another format…")));
+                if let Some(kind) = convertible_kind(picked) {
+                    let glyph = match kind {
+                        ConvertKind::Photo => icon::PICTURE,
+                        ConvertKind::Video | ConvertKind::AnimatedGif => icon::FILM,
+                        ConvertKind::Audio => icon::MUSIC,
+                    };
+                    items.push(MenuItem::new(command::CONVERT, Some(glyph), tr("다른 형식으로 변환…", "Convert to another format…")));
                 }
                 items.push(MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint("Ctrl+C"));
                 items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER), tr("탐색기에서 보기", "Show in Explorer")));
@@ -2546,9 +2552,25 @@ fn has_media(sum: &Totals) -> bool {
     sum.videos + sum.songs > 0
 }
 
-/// Pictures and nothing else.
-fn are_photos(sum: &Totals) -> bool {
-    sum.pictures > 0 && sum.pictures == sum.entries
+/// What all of them are, if it is the same and can become another format. This is asked in every frame, so it goes by their names alone. See
+/// [`convert`] for animated pictures.
+fn convertible_kind(sum: &Totals) -> Option<ConvertKind> {
+    match sum.entries {
+        0 => None,
+        all if sum.pictures == all => Some(ConvertKind::Photo),
+        all if sum.videos == all => Some(ConvertKind::Video),
+        all if sum.songs == all => Some(ConvertKind::Audio),
+        _ => None,
+    }
+}
+
+/// Only here does anybody look into the files, because somebody wants to convert them now.
+fn convert(files: Vec<PathBuf>, kind: ConvertKind) -> Go {
+    match kind {
+        ConvertKind::Photo if convert::are_animated_gifs(&files) => Go::ConvertMedia(files, ConvertKind::AnimatedGif),
+        ConvertKind::Photo => Go::Ask(Dialog::Convert(Box::new(ConvertForm::new(files)))),
+        ConvertKind::Video | ConvertKind::Audio | ConvertKind::AnimatedGif => Go::ConvertMedia(files, kind),
+    }
 }
 
 /// Films or music, and nothing else. Those two are not played together either.
@@ -2709,6 +2731,7 @@ pub mod tests {
 
     use crate::columns::{usual_width, LEAST_NAME};
     use crate::config::ColumnWidths;
+    use crate::convert::tests::gif;
 
     use dz_engine::create::{Entry, Kind as Format, Level};
     use dz_engine::{Archive, OpenOptions};
@@ -3000,24 +3023,59 @@ pub mod tests {
 
     /// Only where the new files would have a folder to go to.
     #[test]
-    fn photos_in_a_folder_can_become_another_format() {
+    fn files_of_one_kind_in_a_folder_can_become_another_format() {
         let dir = Folder::new("shelf-convert");
-        let files = ["a.jpg", "b.heic", "c.txt", "d.mp4", "속/e.png"].map(|name| dir.write(name, "x"));
+        let files = ["a.jpg", "b.heic", "c.txt", "d.mp4", "e.mkv", "f.mp3", "g.flac", "속/e.png"].map(|name| dir.write(name, "x"));
+        dir.write("still.gif", gif(1));
+        dir.write("moving.GIF", gif(2));
+        // Only its name says so.
+        dir.write("wrong.gif", "x");
         let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
         let config = Config::default();
-        let look = |shelf: &mut Shelf, names: &[&str]| {
+        // What opens, for which files, and with which picture in the menu. `None` in the middle stands for the question about photos.
+        type Opened = Option<(Option<ConvertKind>, Vec<PathBuf>, Option<char>)>;
+        let look = |shelf: &mut Shelf, names: &[&str]| -> Opened {
             choose(shelf, names);
-            let is_offered = !names.is_empty() && shelf.entry_menu().iter().any(|item| item.id == command::CONVERT);
-            let is_done = matches!(shelf.command(command::CONVERT, &config), Some(Go::Ask(Dialog::Convert(_))));
-            assert_eq!((is_offered, shelf.facts(&config).why_not(command::CONVERT).is_none()), (is_done, is_done), "{names:?}");
-            is_done
+            let glyph = if names.is_empty() { None } else { shelf.entry_menu().into_iter().find(|item| item.id == command::CONVERT).map(|item| item.glyph) };
+            let opened = match shelf.command(command::CONVERT, &config) {
+                Some(Go::Ask(Dialog::Convert(form))) => Some((None, form.sources().to_vec())),
+                Some(Go::ConvertMedia(files, kind)) => Some((Some(kind), files)),
+                Some(_) => panic!("{names:?}"),
+                None => None,
+            };
+            assert_eq!((glyph.is_some(), shelf.facts(&config).why_not(command::CONVERT).is_none()), (opened.is_some(), opened.is_some()), "{names:?}");
+            opened.map(|(kind, files)| (kind, files, glyph.flatten()))
         };
         let mut shelf = folder(&dir);
-        assert!(look(&mut shelf, &["a.jpg"]) && look(&mut shelf, &["a.jpg", "b.heic"]));
-        for others in [&[][..], &["c.txt"], &["d.mp4"], &["속"], &["a.zip"], &["a.jpg", "c.txt"], &["a.jpg", "속"], &["a.jpg", "a.zip"], &["a.jpg", "d.mp4"]] {
-            assert!(!look(&mut shelf, others), "{others:?}");
+        for (names, kind, glyph) in [
+            (&["a.jpg"][..], None, icon::PICTURE),
+            (&["a.jpg", "b.heic"], None, icon::PICTURE),
+            (&["d.mp4"], Some(ConvertKind::Video), icon::FILM),
+            (&["d.mp4", "e.mkv"], Some(ConvertKind::Video), icon::FILM),
+            (&["f.mp3"], Some(ConvertKind::Audio), icon::MUSIC),
+            (&["f.mp3", "g.flac"], Some(ConvertKind::Audio), icon::MUSIC),
+            // Nobody has looked into them yet when the menu opens.
+            (&["moving.GIF"], Some(ConvertKind::AnimatedGif), icon::PICTURE),
+            (&["moving.GIF", "still.gif"], Some(ConvertKind::AnimatedGif), icon::PICTURE),
+            (&["still.gif"], None, icon::PICTURE),
+            (&["still.gif", "wrong.gif"], None, icon::PICTURE),
+            (&["moving.GIF", "a.jpg"], None, icon::PICTURE),
+        ] {
+            let (opened, mut files, seen) = look(&mut shelf, names).unwrap_or_else(|| panic!("{names:?}"));
+            files.sort();
+            let mut wanted: Vec<PathBuf> = names.iter().map(|name| dir.0.join(name)).collect();
+            wanted.sort();
+            assert_eq!((opened, files, seen), (kind, wanted, Some(glyph)), "{names:?}");
         }
-        assert!(!look(&mut archive(&zip), &["a.jpg"]) && !look(&mut archive(&zip), &["a.jpg", "b.heic"]));
+        for others in [
+            &[][..], &["c.txt"], &["속"], &["a.zip"], &["a.jpg", "c.txt"], &["a.jpg", "속"], &["a.jpg", "a.zip"], &["a.jpg", "d.mp4"], &["d.mp4", "f.mp3"], &["moving.GIF", "d.mp4"],
+            &["d.mp4", "속"], &["f.mp3", "c.txt"],
+        ] {
+            assert_eq!(look(&mut shelf, others), None, "{others:?}");
+        }
+        for names in [&["a.jpg"][..], &["a.jpg", "b.heic"], &["d.mp4"], &["f.mp3", "g.flac"]] {
+            assert_eq!(look(&mut archive(&zip), names), None, "{names:?}");
+        }
     }
 
     #[test]

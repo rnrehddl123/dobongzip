@@ -1,16 +1,21 @@
-//! Asks for the format that some files are to have, converts them, and says what has become of them.
+//! Asks for the format that some files are to have, converts them, and says what has become of them. If a format needs ffmpeg and there is
+//! none, it can be brought here without leaving the question.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use dz_engine::lang::{many, tr};
+use dz_engine::lang::{many, tr, Text};
 use dz_engine::trf;
+use dz_engine::util::format_size;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 
 use crate::app::Go;
+use crate::command::ConvertKind;
+use crate::config::Config;
 use crate::convert::{convert_photos, name_of, ConvertOutcome, PhotoFormat, PhotoPlan, Progress};
 use crate::decode::ImagingThread;
+use crate::ffmpeg;
 use crate::gfx::{Align, Rect};
 use crate::prompts::HEADING;
 use crate::session::{self, StayAlive};
@@ -18,6 +23,40 @@ use crate::task::Task;
 use crate::theme::{BODY, SMALL, STRONG};
 use crate::ui::{Look, Ui};
 use crate::window::Waker;
+use crate::{shell, stills, update};
+
+/// Opens the window that converts films, music and animated pictures.
+///
+/// It is not there yet, so for now this only says why nothing happens. The window of `mediaform` takes the place of what is in here.
+pub fn open_media_convert(sources: Vec<PathBuf>, kind: ConvertKind, config: &Config) -> Result<(), String> {
+    let _ = (sources, kind, config);
+    Err(tr("이 종류의 파일은 아직 변환할 수 없습니다.", "Files of this kind cannot be converted yet.").into())
+}
+
+type Bring = dyn Fn(&update::Progress) -> Result<(), String> + Send + Sync;
+
+/// What reaches out of this window. Tests bring something else.
+#[derive(Clone)]
+struct Tools {
+    find: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    bring: Arc<Bring>,
+}
+
+impl Default for Tools {
+    fn default() -> Tools {
+        Tools { find: Arc::new(|| ffmpeg::find(Config::load().ffmpeg_path.as_deref())), bring: Arc::new(update::bring_ffmpeg) }
+    }
+}
+
+/// Ffmpeg on its way here.
+struct Bringing(Task<Result<(), String>>, Arc<update::Progress>);
+
+/// Nobody waits for it any more.
+impl Drop for Bringing {
+    fn drop(&mut self) {
+        self.1.stop.cancel();
+    }
+}
 
 enum Step {
     Choose,
@@ -34,6 +73,12 @@ pub struct ConvertForm {
     step: Step,
     /// Height of the list with the reasons.
     reasons: f32,
+    tools: Tools,
+    /// Where ffmpeg is, or that it is nowhere. `None` until somebody chooses a format that needs it.
+    ffmpeg: Option<Option<PathBuf>>,
+    bringing: Option<Bringing>,
+    /// Why it has not come.
+    regret: Option<String>,
 }
 
 /// Whoever closes the window does not want the rest any more.
@@ -48,9 +93,24 @@ impl Drop for ConvertForm {
 const WIDTH: f32 = 440.0;
 const LINE: f32 = 20.0;
 
+/// What somebody wants who is asked for a format.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Convert,
+    Close,
+    /// Brings ffmpeg here.
+    Bring,
+    /// Not any more.
+    Stop,
+}
+
 impl ConvertForm {
     pub fn new(sources: Vec<PathBuf>) -> ConvertForm {
-        let mut form = ConvertForm { sources, format: 0, step: Step::Choose, reasons: 0.0 };
+        ConvertForm::with(sources, Tools::default())
+    }
+
+    fn with(sources: Vec<PathBuf>, tools: Tools) -> ConvertForm {
+        let mut form = ConvertForm { sources, format: 0, step: Step::Choose, reasons: 0.0, tools, ffmpeg: None, bringing: None, regret: None };
         // The first one that has something to do.
         form.format = (0..PhotoFormat::ALL.len()).find(|format| form.same(*format) < form.sources.len()).unwrap_or(0);
         form
@@ -60,6 +120,19 @@ impl ConvertForm {
     pub fn done(mut self, outcome: ConvertOutcome) -> ConvertForm {
         self.step = Step::Done(outcome);
         self
+    }
+
+    /// Somebody has chosen WebP on a computer without ffmpeg.
+    #[cfg(debug_assertions)]
+    pub fn lacking(mut self) -> ConvertForm {
+        self.tools.find = Arc::new(|| None);
+        self.format = PhotoFormat::ALL.iter().position(|format| format.needs_ffmpeg()).unwrap_or(0);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn sources(&self) -> &[PathBuf] {
+        &self.sources
     }
 
     /// How many of them have this format already.
@@ -78,7 +151,10 @@ impl ConvertForm {
         let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
         let (own, stops) = (progress.clone(), progress.clone());
         let unfinished = session::Unfinished::new(move || stops.control.cancel());
-        let (sources, plan) = (self.sources.clone(), PhotoPlan::new(PhotoFormat::ALL[self.format]));
+        let plan = PhotoPlan::new(PhotoFormat::ALL[self.format]).with_ffmpeg(self.ffmpeg.clone().flatten());
+        let sources = self.sources.clone();
+        // Whoever goes on with another format does not need it.
+        self.bringing = None;
         let task = Task::start(waker, move || {
             // The last one here is the first one to go.
             let (_alive, _unfinished) = (alive, unfinished);
@@ -98,20 +174,59 @@ impl ConvertForm {
         matches!(&self.step, Step::Done(outcome) if outcome.was_stopped && outcome.converted.is_empty() && outcome.failed.is_empty())
     }
 
+    /// Nothing but ffmpeg is missing for the format that is chosen.
+    fn is_lacking(&self) -> bool {
+        PhotoFormat::ALL[self.format].needs_ffmpeg() && !matches!(self.ffmpeg, Some(Some(_)))
+    }
+
+    fn bring(&mut self, waker: Waker) {
+        self.regret = None;
+        let (tools, progress) = (self.tools.clone(), Arc::<update::Progress>::default());
+        let own = progress.clone();
+        // It may have come in the meantime.
+        let get = move || if (tools.find)().is_some() { Ok(()) } else { (tools.bring)(&own) };
+        self.bringing = Some(Bringing(Task::start(waker, get), progress));
+    }
+
+    /// Looks for ffmpeg as soon as somebody needs it, but not in every frame, and goes on when it has come.
+    fn look_after_ffmpeg(&mut self, ui: &mut Ui) {
+        if let Some(Bringing(task, _)) = &self.bringing {
+            let trouble = || tr("FFmpeg를 받지 못했습니다.", "Could not download FFmpeg.").to_string();
+            match task.poll() {
+                None => return ui.wake_in(0.1),
+                Some(Ok(Ok(()))) => {
+                    self.ffmpeg = Some((self.tools.find)());
+                    self.regret = matches!(self.ffmpeg, Some(None)).then(trouble);
+                    // Pictures that could not be shown for want of it are worth another try.
+                    stills::helper_has_come();
+                }
+                Some(Ok(Err(why))) => self.regret = Some(why),
+                Some(Err(_)) => self.regret = Some(trouble()),
+            }
+            self.bringing = None;
+            ui.s.animating = true;
+        } else if self.ffmpeg.is_none() && PhotoFormat::ALL[self.format].needs_ffmpeg() {
+            self.ffmpeg = Some((self.tools.find)());
+        }
+    }
+
     /// `Some` closes it, with something to do or without.
     pub fn frame(&mut self, ui: &mut Ui, waker: Waker) -> Option<Option<Go>> {
         if self.check(ui) {
             return Some(None);
         }
         match &self.step {
-            Step::Choose => match self.choose(ui)? {
-                true => {
-                    self.start(waker);
-                    ui.s.animating = true;
-                    None
+            Step::Choose => {
+                self.look_after_ffmpeg(ui);
+                match self.choose(ui)? {
+                    Answer::Close => return Some(None),
+                    Answer::Convert => self.start(waker),
+                    Answer::Bring => self.bring(waker),
+                    Answer::Stop => self.bringing = None,
                 }
-                false => Some(None),
-            },
+                ui.s.animating = true;
+                None
+            }
             Step::Working(progress, _) => {
                 working(ui, progress, self.sources.len());
                 None
@@ -129,11 +244,14 @@ impl ConvertForm {
         }
     }
 
-    /// `Some(true)` begins, and `Some(false)` closes the question.
-    fn choose(&mut self, ui: &mut Ui) -> Option<bool> {
+    fn choose(&mut self, ui: &mut Ui) -> Option<Answer> {
+        /// Room for what is said about ffmpeg if there is none.
+        const HELP: f32 = 12.0 + LINE + 4.0 + 18.0;
         let mut answer = None;
         let what = self.what();
-        ui.dialog("convert", WIDTH, 272.0, |ui, card| {
+        let chosen = self.format;
+        let is_lacking = self.is_lacking();
+        ui.dialog("convert", WIDTH, 272.0 + if is_lacking { HELP } else { 0.0 }, |ui, card| {
             let (c, t) = (ui.c, ui.t);
             let mut body = card.inset_xy(24.0, 20.0);
             c.text(body.cut_top(24.0, 2.0), tr("다른 형식으로 변환", "Convert to another format"), HEADING, Align::Left, t.text);
@@ -144,6 +262,7 @@ impl ConvertForm {
             let about = match format {
                 PhotoFormat::Jpg => tr("용량이 작습니다. 투명한 곳은 흰색이 됩니다.", "Small files. Transparent areas become white."),
                 PhotoFormat::Png => tr("화질이 그대로지만 용량이 커집니다.", "Keeps the quality, but the files are larger."),
+                PhotoFormat::Webp => tr("용량이 작고, 투명한 곳도 그대로 둡니다.", "Small files that keep transparent areas."),
             };
             let skips = match same {
                 0 => tr("같은 폴더에 새 파일로 저장합니다. 원본은 그대로 둡니다.", "New files go to the same folder. The originals stay.").to_string(),
@@ -154,17 +273,66 @@ impl ConvertForm {
                 c.text(body.cut_top(LINE, 2.0), text, BODY, Align::Left, t.dim);
             }
             let mut row = Rect::new(body.x, card.bottom() - 56.0, body.w, 36.0);
-            let (is_possible, yes) = (same < self.sources.len(), tr("변환", "Convert"));
+            if is_lacking {
+                body.cut_top(10.0, 0.0);
+                self.about_ffmpeg(ui, body);
+                let (wish, label, look) = match self.bringing {
+                    Some(_) => (Answer::Stop, tr("받기 취소", "Stop download"), Look::Normal),
+                    None => (Answer::Bring, tr("FFmpeg 받기", "Get FFmpeg"), Look::Primary),
+                };
+                if ui.button("convert-ffmpeg", row.cut_left(ui.button_width(label, false), 8.0), None, label, look) {
+                    answer = Some(wish);
+                }
+            }
+            // If it was chosen just now, nobody has looked for ffmpeg yet.
+            let is_possible = same < self.sources.len() && !self.is_lacking();
+            let yes = tr("변환", "Convert");
             let go = ui.button("convert-yes", row.cut_right(ui.button_width(yes, false).max(92.0), 8.0), None, yes, if is_possible { Look::Primary } else { Look::Normal });
             let close = ui.button("convert-no", row.cut_right(76.0, 0.0), None, tr("취소", "Cancel"), Look::Normal) || ui.key(VK_ESCAPE);
             // Only now, because Enter belongs to the button that has the keyboard.
             if close {
-                answer = Some(false);
+                answer = Some(Answer::Close);
             } else if (go || ui.key(VK_RETURN)) && is_possible {
-                answer = Some(true);
+                answer = Some(Answer::Convert);
             }
         });
+        if self.format != chosen {
+            // Somebody may have installed it since the last time.
+            self.ffmpeg = self.ffmpeg.take().filter(Option::is_some);
+            self.regret = None;
+        }
         answer
+    }
+
+    /// Why it is needed and where it comes from, or how much of it has come.
+    fn about_ffmpeg(&self, ui: &mut Ui, mut rows: Rect) {
+        const SOURCE: Text = Text("공식 출처 ffmpeg.org", "Official source: ffmpeg.org");
+        let (c, t) = (ui.c, ui.t);
+        let (first, mut second) = (rows.cut_top(LINE, 4.0), rows.cut_top(18.0, 0.0));
+        let Some(Bringing(_, progress)) = &self.bringing else {
+            let why = tr("WebP로 변환하려면 FFmpeg가 필요합니다. 한 번만 받으면 됩니다.", "WebP needs FFmpeg. It only has to be downloaded once.");
+            // The rest of a longer one says what to do about it, and that is to try again.
+            let text = self.regret.as_deref().and_then(|regret| regret.lines().next()).unwrap_or(why);
+            c.text(first, text, BODY, Align::Left, t.text);
+            // Whoever does not want to get it from here can do that there.
+            if ui.link("convert-source", second.x, second.y, second.h, SOURCE.get(), SMALL) {
+                ui.later(|_| shell::open_address(update::FFMPEG_PAGE));
+            }
+            second.cut_left(c.text_width(SOURCE.get(), SMALL), 0.0);
+            c.text(second, &format!("  ·  {}", update::about_ffmpeg()), SMALL, Align::Left, t.dim);
+            return;
+        };
+        let (done, whole) = (progress.done.load(Ordering::Relaxed), progress.whole.load(Ordering::Relaxed));
+        let said = match done {
+            0 => tr("FFmpeg를 받는 중입니다 · 연결하는 중…", "Downloading FFmpeg · Connecting…").to_string(),
+            _ if done < whole => trf!("FFmpeg를 받는 중입니다 · {} / {}", "Downloading FFmpeg · {} / {}", format_size(done), format_size(whole)),
+            _ => tr("FFmpeg의 압축을 푸는 중…", "Unpacking FFmpeg…").to_string(),
+        };
+        c.text(first, &said, BODY.tabular(), Align::Left, t.text);
+        let line = Rect { y: second.y + 6.0, h: 5.0, ..second };
+        c.fill(line, 2.5, t.text.fade(0.12));
+        let part = if whole > 0 { (done as f32 / whole as f32).min(1.0) } else { 0.0 };
+        c.fill(Rect { w: (line.w * part).max(5.0), ..line }, 2.5, t.accent);
     }
 }
 
@@ -253,6 +421,8 @@ fn summary(ui: &mut Ui, outcome: &ConvertOutcome, format: PhotoFormat, reasons: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use crate::gfx::{self, Canvas, Pixels};
@@ -327,6 +497,129 @@ mod tests {
             assert!(desk.press(Some(key)).is_none() && matches!(desk.2.step, Step::Choose));
         }
         drop(desk);
+        gfx::shutdown();
+    }
+
+    fn look_for(desk: &mut Desk, format: PhotoFormat) {
+        desk.2.format = PhotoFormat::ALL.iter().position(|other| *other == format).unwrap();
+        desk.press(None);
+        desk.press(None);
+    }
+
+    fn push(desk: &mut Desk, button: &str) -> Option<Option<Go>> {
+        desk.1.focus = Some(crate::ui::id(button));
+        desk.press(Some(VK_SPACE))
+    }
+
+    fn wait_for_ffmpeg(desk: &mut Desk) {
+        let since = Instant::now();
+        while desk.2.bringing.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            assert!(desk.press(None).is_none());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Nothing of this reaches the internet.
+    #[test]
+    fn webp_waits_for_ffmpeg_and_brings_it() {
+        let folder = Folder::new("convert-form-webp");
+        let png = folder.write("a.png", picture());
+        let there = Arc::new(Mutex::new(None::<PathBuf>));
+        let tries = Arc::new(AtomicUsize::new(0));
+        // A real one if there is any. Otherwise nothing comes of it, but the way there is the same.
+        let real = ffmpeg::find(None);
+        let tool = real.clone().unwrap_or(folder.0.join("ffmpeg.exe"));
+        let (seen, comes, tried) = (there.clone(), there.clone(), tries.clone());
+        let bring = move |progress: &update::Progress| match tried.fetch_add(1, Ordering::Relaxed) {
+            0 => Err("연결하지 못했습니다.\n나중에 다시 해 보세요.".to_string()),
+            1 => {
+                progress.whole.store(100, Ordering::Relaxed);
+                progress.done.store(40, Ordering::Relaxed);
+                while !progress.stop.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(String::new())
+            }
+            _ => {
+                *comes.lock().unwrap() = Some(tool.clone());
+                Ok(())
+            }
+        };
+        let mut desk = Desk::new(vec![png.clone()]);
+        desk.2 = ConvertForm::with(vec![png], Tools { find: Arc::new(move || seen.lock().unwrap().clone()), bring: Arc::new(bring) });
+        // The others do not even ask for it.
+        desk.press(None);
+        assert!(desk.2.ffmpeg.is_none() && !desk.2.is_lacking());
+
+        look_for(&mut desk, PhotoFormat::Webp);
+        assert!(desk.2.is_lacking() && desk.2.ffmpeg == Some(None));
+        // There is no way around it, and nothing is loaded unless somebody asks for it.
+        assert!(desk.press(Some(VK_RETURN)).is_none() && push(&mut desk, "convert-yes").is_none());
+        assert!(matches!(desk.2.step, Step::Choose) && desk.2.bringing.is_none() && tries.load(Ordering::Relaxed) == 0);
+
+        // The first try goes wrong and says why, until somebody tries again.
+        assert!(push(&mut desk, "convert-ffmpeg").is_none() && desk.2.bringing.is_some());
+        wait_for_ffmpeg(&mut desk);
+        assert!(desk.2.regret.as_deref().unwrap().starts_with("연결하지") && desk.2.is_lacking());
+
+        // The second one is stopped by the same button.
+        push(&mut desk, "convert-ffmpeg");
+        let progress = desk.2.bringing.as_ref().unwrap().1.clone();
+        while progress.done.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        // Otherwise Enter would belong to the button that stops it.
+        desk.1.focus = None;
+        assert!(desk.press(Some(VK_RETURN)).is_none() && matches!(desk.2.step, Step::Choose) && desk.2.bringing.is_some());
+        push(&mut desk, "convert-ffmpeg");
+        assert!(desk.2.bringing.is_none() && progress.stop.is_cancelled());
+
+        push(&mut desk, "convert-ffmpeg");
+        wait_for_ffmpeg(&mut desk);
+        assert!(!desk.2.is_lacking() && desk.2.regret.is_none() && tries.load(Ordering::Relaxed) == 3);
+        // Now it goes on in the same window.
+        assert!(desk.press(Some(VK_RETURN)).is_none() && matches!(desk.2.step, Step::Working(..)));
+        assert!(desk.wait().is_none());
+        let Step::Done(outcome) = &desk.2.step else { panic!() };
+        match real {
+            Some(_) => assert_eq!((outcome.converted.as_slice(), folder.0.join("a.webp").is_file()), (&[folder.0.join("a.webp")][..], true)),
+            None => assert_eq!(outcome.failed.len(), 1),
+        }
+        gfx::shutdown();
+    }
+
+    /// Whoever closes the question or takes another format does not wait for it any more.
+    #[test]
+    fn nobody_brings_ffmpeg_for_nothing() {
+        let folder = Folder::new("convert-form-bring");
+        let png = folder.write("a.png", picture());
+        let bring = |progress: &update::Progress| {
+            while !progress.stop.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(String::new())
+        };
+        let tools = Tools { find: Arc::new(|| None), bring: Arc::new(bring) };
+        for goes_on in [false, true] {
+            let mut desk = Desk::new(Vec::new());
+            desk.2 = ConvertForm::with(vec![png.clone()], tools.clone());
+            look_for(&mut desk, PhotoFormat::Webp);
+            push(&mut desk, "convert-ffmpeg");
+            let progress = desk.2.bringing.as_ref().unwrap().1.clone();
+            if goes_on {
+                look_for(&mut desk, PhotoFormat::Jpg);
+                // The keyboard is still where the button was.
+                desk.1.focus = None;
+                assert!(!progress.stop.is_cancelled());
+                desk.press(Some(VK_RETURN));
+                assert!(desk.wait().is_none() && folder.0.join("a.jpg").is_file());
+            } else {
+                assert!(matches!(desk.press(Some(VK_ESCAPE)), Some(None)));
+                drop(desk);
+            }
+            assert!(progress.stop.is_cancelled());
+        }
         gfx::shutdown();
     }
 
