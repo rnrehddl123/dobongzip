@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use dz_engine::error::os_message;
 use dz_engine::lang::{tr, Text};
-use dz_engine::{names, trf, Control};
+use dz_engine::{names, trf, Control, Error};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
 use crate::convert::{self, name_of, PhotoFormat};
@@ -85,7 +85,7 @@ impl CropFormat {
     }
 
     /// A file with these pixels. In a JPG file, whatever is transparent lies on white paper. `tool` is where ffmpeg is.
-    fn encode(self, pixels: &Pixels, tool: Option<&Path>) -> Result<Vec<u8>, String> {
+    fn encode(self, pixels: &Pixels, tool: Option<&Path>, stop: &Control) -> Result<Vec<u8>, String> {
         /// The format itself has room for a few more, but Windows does not write them.
         const LONGEST_JPG: u32 = 65_500;
         let longest = pixels.width.max(pixels.height);
@@ -99,14 +99,14 @@ impl CropFormat {
             CropFormat::Webp => {
                 let tool = tool.ok_or(tr("WebP로 저장하려면 FFmpeg가 필요합니다", "FFmpeg is needed to save as WebP"))?;
                 // This is said within a line, where no other sentence ends.
-                return convert::webp(tool, pixels, QUALITY, &Control::default()).map_err(|e| e.trim_end_matches('.').into());
+                return convert::webp(tool, pixels, QUALITY, stop).map_err(|e| e.trim_end_matches('.').into());
             }
             CropFormat::Avif if longest > convert::LONGEST_AVIF => {
                 return Err(tr("AVIF로 저장하기에는 너무 깁니다. PNG로 저장해 보세요", "It is too long for an AVIF file. Try PNG instead").into());
             }
             CropFormat::Avif => {
                 let tool = tool.ok_or(tr("AVIF로 저장하려면 FFmpeg가 필요합니다", "FFmpeg is needed to save as AVIF"))?;
-                return convert::avif(tool, pixels, QUALITY, &Control::default()).map_err(|e| e.trim_end_matches('.').into());
+                return convert::avif(tool, pixels, QUALITY, stop).map_err(|e| e.trim_end_matches('.').into());
             }
             CropFormat::Jpg => gfx::jpeg(pixels, QUALITY),
             CropFormat::Png => gfx::png(pixels),
@@ -248,9 +248,9 @@ pub fn cropped_name(name: &str, format: CropFormat) -> String {
 }
 
 /// Writes a new file and says where it is. It only gets its name when it is complete, and another number if there is such a file already:
-/// even that one stays what it is which somebody has pointed at. `tool` is where ffmpeg is, if it is anywhere. Only for threads with a
-/// [`decode::ImagingThread`].
-pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: Option<&Path>) -> Result<PathBuf, String> {
+/// even that one stays what it is which somebody has pointed at. `tool` is where ffmpeg is, if it is anywhere. Whoever cancels `stop` before
+/// that gets no file. Only for threads with a [`decode::ImagingThread`].
+pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: Option<&Path>, stop: &Control) -> Result<PathBuf, String> {
     let (path, name, format) = match target {
         Target::Beside(original) => (original, cropped_name(&name_of(original), format), format),
         // What is in a file is what its name says.
@@ -259,9 +259,11 @@ pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: 
             (name, None) => (chosen, format!("{name}.{}", format.extension()), format),
         },
     };
-    let file = format.encode(pixels, tool)?;
+    let file = format.encode(pixels, tool, stop)?;
     let folder = path.parent().unwrap_or(Path::new("."));
     let unfinished = Unfinished::write(folder, None, &file).map_err(|e| os_message(&e))?;
+    // From here on it is too late to cancel it.
+    let _sealed = stop.seal().ok_or_else(|| Error::Cancelled.to_string())?;
     unfinished.finish(folder, &name).map_err(|e| e.to_string())
 }
 
@@ -269,7 +271,7 @@ pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: 
 pub fn copy_cropped(owner: Option<isize>, pixels: &Pixels, format: CropFormat, name: &str) -> Result<(), String> {
     // Hardly any program takes a WebP or an AVIF file from there.
     let format = if format.photo().needs_ffmpeg() { CropFormat::Png } else { format };
-    let file = format.encode(pixels, None)?;
+    let file = format.encode(pixels, None, &Control::default())?;
     shell::copy_picture(owner, &file, None, &cropped_name(name, format)).map_err(|e| e.message())
 }
 
@@ -561,6 +563,11 @@ mod tests {
         Pixels { width, height, data: (0..height).flat_map(|y| (0..width).flat_map(move |x| [x as u8, y as u8, 7, 255])).collect() }
     }
 
+    /// Nobody cancels it.
+    fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: Option<&Path>) -> Result<PathBuf, String> {
+        super::save_cropped(pixels, format, target, tool, &Control::default())
+    }
+
     fn at(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
         pixels.data[((y * pixels.width + x) * 4) as usize..][..4].try_into().unwrap()
     }
@@ -761,7 +768,7 @@ mod tests {
             assert_eq!(decode::size_of(&std::fs::read(folder.0.join(name)).unwrap()), Some((40, 30)));
         }
         let long = Pixels { width: 4, height: 16_384, data: vec![255; 4 * 16_384 * 4] };
-        assert!(CropFormat::Webp.encode(&long, Some(&tool)).unwrap_err().starts_with("WebP로 저장하기에는"));
+        assert!(CropFormat::Webp.encode(&long, Some(&tool), &Control::default()).unwrap_err().starts_with("WebP로 저장하기에는"));
     }
 
     #[test]
@@ -795,7 +802,7 @@ mod tests {
         }
         assert!(std::fs::read(&original).unwrap() == before && !names_in(&folder).iter().any(|name| name.starts_with("~dz-")));
         let long = Pixels { width: 4, height: 16_385, data: vec![255; 4 * 16_385 * 4] };
-        assert!(CropFormat::Avif.encode(&long, Some(&tool)).unwrap_err().starts_with("AVIF로 저장하기에는"));
+        assert!(CropFormat::Avif.encode(&long, Some(&tool), &Control::default()).unwrap_err().starts_with("AVIF로 저장하기에는"));
     }
 
     /// The names of the formats are the same in both languages. Each has 58 in the bar of the viewer, less the frame around all of them and some
@@ -991,6 +998,16 @@ mod tests {
     }
 
     #[test]
+    fn what_was_cancelled_leaves_nothing_behind() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("crop-cancel");
+        let stop = Control::default();
+        stop.cancel();
+        let target = Target::Beside(folder.0.join("a.png"));
+        assert!(super::save_cropped(&numbered(9, 9), CropFormat::Png, &target, None, &stop).is_err() && names_in(&folder).is_empty());
+    }
+
+    #[test]
     fn transparent_parts_lie_on_white_paper() {
         let _imaging = ImagingThread::new();
         let folder = Folder::new("crop-white");
@@ -1019,7 +1036,7 @@ mod tests {
         assert_eq!(cut_out(&gif, "a.gif", 0, WHOLE).err().as_deref(), Some(MOVING.get()));
         assert_eq!(cut_out(b"nothing", "a.png", 0, WHOLE).err().as_deref(), Some("사진을 읽지 못했습니다"));
         let long = Pixels { width: 4, height: 65_501, data: vec![255; 4 * 65_501 * 4] };
-        assert!(CropFormat::Jpg.encode(&long, None).unwrap_err().starts_with("JPG로 저장하기에는") && CropFormat::Png.encode(&long, None).is_ok());
+        assert!(CropFormat::Jpg.encode(&long, None, &Control::default()).unwrap_err().starts_with("JPG로 저장하기에는") && CropFormat::Png.encode(&long, None, &Control::default()).is_ok());
         assert!(crate::decode::tests::with_parts(0, || crop_pixels(&numbered(9, 9), 0, WHOLE)).is_none());
     }
 

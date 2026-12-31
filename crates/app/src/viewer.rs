@@ -477,6 +477,8 @@ struct Cropping {
     finding: Option<Task<Option<PathBuf>>>,
     /// Tells in the end how it went. It is over when that went well.
     task: Option<Task<Result<String, String>>>,
+    /// Ends that work when somebody ends the cropping.
+    stop: Arc<Control>,
 }
 
 /// What somebody wants to do with the part.
@@ -1229,7 +1231,10 @@ impl Show {
         if let Some(result) = self.task.as_ref().and_then(Task::poll) {
             self.task = None;
             let (Ok(text) | Err(text)) = result.unwrap_or(Err(CRASHED.get().into()));
-            self.say(ui, &text);
+            // Whoever has cancelled it knows that.
+            if !text.is_empty() {
+                self.say(ui, &text);
+            }
         }
         if let Some((result, id)) = self.recycling.as_ref().and_then(|(task, id)| Some((task.poll()?, *id))) {
             self.recycling = None;
@@ -3096,7 +3101,7 @@ impl Show {
         let session = CropSession::new(w, h, CropFormat::usual_for(&self.album.entries[self.at].name));
         let chosen = self.config.ffmpeg_path.clone();
         let finding = Some(Task::start(self.waker, move || ffmpeg::find(chosen.as_deref())));
-        self.crop = Some(Cropping { id, session, before: self.camera, tool: None, finding, task: None });
+        self.crop = Some(Cropping { id, session, before: self.camera, tool: None, finding, task: None, stop: Arc::default() });
         (self.rest, self.push, self.dragged, self.ending, self.zoom) = (0.0, None, None, None, None);
         // Nothing found out about its neighbours may show it in another way now.
         self.mode_chosen = true;
@@ -3186,7 +3191,10 @@ impl Show {
             input.text.clear();
         }
         match choice {
-            Some(CropChoice::Cancel) => return self.end_crop(ui, crop),
+            Some(CropChoice::Cancel) => {
+                crop.stop.cancel();
+                return self.end_crop(ui, crop);
+            }
             Some(choice) if crop.task.is_none() => {
                 crop.task = Some(self.cut_out(ui, &crop, choice == CropChoice::Save));
                 ui.s.animating = true;
@@ -3297,7 +3305,7 @@ impl Show {
         let (store, id, waker, session) = (self.album.store.clone(), entry.id, self.waker, &crop.session);
         // It may have been turned before, and [`Show::crop`] is empty as long as its frame is drawn.
         let pose = session.pose().after(self.turn(self.at));
-        let (rect, format, tool, alive) = (session.rect(), session.format, crop.tool.clone(), StayAlive::new());
+        let (rect, format, tool, stop, alive) = (session.rect(), session.format, crop.tool.clone(), crop.stop.clone(), StayAlive::new());
         let (sender, receiver) = channel();
         if saves {
             if let Some(path) = self.path(self.at) {
@@ -3313,24 +3321,29 @@ impl Show {
                 });
             }
         }
-        Task::start(waker, move || {
-            let _alive = alive;
+        let work = move |stop: &Control| -> Result<String, String> {
             // Ends without an answer when the dialog is cancelled.
             let target = if saves { Some(receiver.recv().map_err(|_| String::new())?) } else { None };
             let _imaging = ImagingThread::new();
-            let data = store.read(id, &Control::default()).ok_or(tr("사진을 읽지 못했습니다", "Could not read the picture"))?;
+            let data = store.read(id, stop).ok_or(tr("사진을 읽지 못했습니다", "Could not read the picture"))?;
             let pixels = crop::cut_out(&data, &name, pose, rect)?;
             drop(data);
             match target {
                 Some(target) => {
-                    let path = crop::save_cropped(&pixels, format, &target, tool.as_deref()).map_err(|e| trf!("저장하지 못했습니다: {e}", "Could not save: {e}"))?;
+                    let path = crop::save_cropped(&pixels, format, &target, tool.as_deref(), stop).map_err(|e| trf!("저장하지 못했습니다: {e}", "Could not save: {e}"))?;
                     Ok(trf!("잘라 저장했습니다: {}", "Cropped and saved: {}", shorten(&path.file_name().unwrap_or_default().to_string_lossy(), 48)))
                 }
+                None if stop.is_cancelled() => Err(String::new()),
                 None => {
                     crop::copy_cropped(waker.owner(), &pixels, format, &name).map_err(|e| trf!("복사하지 못했습니다: {e}", "Could not copy: {e}"))?;
                     Ok(tr("잘라 낸 사진을 복사했습니다", "Copied the cropped picture").to_string())
                 }
             }
+        };
+        Task::start(waker, move || {
+            let _alive = alive;
+            // Nobody has to be told why there is nothing after they have cancelled it.
+            work(&stop).map_err(|why| if stop.is_cancelled() { String::new() } else { why })
         })
     }
 
@@ -5267,6 +5280,36 @@ mod tests {
             table.until(|show| show.crop.is_none());
             assert_eq!(table.said(), Some("잘라 저장했습니다: 1 자르기.webp"));
             assert_eq!(crate::decode::size_of(&std::fs::read(folder.0.join("1 자르기.webp")).unwrap()), Some((80, 48)));
+        }
+    }
+
+    /// An AVIF file takes a while, and whoever does not want to wait for it does not get it later either.
+    #[test]
+    fn whoever_cancels_while_it_is_saved_gets_no_file() {
+        let _imaging = ImagingThread::new();
+        for cancels in [true, false] {
+            let folder = crate::stream::tests::Folder::new("viewer-crop-cancel");
+            // Stands in for ffmpeg: says that it has begun, and is only done when it may be. The last word is where the file goes.
+            folder.write("tools/made.avif", b"\0\0\0\x0Cftypavif\0\0\0\x08meta\0\0\0\x08mdat");
+            let slow = "@echo off\r\necho x > \"%~dp0began\"\r\n:wait\r\nif not exist \"%~dp0go\" (ping -n 1 127.0.0.1 >nul & goto wait)\r\nfor %%a in (%*) do set last=%%~a\r\ncopy /y \"%~dp0made.avif\" \"%last%\" >nul\r\n";
+            let tool = folder.write("tools/ffmpeg.cmd", slow);
+            let mut table = Table::of_files(&folder, vec![folder.write("1.png", flag(20, 10))], PageMode::Single);
+            table.until(|show| show.crop_problem().is_none());
+            table.press(VK_C, false, false);
+            table.until(|show| show.crop.as_ref().unwrap().finding.is_none());
+            let crop = table.show.crop.as_mut().unwrap();
+            (crop.tool, crop.session.format) = (Some(tool), CropFormat::Avif);
+            table.press(VK_RETURN, false, false);
+            let began = folder.0.join("tools/began");
+            table.until(|_| began.exists());
+            if cancels {
+                assert_eq!(table.press(VK_ESCAPE, false, false), None);
+                assert!(table.show.crop.is_none() && table.show.task.is_some());
+            }
+            folder.write("tools/go", "x");
+            table.until(|show| show.crop.is_none() && show.task.is_none());
+            assert_eq!(table.said(), (!cancels).then_some("잘라 저장했습니다: 1 자르기.avif"));
+            assert_eq!((folder.0.join("1 자르기.avif").exists(), std::fs::read_dir(&folder.0).unwrap().count()), (!cancels, 3 - cancels as usize));
         }
     }
 

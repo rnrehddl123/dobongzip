@@ -27,7 +27,8 @@ use crate::filminfo::{self, Kind, Movie, Track};
 use crate::gfx::Pixels;
 use crate::imageinfo::Found;
 use crate::loopback::Server;
-use crate::session::Session;
+use crate::session::{Session, WindowSession};
+use crate::store::archive_item;
 use crate::stream::{stopped, MediaStream, Source, HEARS_AFTER, PATIENT};
 #[cfg(test)]
 use crate::tree;
@@ -57,20 +58,23 @@ pub struct ArchiveSource {
     pub memory_limit: u64,
     /// Where the new file goes if nobody says anything else. That is next to the archive, unless the archive itself lies in another one.
     pub folder: PathBuf,
+    /// The archive itself lies in a temporary folder that goes away with the last one of these. Nobody has to ask it anything.
+    #[allow(dead_code)]
+    pub keep: Option<Arc<WindowSession>>,
 }
 
 impl ArchiveSource {
     /// `None` if there is no such file in there.
     pub fn new(archive: Arc<ArchiveInfo>, index: u32, password: Option<String>, memory_limit: u64) -> Option<ArchiveSource> {
-        let item = archive.items.iter().find(|item| item.index == index && !item.is_dir)?;
+        let item = archive_item(&archive.items, index).filter(|item| !item.is_dir)?;
         let (name, size) = (item.name().to_string(), item.size);
         let folder = archive.path.parent().map(Path::to_path_buf).unwrap_or_default();
-        Some(ArchiveSource { archive, index, name, size, password, memory_limit, folder })
+        Some(ArchiveSource { archive, index, name, size, password, memory_limit, folder, keep: None })
     }
 
     fn date(&self) -> Option<SystemTime> {
         const TO_1970: u64 = 116_444_736_000_000_000;
-        let since = self.archive.items.iter().find(|item| item.index == self.index)?.modified?.checked_sub(TO_1970)?;
+        let since = archive_item(&self.archive.items, self.index)?.modified?.checked_sub(TO_1970)?;
         UNIX_EPOCH.checked_add(Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100))
     }
 }
@@ -1018,9 +1022,9 @@ const LEAST_PICTURES: u32 = 100;
 /// Graphics cards do not take pictures whose sides are shorter.
 const LEAST_FOR_GPU: u32 = 128;
 
-/// "10 MB" as Windows counts them.
+/// A million bytes each, as for photos. Windows counts a few more, but whoever sets a limit for what is sent to them may not.
 fn megabytes(count: u32) -> u64 {
-    (count as u64) << 20
+    count as u64 * 1_000_000
 }
 
 /// Why this cannot be made out of the file, for whoever wants to know that before it is begun.
@@ -2693,14 +2697,14 @@ pub mod tests {
         let limited = |most| EncodeOptions { target_mb: Some(most), ..EncodeOptions::new(Preset::Mp4Compat) };
         let rates = |options: &EncodeOptions, info: &ProbeInfo| Plan::new(options, info).unwrap().rates(Way::default()).unwrap();
         // A hundred seconds. All of it together never has more than was asked for.
-        for (most, pictures, sound) in [(100, 7609, 192), (25, 1758, 192), (10, 588, 192), (5, 294, 96), (3, 170, 64)] {
+        for (most, pictures, sound) in [(100, 7248, 192), (25, 1668, 192), (10, 616, 128), (5, 308, 64), (3, 159, 64)] {
             let found = rates(&limited(most), &info);
             assert_eq!(found, Rates { pictures, sound }, "{most} MB");
             assert!((found.pictures + found.sound) as u64 * 1000 * 100 / 8 < megabytes(most) * 94 / 100);
         }
         // Whoever wants less sound gets that, and none needs no room.
-        assert_eq!(rates(&EncodeOptions { audio_bitrate: AudioBitrate::K96, ..limited(10) }, &info), Rates { pictures: 684, sound: 96 });
-        assert_eq!(rates(&EncodeOptions { mute: true, ..limited(10) }, &info), Rates { pictures: 780, sound: 0 });
+        assert_eq!(rates(&EncodeOptions { audio_bitrate: AudioBitrate::K96, ..limited(10) }, &info), Rates { pictures: 648, sound: 96 });
+        assert_eq!(rates(&EncodeOptions { mute: true, ..limited(10) }, &info), Rates { pictures: 744, sound: 0 });
         // A second does not need a hundred megabytes, and what comes out of a small file is no large one.
         assert_eq!(rates(&EncodeOptions { trim: cut(1.0, 2.0), ..limited(100) }, &info).pictures, 1920 * 1080 * 30 / 4 / 1000);
         assert_eq!(rates(&limited(100), &ProbeInfo { bytes: 25_000_000, ..info.clone() }).pictures, 4000);
@@ -2715,12 +2719,12 @@ pub mod tests {
         assert!(refused(&EncodeOptions { preset: Preset::AudioMp3, ..limited(1) }, &long).is_empty());
 
         // Who gets more than that is told so.
-        assert_eq!([too_large(&limited(10), 10 << 20), too_large(&EncodeOptions { preset: Preset::Gif, ..limited(10) }, 99 << 20), too_large(&EncodeOptions::new(Preset::Mp4Compat), 99 << 20)], [None, None, None]);
-        assert!(too_large(&limited(10), (10 << 20) + 1).unwrap().contains("10 MB에 맞추려고 했지만"));
+        assert_eq!([too_large(&limited(10), 10_000_000), too_large(&EncodeOptions { preset: Preset::Gif, ..limited(10) }, 99 << 20), too_large(&EncodeOptions::new(Preset::Mp4Compat), 99 << 20)], [None, None, None]);
+        assert!(too_large(&limited(10), 10_000_001).unwrap().contains("10 MB에 맞추려고 했지만"));
 
         // What is small enough stays as it is. A piece is always made anew, however fast it is to be.
-        let plain = ProbeInfo { bytes: 9 << 20, ..ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mkv") };
-        assert!(line(&limited(10), &plain).0 && !line(&limited(10), &ProbeInfo { bytes: 10 << 20, ..plain.clone() }).0);
+        let plain = ProbeInfo { bytes: 9_000_000, ..ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mkv") };
+        assert!(line(&limited(10), &plain).0 && !line(&limited(10), &ProbeInfo { bytes: 10_000_000, ..plain.clone() }).0);
         assert!(!line(&EncodeOptions { trim: cut(1.0, 2.0), fast_copy: true, ..limited(10) }, &plain).0);
 
         // Word for word, as it was measured with ffmpeg 9.1.
@@ -2729,11 +2733,11 @@ pub mod tests {
             Plan::new(&options, &info).unwrap().words(Way { pass, ..Default::default() }).after.join(" ")
         };
         const EVEN: &str = "-pix_fmt yuv420p -vf scale=trunc(iw/2)*2:trunc(ih/2)*2";
-        const SOUND: &str = "-c:a aac -b:a 192k -movflags +faststart -f mp4";
-        assert_eq!(said(VideoCodec::H264, 1), format!("-map 0:V:0 -c:v libx264 -preset fast -b:v 588k -pass 1 -passlogfile pass {EVEN} -an -f null"));
-        assert_eq!(said(VideoCodec::H264, 2), format!("-map 0:V:0 -map 0:a:0 -c:v libx264 -preset fast -b:v 588k -pass 2 -passlogfile pass {EVEN} {SOUND}"));
-        assert_eq!(said(VideoCodec::H264, 3), said(VideoCodec::H264, 2).replace("-b:v 588k", "-b:v 588k -maxrate 588k -bufsize 588k"));
-        let hevc = |pass| format!("-c:v libx265 -preset fast -b:v 588k -tag:v hvc1 -x265-params pass={pass}:stats=pass.log:log-level=error {EVEN}");
+        const SOUND: &str = "-c:a aac -b:a 128k -movflags +faststart -f mp4";
+        assert_eq!(said(VideoCodec::H264, 1), format!("-map 0:V:0 -c:v libx264 -preset fast -b:v 616k -pass 1 -passlogfile pass {EVEN} -an -f null"));
+        assert_eq!(said(VideoCodec::H264, 2), format!("-map 0:V:0 -map 0:a:0 -c:v libx264 -preset fast -b:v 616k -pass 2 -passlogfile pass {EVEN} {SOUND}"));
+        assert_eq!(said(VideoCodec::H264, 3), said(VideoCodec::H264, 2).replace("-b:v 616k", "-b:v 616k -maxrate 616k -bufsize 616k"));
+        let hevc = |pass| format!("-c:v libx265 -preset fast -b:v 616k -tag:v hvc1 -x265-params pass={pass}:stats=pass.log:log-level=error {EVEN}");
         assert_eq!(said(VideoCodec::Hevc, 1), format!("-map 0:V:0 {} -an -f null", hevc(1)));
         assert_eq!(said(VideoCodec::Hevc, 2), format!("-map 0:V:0 -map 0:a:0 {} {SOUND}", hevc(2)));
     }
@@ -4050,6 +4054,62 @@ pub mod tests {
         }
         let plain = MediaSource::from("a.mp4");
         assert_eq!((plain.name().as_str(), plain.folder(), plain.path()), ("a.mp4", Some(Path::new("")), PathBuf::from("a.mp4")));
+    }
+
+    /// Whoever has closed the window with an archive in another one still gets what they have asked for.
+    #[test]
+    fn an_inner_archive_stays_until_the_last_work_is_done() {
+        use crate::place::{Bundle, Inside};
+        use crate::store::Store;
+        use std::rc::Rc;
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-nested");
+        let inner = folder.pack(&[make(&tool, &folder, "a.flac", SOUND).unwrap()], "inner.zip", Format::Zip, |_| {});
+        let outer = folder.pack(std::slice::from_ref(&inner), "outer.zip", Format::Zip, |_| {});
+        let session = Session::new().unwrap();
+        let (root, unpacked) = (session.root.clone(), session.root.join("inner.zip"));
+        std::fs::copy(&inner, &unpacked).unwrap();
+        let bundle = |path: &Path, inside| {
+            let info = Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
+            Bundle { tree: Arc::new(tree::Tree::build(&info)), info, store: Arc::new(Store::files(Vec::new())), password: None, code_page: None, way: Vec::new(), inside, book: None }
+        };
+        let inside = Inside { outer: Rc::new(bundle(&outer, None)), member: "inner.zip".into(), session: Arc::new(WindowSession::new(session)) };
+        let nested = bundle(&unpacked, Some(Rc::new(inside)));
+        let source = nested.media(nested.info.items[0].index, 1 << 30).unwrap();
+        let queued = [source.clone(), source];
+        drop(nested);
+        // It would be gone by now, because that happens in the background.
+        std::thread::sleep(Duration::from_millis(300));
+        for (source, name) in queued.into_iter().zip(["a.mp3", "a (2).mp3"]) {
+            let done = encode_source(&tool, &source, &EncodeOptions::new(Preset::AudioMp3), &Control::default(), &mut |_| {}).unwrap();
+            assert_eq!(done.path, folder.0.join(name));
+        }
+        let since = Instant::now();
+        while root.exists() {
+            assert!(since.elapsed() < Duration::from_secs(10), "nobody has tidied up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Somebody may choose tens of thousands of files at once. Hardly any archive leaves out a number, and then nobody has to search.
+    #[test]
+    fn files_in_archives_are_found_by_their_number() {
+        let folder = Folder::new("encode-numbers");
+        let files = ["a.mp3", "b.mp3", "c.mp3"].map(|name| folder.write(name, "x"));
+        let path = folder.pack(&files, "a.zip", Format::Zip, |_| {});
+        let with = |numbers: [u32; 3]| {
+            let mut archive = Archive::open(&path, &OpenOptions::default()).unwrap();
+            let info = Arc::get_mut(&mut archive.info).unwrap();
+            info.items.iter_mut().zip(numbers).zip(["a.mp3", "b.mp3", "c.mp3"]).for_each(|((item, number), name)| (item.index, item.path) = (number, name.into()));
+            archive.info.clone()
+        };
+        let name = |info: &Arc<ArchiveInfo>, index| ArchiveSource::new(info.clone(), index, None, 1).map(|source| source.name);
+        let dense = with([0, 1, 2]);
+        assert_eq!([0, 1, 2, 3].map(|index| name(&dense, index)), [Some("a.mp3".into()), Some("b.mp3".into()), Some("c.mp3".into()), None]);
+        let sparse = with([1, 5, 9]);
+        assert_eq!([1, 5, 9, 0, 2].map(|index| name(&sparse, index)), [Some("a.mp3".into()), Some("b.mp3".into()), Some("c.mp3".into()), None, None]);
+        // Whoever went through all of them would come to the first one before.
+        assert_eq!(name(&with([2, 1, 2]), 2).as_deref(), Some("c.mp3"));
     }
 
     #[test]

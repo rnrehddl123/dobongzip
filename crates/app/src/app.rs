@@ -1624,12 +1624,13 @@ impl App {
                     return self.perform(ui, Go::Unlock(Some(Box::new(Go::ConvertEntries(nodes, kind)))));
                 }
                 let limit = self.common.config.video_room();
-                let sources: Vec<MediaSource> = nodes.iter().filter_map(|node| bundle.media(place.picture_id(*node)?, limit)).collect();
-                if sources.is_empty() {
-                    return;
-                }
+                let sources = || -> Vec<MediaSource> { nodes.iter().filter_map(|node| bundle.media(place.picture_id(*node)?, limit)).collect() };
                 if kind != ConvertKind::Photo {
-                    return self.convert_media(ui, sources, kind);
+                    let sources = sources();
+                    if !sources.is_empty() {
+                        self.convert_media(ui, sources, kind);
+                    }
+                    return;
                 }
                 let folder = bundle.home();
                 let picture = |node: &u32| {
@@ -1637,8 +1638,13 @@ impl App {
                     Some(ConvertInput::Stored { store: bundle.store.clone(), id, name, folder: folder.clone() })
                 };
                 let pictures: Vec<ConvertInput> = nodes.iter().filter_map(picture).collect();
-                if sources.iter().all(|source| dz_engine::names::extension(&source.name()) == "gif") {
+                if pictures.is_empty() {
+                    return;
+                }
+                // Only GIF files may turn out to be films.
+                if nodes.iter().all(|node| dz_engine::names::extension(&place.tree().get(*node).name) == "gif") {
                     if !self.is_busy(ui) {
+                        let sources = sources();
                         self.check_packed(ui, pictures, sources);
                     }
                 } else {
@@ -1978,7 +1984,7 @@ impl App {
         let Some(Place::Archive(outer)) = self.shelf.as_ref().map(|s| s.place.clone()) else { return };
         let then = reads(&path);
         let opening = Opening::start(&path, None, outer.password.clone(), then.is_some(), self.common.waker);
-        let inside = Some(Rc::new(Inside { outer, member, session: WindowSession::new(session) }));
+        let inside = Some(Rc::new(Inside { outer, member, session: Arc::new(WindowSession::new(session)) }));
         self.load(ui, Coming::Archive(Box::new(opening)), Arrival { inside, then, ..Default::default() });
     }
 
@@ -3826,7 +3832,7 @@ mod tests {
         let (outer, inner) = (dir.pack(&[dir.0.join("a.png")], "outer.zip", Format::Zip, |_| {}), dir.write("temp/b.png", "x"));
         let inner = dir.pack(&[inner], "temp/inner.zip", Format::Zip, |_| {});
         let bundle = |path: &Path| if let Place::Archive(bundle) = open_place(path) { Rc::try_unwrap(bundle).ok().unwrap() } else { panic!() };
-        let nested = Bundle { inside: Some(Rc::new(Inside { outer: Rc::new(bundle(&outer)), member: "inner.zip".into(), session: WindowSession::new(Session::new().unwrap()) })), ..bundle(&inner) };
+        let nested = Bundle { inside: Some(Rc::new(Inside { outer: Rc::new(bundle(&outer)), member: "inner.zip".into(), session: Arc::new(WindowSession::new(Session::new().unwrap())) })), ..bundle(&inner) };
         for (bundle, folder) in [(bundle(&inner), dir.0.join("temp")), (nested, dir.0.clone())] {
             app.shelf = Some(Box::new(Shelf::new(Place::Archive(Rc::new(bundle)), 0, Waker::none())));
             look(&mut app, Origin::Archive(inner.clone()), "b.png");
