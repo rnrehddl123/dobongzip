@@ -18,6 +18,7 @@ mod content;
 mod convert;
 mod convertform;
 mod crash;
+mod crop;
 mod deck;
 mod decode;
 mod dragdrop;
