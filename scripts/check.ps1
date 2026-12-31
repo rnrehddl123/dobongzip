@@ -66,11 +66,12 @@ function Receive-All($jobs) {
     }
 }
 
-# These look at single pictures of films. With dozens of other films at the same time, the graphics card now and then hands over a picture of
-# one of those. Nobody watches that many, so these get the card for themselves, one after the other.
+# These look at single pictures of films, or switch audio tracks while a film is playing. With dozens of other films and encoders at the
+# same time, the graphics card or clock now and then falls behind. Nobody watches that many, so these run one after the other.
 $alone = 'playback::tests::every_little_step_leads_to_the_next_picture', 'playback::tests::little_steps_are_possible_with_ffmpeg_as_well',
     'playback::tests::pictures_are_shown_when_ffmpeg_shows_them', 'playback::tests::pictures_stay_where_they_are_when_ffmpeg_helps',
-    'playback::tests::pictures_that_stay_for_different_times_come_one_by_one', 'player::tests::a_part_begins_with_the_picture_that_was_chosen',
+    'playback::tests::pictures_that_stay_for_different_times_come_one_by_one', 'playback::tests::another_track_is_heard_at_the_same_place',
+    'playback::tests::nobody_is_sent_to_what_has_gone_away', 'player::tests::a_part_begins_with_the_picture_that_was_chosen',
     'player::tests::sound_before_or_after_pictures_can_still_be_marked'
 $single = @($alone | Where-Object { (-not $Filter -or $_.Contains($Filter)) -and (-not $Skip -or -not $_.Contains($Skip)) })
 $own, $others = $programs.Where({ (Split-Path $_ -Leaf) -like 'DobongZip*' }, 'Split')
