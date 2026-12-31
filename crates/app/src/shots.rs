@@ -1250,6 +1250,8 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
         skipped: 1,
         failed: vec![("IMG_2301.heic".into(), "이 컴퓨터의 Windows가 읽지 못하는 형식입니다. FFmpeg가 있어야 변환할 수 있습니다.".into())],
         was_stopped: false,
+        source_bytes: 14_889_779,
+        output_bytes: 2_936_013,
     };
     let forms = [
         ("dialog-convert", ConvertForm::new(photos())),
@@ -1295,6 +1297,22 @@ fn viewer(archive: &Path, file: &dyn Fn(&str) -> PathBuf) {
     stage.run(0.5);
     stage.save(file("viewer-menu"));
     stage.key(VK_ESCAPE);
+
+    // A part of it is chosen, in the shape that comes first after the free one, and then of the picture in a mirror.
+    stage.key(VK_C);
+    stage.run(0.8);
+    stage.save(file("viewer-crop"));
+    stage.screen.state.focus = Some(crate::ui::id("crop-aspect") ^ (10 + 4));
+    stage.key(VK_SPACE);
+    for button in ["crop-turn", "crop-mirror"] {
+        stage.screen.state.focus = Some(crate::ui::id(button));
+        stage.key(VK_SPACE);
+    }
+    stage.screen.state.focus = None;
+    stage.run(0.8);
+    stage.save(file("viewer-crop-turned"));
+    stage.key(VK_ESCAPE);
+    stage.run(0.8);
 
     // Like a book, then one long strip, chosen in the toolbar.
     stage.click(631.0, 625.0);

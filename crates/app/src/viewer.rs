@@ -11,6 +11,7 @@ use dz_engine::trf;
 use dz_engine::util::{format_count, format_size};
 use dz_engine::{names, recycle, Control};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_numerics::Matrix4x4;
 
 use crate::app::BAR as HEAD;
 use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watch, BAR, FOOT, PAUSE};
@@ -19,7 +20,8 @@ use crate::comic::{self, Keys, Volumes};
 use crate::config::{
     self, Amount, AtEnd, Background, Book, Config, Controls, Counter, Design, DoubleClick, MiddleClick, NextVolume, Order, PageMode, PhotoSize, SmallPhotos, Wheel,
 };
-use crate::crop::{self, CropFormat, CropSession, Grip, Target};
+use crate::convert::ConvertInput;
+use crate::crop::{self, Aspect, CropFormat, CropSession, Grip, Target};
 use crate::deck::Deck;
 use crate::decode::ImagingThread;
 use crate::facts::{self, Facts};
@@ -39,7 +41,7 @@ use crate::tree::{is_in_cloud, kind_of, Kind};
 use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Ui};
 use crate::update::{self, Progress};
 use crate::window::Waker;
-use crate::{keep, polish, prompts, shell, stills};
+use crate::{ffmpeg, keep, polish, prompts, shell, stills};
 
 const THUMB_GAP: f32 = 6.0;
 const WHOLE: Rect = Rect::new(0.0, 0.0, 1.0, 1.0);
@@ -49,8 +51,13 @@ const MOST_ALONE: usize = 200;
 const NOTHING: u32 = u32::MAX;
 /// The symbol for cutting something out.
 const CROP: char = '\u{E7A8}';
-/// Height of the tools below a picture of which a part is chosen.
-const CROP_BAR: f32 = 48.0;
+/// The symbols for changing left and right, and above and below.
+const MIRROR: char = '\u{E8AB}';
+const TURN_OVER: char = '\u{E8CB}';
+/// Height of a row of the tools below a picture of which a part is chosen, the space between the two of them, and all of it.
+const CROP_ROW: f32 = 34.0;
+const CROP_GAP: f32 = 6.0;
+const CROP_BAR: f32 = 7.0 + CROP_ROW + CROP_GAP + CROP_ROW + 7.0;
 
 /// What lies behind the pictures.
 pub fn backdrop(config: &Config) -> Color {
@@ -281,6 +288,8 @@ pub enum Leave {
     Elsewhere(u32),
     /// Not at all, but the user wants to change something.
     Settings,
+    /// Not at all either. The picture is to be converted, see [`Show::to_convert`].
+    Convert,
 }
 
 /// How a book is being read, for the next one to go on like that.
@@ -462,6 +471,9 @@ struct Cropping {
     session: CropSession,
     /// How it was looked at before.
     before: Camera,
+    /// Where ffmpeg is, for formats that need it. Nobody has to wait until it is found.
+    tool: Option<PathBuf>,
+    finding: Option<Task<Option<PathBuf>>>,
     /// Tells in the end how it went. It is over when that went well.
     task: Option<Task<Result<String, String>>>,
 }
@@ -675,6 +687,7 @@ mod command {
     pub const FACTS: u32 = 21;
     pub const PIN: u32 = 22;
     pub const CROP: u32 = 23;
+    pub const CONVERT: u32 = 24;
 }
 
 impl Show {
@@ -921,7 +934,18 @@ impl Show {
     }
 
     fn turn(&self, position: usize) -> u8 {
-        if self.mode == PageMode::Single { self.turns.get(&self.id(position)).copied().unwrap_or(0) } else { 0 }
+        if self.mode != PageMode::Single {
+            return 0;
+        }
+        let id = self.id(position);
+        let turn = self.turns.get(&id).copied().unwrap_or(0);
+        // Whoever cuts something out of it may have turned it only for that.
+        self.crop.as_ref().filter(|crop| crop.id == id).map_or(turn, |crop| crop.session.pose().after(turn).turn)
+    }
+
+    /// Somebody looks at the current picture in a mirror, to cut something out of it like that.
+    fn is_mirrored(&self) -> bool {
+        self.crop.as_ref().is_some_and(|crop| crop.id == self.current() && crop.session.pose().is_mirrored)
     }
 
     /// Size as shown, after turning.
@@ -1289,7 +1313,7 @@ impl Show {
         let mut area = ui.stage();
         if self.crop.is_some() {
             // Every edge of the picture has to be within reach, also with something to hold beside it.
-            if area.h > 240.0 && area.w > 160.0 {
+            if area.h > 280.0 && area.w > 160.0 {
                 area.cut_top(HEAD + 12.0, 0.0);
                 area.cut_bottom(CROP_BAR + 32.0, 0.0);
                 area = area.inset_xy(20.0, 0.0);
@@ -1964,8 +1988,16 @@ impl Show {
             let time = ui.s.time - self.changed_at.min(ui.s.time);
             let c = ui.c;
             let mut wait = f64::INFINITY;
+            let is_mirrored = self.is_mirrored();
             let draw = || wait = self.draw_pages(ui, &sheet, placed, fit, time);
             match cut {
+                _ if is_mirrored => {
+                    let place = c.snapped(placed);
+                    if let Some(image) = c.record(place, draw) {
+                        let mirror = Matrix4x4 { m11: -1.0, m22: 1.0, m33: 1.0, m41: place.right(), m42: place.y, m44: 1.0, ..Default::default() };
+                        c.clip(view, || c.image_in_space(&image, (0.0, image.width), (place.w, place.h), &mirror, 1.0));
+                    }
+                }
                 Some((window, radius)) => c.layer(window, radius, 1.0, draw),
                 None if !flight.is_over() => c.layer(view, 0.0, flight.shown, draw),
                 None => c.clip(view, draw),
@@ -2645,6 +2677,10 @@ impl Show {
                 items.push(MenuItem::new(command::DESKTOP, Some(icon::DESKTOP), tr("배경화면으로 쓰기", "Set as wallpaper")));
             }
         }
+        if pdf.is_none() {
+            let problem = self.convert_problem();
+            items.push(MenuItem::new(command::CONVERT, Some(icon::PICTURE), tr("다른 형식으로 변환…", "Convert to another format…")).hint(problem.unwrap_or_default()).enabled(problem.is_none()));
+        }
         items.push(self.info.entry(command::FACTS, self.config.tab_key));
         if !pdf.is_some_and(Pdf::is_inside) && !self.is_dropped() {
             let label = if in_folder || pdf.is_some() { tr("파일 위치 열기", "Show file in Explorer") } else { tr("압축파일 위치 열기", "Show archive in Explorer") };
@@ -2775,6 +2811,10 @@ impl Show {
             command::DELETE => self.recycle(id),
             command::TURN => self.turn_picture(ui),
             command::CROP => self.start_crop(ui),
+            command::CONVERT => match self.convert_problem() {
+                Some(problem) => self.say(ui, problem),
+                None => self.leave = Some(Leave::Convert),
+            },
             command::RIGHT_TO_LEFT => {
                 self.right_to_left = !self.right_to_left;
                 self.config.right_to_left = self.right_to_left;
@@ -2980,6 +3020,45 @@ impl Show {
         }
     }
 
+    // ---- another format ----
+
+    /// Why no file of another format can be made of the current picture.
+    fn convert_problem(&self) -> Option<&'static str> {
+        let (id, is_file) = (self.current(), self.path(self.at).is_some());
+        let moves = self.drawn.as_ref().is_some_and(|drawn| drawn.id == id && drawn.moves);
+        let is_gif = names::extension(&self.album.entries[self.at].name) == "gif";
+        if self.album.store.pdf().is_some() {
+            Some(tr("PDF는 변환할 수 없습니다", "PDF pages cannot be converted"))
+        } else if self.pictures.is_broken(id) || id == NOTHING {
+            Some(tr("볼 수 없는 사진입니다", "This picture cannot be shown"))
+        } else if moves && !is_gif {
+            Some(tr("움직이는 그림은 변환할 수 없습니다", "Animated pictures cannot be converted"))
+        } else if moves && !is_file {
+            // What converts them needs a file.
+            Some(tr("움직이는 그림은 파일로 저장한 뒤에 변환할 수 있습니다", "Save the animation as a file to convert it"))
+        } else {
+            None
+        }
+    }
+
+    /// The current picture, for somebody who wants to have it in another format. One that is in an archive becomes a file next to that, and
+    /// one that was dropped here goes to the desktop, unless they want it anywhere else.
+    pub fn to_convert(&self) -> Option<ConvertInput> {
+        if self.convert_problem().is_some() {
+            return None;
+        }
+        if let Some(path) = self.path(self.at) {
+            return Some(ConvertInput::File(path));
+        }
+        let folder = match &self.album.origin {
+            Origin::Dropped(_) => shell::desktop().or_else(shell::pictures)?,
+            Origin::Archive(path) | Origin::Folder(path) => path.parent()?.to_path_buf(),
+        };
+        let entry = &self.album.entries[self.at];
+        let name = entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string();
+        Some(ConvertInput::Stored { store: self.album.store.clone(), id: entry.id, name, folder })
+    }
+
     // ---- cutting out a part ----
 
     /// Why no part of the current picture can be cut out.
@@ -3014,7 +3093,9 @@ impl Show {
         }
         let (w, h) = if self.turn(self.at) & 1 == 1 { (h, w) } else { (w, h) };
         let session = CropSession::new(w, h, CropFormat::usual_for(&self.album.entries[self.at].name));
-        self.crop = Some(Cropping { id, session, before: self.camera, task: None });
+        let chosen = self.config.ffmpeg_path.clone();
+        let finding = Some(Task::start(self.waker, move || ffmpeg::find(chosen.as_deref())));
+        self.crop = Some(Cropping { id, session, before: self.camera, tool: None, finding, task: None });
         (self.rest, self.push, self.dragged, self.ending, self.zoom) = (0.0, None, None, None, None);
         // Nothing found out about its neighbours may show it in another way now.
         self.mode_chosen = true;
@@ -3044,6 +3125,9 @@ impl Show {
     /// The selection and its tools. All that somebody does belongs to them.
     fn crop_frame(&mut self, ui: &mut Ui) {
         let Some(mut crop) = self.crop.take() else { return };
+        if let Some(found) = crop.finding.as_ref().and_then(Task::poll) {
+            (crop.finding, crop.tool) = (None, found.unwrap_or(None));
+        }
         if let Some(result) = crop.task.as_ref().and_then(Task::poll) {
             crop.task = None;
             let result = result.unwrap_or(Err(CRASHED.get().into()));
@@ -3079,7 +3163,13 @@ impl Show {
             }
             draw_selection(ui, &crop.session, picture);
         }
+        let pose = crop.session.pose();
         let mut choice = self.crop_tools(ui, &mut crop);
+        if crop.session.pose() != pose {
+            // It has another place in the window now, and is there at once.
+            self.camera = Camera::new();
+            ui.s.animating = true;
+        }
         if ui.key_once(VK_ESCAPE) {
             choice = Some(CropChoice::Cancel);
         } else if ui.key_once(VK_RETURN) || ui.key_ctrl_once(VK_S) {
@@ -3097,7 +3187,7 @@ impl Show {
         match choice {
             Some(CropChoice::Cancel) => return self.end_crop(ui, crop),
             Some(choice) if crop.task.is_none() => {
-                crop.task = Some(self.cut_out(ui, &crop.session, choice == CropChoice::Save));
+                crop.task = Some(self.cut_out(ui, &crop, choice == CropChoice::Save));
                 ui.s.animating = true;
             }
             _ => {}
@@ -3105,32 +3195,60 @@ impl Show {
         self.crop = Some(crop);
     }
 
-    /// The tools below the picture.
+    /// The tools below the picture: the shape of the selection and how the picture lies above, and what becomes of it below.
     fn crop_tools(&self, ui: &mut Ui, crop: &mut Cropping) -> Option<CropChoice> {
-        const FORMATS: f32 = 116.0;
+        /// Width of one shape and of one format.
+        const ASPECT: f32 = 62.0;
+        const FORMAT: f32 = 58.0;
+        const ICON: f32 = 36.0;
         const GAP: f32 = 8.0;
         let stage = ui.stage();
+        let formats = CropFormat::possible(crop.tool.is_some());
+        let formats_width = FORMAT * formats.len() as f32;
         let (copy, save, cancel) = (tr("복사", "Copy"), tr("저장", "Save"), tr("취소", "Cancel"));
         let widths = |ui: &Ui, copy: &str, save: &str| (ui.button_width(copy, true), ui.button_width(save, true), ui.button_width(cancel, false));
-        let whole = |(copy, save, cancel): (f32, f32, f32)| FORMATS + copy + save + cancel + 3.0 * GAP + 14.0;
-        // In a narrow window, the symbols have to do.
-        let is_narrow = whole(widths(ui, copy, save)) > stage.w - 16.0;
+        let whole = |(copy, save, cancel): (f32, f32, f32)| formats_width + copy + save + cancel + 3.0 * GAP;
+        let (aspects, turns) = (ASPECT * Aspect::ALL.len() as f32, 2.0 * GAP + 3.0 * ICON);
+        // In a narrow window, the symbols have to do, and there is one button for all shapes.
+        let is_narrow = (aspects + turns).max(whole(widths(ui, copy, save))) > stage.w - 30.0;
         let (copy, save) = if is_narrow { ("", "") } else { (copy, save) };
+        let aspects = if is_narrow { ASPECT * 1.5 } else { aspects };
         let (copy_width, save_width, cancel_width) = widths(ui, copy, save);
-        let bar = Rect::new(0.0, stage.bottom() - CROP_BAR - 14.0, whole((copy_width, save_width, cancel_width)), CROP_BAR);
-        let bar = ui.c.snapped(Rect { x: stage.cx() - bar.w / 2.0, ..bar });
+        let lower_width = whole((copy_width, save_width, cancel_width));
+        let width = (aspects + turns).max(lower_width) + 14.0;
+        let bar = ui.c.snapped(Rect::new(stage.cx() - width / 2.0, stage.bottom() - CROP_BAR - 14.0, width, CROP_BAR));
         chrome::tool_card(ui, bar);
-        let mut row = bar.inset(7.0);
-        let end = row.cut_right(cancel_width, GAP);
+        let mut rows = bar.inset(7.0);
         let mut choice = None;
+        let mut row;
+        if crop.task.is_some() {
+            row = rows.center(rows.w, CROP_ROW);
+        } else {
+            let upper = rows.cut_top(CROP_ROW, CROP_GAP);
+            let mut upper = upper.center(aspects + turns, CROP_ROW);
+            self.crop_shapes(ui, &mut crop.session, upper.cut_left(aspects, 2.0 * GAP), is_narrow);
+            for (key, glyph, tip, change) in [
+                ("crop-turn", icon::ROTATE, tr("오른쪽으로 90° 돌리기", "Rotate right by 90°"), CropSession::turn_right as fn(&mut CropSession)),
+                ("crop-mirror", MIRROR, tr("좌우 뒤집기", "Flip horizontally"), CropSession::mirror),
+                ("crop-turn-over", TURN_OVER, tr("상하 뒤집기", "Flip vertically"), CropSession::turn_over),
+            ] {
+                if ui.icon_button(key, upper.cut_left(ICON, 0.0).center(CROP_ROW, CROP_ROW), glyph, tip, true) {
+                    change(&mut crop.session);
+                    ui.s.animating = true;
+                }
+            }
+            row = rows.center(lower_width, CROP_ROW);
+        }
+        let end = row.cut_right(cancel_width, GAP);
         if crop.task.is_some() {
             let turning = row.cut_left(34.0, 4.0);
             ui.spinner((turning.cx(), turning.cy()), 8.0);
             ui.c.text(row, tr("처리하는 중…", "Working…"), BODY, Align::Left, ui.t.dim);
         } else {
-            let mut at = CropFormat::ALL.iter().position(|format| *format == crop.session.format).unwrap_or(0);
-            if ui.segments("crop-format", row.cut_left(FORMATS, GAP), &CropFormat::ALL.map(CropFormat::label), &mut at) {
-                crop.session.format = CropFormat::ALL[at];
+            let mut at = formats.iter().position(|format| *format == crop.session.format).unwrap_or(0);
+            let labels: Vec<&str> = formats.iter().map(|format| format.label()).collect();
+            if ui.segments("crop-format", row.cut_left(formats_width, GAP), &labels, &mut at) {
+                crop.session.format = formats[at];
             }
             for (key, width, glyph, label, tip, look, own) in [
                 ("crop-copy", copy_width, icon::COPY, copy, tr("잘라서 복사 (Ctrl+C)", "Copy the selection (Ctrl+C)"), Look::Normal, CropChoice::Copy),
@@ -3152,13 +3270,33 @@ impl Show {
         choice
     }
 
+    /// All shapes that a selection can have. If there is no room for them, a button goes from one to the next.
+    fn crop_shapes(&self, ui: &mut Ui, session: &mut CropSession, area: Rect, is_narrow: bool) {
+        let labels = Aspect::ALL.map(Aspect::label);
+        let mut at = Aspect::ALL.iter().position(|aspect| *aspect == session.aspect()).unwrap_or(0);
+        let has_changed = if is_narrow {
+            let is_next = ui.button("crop-next-aspect", area, None, &labels[at], Look::Normal);
+            let is_over = ui.is_over(area);
+            ui.tip(id("crop-next-aspect"), area, is_over, tr("비율 바꾸기", "Change the shape"));
+            at = (at + is_next as usize) % labels.len();
+            is_next
+        } else {
+            ui.segments("crop-aspect", area, &labels.each_ref().map(String::as_str), &mut at)
+        };
+        if has_changed {
+            session.set_aspect(Aspect::ALL[at]);
+            ui.s.animating = true;
+        }
+    }
     /// Makes a file of the selection, or copies it. A picture in a folder gets the new one next to it. For all others, somebody has to
     /// say where it goes.
-    fn cut_out(&mut self, ui: &mut Ui, session: &CropSession, saves: bool) -> Task<Result<String, String>> {
+    fn cut_out(&mut self, ui: &mut Ui, crop: &Cropping, saves: bool) -> Task<Result<String, String>> {
         let entry = &self.album.entries[self.at];
         let name = entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string();
-        let (store, id, waker, turn) = (self.album.store.clone(), entry.id, self.waker, self.turn(self.at));
-        let (rect, format, alive) = (session.rect(), session.format, StayAlive::new());
+        let (store, id, waker, session) = (self.album.store.clone(), entry.id, self.waker, &crop.session);
+        // It may have been turned before, and [`Show::crop`] is empty as long as its frame is drawn.
+        let pose = session.pose().after(self.turn(self.at));
+        let (rect, format, tool, alive) = (session.rect(), session.format, crop.tool.clone(), StayAlive::new());
         let (sender, receiver) = std::sync::mpsc::channel();
         if saves {
             if let Some(path) = self.path(self.at) {
@@ -3180,11 +3318,11 @@ impl Show {
             let target = if saves { Some(receiver.recv().map_err(|_| String::new())?) } else { None };
             let _imaging = ImagingThread::new();
             let data = store.read(id, &Control::default()).ok_or(tr("사진을 읽지 못했습니다", "Could not read the picture"))?;
-            let pixels = crop::cut_out(&data, &name, turn, rect)?;
+            let pixels = crop::cut_out(&data, &name, pose, rect)?;
             drop(data);
             match target {
                 Some(target) => {
-                    let path = crop::save_cropped(&pixels, format, &target).map_err(|e| trf!("저장하지 못했습니다: {e}", "Could not save: {e}"))?;
+                    let path = crop::save_cropped(&pixels, format, &target, tool.as_deref()).map_err(|e| trf!("저장하지 못했습니다: {e}", "Could not save: {e}"))?;
                     Ok(trf!("잘라 저장했습니다: {}", "Cropped and saved: {}", shorten(&path.file_name().unwrap_or_default().to_string_lossy(), 48)))
                 }
                 None => {
@@ -3692,7 +3830,7 @@ mod tests {
         let mut show = Show::new(Album::of_dropped("a.png".into(), Arc::new(vec![1, 2, 3])), Begin::At(0), None, &Config::default(), Waker::none());
         show.open_menu(Rect::default(), false);
         let menu = show.menu.take().unwrap();
-        assert!([command::SAVE, command::COPY, command::KEEP, command::DESKTOP].into_iter().all(|command| menu.has(command)));
+        assert!([command::SAVE, command::COPY, command::KEEP, command::DESKTOP, command::CONVERT].into_iter().all(|command| menu.has(command)));
         assert!(!menu.has(command::REVEAL) && !menu.has(command::DELETE));
         assert!(show.path(0).is_none() && show.paper().is_none() && show.bookmark().is_none());
         assert_eq!(show.outlines(0).place, PathBuf::new());
@@ -5042,6 +5180,155 @@ mod tests {
             table.show.open_menu(Rect::default(), false);
             assert_eq!(table.show.menu.take().unwrap().has(command::CROP), in_menu, "{why}");
         }
+    }
+
+    /// The preview, the size of the selection and the new file all say the same.
+    #[test]
+    fn a_picture_can_be_turned_and_mirrored_to_be_cut() {
+        let _imaging = ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-crop-mirror");
+        let original = flag(400, 200);
+        let mut table = Table::of_files(&folder, vec![folder.write("1.png", &original)], PageMode::Single);
+        table.until(|show| show.crop_problem().is_none());
+        table.press(VK_C, false, false);
+        table.settle();
+        let push = |table: &mut Table, button: &str| {
+            table.state.focus = Some(id(button));
+            table.press(VK_SPACE, false, false);
+            table.state.focus = None;
+            table.settle();
+        };
+        // The color in the middle of each side: left, right, above and below.
+        let seen = |table: &Table| {
+            let (picture, pixels) = (table.show.placed, table.c.read_pixels().unwrap());
+            [(0.3, 0.45), (0.7, 0.45), (0.45, 0.3), (0.45, 0.7)].map(|(x, y)| {
+                let (x, y) = ((picture.x + picture.w * x) as u32, (picture.y + picture.h * y) as u32);
+                let pixel = &pixels.data[((y * pixels.width + x) * 4) as usize..][..4];
+                if pixel[2] > 200 && pixel[0] < 50 {
+                    return 'r';
+                } else if pixel[0] > 200 && pixel[2] < 50 {
+                    return 'b';
+                }
+                // Says more than that it is another color.
+                eprintln!("{pixel:?} at {x} {y} of {picture:?}, still loading: {}", table.show.pictures.is_loading());
+                '?'
+            })
+        };
+        assert_eq!((seen(&table), table.selected()), (['r', 'b', 'r', 'r'], (320, 160)));
+        push(&mut table, "crop-mirror");
+        assert_eq!((seen(&table), table.selected()), (['b', 'r', 'b', 'b'], (320, 160)));
+        // To the right from there, so that the blue half is above. Changing above and below brings the red one there.
+        push(&mut table, "crop-turn");
+        assert_eq!((seen(&table)[2..].to_vec(), table.selected()), (vec!['b', 'r'], (160, 320)));
+        assert!(table.show.placed.h > table.show.placed.w * 1.9);
+        push(&mut table, "crop-turn-over");
+        assert_eq!(seen(&table)[2..], ['r', 'b']);
+        // The turn that somebody had before is still there after all of this, and only for this picture.
+        assert_eq!((table.show.turn(0), table.show.turns.len()), (table.show.crop.as_ref().unwrap().session.pose().turn, 0));
+
+        // A shape is chosen in the same way, and dragging keeps it.
+        table.state.focus = Some(id("crop-aspect") ^ (10 + 2));
+        table.press(VK_SPACE, false, false);
+        table.state.focus = None;
+        assert_eq!(table.show.crop.as_ref().unwrap().session.aspect(), Aspect::Ratio(1, 1));
+        let picture = table.show.placed;
+        table.drag((picture.x - 30.0, picture.y - 4.0), (picture.x + picture.w * 0.5, picture.y + 3.0));
+        assert_eq!(table.selected(), (100, 100));
+        table.press(VK_RETURN, false, false);
+        table.until(|show| show.crop.is_none());
+        let part = crate::decode::decode_exactly(&std::fs::read(folder.0.join("1 자르기.png")).unwrap(), Detail::Full).unwrap().frames.swap_remove(0).0;
+        assert_eq!((part.width, part.height), (100, 100));
+        assert!(part.data.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 0, 255, 255]));
+        // Everything lies as before.
+        table.settle();
+        assert_eq!((seen(&table), table.show.turn(0)), (['r', 'b', 'r', 'r'], 0));
+        assert!(std::fs::read(folder.0.join("1.png")).unwrap() == original);
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn a_part_can_be_a_webp_file_if_ffmpeg_is_there() {
+        let _imaging = ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-crop-webp");
+        let mut table = Table::of_files(&folder, vec![folder.write("1.png", flag(100, 60))], PageMode::Single);
+        table.until(|show| show.crop_problem().is_none());
+        table.press(VK_C, false, false);
+        table.until(|show| show.crop.as_ref().unwrap().finding.is_none());
+        let has_tool = ffmpeg::find(None).is_some();
+        assert_eq!(table.show.crop.as_ref().unwrap().tool.is_some(), has_tool);
+        table.frame();
+        table.state.focus = Some(id("crop-format") ^ (10 + 2));
+        table.press(VK_SPACE, false, false);
+        table.state.focus = None;
+        assert_eq!(table.show.crop.as_ref().unwrap().session.format == CropFormat::Webp, has_tool);
+        if has_tool {
+            table.press(VK_RETURN, false, false);
+            table.until(|show| show.crop.is_none());
+            assert_eq!(table.said(), Some("잘라 저장했습니다: 1 자르기.webp"));
+            assert_eq!(crate::decode::size_of(&std::fs::read(folder.0.join("1 자르기.webp")).unwrap()), Some((80, 48)));
+        }
+    }
+
+    /// Whatever is shown can become a file of another format, wherever it comes from. Only pages of PDF files are no pictures.
+    #[test]
+    fn pictures_from_everywhere_can_be_converted() {
+        use crate::convert::{convert_photos, tests::gif, PhotoFormat, PhotoPlan};
+        use dz_engine::{create::Kind as Format, Archive, OpenOptions};
+        let _imaging = ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-convert");
+        let in_menu = |table: &mut Table| {
+            table.show.open_menu(Rect::default(), false);
+            let has_it = table.show.menu.take().unwrap().has(command::CONVERT);
+            table.show.command(&mut Ui::begin(&table.c, DARK, &mut table.state), command::CONVERT);
+            (has_it, table.show.leave.take() == Some(Leave::Convert), table.show.convert_problem())
+        };
+
+        let file = folder.write("1.png", flag(60, 40));
+        let mut table = Table::of_files(&folder, vec![file.clone()], PageMode::Single);
+        assert_eq!(in_menu(&mut table), (true, true, None));
+        assert!(matches!(table.show.to_convert(), Some(ConvertInput::File(path)) if path == file));
+        // In every way to look at it.
+        table.show.mode = PageMode::Strip;
+        assert_eq!(in_menu(&mut table), (true, true, None));
+
+        // Next to the archive, without unpacking anything.
+        let archive = folder.pack(&[folder.write("in/여름/바다.png", flag(60, 40)).parent().unwrap().to_path_buf()], "앨범.zip", Format::Zip, |_| {});
+        let before = std::fs::read(&archive).unwrap();
+        let info = Archive::open(&archive, &OpenOptions::default()).unwrap().info.clone();
+        let picture = info.items.iter().find(|item| item.path.ends_with(".png")).unwrap().index;
+        let entries = vec![Entry { id: picture, name: "여름/바다.png".into(), size: 9 }];
+        let album = Album { store: Arc::new(Store::archive(info, None, &[picture])), entries, origin: Origin::Archive(archive.clone()), whole: true, is_book: false, right_to_left: false };
+        let mut table = Table::new(album, PageMode::Single);
+        assert_eq!(in_menu(&mut table), (true, true, None));
+        let input = table.show.to_convert().unwrap();
+        assert_eq!((input.name().as_str(), input.folder()), ("바다.png", folder.0.as_path()));
+        let outcome = convert_photos(&[input], &PhotoPlan::new(PhotoFormat::Jpg), &Default::default());
+        assert_eq!((outcome.converted, outcome.failed), (vec![folder.0.join("바다.jpg")], Vec::new()));
+        assert!(std::fs::read(&archive).unwrap() == before);
+
+        // It was never on a disk, so it goes to where everybody finds it.
+        let mut table = Table::new(Album::of_dropped("웹.png".into(), Arc::new(flag(60, 40))), PageMode::Single);
+        assert_eq!(in_menu(&mut table), (true, true, None));
+        let input = table.show.to_convert().unwrap();
+        assert_eq!((input.name(), Some(input.folder().to_path_buf())), ("웹.png".into(), shell::desktop()));
+
+        // What moves is converted by somebody else, who needs a file.
+        let mut table = Table::of_files(&folder, vec![folder.write("2.gif", gif(2))], PageMode::Single);
+        table.until(|show| show.drawn.as_ref().is_some_and(|drawn| drawn.moves));
+        assert_eq!(in_menu(&mut table), (true, true, None));
+        let mut table = Table::new(Album::of_dropped("a.gif".into(), Arc::new(gif(2))), PageMode::Single);
+        table.until(|show| show.drawn.as_ref().is_some_and(|drawn| drawn.moves));
+        let why = "움직이는 그림은 파일로 저장한 뒤에 변환할 수 있습니다";
+        assert_eq!(in_menu(&mut table), (true, false, Some(why)));
+        assert!(table.said() == Some(why) && table.show.to_convert().is_none());
+
+        let mut table = Table::of_files(&folder, vec![folder.write("3.png", "no picture at all")], PageMode::Single);
+        table.until(|show| show.convert_problem().is_some());
+        assert_eq!(in_menu(&mut table), (true, false, Some("볼 수 없는 사진입니다")));
+        let paper = folder.write("4.pdf", crate::pdf::tests::document(&[(200, 300)]));
+        let mut table = Table::new(Album::of_pdf(&paper, Pdf::open(&paper, None, &mut None).unwrap()), PageMode::Single);
+        assert_eq!(in_menu(&mut table), (false, false, Some("PDF는 변환할 수 없습니다")));
+        assert!(table.show.to_convert().is_none());
     }
 
     /// Everything around the selection is darker than it was, and nothing within it.

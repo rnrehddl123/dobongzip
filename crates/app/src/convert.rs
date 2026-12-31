@@ -1,8 +1,8 @@
 //! Makes files of another format out of files in a folder. So far these are pictures. Windows does all of the work, except that it cannot
 //! write WebP. That is left to ffmpeg, which only gets to see the pixels.
 //!
-//! A new file lies next to the one it comes from, which is only ever read. Nothing that is there already is replaced, and nothing in here is
-//! written down anywhere.
+//! A new file lies next to the one it comes from, or in a folder that somebody has chosen. The original is only ever read, also if it is in
+//! an archive. Nothing that is there already is replaced, and nothing in here is written down anywhere.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -10,19 +10,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dz_engine::error::os_message;
-use dz_engine::lang::tr;
+use dz_engine::lang::{tr, Text};
 use dz_engine::{names, Control};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
-use crate::decode::tiff_pages;
+use crate::decode::{resize_pixels, tiff_pages};
 use crate::ffmpeg::{self, Worker};
 use crate::gfx::{self, Pixels};
 use crate::imageinfo::{small, Found};
 use crate::keep::Unfinished;
 use crate::stills::{self, Help};
+use crate::store::{Bytes, Store};
 use crate::stream::HEARS_AFTER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +51,11 @@ impl PhotoFormat {
         self == PhotoFormat::Webp
     }
 
+    /// Whether it leaves something out to become smaller.
+    pub fn is_lossy(self) -> bool {
+        self != PhotoFormat::Png
+    }
+
     fn extension(self) -> &'static str {
         match self {
             PhotoFormat::Jpg => "jpg",
@@ -67,33 +74,185 @@ impl PhotoFormat {
     }
 }
 
+/// How little is left out. Only for formats that leave something out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhotoQuality {
+    Best,
+    #[default]
+    Good,
+    Usual,
+    Small,
+}
+
+impl PhotoQuality {
+    pub const ALL: [PhotoQuality; 4] = [PhotoQuality::Best, PhotoQuality::Good, PhotoQuality::Usual, PhotoQuality::Small];
+
+    pub fn percent(self) -> u32 {
+        match self {
+            PhotoQuality::Best => 95,
+            PhotoQuality::Good => 90,
+            PhotoQuality::Usual => 80,
+            PhotoQuality::Small => 65,
+        }
+    }
+
+    pub fn label(self) -> Text {
+        match self {
+            PhotoQuality::Best => Text("최고 (95%)", "Best (95%)"),
+            PhotoQuality::Good => Text("좋게 (90%)", "Good (90%)"),
+            PhotoQuality::Usual => Text("보통 (80%)", "Fair (80%)"),
+            PhotoQuality::Small => Text("작게 (65%)", "Small (65%)"),
+        }
+    }
+}
+
+/// How many pixels are to be left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PhotoResize {
+    #[default]
+    Original,
+    /// So much of its width and its height.
+    Percent(u32),
+    /// The longer side has no more than this. Smaller pictures stay as they are.
+    Longest(u32),
+}
+
+impl PhotoResize {
+    pub const ALL: [PhotoResize; 6] =
+        [PhotoResize::Original, PhotoResize::Percent(75), PhotoResize::Percent(50), PhotoResize::Longest(2560), PhotoResize::Longest(1920), PhotoResize::Longest(1280)];
+
+    pub fn label(self) -> String {
+        match self {
+            PhotoResize::Original => tr("원본", "Original").into(),
+            PhotoResize::Percent(percent) => format!("{percent}%"),
+            PhotoResize::Longest(longest) => format!("{longest}px"),
+        }
+    }
+
+    pub fn size(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            PhotoResize::Percent(percent) if percent < 100 => scaled((width, height), percent as f64 / 100.0),
+            PhotoResize::Longest(longest) if width.max(height) > longest => scaled((width, height), longest as f64 / width.max(height) as f64),
+            _ => (width, height),
+        }
+    }
+}
+
+/// There is always something left.
+fn scaled((width, height): (u32, u32), factor: f64) -> (u32, u32) {
+    let side = |side: u32| ((side as f64 * factor).round() as u32).max(1);
+    (side(width), side(height))
+}
+
+/// How large a file may be, in megabytes. Only for formats that leave something out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaxSize(pub Option<u32>);
+
+impl MaxSize {
+    pub const ALL: [MaxSize; 5] = [MaxSize(None), MaxSize(Some(10)), MaxSize(Some(8)), MaxSize(Some(5)), MaxSize(Some(2))];
+
+    pub fn label(self) -> String {
+        self.0.map_or_else(|| tr("제한 없음", "No limit").into(), |megabytes| format!("{megabytes} MB"))
+    }
+
+    /// Some count a million bytes as a megabyte and others a few more. Whoever sets a limit for what is sent to them, it is kept.
+    pub fn bytes(self) -> Option<usize> {
+        self.0.map(|megabytes| megabytes as usize * 1_000_000)
+    }
+}
+
 /// What is to become of the pictures.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhotoPlan {
     pub format: PhotoFormat,
-    /// From 0 to 1. Only for formats that leave something out.
-    pub quality: f32,
+    pub quality: PhotoQuality,
+    pub resize: PhotoResize,
+    pub max_size: MaxSize,
+    /// Where the new files go, unless that is next to each original.
+    pub folder: Option<PathBuf>,
     /// Where ffmpeg is. Only for formats that need it.
     pub ffmpeg: Option<PathBuf>,
 }
 
 impl PhotoPlan {
-    /// With the ffmpeg that is found without asking the settings. See [`PhotoPlan::with_ffmpeg`] for another one.
+    /// Nobody looks for ffmpeg here, because that may take a moment. See [`PhotoPlan::with_ffmpeg`].
     pub fn new(format: PhotoFormat) -> PhotoPlan {
-        let quality = if format == PhotoFormat::Webp { 0.85 } else { 0.9 };
-        PhotoPlan { format, quality, ffmpeg: format.needs_ffmpeg().then(|| ffmpeg::find(None)).flatten() }
+        PhotoPlan { format, quality: PhotoQuality::default(), resize: PhotoResize::default(), max_size: MaxSize::default(), folder: None, ffmpeg: None }
     }
 
     pub fn with_ffmpeg(self, ffmpeg: Option<PathBuf>) -> PhotoPlan {
         PhotoPlan { ffmpeg, ..self }
     }
 
-    fn encode(&self, pixels: &Pixels, stop: &Control) -> Result<Vec<u8>, String> {
+    /// Whether there is nothing to do for a file with this name. Whoever wants a smaller one gets it, also in the format that it has already.
+    pub fn is_done_with(&self, name: &str) -> bool {
+        let is_usual = !self.format.is_lossy() || self.quality == PhotoQuality::default() && self.max_size == MaxSize::default();
+        self.format.is_format_of(name) && self.resize == PhotoResize::Original && is_usual
+    }
+
+    /// A file with these pixels that is as large as it may be. `None` if somebody has stopped it.
+    fn encode(&self, pixels: &Pixels, stop: &Control) -> Result<Option<Vec<u8>>, String> {
+        match self.max_size.bytes().filter(|_| self.format.is_lossy()) {
+            Some(most) => self.encode_within(pixels, most, stop),
+            None => self.encode_with(pixels, self.quality.percent(), stop).map(Some),
+        }
+    }
+
+    /// As good as possible with no more than `most` bytes. The quality goes first, and the pixels only if that is not enough.
+    fn encode_within(&self, pixels: &Pixels, most: usize, stop: &Control) -> Result<Option<Vec<u8>>, String> {
+        /// Below that, everybody sees what is missing, and fewer pixels look better.
+        const WORST: u32 = 45;
+        /// Halving the way to it so often always ends there if nothing before it was small enough.
+        const TRIES: usize = 5;
+        /// What is left of each side from one attempt to the next.
+        const STEP: f64 = 0.85;
+        let wanted = self.quality.percent();
+        let file = self.encode_with(pixels, wanted, stop)?;
+        if file.len() <= most {
+            return Ok(Some(file));
+        }
+        drop(file);
+        let (mut low, mut high, mut best) = (WORST, wanted - 1, None);
+        for _ in 0..TRIES {
+            if low > high {
+                break;
+            }
+            if stop.is_cancelled() {
+                return Ok(None);
+            }
+            let percent = (low + high) / 2;
+            let file = self.encode_with(pixels, percent, stop)?;
+            if file.len() <= most {
+                (low, best) = (percent + 1, Some(file));
+            } else {
+                high = percent - 1;
+            }
+        }
+        if best.is_some() {
+            return Ok(best);
+        }
+        let mut factor = STEP;
+        loop {
+            if stop.is_cancelled() {
+                return Ok(None);
+            }
+            let (width, height) = scaled((pixels.width, pixels.height), factor);
+            // Always out of the original, because every time takes away some of what is sharp.
+            let file = self.encode_with(&resized(pixels, (width, height))?, WORST, stop)?;
+            if file.len() <= most {
+                return Ok(Some(file));
+            }
+            if (width, height) == (1, 1) {
+                return Err(tr("고른 용량 이하로 줄일 수 없습니다.", "It cannot be made as small as that.").into());
+            }
+            factor *= STEP;
+        }
+    }
+
+    fn encode_with(&self, pixels: &Pixels, percent: u32, stop: &Control) -> Result<Vec<u8>, String> {
         /// The format itself has room for a few more, but Windows does not write them.
         const LONGEST_JPG: u32 = 65_500;
-        /// This is all that fits into the format.
-        const LONGEST_WEBP: u32 = 16_383;
-        let longest = pixels.width.max(pixels.height);
+        let (longest, quality) = (pixels.width.max(pixels.height), percent as f32 / 100.0);
         let file = match self.format {
             PhotoFormat::Jpg if longest > LONGEST_JPG => {
                 return Err(tr("JPG로 저장하기에는 가로나 세로가 너무 깁니다. PNG로 변환해 보세요.", "It is too wide or too high for a JPG file. Try PNG instead.").into());
@@ -103,18 +262,98 @@ impl PhotoPlan {
             }
             PhotoFormat::Webp => {
                 let tool = self.ffmpeg.as_deref().ok_or(tr("WebP로 변환하려면 FFmpeg가 필요합니다.", "FFmpeg is needed to convert to WebP."))?;
-                return webp(tool, pixels, self.quality, stop);
+                return webp(tool, pixels, quality, stop);
             }
-            PhotoFormat::Jpg => gfx::jpeg(pixels, self.quality),
+            PhotoFormat::Jpg => gfx::jpeg(pixels, quality),
             PhotoFormat::Png => gfx::png(pixels),
         };
-        file.map_err(|e| if e.code() == E_OUTOFMEMORY { no_memory() } else { e.message() })
+        file.map_err(reason_of)
     }
 }
 
+/// This is all that fits into a WebP file.
+pub const LONGEST_WEBP: u32 = 16_383;
+
+fn reason_of(e: windows::core::Error) -> String {
+    if e.code() == E_OUTOFMEMORY { no_memory() } else { e.message() }
+}
+
+fn resized(pixels: &Pixels, (width, height): (u32, u32)) -> Result<Pixels, String> {
+    resize_pixels(pixels, width, height).map_err(reason_of)
+}
+
+/// Where a picture comes from.
+#[derive(Clone)]
+pub enum ConvertInput {
+    File(PathBuf),
+    /// One that is no file of its own, such as those in archives. It is only read when it is its turn, and nothing is unpacked to the disk.
+    Stored {
+        store: Arc<Store>,
+        /// Its number in there.
+        id: u32,
+        name: String,
+        /// Where the new file goes, unless somebody has chosen another place.
+        folder: PathBuf,
+    },
+}
+
+impl From<PathBuf> for ConvertInput {
+    fn from(path: PathBuf) -> ConvertInput {
+        ConvertInput::File(path)
+    }
+}
+
+impl ConvertInput {
+    pub fn name(&self) -> String {
+        match self {
+            ConvertInput::File(path) => name_of(path),
+            ConvertInput::Stored { name, .. } => name.clone(),
+        }
+    }
+
+    /// What the new one is called, without its extension.
+    fn stem(&self) -> String {
+        let name = match self {
+            ConvertInput::File(path) => name_of(path),
+            // In archives there are names that Windows does not allow.
+            ConvertInput::Stored { name, .. } => names::safe_components(name).join("_"),
+        };
+        let stem = names::split_extension(&name).0;
+        if stem.is_empty() { tr("사진", "Picture").into() } else { stem.into() }
+    }
+
+    /// The new one goes there if nobody says anything else.
+    pub fn folder(&self) -> &Path {
+        match self {
+            ConvertInput::File(path) => path.parent().unwrap_or(Path::new(".")),
+            ConvertInput::Stored { folder, .. } => folder,
+        }
+    }
+
+    /// All of it, and when it was changed for the last time.
+    fn read(&self, stop: &Control) -> Result<(Bytes, Option<SystemTime>), String> {
+        match self {
+            ConvertInput::File(path) => {
+                let (data, date) = read(path).map_err(|e| if e.kind() == io::ErrorKind::OutOfMemory { no_memory() } else { os_message(&e) })?;
+                Ok((Arc::new(data), date))
+            }
+            ConvertInput::Stored { store, id, .. } => {
+                let data = store.read(*id, stop).ok_or(tr("사진을 읽지 못했습니다.", "Could not read the picture."))?;
+                Ok((data, store.modified(*id).and_then(time_of)))
+            }
+        }
+    }
+}
+
+/// Windows counts tenths of a microsecond since the year 1601.
+fn time_of(ticks: u64) -> Option<SystemTime> {
+    const TO_1970: u64 = 116_444_736_000_000_000;
+    let since = ticks.checked_sub(TO_1970)?;
+    UNIX_EPOCH.checked_add(Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100))
+}
 /// Lets ffmpeg make the file. It hears nothing but the size of the picture, and hands over what it has made without writing it anywhere.
 /// Whoever stops it does not have to wait for its end.
-fn webp(tool: &Path, pixels: &Pixels, quality: f32, stop: &Control) -> Result<Vec<u8>, String> {
+pub fn webp(tool: &Path, pixels: &Pixels, quality: f32, stop: &Control) -> Result<Vec<u8>, String> {
     /// What it says if something goes wrong is not any longer.
     const MOST_SAID: u64 = 16 << 10;
     let failed = || tr("FFmpeg가 WebP 파일을 만들지 못했습니다.", "FFmpeg could not make the WebP file.").to_string();
@@ -250,17 +489,24 @@ pub struct ConvertOutcome {
     pub failed: Vec<(String, String)>,
     /// Somebody has stopped it before all of them had their turn.
     pub was_stopped: bool,
+    /// How large the originals of the new files are, all together.
+    pub source_bytes: u64,
+    /// The same for the new files.
+    pub output_bytes: u64,
 }
 
 /// One after the other, because a single one may need a lot of memory. Only for threads with an [`crate::decode::ImagingThread`].
-pub fn convert_photos(sources: &[PathBuf], plan: &PhotoPlan, progress: &Progress) -> ConvertOutcome {
+pub fn convert_photos(sources: &[ConvertInput], plan: &PhotoPlan, progress: &Progress) -> ConvertOutcome {
     let mut outcome = ConvertOutcome::default();
     for source in sources {
         match convert_photo(source, plan, &progress.control) {
-            Converted::Done(path) => outcome.converted.push(path),
-            Converted::Same => outcome.skipped += 1,
-            Converted::Failed(reason) => outcome.failed.push((name_of(source), reason)),
-            Converted::Stopped => {
+            (Converted::Done(path), (was, is)) => {
+                outcome.converted.push(path);
+                (outcome.source_bytes, outcome.output_bytes) = (outcome.source_bytes + was, outcome.output_bytes + is);
+            }
+            (Converted::Same, _) => outcome.skipped += 1,
+            (Converted::Failed(reason), _) => outcome.failed.push((source.name(), reason)),
+            (Converted::Stopped, _) => {
                 outcome.was_stopped = true;
                 break;
             }
@@ -270,21 +516,22 @@ pub fn convert_photos(sources: &[PathBuf], plan: &PhotoPlan, progress: &Progress
     outcome
 }
 
-pub fn convert_photo(source: &Path, plan: &PhotoPlan, stop: &Control) -> Converted {
+/// Also says how large the original and the new file are, if there is one.
+fn convert_photo(source: &ConvertInput, plan: &PhotoPlan, stop: &Control) -> (Converted, (u64, u64)) {
     if stop.is_cancelled() {
-        return Converted::Stopped;
+        return (Converted::Stopped, (0, 0));
     }
-    let name = name_of(source);
-    if plan.format.is_format_of(&name) {
-        return Converted::Same;
+    let name = source.name();
+    if plan.is_done_with(&name) {
+        return (Converted::Same, (0, 0));
     }
     let result = make(source, &name, plan, stop);
     // Whatever breaks off because of that is not the fault of the picture.
     match result {
-        Ok(Some(path)) => Converted::Done(path),
-        Ok(None) => Converted::Stopped,
-        Err(_) if stop.is_cancelled() => Converted::Stopped,
-        Err(reason) => Converted::Failed(reason),
+        Ok(Some((path, bytes))) => (Converted::Done(path), bytes),
+        Ok(None) => (Converted::Stopped, (0, 0)),
+        Err(_) if stop.is_cancelled() => (Converted::Stopped, (0, 0)),
+        Err(reason) => (Converted::Failed(reason), (0, 0)),
     }
 }
 
@@ -296,30 +543,37 @@ fn no_memory() -> String {
     tr("메모리가 부족합니다.", "There is not enough memory.").into()
 }
 
+/// The new file, and how large the old and the new one are.
+type Made = (PathBuf, (u64, u64));
+
 /// `Ok(None)` if somebody has stopped it.
-fn make(source: &Path, name: &str, plan: &PhotoPlan, stop: &Control) -> Result<Option<PathBuf>, String> {
-    let (data, date) = read(source).map_err(|e| if e.kind() == io::ErrorKind::OutOfMemory { no_memory() } else { os_message(&e) })?;
-    let pixels = pixels_of(&data, name, stop)?;
+fn make(source: &ConvertInput, name: &str, plan: &PhotoPlan, stop: &Control) -> Result<Option<Made>, String> {
+    let (data, date) = source.read(stop)?;
+    let mut pixels = pixels_of(&data, name, stop)?;
+    let was = data.len() as u64;
     // They may take as much memory again as the pixels do.
     drop(data);
     if stop.is_cancelled() {
         return Ok(None);
     }
-    let file = plan.encode(&pixels, stop)?;
+    let size = plan.resize.size(pixels.width, pixels.height);
+    if size != (pixels.width, pixels.height) {
+        pixels = resized(&pixels, size)?;
+    }
+    let Some(file) = plan.encode(&pixels, stop)? else { return Ok(None) };
     drop(pixels);
     if stop.is_cancelled() {
         return Ok(None);
     }
-    let folder = source.parent().unwrap_or(Path::new("."));
+    let folder = plan.folder.as_deref().unwrap_or(source.folder());
     // It only gets its name when it is complete. Until then, it goes away with whatever goes wrong.
     let unfinished = Unfinished::write(folder, date, &file).map_err(|e| os_message(&e))?;
     if stop.is_cancelled() {
         return Ok(None);
     }
-    let name = format!("{}.{}", names::split_extension(name).0, plan.format.extension());
-    unfinished.finish(folder, &name).map(Some).map_err(|e| e.to_string())
+    let path = unfinished.finish(folder, &format!("{}.{}", source.stem(), plan.format.extension())).map_err(|e| e.to_string())?;
+    Ok(Some((path, (was, file.len() as u64))))
 }
-
 /// All of a file, and when it was changed for the last time.
 fn read(source: &Path) -> io::Result<(Vec<u8>, Option<SystemTime>)> {
     let mut file = File::open(source)?;
@@ -364,7 +618,8 @@ fn why_not_one(data: &[u8], name: &str) -> Option<&'static str> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::time::Duration;
+    use dz_engine::create::Kind;
+    use dz_engine::{Archive, OpenOptions};
 
     use crate::decode::tests::bitmap;
     use crate::decode::{decode_exactly, size_of, ImagingThread};
@@ -396,12 +651,34 @@ pub mod tests {
         names
     }
 
+    fn by(plan: &PhotoPlan, source: &Path) -> Converted {
+        convert_photo(&source.to_path_buf().into(), plan, &Control::default()).0
+    }
+
     fn to(format: PhotoFormat, source: &Path) -> Converted {
-        convert_photo(source, &PhotoPlan::new(format), &Control::default())
+        by(&PhotoPlan::new(format), source)
     }
 
     fn to_webp(source: &Path, ffmpeg: Option<PathBuf>) -> Converted {
-        convert_photo(source, &PhotoPlan::new(PhotoFormat::Webp).with_ffmpeg(ffmpeg), &Control::default())
+        by(&PhotoPlan::new(PhotoFormat::Webp).with_ffmpeg(ffmpeg), source)
+    }
+
+    fn made(converted: Converted) -> PathBuf {
+        if let Converted::Done(path) = converted { path } else { panic!("{converted:?}") }
+    }
+
+    fn inputs(paths: &[PathBuf]) -> Vec<ConvertInput> {
+        paths.iter().cloned().map(ConvertInput::from).collect()
+    }
+
+    /// Nothing of this can be compressed well.
+    fn noise(width: u32, height: u32) -> Pixels {
+        let mut state = 7u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        Pixels { width, height, data: (0..width * height).flat_map(|_| [next(), next(), next(), 255]).collect() }
     }
 
     fn failure(converted: Converted) -> String {
@@ -593,8 +870,6 @@ pub mod tests {
         let other = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\where.exe");
         assert_eq!(failure(to_webp(&png, Some(other))), "FFmpeg가 WebP 파일을 만들지 못했습니다.");
         assert_eq!(names_in(&folder), ["a.png"]);
-        // The others do not look for it.
-        assert!([PhotoFormat::Jpg, PhotoFormat::Png].iter().all(|format| PhotoPlan::new(*format).ffmpeg.is_none()));
     }
 
     /// Whoever stops it does not wait until a large one is ready.
@@ -647,7 +922,7 @@ pub mod tests {
         let folder = Folder::new("convert-all");
         let sources = [folder.write("a.png", sample(9, 9)), folder.write("b.jpg", "x"), folder.write("c.webp", "x"), folder.write("d.bmp", bitmap(9, 9))];
         let progress = Progress::default();
-        let outcome = convert_photos(&sources, &PhotoPlan::new(PhotoFormat::Jpg), &progress);
+        let outcome = convert_photos(&inputs(&sources), &PhotoPlan::new(PhotoFormat::Jpg), &progress);
         assert_eq!((outcome.converted, outcome.skipped, outcome.was_stopped), (vec![folder.0.join("a.jpg"), folder.0.join("d.jpg")], 1, false));
         assert_eq!((outcome.failed.len(), outcome.failed[0].0.as_str(), progress.done.into_inner()), (1, "c.webp", 4));
     }
@@ -659,7 +934,7 @@ pub mod tests {
         let sources: Vec<PathBuf> = (0..40).map(|i| folder.write(&format!("{i:02}.png"), sample(900, 700))).collect();
         let stopped = Progress::default();
         stopped.control.cancel();
-        let outcome = convert_photos(&sources, &PhotoPlan::new(PhotoFormat::Jpg), &stopped);
+        let outcome = convert_photos(&inputs(&sources), &PhotoPlan::new(PhotoFormat::Jpg), &stopped);
         assert_eq!((outcome, names_in(&folder).len()), (ConvertOutcome { was_stopped: true, ..Default::default() }, 40));
 
         // In the middle of the work, wherever that may be.
@@ -671,12 +946,188 @@ pub mod tests {
                 }
                 progress.control.cancel();
             });
-            convert_photos(&sources, &PhotoPlan::new(PhotoFormat::Jpg), &progress)
+            convert_photos(&inputs(&sources), &PhotoPlan::new(PhotoFormat::Jpg), &progress)
         });
         let names = names_in(&folder);
         assert!(outcome.was_stopped && outcome.failed.is_empty() && (2..40).contains(&outcome.converted.len()), "{outcome:?}");
         assert!(names.len() == 40 + outcome.converted.len() && !names.iter().any(|name| name.starts_with("~dz-")), "{names:?}");
         assert!(outcome.converted.iter().all(|path| see(path).width == 900));
+    }
+
+    #[test]
+    fn pictures_only_become_smaller() {
+        let sizes = |width, height| PhotoResize::ALL.map(|resize| resize.size(width, height));
+        assert_eq!(sizes(6000, 4000), [(6000, 4000), (4500, 3000), (3000, 2000), (2560, 1707), (1920, 1280), (1280, 853)]);
+        // The longer side is what counts, also of a picture that stands upright.
+        assert_eq!(sizes(3000, 4000), [(3000, 4000), (2250, 3000), (1500, 2000), (1920, 2560), (1440, 1920), (960, 1280)]);
+        // Small ones do not grow, and there is always something left.
+        assert_eq!(sizes(1280, 90), [(1280, 90), (960, 68), (640, 45), (1280, 90), (1280, 90), (1280, 90)]);
+        assert_eq!((PhotoResize::Percent(50).size(1, 1), PhotoResize::Longest(1280).size(60_000, 3)), ((1, 1), (1280, 1)));
+        assert_eq!(PhotoResize::Percent(100).size(7, 5), (7, 5));
+        assert_eq!(PhotoResize::ALL.map(PhotoResize::label), ["원본", "75%", "50%", "2560px", "1920px", "1280px"]);
+        assert_eq!(MaxSize::ALL.map(MaxSize::label), ["제한 없음", "10 MB", "8 MB", "5 MB", "2 MB"]);
+        assert_eq!(MaxSize::ALL.map(MaxSize::bytes), [None, Some(10_000_000), Some(8_000_000), Some(5_000_000), Some(2_000_000)]);
+    }
+
+    #[test]
+    fn better_files_are_larger() {
+        let _imaging = ImagingThread::new();
+        let (pixels, stop) = (noise(200, 150), Control::default());
+        let tool = ffmpeg::find(None);
+        for format in [PhotoFormat::Jpg, PhotoFormat::Webp] {
+            if format.needs_ffmpeg() && tool.is_none() {
+                continue;
+            }
+            let length = |quality| PhotoPlan { quality, ..PhotoPlan::new(format).with_ffmpeg(tool.clone()) }.encode(&pixels, &stop).unwrap().unwrap().len();
+            assert!(PhotoQuality::ALL.map(length).is_sorted_by(|a, b| a > b), "{format:?}");
+        }
+        assert_eq!((PhotoQuality::ALL.map(PhotoQuality::percent), PhotoQuality::default()), ([95, 90, 80, 65], PhotoQuality::Good));
+        // Nothing is ever left out of these.
+        let png = |quality| PhotoPlan { quality, max_size: MaxSize(Some(0)), ..PhotoPlan::new(PhotoFormat::Png) }.encode(&pixels, &stop).unwrap();
+        assert!(png(PhotoQuality::Best) == png(PhotoQuality::Small));
+    }
+
+    /// The quality goes first, and then the size.
+    #[test]
+    fn files_are_never_larger_than_wanted() {
+        let _imaging = ImagingThread::new();
+        let (pixels, stop, tool) = (noise(900, 600), Control::default(), ffmpeg::find(None));
+        for format in [PhotoFormat::Jpg, PhotoFormat::Webp] {
+            if format.needs_ffmpeg() && tool.is_none() {
+                continue;
+            }
+            let plan = PhotoPlan::new(format).with_ffmpeg(tool.clone());
+            let with = |percent| plan.encode_with(&pixels, percent, &stop).unwrap().len();
+            let (usual, worst) = (with(90), with(45));
+            let within = |most: usize| {
+                let file = plan.encode_within(&pixels, most, &stop).unwrap().unwrap();
+                assert!(file.len() <= most, "{format:?}: {} of {most}", file.len());
+                (file.len(), size_of(&file).unwrap())
+            };
+            // Nothing has to be done for the first one. Less quality is enough for the others, and most of the room is used.
+            assert_eq!(within(usual), (usual, (900, 600)));
+            for most in [usual - 1, (usual + worst) / 2, worst] {
+                let (length, size) = within(most);
+                assert!(size == (900, 600) && length * 10 > most * 8, "{format:?}: {length} of {most}");
+            }
+            // Now some of the pixels have to go. It keeps its shape.
+            for most in [worst - 1, worst / 3, 5000] {
+                let (_, (width, height)) = within(most);
+                assert!(width < 900 && (width as f32 / height as f32 - 1.5).abs() < 0.05, "{format:?}: {width} x {height}");
+            }
+            assert_eq!(plan.encode_within(&pixels, 10, &stop).err().as_deref(), Some("고른 용량 이하로 줄일 수 없습니다."));
+        }
+        // Whoever stops it does not wait for the best one.
+        let stopped = Control::default();
+        stopped.cancel();
+        assert_eq!(PhotoPlan::new(PhotoFormat::Jpg).encode_within(&pixels, 5000, &stopped), Ok(None));
+    }
+
+    /// The limits that can be chosen, for a photo that has too many bytes for the last one.
+    #[test]
+    fn a_large_photo_fits_into_two_megabytes() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("convert-limit");
+        let source = folder.write("큰 사진.jpg", gfx::jpeg(&noise(2400, 1800), 0.95).unwrap());
+        let before = std::fs::read(&source).unwrap();
+        assert!(before.len() > 5_000_000, "{}", before.len());
+        let plan = PhotoPlan { max_size: MaxSize(Some(2)), ..PhotoPlan::new(PhotoFormat::Jpg) };
+        let outcome = convert_photos(&inputs(std::slice::from_ref(&source)), &plan, &Progress::default());
+        assert_eq!((&outcome.converted, outcome.skipped), (&vec![folder.0.join("큰 사진 (2).jpg")], 0));
+        assert_eq!(outcome.source_bytes, before.len() as u64);
+        assert!(outcome.output_bytes <= 2_000_000 && outcome.output_bytes == outcome.converted[0].metadata().unwrap().len(), "{}", outcome.output_bytes);
+        assert!(std::fs::read(&source).unwrap() == before);
+    }
+
+    /// Whoever wants a smaller JPG file of one has more in mind than its format.
+    #[test]
+    fn the_same_format_is_no_reason_to_leave_out_a_smaller_one() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("convert-smaller");
+        let original = gfx::jpeg(&noise(400, 200), 0.9).unwrap();
+        let jpg = folder.write("a.jpg", &original);
+        let usual = PhotoPlan::new(PhotoFormat::Jpg);
+        assert_eq!(by(&usual, &jpg), Converted::Same);
+        let half = made(by(&PhotoPlan { resize: PhotoResize::Percent(50), ..usual.clone() }, &jpg));
+        assert_eq!((half.clone(), size_of(&std::fs::read(&half).unwrap())), (folder.0.join("a (2).jpg"), Some((200, 100))));
+        for plan in [
+            PhotoPlan { resize: PhotoResize::Longest(1920), ..usual.clone() },
+            PhotoPlan { quality: PhotoQuality::Small, ..usual.clone() },
+            PhotoPlan { max_size: MaxSize(Some(5)), ..usual.clone() },
+        ] {
+            assert_eq!(size_of(&std::fs::read(made(by(&plan, &jpg))).unwrap()), Some((400, 200)), "{plan:?}");
+        }
+        assert_eq!((std::fs::read(&jpg).unwrap() == original, names_in(&folder).len()), (true, 5));
+
+        // A PNG file loses nothing, so what is chosen for the others means nothing for it.
+        let png = folder.write("b.png", sample(20, 20));
+        let plan = PhotoPlan { quality: PhotoQuality::Small, max_size: MaxSize(Some(2)), ..PhotoPlan::new(PhotoFormat::Png) };
+        assert_eq!(by(&plan, &png), Converted::Same);
+        assert_eq!(by(&PhotoPlan { resize: PhotoResize::Percent(75), ..plan }, &png), Converted::Done(folder.0.join("b (2).png")));
+    }
+
+    #[test]
+    fn new_files_go_where_somebody_wants_them() {
+        let _imaging = ImagingThread::new();
+        let (folder, other) = (Folder::new("convert-from"), Folder::new("convert-into"));
+        let sources = [folder.write("a/사진.png", sample(30, 20)), folder.write("b/사진.png", sample(30, 20))];
+        let before = sources.each_ref().map(|path| std::fs::read(path).unwrap());
+        let plan = PhotoPlan { folder: Some(other.0.clone()), ..PhotoPlan::new(PhotoFormat::Jpg) };
+        let outcome = convert_photos(&inputs(&sources), &plan, &Progress::default());
+        assert_eq!(outcome.converted, ["사진.jpg", "사진 (2).jpg"].map(|name| other.0.join(name)));
+        assert_eq!((names_in(&other).len(), outcome.source_bytes), (2, before.iter().map(|data| data.len() as u64).sum()));
+        assert_eq!(outcome.output_bytes, outcome.converted.iter().map(|path| path.metadata().unwrap().len()).sum());
+        for (path, data) in sources.iter().zip(&before) {
+            assert!(std::fs::read(path).unwrap() == *data && std::fs::read_dir(path.parent().unwrap()).unwrap().count() == 1);
+        }
+        // It has gone away in the meantime.
+        let plan = PhotoPlan { folder: Some(other.0.join("gone")), ..plan };
+        assert!(!failure(by(&plan, &sources[0])).is_empty());
+    }
+
+    /// Nothing is unpacked, and the archive is what it was.
+    #[test]
+    fn pictures_in_archives_become_files_of_their_own() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("convert-archive");
+        let picture = folder.write("원본/도봉산.가을.png", sample(64, 48));
+        let old = SystemTime::now() - Duration::from_secs(1_000_000);
+        File::options().write(true).open(&picture).unwrap().set_modified(old).unwrap();
+        for (name, kind) in [("a.zip", Kind::Zip), ("b.7z", Kind::SevenZip)] {
+            let archive = folder.pack(std::slice::from_ref(&picture), name, kind, |_| {});
+            let before = std::fs::read(&archive).unwrap();
+            let info = Archive::open(&archive, &OpenOptions::default()).unwrap().info.clone();
+            let id = info.items.iter().find(|item| item.path.ends_with(".png")).unwrap().index;
+            let store = Arc::new(Store::archive(info, None, &[id]));
+            let into = folder.0.join(kind.extension());
+            std::fs::create_dir(&into).unwrap();
+            let input = ConvertInput::Stored { store: store.clone(), id, name: "도봉산.가을.png".into(), folder: into.clone() };
+            let plan = PhotoPlan { resize: PhotoResize::Percent(50), ..PhotoPlan::new(PhotoFormat::Jpg) };
+            let outcome = convert_photos(std::slice::from_ref(&input), &plan, &Progress::default());
+            assert_eq!((outcome.converted.as_slice(), &outcome.failed), (&[into.join("도봉산.가을.jpg")][..], &Vec::new()));
+            let jpg = std::fs::read(&outcome.converted[0]).unwrap();
+            assert_eq!((size_of(&jpg), outcome.source_bytes, outcome.output_bytes), (Some((32, 24)), picture.metadata().unwrap().len(), jpg.len() as u64));
+            // It has the date of the picture. Archives do not write that down exactly.
+            let date = outcome.converted[0].metadata().unwrap().modified().unwrap();
+            assert!(date.duration_since(old).unwrap_or_else(|e| e.duration()) < Duration::from_secs(3), "{name}");
+            assert!(std::fs::read(&archive).unwrap() == before && std::fs::read_dir(&into).unwrap().count() == 1);
+
+            // Another folder goes before that of the archive, and names that Windows does not know are no obstacle.
+            let odd = ConvertInput::Stored { store: store.clone(), id, name: "a?b:c.png".into(), folder: into.clone() };
+            let elsewhere = PhotoPlan { folder: Some(folder.0.join("원본")), ..PhotoPlan::new(PhotoFormat::Jpg) };
+            let odd = made(convert_photo(&odd, &elsewhere, &Control::default()).0);
+            assert_eq!(odd, folder.0.join("원본/a_b_c.jpg"));
+            std::fs::remove_file(odd).unwrap();
+            let gone = ConvertInput::Stored { store, id: 99, name: "x.png".into(), folder: into };
+            assert_eq!(failure(convert_photo(&gone, &plan, &Control::default()).0), "사진을 읽지 못했습니다.");
+        }
+    }
+
+    #[test]
+    fn dates_of_archives_are_those_of_files() {
+        assert_eq!(time_of(116_444_736_000_000_000), Some(UNIX_EPOCH));
+        assert_eq!(time_of(116_444_736_015_000_000), Some(UNIX_EPOCH + Duration::from_millis(1500)));
+        assert_eq!(time_of(5), None);
     }
 
     /// Somebody else has written half of a file, or it could not get its name.
