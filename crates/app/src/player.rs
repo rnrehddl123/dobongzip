@@ -259,6 +259,17 @@ fn clock_millis(seconds: f64) -> String {
     format!("{}.{:03}", clock((all / 1000) as f64, 0.0), all % 1000)
 }
 
+/// "0:12~0:45", or "0:01.2~0:01.5" if both are in the same second.
+fn part_of(start: f64, end: f64, whole: f64) -> String {
+    let (from, to) = (clock(start, whole), clock(end, whole));
+    if from == to { format!("{}~{}", clock_tenths(start), clock_tenths(end)) } else { format!("{from}~{to}") }
+}
+
+/// "0.1", or "0.04" for what is shorter than that.
+fn little_time(seconds: f64) -> String {
+    if seconds < 0.0995 { format!("{:.2}", seconds.max(0.01)) } else { format!("{seconds:.1}") }
+}
+
 /// The other way around, in seconds: "83", "1:23.5" or "1:02:03.25". `None` if it is no time.
 fn read_clock(text: &str) -> Option<f64> {
     let (whole, fraction) = text.trim().split_once('.').unwrap_or((text.trim(), ""));
@@ -916,21 +927,28 @@ impl Player {
             return;
         }
         self.ending = None;
-        let step = self.little();
-        let last = self.playback.duration().map_or(f64::MAX, |whole| (whole - step).max(0.0));
-        let from = self.playback.time();
-        // Many small steps still end up at 0.3, and not a little beside it.
-        let to = |time: f64| (time * 1e9).round() / 1e9;
-        let has_moved = if forward { from < last - 1e-6 && self.playback.seek_exactly(to(from + step), step) } else { from > 0.0 && self.playback.seek_exactly(to(from.min(last) - step), step) };
+        let (step, is_by_picture) = (self.little(), self.playback.knows_pictures());
+        let has_moved = if is_by_picture {
+            self.playback.picture_beside(forward).is_some_and(|time| self.playback.seek_exactly(time, step))
+        } else {
+            let last = self.playback.duration().map_or(f64::MAX, |whole| (whole - step).max(0.0));
+            let from = self.playback.time();
+            // Many small steps still end up at 0.3, and not a little beside it.
+            let to = |time: f64| (time * 1e9).round() / 1e9;
+            if forward { from < last - 1e-6 && self.playback.seek_exactly(to(from + step), step) } else { from > 0.0 && self.playback.seek_exactly(to(from.min(last) - step), step) }
+        };
         let time = self.playback.time();
         let time = if is_song { clock_tenths(time) } else { clock_millis(time) };
-        let text = match (has_moved, is_song, forward) {
+        let sign = if forward { '+' } else { '-' };
+        let text = match (has_moved, is_by_picture) {
             // That is the first one, or the last one.
-            (false, ..) => time,
-            (_, true, true) => trf!("{time} (+0.1초)", "{time} (+0.1 s)"),
-            (_, true, false) => trf!("{time} (-0.1초)", "{time} (-0.1 s)"),
-            (_, false, true) => trf!("{time} (+1프레임)", "{time} (+1 frame)"),
-            (_, false, false) => trf!("{time} (-1프레임)", "{time} (-1 frame)"),
+            (false, _) => time,
+            (true, true) => trf!("{time} ({sign}1프레임)", "{time} ({sign}1 frame)"),
+            // Some pictures may be left out, or come twice, and nobody is to think that he has seen each of them.
+            (true, false) => {
+                let step = little_time(step);
+                trf!("{time} ({sign}{step}초)", "{time} ({sign}{step} s)")
+            }
         };
         self.tell(ui, text);
     }
@@ -1029,7 +1047,7 @@ impl Player {
 
     // ---- a part of it ----
 
-    /// The part begins or ends where the film is now. A mark on the wrong side of the new one goes away.
+    /// The part begins with the picture that can be seen, or ends where the film is now. A mark on the wrong side of the new one goes away.
     fn mark(&mut self, ui: &mut Ui, is_start: bool) {
         if !self.is_open() {
             return;
@@ -1037,7 +1055,9 @@ impl Player {
         let Some(whole) = self.playback.duration().filter(|whole| *whole > 0.0) else {
             return self.say(ui, tr("길이를 알 수 없어 구간을 표시할 수 없습니다", "A part cannot be marked because the length is not known"));
         };
-        let at = self.playback.time().clamp(0.0, whole);
+        // In the middle of a picture, the part would only begin with the next one.
+        let begin = self.playback.picture_begins().filter(|_| is_start && !self.playback.is_over());
+        let at = begin.unwrap_or(self.playback.time()).clamp(0.0, whole);
         let time = clock_tenths(at);
         let text = if is_start {
             if is_too_short(at, whole) {
@@ -1059,10 +1079,9 @@ impl Player {
         self.say(ui, &text);
     }
 
-    /// "0:12~0:45"
     fn marked_part(&self) -> String {
         let whole = self.playback.duration().unwrap_or(0.0);
-        format!("{}~{}", clock(self.trim_start.unwrap_or(0.0), whole), clock(self.trim_end.unwrap_or(whole), whole))
+        part_of(self.trim_start.unwrap_or(0.0), self.trim_end.unwrap_or(whole), whole)
     }
 
     fn is_marked(&self) -> bool {
@@ -1742,8 +1761,13 @@ impl Player {
         let is_song = self.is_song();
         let mut items = vec![MenuItem::new(command::GO_TIME, None, tr("시간으로 이동…", "Go to time…")).hint("Ctrl+G").enabled(is_open)];
         if !is_song {
-            items.push(MenuItem::new(command::FRAME_BACK, None, tr("이전 프레임", "Previous frame")).hint("Ctrl+←").enabled(is_open));
-            items.push(MenuItem::new(command::FRAME_NEXT, None, tr("다음 프레임", "Next frame")).hint("Ctrl+→").enabled(is_open));
+            let (back, next) = if !is_open || self.playback.knows_pictures() {
+                (tr("이전 프레임", "Previous frame"), tr("다음 프레임", "Next frame"))
+            } else {
+                (tr("조금 뒤로", "Back a little"), tr("조금 앞으로", "Forward a little"))
+            };
+            items.push(MenuItem::new(command::FRAME_BACK, None, back).hint("Ctrl+←").enabled(is_open));
+            items.push(MenuItem::new(command::FRAME_NEXT, None, next).hint("Ctrl+→").enabled(is_open));
         }
         items.push(MenuItem::separator());
         // Something in an archive only says why it cannot be done.
@@ -2449,6 +2473,7 @@ mod tests {
     use crate::gfx::Canvas;
     use crate::media::tests::{ready, silent_ape, tone, TINY};
     use crate::place::Bundle;
+    use crate::playback::tests::{first_of_cut, number_of, numbers};
     use crate::store::Store;
     use crate::stream::tests::Folder;
     use crate::tree::Tree;
@@ -2628,7 +2653,10 @@ mod tests {
             assert!(stage.player.is_music() && !stage.player.playback.has_pictures() && stage.player.card().is_none());
             // The screen may go dark, and somebody has looked into it for what stands in the middle.
             assert!(stage.player.screen.is_none());
-            stage.until(|p| p.playback.is_studied());
+            while !stage.player.playback.is_studied() {
+            stage.player.playback.study();
+            stage.frame();
+        }
             let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
             assert_eq!(stage.player.specs(&mut ui).as_deref(), Some("PCM  ·  44.1 kHz  ·  706 kbps  ·  모노"));
 
@@ -3043,6 +3071,18 @@ mod tests {
         for text in ["", " ", "abc", "-1", "1:60", "1:75:00", "1::2", ":5", "1:", ".5", "1:2:3:4", "1.5:30", "1.2.3", "1e3", "inf", "+5", "1 2"] {
             assert_eq!(read_clock(text), None, "{text}");
         }
+        assert_eq!([0.1, 1.0 / 24.0, 1.0 / 30.0, 0.001, 0.0999].map(little_time), ["0.1", "0.04", "0.03", "0.01", "0.1"]);
+        // Less than a second has two ends as well.
+        for (start, end, whole, text) in [
+            (1.2, 1.5, 90.0, "0:01.2~0:01.5"),
+            (0.0, 0.1, 90.0, "0:00.0~0:00.1"),
+            (1.9, 2.0, 90.0, "0:01~0:02"),
+            (12.3, 45.6, 90.0, "0:12~0:45"),
+            (3723.1, 3723.9, 7200.0, "1:02:03.1~1:02:03.9"),
+            (61.0, 3723.9, 7200.0, "0:01:01~1:02:03"),
+        ] {
+            assert_eq!(part_of(start, end, whole), text);
+        }
         assert_eq!([0.0, 83.4333333, 83.4666667, 59.9996, 3723.25].map(clock_millis), ["0:00.000", "1:23.433", "1:23.467", "1:00.000", "1:02:03.250"]);
     }
 
@@ -3181,6 +3221,86 @@ mod tests {
         stage.press_ctrl(VK_LEFT);
         (0..20).for_each(|_| stage.frame());
         assert!((2.6..2.95).contains(&stage.time()) && stage.player.playback.is_paused() && !stage.player.playback.is_over(), "{}", stage.time());
+        drop(stage);
+        end();
+    }
+
+    /// Only with ffmpeg on this computer. Where pictures are drawn from later ones, the file has a clock of its own.
+    #[test]
+    fn a_part_begins_with_the_picture_that_was_chosen() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("chosen");
+        let tiny = dir.write("tiny.mp4", TINY);
+        for (bf, sound) in [("0", &["-an"][..]), ("0", &["-map", "0:a", "-c:a", "aac"]), ("3", &["-an"]), ("3", &["-map", "0:a", "-c:a", "aac"])] {
+            let numbers = numbers("30", 4);
+            let how = [&["-f", "lavfi", "-i", &numbers, "-map", "1:v", "-c:v", "libx264", "-bf", bf], sound].concat();
+            let film = dir.write(&format!("{bf}{}/1.mp4", sound.len()), b"");
+            let Some(film) = made_with(&tool, &tiny, &[&how[..], &["-y"]].concat(), &film) else { return };
+            let what = format!("-bf {bf} {sound:?}");
+            let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), no_tools());
+            stage.until(is_playing);
+            stage.press(VK_SPACE);
+            // Until it stands still, and for a moment longer.
+            let number = |stage: &mut Stage| {
+                stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+                (0..10).for_each(|_| stage.frame());
+                number_of(&stage.player.playback.picture().unwrap().data, 4)
+            };
+            let jump = |stage: &mut Stage, text: &str| {
+                stage.press_ctrl(VK_G);
+                stage.write(text);
+                stage.press(VK_RETURN);
+                assert!(stage.player.jump.is_none(), "{what}: {text}");
+            };
+            // What is seen, and what the part begins with that is marked there.
+            let both = |stage: &mut Stage| {
+                let seen = number(stage);
+                stage.press(VK_OEM_4);
+                (seen, first_of_cut(&tool, &film, stage.player.trim_start.unwrap()))
+            };
+            jump(&mut stage, "1.0");
+            assert_eq!(both(&mut stage), (30, 30), "{what}");
+            for next in [31, 32] {
+                stage.press_ctrl(VK_RIGHT);
+                assert_eq!((both(&mut stage), stage.note().ends_with("(+1프레임)")), ((next, next), true), "{what}: {}", stage.note());
+            }
+            stage.press_ctrl(VK_LEFT);
+            assert_eq!(both(&mut stage), (31, 31), "{what}");
+            // In the middle of a picture, it is still that one.
+            jump(&mut stage, "2.02");
+            assert_eq!(both(&mut stage), (60, 60), "{what}");
+            // The last one of all, after which there is nothing.
+            jump(&mut stage, "4");
+            assert_eq!(number(&mut stage), 119, "{what}");
+            stage.press_ctrl(VK_RIGHT);
+            assert_eq!((number(&mut stage), stage.note()), (119, "0:03.967"), "{what}");
+            stage.press_ctrl(VK_LEFT);
+            assert_eq!(number(&mut stage), 118, "{what}");
+        }
+        end();
+    }
+
+    /// Only with ffmpeg on this computer. Such a file does not say where its pictures are.
+    #[test]
+    fn little_steps_say_when_they_only_go_by_time() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("by-time");
+        let film = dir.write("모음/1.mkv", b"");
+        let Some(film) = made_with(&tool, &dir.write("tiny.mp4", TINY), &["-r", "25", "-c:v", "libx264", "-c:a", "aac", "-y"], &film) else { return };
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(is_playing);
+        stage.press(VK_SPACE);
+        stage.player.playback.seek(1.0);
+        stage.until(|p| !p.playback.is_waiting());
+        // What Windows says until somebody has read the file may be something else.
+        while !stage.player.playback.is_studied() {
+            stage.player.playback.study();
+            stage.frame();
+        }
+        for (key, note) in [(VK_RIGHT, "0:01.040 (+0.04초)"), (VK_LEFT, "0:01.000 (-0.04초)")] {
+            stage.press_ctrl(key);
+            assert_eq!(stage.note(), note);
+        }
         drop(stage);
         end();
     }
