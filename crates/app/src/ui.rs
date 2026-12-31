@@ -511,6 +511,11 @@ impl<'a> Ui<'a> {
         self.take_key(|k| k.code == code.0 && k.ctrl && !k.alt && !k.again)
     }
 
+    /// Ask for this first as well, because [`Ui::key_with`] does not care about Shift.
+    pub fn key_ctrl_shift(&mut self, code: VIRTUAL_KEY) -> bool {
+        self.take_key(|k| k.code == code.0 && k.ctrl && k.shift && !k.alt)
+    }
+
     fn take_key(&mut self, wanted: impl Fn(&Key) -> bool) -> bool {
         if self.is_blocked() {
             return false;
