@@ -31,7 +31,7 @@ use crate::mediaform::is_too_short;
 use crate::place::Place;
 use crate::playback::{Finder, Need, News, Origin, Playback, Status};
 use crate::prompts::HEADING;
-use crate::session::StayAlive;
+use crate::session::{StayAlive, WindowSession};
 use crate::shell::{self, ScreenOn};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, SMALL, SMALL_STRONG, STRONG};
@@ -122,6 +122,8 @@ pub struct Films {
     is_inside: bool,
     /// The folder of that archive, or of the outermost one around it.
     home: Option<PathBuf>,
+    /// Holds that archive as a file if it lies in another one, see [`Bundle::keep`](crate::place::Bundle::keep).
+    keep: Option<Arc<WindowSession>>,
 }
 
 impl Films {
@@ -141,11 +143,11 @@ impl Films {
             };
             Some(Entry { name: found.name.clone(), size: found.size.unwrap_or(0), has_checksum, node: Some(*node), origin })
         };
-        let (archive, is_inside, home) = match place {
-            Place::Folder(_) => (None, false, None),
-            Place::Archive(bundle) => (Some(bundle.info.path.clone()), bundle.inside.is_some(), Some(bundle.home())),
+        let (archive, is_inside, home, keep) = match place {
+            Place::Folder(_) => (None, false, None, None),
+            Place::Archive(bundle) => (Some(bundle.info.path.clone()), bundle.inside.is_some(), Some(bundle.home()), bundle.keep()),
         };
-        Films { entries: nodes.iter().filter_map(entry).collect(), archive, is_inside, home }
+        Films { entries: nodes.iter().filter_map(entry).collect(), archive, is_inside, home, keep }
     }
 
     /// All films next to this one, and its position among them. If it is music, that is all music instead.
@@ -171,7 +173,7 @@ impl Films {
         entries.sort_by_cached_key(|entry| names::sort_key(&entry.name));
         let same = entries.iter().position(|entry| entry.name == opened);
         let at = same.or_else(|| entries.iter().position(|entry| entry.name.to_lowercase() == loosely)).ok_or(io::ErrorKind::NotFound)?;
-        Ok((Films { entries, archive: None, is_inside: false, home: None }, at))
+        Ok((Films { entries, archive: None, is_inside: false, home: None, keep: None }, at))
     }
 }
 
@@ -1106,7 +1108,7 @@ impl Player {
             Origin::Item { info, index, password } => {
                 let packed = ArchiveSource::new(info.clone(), *index, password.clone(), self.config.video_room())?;
                 let folder = self.films.home.clone().unwrap_or(packed.folder);
-                Some(MediaSource::Archive(ArchiveSource { folder, ..packed }))
+                Some(MediaSource::Archive(ArchiveSource { folder, keep: self.films.keep.clone(), ..packed }))
             }
         }
     }
@@ -2860,7 +2862,7 @@ mod tests {
         if !ready() {
             return;
         }
-        let none = Films { entries: Vec::new(), archive: None, is_inside: false, home: None };
+        let none = Films { entries: Vec::new(), archive: None, is_inside: false, home: None, keep: None };
         let mut stage = Stage::new(none, 3, &quiet(), no_tools());
         stage.until(|p| p.card().is_some());
         assert_eq!(stage.title_of_card(), "재생하지 못했습니다");
@@ -3802,7 +3804,7 @@ mod tests {
         }
 
         // Without anything to play, there is nothing to convert either.
-        let none = Films { entries: Vec::new(), archive: None, is_inside: false, home: None };
+        let none = Films { entries: Vec::new(), archive: None, is_inside: false, home: None, keep: None };
         let mut stage = Stage::new(none, 0, &quiet(), tools);
         stage.until(|p| p.card().is_some());
         assert!(!stage.player.can_convert());
@@ -3816,7 +3818,7 @@ mod tests {
     #[test]
     fn what_is_converted_never_goes_to_a_temporary_folder() {
         use crate::place::Inside;
-        use crate::session::{Session, WindowSession};
+        use crate::session::Session;
         let dir = Folder::new("nested-convert");
         let bundle = |path: &Path| {
             let info = Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
@@ -3824,12 +3826,54 @@ mod tests {
         };
         let outer = dir.pack(&[dir.write("a.mp4", "x")], "outer.zip", Format::Zip, |_| {});
         let inner = dir.pack(&[dir.write("temp/a.mp4", "x")], "temp/inner.zip", Format::Zip, |_| {});
-        let inside = Inside { outer: Rc::new(bundle(&outer)), member: "inner.zip".into(), session: WindowSession::new(Session::new().unwrap()) };
+        let inside = Inside { outer: Rc::new(bundle(&outer)), member: "inner.zip".into(), session: Arc::new(WindowSession::new(Session::new().unwrap())) };
         for (bundle, folder) in [(bundle(&inner), dir.0.join("temp")), (Bundle { inside: Some(Rc::new(inside)), ..bundle(&inner) }, dir.0.clone())] {
             assert_eq!(bundle.media(bundle.info.items[0].index, 1).unwrap().folder(), Some(folder.as_path()));
             let nodes = bundle.tree.videos_below(0);
             assert_eq!(Films::of(&Place::Archive(Rc::new(bundle)), &nodes).home, Some(folder));
         }
+    }
+
+    /// The window that converts it is still there when that of the player and of its archive are closed.
+    #[test]
+    fn an_inner_archive_stays_for_whoever_converts_a_film_in_it() {
+        use crate::place::Inside;
+        use crate::session::Session;
+        let dir = Folder::new("nested-keep");
+        let inner = dir.pack(&[dir.write("a.mp4", "x")], "inner.zip", Format::Zip, |_| {});
+        let outer = dir.pack(std::slice::from_ref(&inner), "outer.zip", Format::Zip, |_| {});
+        let session = Session::new().unwrap();
+        let (root, unpacked) = (session.root.clone(), session.root.join("inner.zip"));
+        std::fs::copy(&inner, &unpacked).unwrap();
+        let bundle = |path: &Path, inside| {
+            let info = Archive::open(path, &OpenOptions::default()).unwrap().info.clone();
+            Bundle { tree: Arc::new(Tree::build(&info)), info, store: Arc::new(Store::files(Vec::new())), password: None, code_page: None, way: Vec::new(), inside, book: None }
+        };
+        let inside = Inside { outer: Rc::new(bundle(&outer, None)), member: "inner.zip".into(), session: Arc::new(WindowSession::new(session)) };
+        let nested = bundle(&unpacked, Some(Rc::new(inside)));
+        let nodes = nested.tree.videos_below(0);
+        let films = Films::of(&Place::Archive(Rc::new(nested)), &nodes);
+
+        let launched = Arc::<Mutex<Vec<ConvertLaunch>>>::default();
+        let own = launched.clone();
+        let tools = Tools { convert: Arc::new(move |launch, _| own.lock().unwrap().push(launch)), ..no_tools() };
+        let mut stage = Stage::new(films, 0, &quiet(), tools);
+        send(&mut stage, command::CONVERT);
+        for action in std::mem::take(&mut stage.state.later) {
+            action(Default::default());
+        }
+        drop(stage);
+        // It would be gone by now, because that happens in the background.
+        std::thread::sleep(Duration::from_millis(300));
+        let launch = launched.lock().unwrap().pop().unwrap();
+        assert!(matches!(&launch.source, MediaSource::Archive(packed) if packed.keep.is_some() && packed.archive.path == unpacked) && unpacked.is_file());
+        drop(launch);
+        let since = Instant::now();
+        while root.exists() {
+            assert!(since.elapsed() < Duration::from_secs(10), "nobody has tidied up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        end();
     }
 
     /// What the line at the bottom looks like at that time, as red, green and blue.

@@ -135,7 +135,7 @@ enum Piece {
 }
 
 /// Looks up an archive item by its 7-Zip index in O(1) for the common dense order, falling back to a scan.
-fn archive_item(items: &[dz_engine::archive::Item], index: u32) -> Option<&dz_engine::archive::Item> {
+pub fn archive_item(items: &[dz_engine::archive::Item], index: u32) -> Option<&dz_engine::archive::Item> {
     items.get(index as usize).filter(|item| item.index == index).or_else(|| items.iter().find(|item| item.index == index))
 }
 

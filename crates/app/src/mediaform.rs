@@ -76,7 +76,8 @@ pub struct EncoderSupport {
     pub libwebp: bool,
     pub gif: bool,
     pub libopus: bool,
-    /// Those of graphics cards. Nearly every ffmpeg has all of them, so [`EncoderSupport::ask_with`] only leaves those that work here.
+    /// Those of graphics cards. Nearly every ffmpeg has all of them, and only [`EncoderSupport::ask_with_gpu`] leaves no others than those that
+    /// work here.
     pub h264_nvenc: bool,
     pub h264_qsv: bool,
     pub h264_amf: bool,
@@ -150,7 +151,12 @@ impl EncoderSupport {
                 Err(_) => return None,
             }
         };
-        let mut found = Some(EncoderSupport::read(&String::from_utf8_lossy(&said))).filter(|found| *found != EncoderSupport::default())?;
+        Some(EncoderSupport::read(&String::from_utf8_lossy(&said))).filter(|found| *found != EncoderSupport::default() && !stop.is_cancelled())
+    }
+
+    /// The same for whoever may let a graphics card do the work. Each of them is tried, and a bad driver takes seconds for that.
+    pub fn ask_with_gpu(tool: &Path, stop: &Control) -> Option<EncoderSupport> {
+        let mut found = EncoderSupport::ask_with(tool, stop)?;
         found.keep_working(|codec| encode::working_gpu(tool, codec, stop));
         (!stop.is_cancelled()).then_some(found)
     }
@@ -503,9 +509,10 @@ struct Tools {
 }
 
 impl Tools {
-    fn new(config: &Config) -> Tools {
+    fn new(config: &Config, kind: FormKind) -> Tools {
         let chosen = config.ffmpeg_path.clone();
-        Tools { find: Arc::new(move || ffmpeg::find(chosen.as_deref())), bring: Arc::new(update::bring_ffmpeg), ask: Arc::new(EncoderSupport::ask_with) }
+        let ask = if kind == FormKind::Audio { EncoderSupport::ask_with } else { EncoderSupport::ask_with_gpu };
+        Tools { find: Arc::new(move || ffmpeg::find(chosen.as_deref())), bring: Arc::new(update::bring_ffmpeg), ask: Arc::new(ask) }
     }
 }
 
@@ -579,7 +586,7 @@ const ORIGINALS_STAY: Text = Text("새 파일로 저장합니다. 원본은 그�
 
 impl MediaForm {
     pub fn new(input: MediaInput, config: Config) -> MediaForm {
-        let tools = Tools::new(&config);
+        let tools = Tools::new(&config, input.kind);
         MediaForm::with(input, config, tools)
     }
 
@@ -2195,6 +2202,22 @@ mod tests {
         assert_eq!(EncoderSupport::ask_with(&slow, &stop), None);
     }
 
+    /// Trying them may take seconds, and music has nothing for them to do.
+    #[test]
+    fn graphics_cards_are_only_tried_for_films() {
+        for kind in KINDS {
+            let dir = crate::stream::tests::Folder::new("mediaform-gpu");
+            // Knows two of them, and none of them works. It writes down what it was asked.
+            let tool = dir.write("ffmpeg.cmd", "@echo %* >> \"%~dp0asked.txt\"\r\n@echo  A....D flac  FLAC\r\n@echo  V....D h264_nvenc  NVENC\r\n@echo  V....D hevc_qsv  QSV\r\n@echo %* | find \"-encoders\" >nul\r\n");
+            let found = (Tools::new(&config(false), kind).ask)(&tool, &Control::default()).unwrap();
+            let asked = std::fs::read_to_string(dir.0.join("asked.txt")).unwrap();
+            let is_film = kind != FormKind::Audio;
+            assert!(found.flac && asked.contains("-encoders"));
+            assert_eq!((asked.contains("h264_nvenc"), asked.contains("hevc_qsv"), asked.lines().count() > 1), (is_film, is_film, is_film), "{kind:?}: {asked}");
+            assert_eq!((found.h264_nvenc, found.hevc_qsv), (!is_film, !is_film), "{kind:?}");
+        }
+    }
+
     /// The window of the work gets it, and only once.
     #[test]
     fn whoever_wants_to_hear_of_the_work_does() {
@@ -2275,7 +2298,7 @@ mod tests {
         // The real one, if there is one.
         if let Some(tool) = ffmpeg::find(None) {
             assert!(EncoderSupport::ask_with(&tool, &Control::default()).is_some_and(|found| found.aac && found.flac && found.gif));
-            let found = EncoderSupport::ask_with(&tool, &Control::default()).unwrap();
+            let found = EncoderSupport::ask_with_gpu(&tool, &Control::default()).unwrap();
             for codec in [VideoCodec::H264, VideoCodec::Hevc] {
                 assert_eq!(found.has_gpu(codec), encode::working_gpu(&tool, codec, &Control::default()).is_some());
             }

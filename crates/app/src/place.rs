@@ -82,9 +82,8 @@ pub struct Inside {
     pub outer: Rc<Bundle>,
     /// Logical path of this archive inside `outer` (e.g. `"Series/Vol1/inner.zip"`).
     pub member: String,
-    /// Holds the inner archive as a file, as long as anything refers to it.
-    #[allow(dead_code)]
-    pub session: WindowSession,
+    /// Holds the inner archive as a file, as long as anything refers to it. That may be work in another window.
+    pub session: Arc<WindowSession>,
 }
 
 impl Bundle {
@@ -106,7 +105,12 @@ impl Bundle {
     /// Something in there that is to have another format. `memory_limit` is how much of it may stay in memory.
     pub fn media(&self, index: u32, memory_limit: u64) -> Option<MediaSource> {
         let packed = ArchiveSource::new(self.info.clone(), index, self.password.clone(), memory_limit)?;
-        Some(MediaSource::Archive(ArchiveSource { folder: self.home(), ..packed }))
+        Some(MediaSource::Archive(ArchiveSource { folder: self.home(), keep: self.keep(), ..packed }))
+    }
+
+    /// Whoever still wants to read this archive after its window was closed holds on to that. Only one in a temporary folder has it.
+    pub fn keep(&self) -> Option<Arc<WindowSession>> {
+        self.inside.as_ref().map(|inside| inside.session.clone())
     }
 
     /// The list is readable, but the contents need a password that is not known yet.

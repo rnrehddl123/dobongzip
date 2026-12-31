@@ -2974,7 +2974,7 @@ pub mod tests {
         let split = dir.pack(&[dir.write("큰 것.bin", film(300_000))], "c.zip", Format::Zip, |o| (o.level, o.volume_size) = (Level::Store, Some(100_000)));
         let book = dir.0.join("d.epub");
         std::fs::copy(&zip, &book).unwrap();
-        let inner = bundle(&zip, Some(Rc::new(Inside { outer: bundle(&plain, None), member: "a.zip".into(), session: WindowSession::new(Session::new().unwrap()) })));
+        let inner = bundle(&zip, Some(Rc::new(Inside { outer: bundle(&plain, None), member: "a.zip".into(), session: Arc::new(WindowSession::new(Session::new().unwrap())) })));
         let config = Config { no_records: false, ..Config::load() };
         let mut shelves = vec![folder(&dir), archive(&zip), archive(&plain), archive(&split), archive(&book), Shelf::new(Place::Archive(inner), 0, Waker::none())];
         let mut seen = 0;
@@ -3221,7 +3221,7 @@ pub mod tests {
             assert!(!asks_about_deleting(&mut shelf, &config), "{path:?}");
         }
         // It is only a copy of what is in the other one.
-        let inside = Inside { outer: bundle(&zip, None), member: "a.zip".into(), session: WindowSession::new(Session::new().unwrap()) };
+        let inside = Inside { outer: bundle(&zip, None), member: "a.zip".into(), session: Arc::new(WindowSession::new(Session::new().unwrap())) };
         assert!(!asks_about_deleting(&mut Shelf::new(Place::Archive(bundle(&zip, Some(Rc::new(inside)))), 0, Waker::none()), &config));
         let mut shelf = folder(&dir);
         choose(&mut shelf, &["a.zip"]);
@@ -3950,7 +3950,7 @@ pub mod tests {
         std::fs::copy(&inner, nested_dir.join("안쪽.zip")).unwrap();
         let outer = dir.pack(&[dir.0.join("nest/Series")], "바깥.zip", Format::Zip, |_| {});
         let outer_bundle = bundle(&outer, None);
-        let session = WindowSession::new(Session::new().unwrap());
+        let session = Arc::new(WindowSession::new(Session::new().unwrap()));
         let mut shelf = Shelf::new(Place::Archive(bundle(&inner, Some(Rc::new(Inside { outer: outer_bundle.clone(), member: "Series/Vol1/안쪽.zip".into(), session })))), 0, Waker::none());
         let path = |end: &str| format!("{}\\{end}", dir.0.display());
         assert_eq!(shelf.full_path(), path(r"바깥.zip\Series\Vol1\안쪽.zip"));
