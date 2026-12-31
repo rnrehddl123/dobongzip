@@ -54,6 +54,8 @@ const SETTLED: f64 = 0.6;
 /// Nobody has to find a place again in a film that is shorter than this, or so close to its beginning or its end. In seconds.
 const LONG: f64 = 60.0;
 const EDGE: f64 = 5.0;
+/// Nobody wants to cut out less than that, and a part is told in tenths of a second. In seconds.
+const SHORTEST: f64 = 0.1;
 
 /// What music is played on.
 pub const DECK: Color = Color::hex(0x0E1110);
@@ -79,6 +81,8 @@ mod command {
     pub const FACTS: u32 = 13;
     pub const PIN: u32 = 14;
     pub const SOUNDS: u32 = 15;
+    pub const CONVERT: u32 = 16;
+    pub const CLEAR_TRIM: u32 = 17;
     /// From here on they are counted.
     pub const SPEED: u32 = 100;
     pub const SOUND: u32 = 500;
@@ -168,6 +172,20 @@ type Around = io::Result<(Films, usize)>;
 type Errand<T> = Arc<dyn Fn(&T) -> Result<(), String> + Send + Sync>;
 type Outcome = Task<Result<(), String>>;
 
+/// What the window that converts something has to know. The part goes from `start` to `end` in seconds. Where one of them is missing,
+/// it begins with the file or ends with it.
+// Nothing reads it before that window is there.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertLaunch {
+    pub path: PathBuf,
+    /// There are no pictures in it, whatever the file is called.
+    pub is_music: bool,
+    pub duration: Option<f64>,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+}
+
 /// What reaches out of this window. Tests bring something else.
 #[derive(Clone)]
 struct Tools {
@@ -178,6 +196,8 @@ struct Tools {
     /// Where somebody has stopped watching the film with this number, and what writes that down.
     recall: Arc<dyn Fn(u64) -> Option<u32>>,
     keep: Arc<dyn Fn(u64, Option<u32>)>,
+    /// Opens another window. It is called in the middle of a frame, so it must not wait for that one.
+    convert: Arc<dyn Fn(ConvertLaunch) + Send + Sync>,
 }
 
 impl Tools {
@@ -194,6 +214,8 @@ impl Tools {
             open: Arc::new(open),
             recall: Arc::new(config::film_place),
             keep: Arc::new(config::remember_film),
+            // `mediaform::ConvertWindow::open` belongs here as soon as it exists.
+            convert: Arc::new(|_| {}),
         }
     }
 }
@@ -210,6 +232,13 @@ pub fn clock(seconds: f64, whole: f64) -> String {
     let seconds = seconds.max(0.0) as u64;
     let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 || whole >= 3600.0 { format!("{hours}:{minutes:02}:{rest:02}") } else { format!("{minutes}:{rest:02}") }
+}
+
+/// "1:23.4", which never says more than has gone by, as [`clock`] does.
+fn clock_tenths(seconds: f64) -> String {
+    // 0.3 is a little less than three tenths.
+    let tenths = (seconds.max(0.0) * 10.0 + 1e-6) as u64;
+    format!("{}.{}", clock((tenths / 10) as f64, 0.0), tenths % 10)
 }
 
 /// What to call a picture out of a film, so that those of one film lie in their order.
@@ -449,6 +478,9 @@ pub struct Player {
     wheel: f32,
     /// Where the mouse has pulled the film to, from 0 to 1, as long as it holds on to it.
     pulled: Option<f32>,
+    /// The part of this film that somebody wants to have, in seconds. Never written down. If both are there, the start comes first.
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
     /// Since when nothing goes on.
     waits_since: Option<f64>,
     /// What a key has changed, and since when that can be read.
@@ -519,6 +551,8 @@ impl Player {
             speed: 1.0,
             wheel: 0.0,
             pulled: None,
+            trim_start: None,
+            trim_end: None,
             waits_since: None,
             note: None,
             is_told: false,
@@ -701,7 +735,7 @@ impl Player {
         (self.pulled, self.waits_since, self.note, self.ending) = (None, None, None, None);
         // Whatever was asked for the last one and only comes now has nothing to do with this one.
         (self.is_told, self.looking, self.opening, self.picked, self.coming) = (false, None, None, channel(), None);
-        (self.menu, self.facts) = (None, None);
+        (self.menu, self.facts, self.trim_start, self.trim_end) = (None, None, None, None);
         self.listed.clear();
         self.arrive();
         if self.is_song() {
@@ -791,6 +825,77 @@ impl Player {
         match self.playback.duration() {
             Some(whole) => format!("{} / {}", clock(self.playback.time(), whole), clock(whole, whole)),
             None => clock(self.playback.time(), 0.0),
+        }
+    }
+
+    // ---- a part of it ----
+
+    /// The part begins or ends where the film is now. A mark on the wrong side of the new one goes away.
+    fn mark(&mut self, ui: &mut Ui, is_start: bool) {
+        if !self.is_open() {
+            return;
+        }
+        let Some(whole) = self.playback.duration().filter(|whole| *whole > 0.0) else {
+            return self.say(ui, tr("길이를 알 수 없어 구간을 표시할 수 없습니다", "A part cannot be marked because the length is not known"));
+        };
+        let at = self.playback.time().clamp(0.0, whole);
+        let time = clock_tenths(at);
+        let text = if is_start {
+            if whole - at < SHORTEST {
+                return self.say(ui, tr("맨 끝은 시작으로 표시할 수 없습니다", "The very end cannot be the start"));
+            }
+            self.trim_start = Some(at);
+            self.trim_end = self.trim_end.filter(|end| end - at >= SHORTEST);
+            trf!("시작 {}", "Start {}", time)
+        } else {
+            if at < SHORTEST {
+                return self.say(ui, tr("맨 처음은 끝으로 표시할 수 없습니다", "The very beginning cannot be the end"));
+            }
+            self.trim_end = Some(at);
+            match self.trim_start.take_if(|start| at - *start < SHORTEST) {
+                Some(_) => trf!("끝 {} · 시작 표시는 지웠습니다", "End {} · start mark cleared", time),
+                None => trf!("끝 {}", "End {}", time),
+            }
+        };
+        self.say(ui, &text);
+    }
+
+    fn is_marked(&self) -> bool {
+        self.trim_start.is_some() || self.trim_end.is_some()
+    }
+
+    fn clear_trim(&mut self, ui: &mut Ui) {
+        if self.is_marked() {
+            (self.trim_start, self.trim_end) = (None, None);
+            self.say(ui, tr("구간 표시를 지웠습니다", "Cleared trim selection"));
+        }
+    }
+
+    /// Something in an archive has to come out of it first.
+    fn can_convert(&self) -> bool {
+        self.path().is_some_and(|path| !path.as_os_str().is_empty())
+    }
+
+    fn convert(&mut self, ui: &mut Ui) {
+        let Some(path) = self.path().filter(|_| self.can_convert()).map(Path::to_path_buf) else {
+            return self.say(ui, tr("압축을 푼 뒤 폴더에서 쓸 수 있습니다", "Extract it first, then use this in the folder"));
+        };
+        self.playback.pause();
+        let launch = ConvertLaunch { path, is_music: self.is_song(), duration: self.playback.duration(), start: self.trim_start, end: self.trim_end };
+        (self.tools.convert)(launch);
+    }
+
+    /// Lies on the line that shows where the film is, and is higher than that, so that it can be told from what has been played.
+    fn draw_trim(&self, ui: &Ui, area: Rect, whole: f64) {
+        if !self.is_marked() {
+            return;
+        }
+        let (c, t) = (ui.c, ui.t);
+        let x = |time: f64| area.x + area.w * (time / whole).clamp(0.0, 1.0) as f32;
+        let (start, end) = (x(self.trim_start.unwrap_or(0.0)), x(self.trim_end.unwrap_or(whole)));
+        c.fill(Rect::new(start, area.cy() - 3.5, end - start, 7.0), 2.0, t.accent.alpha(0.34));
+        for time in [self.trim_start, self.trim_end].into_iter().flatten() {
+            c.fill(c.snapped(Rect::new(x(time) - 1.0, area.cy() - 5.5, 2.0, 11.0)), 0.0, t.text);
         }
     }
 
@@ -1313,7 +1418,7 @@ impl Player {
         }
         if std::mem::take(&mut ui.s.input.right) {
             let at = ui.s.input.mouse;
-            self.open_menu(Rect::new(at.0, at.1, 0.0, 0.0), ui.s.topmost);
+            self.open_menu(ui, Rect::new(at.0, at.1, 0.0, 0.0));
         }
     }
 
@@ -1378,6 +1483,15 @@ impl Player {
         if ui.key_once(VK_A) {
             self.next_sound(ui);
         }
+        // [ and ], and \ for neither of them.
+        for (key, is_start) in [(VK_OEM_4, true), (VK_OEM_6, false)] {
+            if ui.key_once(key) {
+                self.mark(ui, is_start);
+            }
+        }
+        if ui.key_once(VK_OEM_5) {
+            self.clear_trim(ui);
+        }
         for (key, command) in [(VK_C, command::SUBTITLES), (VK_H, command::NEAR), (VK_R, command::REPEAT), (VK_L, command::KEEP)] {
             if ui.key_once(key) {
                 self.command(ui, command);
@@ -1411,7 +1525,7 @@ impl Player {
 
     // ---- menus ----
 
-    fn open_menu(&mut self, anchor: Rect, is_pinned: bool) {
+    fn open_menu(&mut self, ui: &Ui, anchor: Rect) {
         let (is_open, is_helped) = (self.is_open(), self.playback.is_helped());
         let can_change = is_open && (!is_helped || matches!(self.playback.need(), Need::Wish | Need::Speed));
         let is_song = self.is_song();
@@ -1421,6 +1535,13 @@ impl Player {
         ];
         if !is_song {
             items.push(MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L").enabled(is_open && self.playback.has_pictures()));
+        }
+        // This is also where somebody finds out about the keys, or why it cannot be done.
+        let can_convert = self.can_convert();
+        let hint = if can_convert { tr("[ 시작 · 끝 ]", "[ start · end ]") } else { tr("압축을 푼 뒤에", "extract it first") };
+        items.push(MenuItem::new(command::CONVERT, Some(icon::SAVE), tr("변환·구간 저장…", "Convert / Trim…")).hint(hint).enabled(can_convert));
+        if self.is_marked() {
+            items.push(MenuItem::new(command::CLEAR_TRIM, None, tr("구간 표시 지우기", "Clear trim marks")).hint("\\"));
         }
         if !self.films.is_inside {
             let label = if self.films.archive.is_some() { tr("압축파일 위치 열기", "Show archive in Explorer") } else { tr("파일 위치 열기", "Show file in Explorer") };
@@ -1434,6 +1555,13 @@ impl Player {
                 items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
             }
             items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
+            // The last one must not end up below a low window. These two have a key as well.
+            let room = ((ui.window().h - 22.0) / 18.0) as usize;
+            for spare in [command::SUBTITLES, command::FACTS] {
+                if items.len() > room {
+                    items.retain(|item| item.id != spare);
+                }
+            }
             return self.menu = Some(Menu::below(anchor, items));
         }
         items.push(MenuItem::separator());
@@ -1445,7 +1573,7 @@ impl Player {
         items.push(MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint("R").checked(self.config.video_loop));
         let is_near = self.config.video_controls == Controls::Near;
         items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near));
-        items.push(chrome::pin_entry(command::PIN, is_pinned));
+        items.push(chrome::pin_entry(command::PIN, ui.s.topmost));
         items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
         self.menu = Some(Menu::below(anchor, items));
     }
@@ -1506,6 +1634,8 @@ impl Player {
             }
             command::ELSEWHERE => self.open_elsewhere(false),
             command::KEEP => self.keep(ui),
+            command::CONVERT => self.convert(ui),
+            command::CLEAR_TRIM => self.clear_trim(ui),
             command::FACTS => self.info.toggle(ui),
             command::PIN => {
                 let text = chrome::toggle_pin(ui);
@@ -2021,7 +2151,7 @@ impl Player {
     fn more(&mut self, ui: &mut Ui, row: &mut Rect, side: f32) {
         let place = row.cut_left(side, 0.0);
         if ui.icon_button("more", place, icon::MORE, tr("더 보기", "More"), true) {
-            self.open_menu(place, ui.s.topmost);
+            self.open_menu(ui, place);
         }
     }
 
@@ -2051,6 +2181,7 @@ impl Player {
         };
         let at = self.pulled.unwrap_or((self.playback.time() / whole).clamp(0.0, 1.0) as f32);
         let to = chrome::seek_bar_until(ui, area, area.y, at, self.playback.ready(), false, |part| clock(part as f64 * whole, whole));
+        self.draw_trim(ui, area, whole);
         match (to, self.pulled) {
             (Some(part), before) if before != to => {
                 self.ending = None;
@@ -2106,7 +2237,14 @@ mod tests {
 
     /// Nothing reaches out of these tests.
     fn no_tools() -> Tools {
-        Tools { find: Arc::new(|| None), bring: Arc::new(|_| Err("연결 없음".into())), open: Arc::new(|_| Ok(())), recall: Arc::new(|_| None), keep: Arc::new(|_, _| {}) }
+        Tools {
+            find: Arc::new(|| None),
+            bring: Arc::new(|_| Err("연결 없음".into())),
+            open: Arc::new(|_| Ok(())),
+            recall: Arc::new(|_| None),
+            keep: Arc::new(|_, _| {}),
+            convert: Arc::new(|_| {}),
+        }
     }
 
     impl Stage {
@@ -2443,6 +2581,7 @@ mod tests {
     fn times_and_names() {
         assert_eq!(["0:05", "1:02", "0:01:02", "1:00:00"], [clock(5.9, 60.0), clock(62.0, 3599.0), clock(62.0, 3600.0), clock(3600.0, 0.0)]);
         assert_eq!(clock(-1.0, 0.0), "0:00");
+        assert_eq!([0.0, 0.3, 83.4, 59.99, 125.0, 3723.45, -1.0].map(clock_tenths), ["0:00.0", "0:00.3", "1:23.4", "0:59.9", "2:05.0", "1:02:03.4", "0:00.0"]);
         assert_eq!(name_of_picture("영화.2024.mkv", 3723.4), "영화.2024 01-02-03.png");
         assert_eq!([0.5, -1.0, 0.0].map(tell_delay), ["자막 싱크 0.5초 느리게", "자막 싱크 1초 빠르게", "자막 싱크 원래대로"]);
     }
@@ -2551,6 +2690,199 @@ mod tests {
             stage.state.topmost = is_pinned;
         }
         drop(stage);
+        end();
+    }
+
+    /// What there is to read, and the part that is marked.
+    fn marked(stage: &Stage) -> (Option<&str>, Option<f64>, Option<f64>) {
+        (stage.player.toast.says(stage.state.time), stage.player.trim_start, stage.player.trim_end)
+    }
+
+    fn mark_at(stage: &mut Stage, time: f64, key: VIRTUAL_KEY) {
+        stage.player.playback.seek(time);
+        stage.press(key);
+    }
+
+    /// What the right button opens.
+    fn menu_of(stage: &mut Stage) -> Menu {
+        (stage.state.input.mouse, stage.state.input.right) = ((60.0, 80.0), true);
+        stage.frame();
+        stage.player.menu.take().unwrap()
+    }
+
+    fn send(stage: &mut Stage, command: u32) {
+        let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+        stage.player.command(&mut ui, command);
+    }
+
+    #[test]
+    fn a_part_can_be_marked_with_the_keyboard() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("marked");
+        let film = dir.write("1.mp4", TINY);
+        dir.write("2.mp4", TINY);
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), no_tools());
+        // Nobody knows yet how long it is.
+        stage.press(VK_OEM_4);
+        assert!(stage.player.is_open() || !stage.player.is_marked());
+        stage.until(is_playing);
+        stage.press(VK_SPACE);
+        (stage.player.trim_start, stage.player.trim_end) = (None, None);
+        // Without any marks, there is nothing to clear.
+        let before = stage.player.toast.says(stage.state.time).map(str::to_string);
+        stage.press(VK_OEM_5);
+        assert_eq!(marked(&stage), (before.as_deref(), None, None));
+
+        mark_at(&mut stage, 0.5, VK_OEM_4);
+        assert_eq!(marked(&stage), (Some("시작 0:00.5"), Some(0.5), None));
+        mark_at(&mut stage, 1.5, VK_OEM_6);
+        assert_eq!(marked(&stage), (Some("끝 0:01.5"), Some(0.5), Some(1.5)));
+        mark_at(&mut stage, 1.0, VK_OEM_4);
+        assert_eq!(marked(&stage), (Some("시작 0:01.0"), Some(1.0), Some(1.5)));
+        // The start behind the end, and the end before the start: what was marked last counts.
+        mark_at(&mut stage, 2.0, VK_OEM_4);
+        assert_eq!(marked(&stage), (Some("시작 0:02.0"), Some(2.0), None));
+        mark_at(&mut stage, 1.2, VK_OEM_6);
+        assert_eq!(marked(&stage), (Some("끝 0:01.2 · 시작 표시는 지웠습니다"), None, Some(1.2)));
+        // Both at the same place are no part at all.
+        stage.press(VK_OEM_4);
+        assert_eq!(marked(&stage), (Some("시작 0:01.2"), Some(1.2), None));
+        stage.press(VK_OEM_6);
+        assert_eq!(marked(&stage), (Some("끝 0:01.2 · 시작 표시는 지웠습니다"), None, Some(1.2)));
+        // Neither is what comes before the beginning.
+        mark_at(&mut stage, 0.0, VK_OEM_6);
+        assert_eq!(marked(&stage), (Some("맨 처음은 끝으로 표시할 수 없습니다"), None, Some(1.2)));
+        stage.press(VK_OEM_5);
+        assert_eq!(marked(&stage), (Some("구간 표시를 지웠습니다"), None, None));
+
+        // Or what comes after the end, which is a good place to stop at.
+        stage.press(VK_SPACE);
+        stage.press(VK_RIGHT);
+        stage.until(|p| p.playback.is_over());
+        stage.press(VK_OEM_4);
+        assert_eq!(marked(&stage), (Some("맨 끝은 시작으로 표시할 수 없습니다"), None, None));
+        stage.press(VK_OEM_6);
+        let whole = stage.player.playback.duration();
+        assert!(whole.is_some() && stage.player.trim_end == whole);
+
+        // Another film has nothing to do with it, but the last one does not go away.
+        stage.press(VK_NEXT);
+        assert_eq!((stage.player.title().as_str(), stage.player.trim_start, stage.player.trim_end), ("2.mp4", None, None));
+        stage.until(is_playing);
+        mark_at(&mut stage, 0.5, VK_OEM_4);
+        mark_at(&mut stage, 1.5, VK_OEM_6);
+        stage.press(VK_NEXT);
+        assert_eq!((stage.player.trim_start, stage.player.trim_end), (Some(0.5), Some(1.5)));
+        stage.press(VK_PRIOR);
+        assert_eq!((stage.player.title().as_str(), stage.player.trim_start, stage.player.trim_end), ("1.mp4", None, None));
+        // The same for a film that is dropped here.
+        stage.until(is_playing);
+        mark_at(&mut stage, 0.5, VK_OEM_4);
+        let (other, text) = (dir.write("둘/3.mp4", TINY), dir.write("둘/a.srt", "1\n00:00:00,000 --> 00:00:03,000\nHi\n"));
+        assert_eq!(stage.player.take(vec![other, text]), None);
+        stage.until(|p| p.title() == "3.mp4");
+        assert!(!stage.player.is_marked());
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn a_film_in_a_folder_can_be_converted() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("to-convert");
+        let film = dir.write("모음/1.mp4", TINY);
+        let launched = Arc::<Mutex<Vec<ConvertLaunch>>>::default();
+        let own = launched.clone();
+        let tools = Tools { convert: Arc::new(move |launch| own.lock().unwrap().push(launch)), ..no_tools() };
+        let take = || std::mem::take(&mut *launched.lock().unwrap());
+
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), tools.clone());
+        stage.until(is_playing);
+        let menu = menu_of(&mut stage);
+        assert!(menu.has(command::CONVERT) && !menu.has(command::CLEAR_TRIM) && stage.player.can_convert());
+        send(&mut stage, command::CONVERT);
+        assert!(stage.player.playback.is_paused());
+        let duration = stage.player.playback.duration();
+        let all = ConvertLaunch { path: film, is_music: false, duration, start: None, end: None };
+        assert_eq!((duration.is_some(), take()), (true, vec![all.clone()]));
+        mark_at(&mut stage, 0.5, VK_OEM_4);
+        mark_at(&mut stage, 1.5, VK_OEM_6);
+        assert!(menu_of(&mut stage).has(command::CLEAR_TRIM));
+        // It does not go on because of that if it stands still already.
+        send(&mut stage, command::CONVERT);
+        assert!(stage.player.playback.is_paused());
+        assert_eq!(take(), [ConvertLaunch { start: Some(0.5), end: Some(1.5), ..all }]);
+        send(&mut stage, command::CLEAR_TRIM);
+        assert_eq!(marked(&stage), (Some("구간 표시를 지웠습니다"), None, None));
+
+        // Out of an archive it has to come out first, and goes on until then.
+        let mut stage = Stage::new(packed(&dir, "모음"), 0, &quiet(), tools);
+        stage.until(is_playing);
+        assert!(menu_of(&mut stage).has(command::CONVERT) && !stage.player.can_convert());
+        send(&mut stage, command::CONVERT);
+        assert_eq!((marked(&stage).0, take()), (Some("압축을 푼 뒤 폴더에서 쓸 수 있습니다"), Vec::new()));
+        assert!(!stage.player.playback.is_paused());
+        drop(stage);
+        end();
+    }
+
+    /// What the line at the bottom looks like at that time, as red, green and blue.
+    fn color_at(stage: &Stage, time: f64, y: f32, side: f32) -> [u8; 3] {
+        let part = (time / stage.player.playback.duration().unwrap()) as f32;
+        let pixels = stage.canvas.read_pixels().unwrap();
+        let x = side + (pixels.width as f32 - side * 2.0) * part;
+        let at = (y as usize * pixels.width as usize + x as usize) * 4;
+        [pixels.data[at + 2], pixels.data[at + 1], pixels.data[at]]
+    }
+
+    #[test]
+    fn a_marked_part_can_be_seen() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("seen-part");
+        let mut all = vec![(dir.write("1.mp4", TINY), (700.0, 500.0))];
+        if media::has_speakers() {
+            let song = dir.write("노래.wav", tone(3));
+            dir.write("노래.srt", "1\n00:00:00,000 --> 00:00:03,000\n가사\n");
+            all.extend([(480.0, 156.0), (380.0, 148.0), (1040.0, 700.0)].map(|size| (song.clone(), size)));
+        }
+        let config = Config { video_controls: Controls::Always, ..quiet() };
+        for (path, size) in all {
+            let mut stage = Stage::sized(size, Films::around(&path).unwrap().0, 0, &config, no_tools());
+            stage.until(is_playing);
+            stage.press(VK_SPACE);
+            stage.player.playback.seek(0.2);
+            stage.until(|p| !p.playback.is_waiting());
+            // Just above the line itself. The knob is far away.
+            let (y, side) = if stage.player.is_song() { (size.1 - Deck::FOOT + 8.0 - 3.0, 16.0) } else { (size.1 - 10.0 - 3.0, 12.0) };
+            let look = |stage: &Stage| [0.7, 1.5, 2.5].map(|time| color_at(stage, time, y, side));
+            stage.frame();
+            let plain = look(&stage);
+            let is_changed = |stage: &Stage| {
+                let now = look(stage);
+                [0, 1, 2].map(|i| now[i] != plain[i])
+            };
+            for (start, end, changed) in [(Some(1.0), Some(2.0), [false, true, false]), (Some(1.0), None, [false, true, true]), (None, Some(2.0), [true, true, false]), (None, None, [false; 3])] {
+                (stage.player.trim_start, stage.player.trim_end) = (start, end);
+                stage.frame();
+                assert_eq!(is_changed(&stage), changed, "{path:?} {size:?} {start:?} {end:?}");
+            }
+            // Whatever stands there, it is drawn.
+            for (start, end) in [(Some(0.0), Some(1e9)), (Some(2.9), Some(3.0)), (Some(-1.0), None)] {
+                (stage.player.trim_start, stage.player.trim_end) = (start, end);
+                stage.frame();
+            }
+            // All of a menu can be seen in a low window as well. What has no room there has a key.
+            stage.until(|p| !p.is_song() || !p.captions.choices().is_empty());
+            let menu = menu_of(&mut stage);
+            assert!([command::CONVERT, command::CLEAR_TRIM, command::SETTINGS].iter().all(|id| menu.has(*id)));
+            assert_eq!([command::SUBTITLES, command::FACTS].map(|id| menu.has(id)), [size.1 >= Deck::LOW; 2], "{size:?}");
+        }
         end();
     }
 
