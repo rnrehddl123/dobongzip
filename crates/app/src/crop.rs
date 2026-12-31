@@ -268,11 +268,27 @@ pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: 
 }
 
 /// Puts it into the clipboard, both as a file and as pixels. `name` is that of the picture it comes from.
-pub fn copy_cropped(owner: Option<isize>, pixels: &Pixels, format: CropFormat, name: &str) -> Result<(), String> {
+/// Whoever cancels `stop` before that leaves the clipboard untouched and keeps no temporary file.
+pub fn copy_cropped(owner: Option<isize>, pixels: &Pixels, format: CropFormat, name: &str, stop: &Control) -> Result<(), String> {
     // Hardly any program takes a WebP or an AVIF file from there.
     let format = if format.photo().needs_ffmpeg() { CropFormat::Png } else { format };
-    let file = format.encode(pixels, None, &Control::default())?;
-    shell::copy_picture(owner, &file, None, &cropped_name(name, format)).map_err(|e| e.message())
+    let file = format.encode(pixels, None, stop)?;
+    shell::copy_picture_until(owner, &file, None, &cropped_name(name, format), stop)
+}
+
+#[cfg(test)]
+pub(crate) fn copy_cropped_test(
+    owner: Option<isize>,
+    pixels: &Pixels,
+    format: CropFormat,
+    name: &str,
+    stop: &Control,
+    before_seal: impl FnOnce(&Path),
+    commit: impl FnOnce(PathBuf) -> windows::core::Result<()>,
+) -> Result<(), String> {
+    let format = if format.photo().needs_ffmpeg() { CropFormat::Png } else { format };
+    let file = format.encode(pixels, None, stop)?;
+    shell::copy_picture_test(owner, &file, None, &cropped_name(name, format), stop, before_seal, commit)
 }
 
 // ---- the selection ----

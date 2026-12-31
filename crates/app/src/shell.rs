@@ -22,6 +22,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use dz_engine::lang::tr;
+use dz_engine::{Control, Error};
 
 use crate::decode::ImagingThread;
 use crate::gfx::Pixels;
@@ -345,20 +346,68 @@ pub fn copy_files(owner: Option<isize>, paths: &[PathBuf]) -> windows::core::Res
 /// Copies a picture both as a file, for folders and messengers, and as pixels, for image editors. Only for background
 /// threads.
 pub fn copy_picture(owner: Option<isize>, data: &[u8], path: Option<PathBuf>, name: &str) -> windows::core::Result<()> {
-    let path = match path {
-        Some(path) => path,
+    copy_picture_with(owner, data, path, name, &Control::default(), |_| {}, set_clipboard).map_err(|e| e.unwrap_or(E_FAIL.into()))
+}
+
+/// Like [`copy_picture`], but stops before touching the clipboard or keeping its temporary file if `stop` is cancelled.
+pub fn copy_picture_until(owner: Option<isize>, data: &[u8], path: Option<PathBuf>, name: &str, stop: &Control) -> Result<(), String> {
+    copy_picture_with(owner, data, path, name, stop, |_| {}, set_clipboard)
+        .map_err(|e| e.map_or_else(|| Error::Cancelled.to_string(), |e| e.message()))
+}
+
+#[cfg(test)]
+pub(crate) fn copy_picture_test(
+    owner: Option<isize>,
+    data: &[u8],
+    path: Option<PathBuf>,
+    name: &str,
+    stop: &Control,
+    before_seal: impl FnOnce(&Path),
+    commit: impl FnOnce(PathBuf) -> windows::core::Result<()>,
+) -> Result<(), String> {
+    copy_picture_with(owner, data, path, name, stop, before_seal, |_, contents| {
+        let paths = unsafe { crate::dragdrop::paths_of(HDROP(contents[0].1 .0 .0)) };
+        commit(paths.into_iter().next().unwrap_or_default())
+    })
+    .map_err(|e| e.map_or_else(|| Error::Cancelled.to_string(), |e| e.message()))
+}
+
+fn copy_picture_with(
+    owner: Option<isize>,
+    data: &[u8],
+    path: Option<PathBuf>,
+    name: &str,
+    stop: &Control,
+    before_seal: impl FnOnce(&Path),
+    commit: impl FnOnce(Option<isize>, Vec<(u32, Memory)>) -> windows::core::Result<()>,
+) -> Result<(), Option<windows::core::Error>> {
+    if stop.is_cancelled() {
+        return Err(None);
+    }
+    let (path, session) = match path {
+        Some(path) => (path, None),
         None => {
-            let session = Session::new()?;
+            let session = Session::new().map_err(|e| Some(e.into()))?;
             let name = dz_engine::names::safe_components(name).join("_");
             let path = session.root.join(if name.is_empty() { tr("사진", "Picture") } else { &name });
-            std::fs::write(&path, data)?;
-            session.keep();
-            path
+            std::fs::write(&path, data).map_err(|e| Some(e.into()))?;
+            (path, Some(session))
         }
     };
+    if stop.is_cancelled() {
+        return Err(None);
+    }
     let _imaging = ImagingThread::new();
-    let pixels = stills::pixels(data, name, Detail::Full)?;
-    set_clipboard(owner, vec![(CF_HDROP, file_list(&[path])?), (CF_DIB, bitmap(&pixels)?)])
+    let pixels = stills::pixels(data, name, Detail::Full).map_err(Some)?;
+    let contents = vec![(CF_HDROP, file_list(std::slice::from_ref(&path)).map_err(Some)?), (CF_DIB, bitmap(&pixels).map_err(Some)?)];
+    before_seal(&path);
+    // From here on it is too late to cancel it.
+    let _sealed = stop.seal().ok_or(None)?;
+    commit(owner, contents).map_err(Some)?;
+    if let Some(session) = session {
+        session.keep();
+    }
+    Ok(())
 }
 
 /// Header and rows from bottom to top, as the clipboard wants it.
@@ -541,5 +590,34 @@ pub mod tests {
         let _ = unsafe { GlobalUnlock(memory.0) };
         assert_eq!(bytes[..12], [40, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
         assert_eq!(bytes[40..], [255, 127, 127, 0, 0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn cancelled_picture_copy_drops_its_temp_file_and_skips_clipboard() {
+        let _imaging = ImagingThread::new();
+        let png = crate::gfx::png(&Pixels { width: 2, height: 2, data: vec![255; 16] }).unwrap();
+        let stop = Control::default();
+        let mut called = 0usize;
+        let prepared = std::cell::RefCell::new(None::<PathBuf>);
+        let result = copy_picture_with(
+            None,
+            &png,
+            None,
+            "1 자르기.png",
+            &stop,
+            |path| {
+                assert!(path.exists());
+                *prepared.borrow_mut() = Some(path.to_path_buf());
+                stop.cancel();
+            },
+            |_, _| {
+                called += 1;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(called, 0);
+        let temp = prepared.into_inner().expect("prepared temp file");
+        assert!(!temp.exists() && !temp.parent().unwrap().exists());
     }
 }

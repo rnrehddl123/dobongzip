@@ -465,6 +465,9 @@ struct Drawn {
     moves: bool,
 }
 
+#[cfg(test)]
+type CopyHook = Arc<dyn Fn(&Pixels, CropFormat, &str, &Control) -> Result<(), String> + Send + Sync>;
+
 /// A part of the picture is being chosen. Nothing else can be done until that is over.
 struct Cropping {
     /// The picture, which is always the current one.
@@ -479,6 +482,8 @@ struct Cropping {
     task: Option<Task<Result<String, String>>>,
     /// Ends that work when somebody ends the cropping.
     stop: Arc<Control>,
+    #[cfg(test)]
+    copy_hook: Option<CopyHook>,
 }
 
 /// What somebody wants to do with the part.
@@ -3101,7 +3106,17 @@ impl Show {
         let session = CropSession::new(w, h, CropFormat::usual_for(&self.album.entries[self.at].name));
         let chosen = self.config.ffmpeg_path.clone();
         let finding = Some(Task::start(self.waker, move || ffmpeg::find(chosen.as_deref())));
-        self.crop = Some(Cropping { id, session, before: self.camera, tool: None, finding, task: None, stop: Arc::default() });
+        self.crop = Some(Cropping {
+            id,
+            session,
+            before: self.camera,
+            tool: None,
+            finding,
+            task: None,
+            stop: Arc::default(),
+            #[cfg(test)]
+            copy_hook: None,
+        });
         (self.rest, self.push, self.dragged, self.ending, self.zoom) = (0.0, None, None, None, None);
         // Nothing found out about its neighbours may show it in another way now.
         self.mode_chosen = true;
@@ -3306,6 +3321,8 @@ impl Show {
         // It may have been turned before, and [`Show::crop`] is empty as long as its frame is drawn.
         let pose = session.pose().after(self.turn(self.at));
         let (rect, format, tool, stop, alive) = (session.rect(), session.format, crop.tool.clone(), crop.stop.clone(), StayAlive::new());
+        #[cfg(test)]
+        let copy_hook = crop.copy_hook.clone();
         let (sender, receiver) = channel();
         if saves {
             if let Some(path) = self.path(self.at) {
@@ -3335,7 +3352,14 @@ impl Show {
                 }
                 None if stop.is_cancelled() => Err(String::new()),
                 None => {
-                    crop::copy_cropped(waker.owner(), &pixels, format, &name).map_err(|e| trf!("복사하지 못했습니다: {e}", "Could not copy: {e}"))?;
+                    #[cfg(test)]
+                    let copied = match &copy_hook {
+                        Some(hook) => hook(&pixels, format, &name, stop),
+                        None => crop::copy_cropped(waker.owner(), &pixels, format, &name, stop),
+                    };
+                    #[cfg(not(test))]
+                    let copied = crop::copy_cropped(waker.owner(), &pixels, format, &name, stop);
+                    copied.map_err(|e| trf!("복사하지 못했습니다: {e}", "Could not copy: {e}"))?;
                     Ok(tr("잘라 낸 사진을 복사했습니다", "Copied the cropped picture").to_string())
                 }
             }
@@ -5310,6 +5334,72 @@ mod tests {
             table.until(|show| show.crop.is_none() && show.task.is_none());
             assert_eq!(table.said(), (!cancels).then_some("잘라 저장했습니다: 1 자르기.avif"));
             assert_eq!((folder.0.join("1 자르기.avif").exists(), std::fs::read_dir(&folder.0).unwrap().count()), (!cancels, 3 - cancels as usize));
+        }
+    }
+
+    /// Cancelling while a cropped picture is being copied leaves the clipboard untouched and keeps no temporary file.
+    #[test]
+    fn whoever_cancels_while_it_is_copied_gets_no_clipboard_write() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let _imaging = ImagingThread::new();
+        for cancels in [true, false] {
+            let folder = crate::stream::tests::Folder::new("viewer-crop-copy-cancel");
+            let mut table = Table::of_files(&folder, vec![folder.write("1.png", flag(20, 10))], PageMode::Single);
+            table.until(|show| show.crop_problem().is_none());
+            table.press(VK_C, false, false);
+            table.until(|show| show.crop.as_ref().unwrap().finding.is_none());
+            let (ready, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (calls, prepared, kept) = (
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(std::sync::Mutex::new(None::<PathBuf>)),
+                Arc::new(std::sync::Mutex::new(None::<PathBuf>)),
+            );
+            let (r1, r2, c1, p1, k1) = (ready.clone(), release.clone(), calls.clone(), prepared.clone(), kept.clone());
+            table.show.crop.as_mut().unwrap().copy_hook = Some(Arc::new(move |pixels, format, name, stop| {
+                let (r1, r2, c1, p1, k1) = (r1.clone(), r2.clone(), c1.clone(), p1.clone(), k1.clone());
+                crop::copy_cropped_test(
+                    None,
+                    pixels,
+                    format,
+                    name,
+                    stop,
+                    move |path| {
+                        assert!(path.exists());
+                        *p1.lock().unwrap() = Some(path.to_path_buf());
+                        r1.store(true, Ordering::Release);
+                        while !r2.load(Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    },
+                    move |path| {
+                        c1.fetch_add(1, Ordering::SeqCst);
+                        *k1.lock().unwrap() = Some(path);
+                        Ok(())
+                    },
+                )
+            }));
+            table.press(VK_C, true, false);
+            table.until(|_| ready.load(Ordering::Acquire));
+            if cancels {
+                assert_eq!(table.press(VK_ESCAPE, false, false), None);
+                assert!(table.show.crop.is_none() && table.show.task.is_some());
+            }
+            release.store(true, Ordering::Release);
+            table.until(|show| show.crop.is_none() && show.task.is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(!cancels));
+            assert_eq!(table.said(), (!cancels).then_some("잘라 낸 사진을 복사했습니다"));
+            let temp = prepared.lock().unwrap().take().expect("prepared temp file");
+            let written = kept.lock().unwrap().take();
+            if cancels {
+                assert!(written.is_none() && !temp.exists() && !temp.parent().unwrap().exists());
+            } else {
+                let path = written.expect("committed path");
+                assert_eq!(path, temp);
+                assert!(path.exists());
+                if let Some(root) = path.parent() {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            }
         }
     }
 
