@@ -216,7 +216,12 @@ pub fn drawn(pixels: Pixels, size: (u32, u32), detail: Detail) -> Decoded {
 
 /// The same picture after some quarter turns to the right.
 pub fn turned(pixels: Pixels, quarters: u8) -> Result<Pixels> {
-    let turn = [UPRIGHT, 6, 3, 8][quarters as usize % 4];
+    turned_and_mirrored(pixels, quarters, false)
+}
+
+/// The same, with left and right changed after it was turned if somebody wants that.
+pub fn turned_and_mirrored(pixels: Pixels, quarters: u8, is_mirrored: bool) -> Result<Pixels> {
+    let turn = if is_mirrored { [2, 5, 4, 7] } else { [UPRIGHT, 6, 3, 8] }[quarters as usize % 4];
     if turn == UPRIGHT {
         return Ok(pixels);
     }
@@ -227,6 +232,18 @@ pub fn turned(pixels: Pixels, quarters: u8) -> Result<Pixels> {
     Ok(Pixels { width, height, data })
 }
 
+/// The same picture with fewer pixels, or with more of them. Every new one is made of all that it stands for, so that thin lines do not get
+/// lost.
+pub fn resize_pixels(pixels: &Pixels, width: u32, height: u32) -> Result<Pixels> {
+    let row = pixels.width.checked_mul(4).filter(|row| *row > 0 && pixels.data.len() == *row as usize * pixels.height as usize).ok_or(E_FAIL)?;
+    unsafe {
+        let wic = wic()?;
+        let source = wic.CreateBitmapFromMemory(pixels.width, pixels.height, &GUID_WICPixelFormat32bppPBGRA, row, &pixels.data)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&source, width.max(1), height.max(1), WICBitmapInterpolationModeFant)?;
+        copy(&scaler.cast()?, UPRIGHT)
+    }
+}
 /// Icons hold the same picture in several sizes; other files start with their main picture.
 unsafe fn largest_frame(decoder: &IWICBitmapDecoder) -> Result<IWICBitmapFrameDecode> {
     let first = decoder.GetFrame(0)?;
@@ -1090,6 +1107,42 @@ pub(crate) mod tests {
         assert_eq!(exif_turn(&lost), None);
     }
 
+    /// Every way to turn a picture and to look at it in a mirror, for one that has a letter in it: an L.
+    #[test]
+    fn a_mirror_comes_after_turning() {
+        let letter = |rows: &[&str]| {
+            let data = rows.iter().flat_map(|row| row.bytes()).flat_map(|b| if b == b'#' { [0, 0, 0, 255] } else { [255; 4] }).collect();
+            Pixels { width: rows[0].len() as u32, height: rows.len() as u32, data }
+        };
+        let picture = letter(&["#.", "#.", "##"]);
+        for (quarters, plain, mirrored) in [
+            (0, &["#.", "#.", "##"][..], &[".#", ".#", "##"][..]),
+            (1, &["###", "#.."], &["###", "..#"]),
+            (2, &["##", ".#", ".#"], &["##", "#.", "#."]),
+            (3, &["..#", "###"], &["#..", "###"]),
+        ] {
+            for (is_mirrored, wanted) in [(false, letter(plain)), (true, letter(mirrored))] {
+                let seen = turned_and_mirrored(picture.clone(), quarters, is_mirrored).unwrap();
+                assert_eq!((seen.width, seen.height, seen.data == wanted.data), (wanted.width, wanted.height, true), "{quarters} {is_mirrored}");
+            }
+        }
+    }
+
+    #[test]
+    fn fewer_pixels_are_made_of_all_of_them() {
+        let _thread = ImagingThread::new();
+        // Lines that are one pixel wide are gray afterwards, and do not disappear. What is transparent stays so.
+        let lines = Pixels { width: 400, height: 200, data: (0..400 * 200).flat_map(|i| if i % 400 >= 200 { [0; 4] } else if i % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] }).collect() };
+        let small = resize_pixels(&lines, 100, 50).unwrap();
+        assert_eq!((small.width, small.height, small.data.len()), (100, 50, 100 * 50 * 4));
+        let at = |x: usize, y: usize| &small.data[(y * 100 + x) * 4..][..4];
+        assert!(at(20, 25)[..3].iter().all(|shade| (110..146).contains(shade)) && at(20, 25)[3] == 255, "{:?}", at(20, 25));
+        assert_eq!(at(80, 25), [0; 4]);
+        // Nothing is ever less than a pixel, and what makes no sense is refused.
+        let least = resize_pixels(&lines, 0, 0).unwrap();
+        assert_eq!((least.width, least.height), (1, 1));
+        assert!(resize_pixels(&Pixels { width: 9, height: 9, data: vec![0; 9] }, 3, 3).is_err() && resize_pixels(&Pixels { width: 0, height: 0, data: Vec::new() }, 3, 3).is_err());
+    }
     /// Compared with the rotator of Windows, which mirrors first and turns then.
     #[test]
     fn pictures_are_turned_upright() {

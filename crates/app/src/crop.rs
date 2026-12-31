@@ -1,4 +1,5 @@
-//! Cuts a part out of a picture and makes a new file of it, or copies it. This is not an editor: nothing else can be done to the picture.
+//! Cuts a part out of a picture and makes a new file of it, or copies it. It can be turned and mirrored on the way, but this is not an
+//! editor: nothing else can be done to the picture.
 //!
 //! The picture that it comes from is only ever read. A new file never replaces another one, and nothing in here is written down anywhere.
 
@@ -9,7 +10,7 @@ use dz_engine::lang::{tr, Text};
 use dz_engine::{names, trf, Control};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
-use crate::convert::{name_of, PhotoFormat};
+use crate::convert::{self, name_of, PhotoFormat};
 use crate::decode;
 use crate::gfx::{self, Pixels, Rect};
 use crate::imageinfo::Found;
@@ -42,46 +43,65 @@ pub struct CropRect {
 pub enum CropFormat {
     Jpg,
     Png,
+    /// Only with ffmpeg.
+    Webp,
 }
 
 impl CropFormat {
-    pub const ALL: [CropFormat; 2] = [CropFormat::Jpg, CropFormat::Png];
+    const ALL: [CropFormat; 3] = [CropFormat::Jpg, CropFormat::Png, CropFormat::Webp];
+
+    /// Those that a file can be made of, depending on whether ffmpeg is there.
+    pub fn possible(has_tool: bool) -> &'static [CropFormat] {
+        if has_tool { &CropFormat::ALL } else { &[CropFormat::Jpg, CropFormat::Png] }
+    }
 
     /// A photo stays a JPG file. Of everything else, nothing is to be lost.
     pub fn usual_for(name: &str) -> CropFormat {
-        CropFormat::of(name).unwrap_or(CropFormat::Png)
+        CropFormat::of(name, false).unwrap_or(CropFormat::Png)
     }
 
-    /// What a file with this name has to hold, if it is one of them.
-    fn of(name: &str) -> Option<CropFormat> {
-        CropFormat::ALL.into_iter().find(|format| match format {
-            CropFormat::Jpg => PhotoFormat::Jpg.is_format_of(name),
-            CropFormat::Png => PhotoFormat::Png.is_format_of(name),
-        })
+    /// What a file with this name has to hold, if it is one of those that are possible.
+    fn of(name: &str, has_tool: bool) -> Option<CropFormat> {
+        CropFormat::possible(has_tool).iter().copied().find(|format| format.photo().is_format_of(name))
+    }
+
+    fn photo(self) -> PhotoFormat {
+        match self {
+            CropFormat::Jpg => PhotoFormat::Jpg,
+            CropFormat::Png => PhotoFormat::Png,
+            CropFormat::Webp => PhotoFormat::Webp,
+        }
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            CropFormat::Jpg => "JPG",
-            CropFormat::Png => "PNG",
-        }
+        self.photo().label()
     }
 
     fn extension(self) -> &'static str {
         match self {
             CropFormat::Jpg => "jpg",
             CropFormat::Png => "png",
+            CropFormat::Webp => "webp",
         }
     }
 
-    /// A file with these pixels. In a JPG file, whatever is transparent lies on white paper.
-    fn encode(self, pixels: &Pixels) -> Result<Vec<u8>, String> {
+    /// A file with these pixels. In a JPG file, whatever is transparent lies on white paper. `tool` is where ffmpeg is.
+    fn encode(self, pixels: &Pixels, tool: Option<&Path>) -> Result<Vec<u8>, String> {
         /// The format itself has room for a few more, but Windows does not write them.
         const LONGEST_JPG: u32 = 65_500;
-        if self == CropFormat::Jpg && pixels.width.max(pixels.height) > LONGEST_JPG {
-            return Err(tr("JPG로 저장하기에는 너무 깁니다. PNG로 저장해 보세요", "It is too long for a JPG file. Try PNG instead").into());
-        }
+        let longest = pixels.width.max(pixels.height);
         let file = match self {
+            CropFormat::Jpg if longest > LONGEST_JPG => {
+                return Err(tr("JPG로 저장하기에는 너무 깁니다. PNG로 저장해 보세요", "It is too long for a JPG file. Try PNG instead").into());
+            }
+            CropFormat::Webp if longest > convert::LONGEST_WEBP => {
+                return Err(tr("WebP로 저장하기에는 너무 깁니다. PNG로 저장해 보세요", "It is too long for a WebP file. Try PNG instead").into());
+            }
+            CropFormat::Webp => {
+                let tool = tool.ok_or(tr("WebP로 저장하려면 FFmpeg가 필요합니다", "FFmpeg is needed to save as WebP"))?;
+                // This is said within a line, where no other sentence ends.
+                return convert::webp(tool, pixels, QUALITY, &Control::default()).map_err(|e| e.trim_end_matches('.').into());
+            }
             CropFormat::Jpg => gfx::jpeg(pixels, QUALITY),
             CropFormat::Png => gfx::png(pixels),
         };
@@ -89,6 +109,63 @@ impl CropFormat {
     }
 }
 
+/// How a picture is looked at: turned to the right by quarters, and after that in a mirror or not. Whatever somebody does with it, in any
+/// order, comes down to one of these eight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pose {
+    pub turn: u8,
+    pub is_mirrored: bool,
+}
+
+impl From<u8> for Pose {
+    fn from(turn: u8) -> Pose {
+        Pose { turn: turn % 4, is_mirrored: false }
+    }
+}
+
+impl Pose {
+    /// The same for a picture that had been turned before.
+    pub fn after(self, turn: u8) -> Pose {
+        Pose { turn: (self.turn + turn) % 4, ..self }
+    }
+
+    /// In the mirror, everything turns the other way.
+    fn turned_right(self) -> Pose {
+        Pose { turn: (self.turn + if self.is_mirrored { 3 } else { 1 }) % 4, ..self }
+    }
+
+    /// Left and right change places.
+    fn mirrored(self) -> Pose {
+        Pose { is_mirrored: !self.is_mirrored, ..self }
+    }
+
+    /// Above and below change places, which is half a turn and then the mirror.
+    fn upside_down(self) -> Pose {
+        self.mirrored().after(2)
+    }
+}
+
+/// Which shape a selection has to have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Aspect {
+    #[default]
+    Free,
+    /// That of the picture itself.
+    Original,
+    Ratio(u8, u8),
+}
+
+impl Aspect {
+    pub const ALL: [Aspect; 6] = [Aspect::Free, Aspect::Original, Aspect::Ratio(1, 1), Aspect::Ratio(4, 3), Aspect::Ratio(16, 9), Aspect::Ratio(3, 2)];
+
+    pub fn label(self) -> String {
+        match self {
+            Aspect::Free => tr("자유", "Free").into(),
+            Aspect::Original => tr("원본", "Original").into(),
+            Aspect::Ratio(wide, high) => format!("{wide}:{high}"),
+        }
+    }
+}
 fn no_memory() -> String {
     tr("메모리가 부족합니다", "There is not enough memory").into()
 }
@@ -107,16 +184,18 @@ pub fn pixel_rect(shown_w: u32, shown_h: u32, rect: CropRect) -> (u32, u32, u32,
     (x, y, w, h)
 }
 
-/// What can be seen in `rect` after the picture has made `turn` quarter turns to the right. `None` if there is nothing to cut, or not
-/// enough memory.
-pub fn crop_pixels(pixels: &Pixels, turn: u8, rect: CropRect) -> Option<Pixels> {
+/// What can be seen in `rect` when somebody looks at the picture like that. A number alone says how many quarter turns to the right it has
+/// made. `None` if there is nothing to cut, or not enough memory.
+pub fn crop_pixels(pixels: &Pixels, pose: impl Into<Pose>, rect: CropRect) -> Option<Pixels> {
+    let Pose { turn, is_mirrored } = pose.into();
     let (w, h) = (pixels.width, pixels.height);
     if w == 0 || h == 0 || pixels.data.len() != w as usize * h as usize * 4 {
         return None;
     }
     let (shown_w, shown_h) = if turn & 1 == 1 { (h, w) } else { (w, h) };
     let (x, y, across, down) = pixel_rect(shown_w, shown_h, rect);
-    // The same place in the picture as it is in its file. Only that has to be turned.
+    // Before it was mirrored, it was as far away from the other side.
+    let x = if is_mirrored { shown_w - x - across } else { x };    // The same place in the picture as it is in its file. Only that has to be turned.
     let (left, top, width, height) = match turn % 4 {
         0 => (x, y, across, down),
         1 => (y, h - x - across, down, across),
@@ -129,16 +208,16 @@ pub fn crop_pixels(pixels: &Pixels, turn: u8, rect: CropRect) -> Option<Pixels> 
     for (target, source) in data.chunks_exact_mut(own_row).zip(rows) {
         target.copy_from_slice(&source[left as usize * 4..][..own_row]);
     }
-    decode::turned(Pixels { width, height, data }, turn).ok()
+    decode::turned_and_mirrored(Pixels { width, height, data }, turn, is_mirrored).ok()
 }
 
 /// The same for the file of a picture. Only for threads with a [`decode::ImagingThread`].
-pub fn cut_out(data: &[u8], name: &str, turn: u8, rect: CropRect) -> Result<Pixels, String> {
+pub fn cut_out(data: &[u8], name: &str, pose: impl Into<Pose>, rect: CropRect) -> Result<Pixels, String> {
     if Found::read(data).frames.is_some() {
         return Err(MOVING.get().into());
     }
     match stills::all_pixels(data, name, &Control::default()) {
-        Ok(Some(pixels)) => crop_pixels(&pixels, turn, rect).ok_or_else(no_memory),
+        Ok(Some(pixels)) => crop_pixels(&pixels, pose, rect).ok_or_else(no_memory),
         Ok(None) => Err(tr("사진이 너무 커서 원래 크기 그대로 잘라 낼 수 없습니다", "The picture is too large to be cropped at its full size").into()),
         Err(e) if e.code() == E_OUTOFMEMORY => Err(no_memory()),
         Err(_) => Err(tr("사진을 읽지 못했습니다", "Could not read the picture").into()),
@@ -163,17 +242,18 @@ pub fn cropped_name(name: &str, format: CropFormat) -> String {
 }
 
 /// Writes a new file and says where it is. It only gets its name when it is complete, and another number if there is such a file already:
-/// even that one stays what it is which somebody has pointed at. Only for threads with a [`decode::ImagingThread`].
-pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target) -> Result<PathBuf, String> {
+/// even that one stays what it is which somebody has pointed at. `tool` is where ffmpeg is, if it is anywhere. Only for threads with a
+/// [`decode::ImagingThread`].
+pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target, tool: Option<&Path>) -> Result<PathBuf, String> {
     let (path, name, format) = match target {
         Target::Beside(original) => (original, cropped_name(&name_of(original), format), format),
         // What is in a file is what its name says.
-        Target::At(chosen) => match (name_of(chosen), CropFormat::of(&name_of(chosen))) {
+        Target::At(chosen) => match (name_of(chosen), CropFormat::of(&name_of(chosen), tool.is_some())) {
             (name, Some(own)) => (chosen, name, own),
             (name, None) => (chosen, format!("{name}.{}", format.extension()), format),
         },
     };
-    let file = format.encode(pixels)?;
+    let file = format.encode(pixels, tool)?;
     let folder = path.parent().unwrap_or(Path::new("."));
     let unfinished = Unfinished::write(folder, None, &file).map_err(|e| os_message(&e))?;
     unfinished.finish(folder, &name).map_err(|e| e.to_string())
@@ -181,7 +261,9 @@ pub fn save_cropped(pixels: &Pixels, format: CropFormat, target: &Target) -> Res
 
 /// Puts it into the clipboard, both as a file and as pixels. `name` is that of the picture it comes from.
 pub fn copy_cropped(owner: Option<isize>, pixels: &Pixels, format: CropFormat, name: &str) -> Result<(), String> {
-    let file = format.encode(pixels)?;
+    // Hardly any program takes a WebP file from there.
+    let format = if format == CropFormat::Webp { CropFormat::Png } else { format };
+    let file = format.encode(pixels, None)?;
     shell::copy_picture(owner, &file, None, &cropped_name(name, format)).map_err(|e| e.message())
 }
 
@@ -214,7 +296,36 @@ pub struct CropSession {
     size: (i64, i64),
     /// Left, top, right and bottom in whole pixels, so that a square really is one.
     edges: [i64; 4],
+    aspect: Aspect,
+    /// What was done to the picture since this has begun.
+    pose: Pose,
     held: Option<Held>,
+}
+
+/// A shape that has to stay as it is, for a selection within a picture of a certain size.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Width for every pixel of the height.
+    ratio: f64,
+    size: (i64, i64),
+}
+
+impl Shape {
+    /// The largest width that has this much room to both sides.
+    fn widest(&self, room: (i64, i64)) -> f64 {
+        (room.0 as f64).min(room.1 as f64 * self.ratio)
+    }
+
+    /// Width and height for something as wide as that, as far as there is room. Neither of them is shorter than what somebody can take hold
+    /// of, unless the picture is.
+    fn fit(&self, wide: f64, room: (i64, i64)) -> (i64, i64) {
+        let least = (LEAST as i64).min(self.size.0).min(self.size.1) as f64;
+        let least = least.max(least * self.ratio).min(self.widest(self.size));
+        let wide = wide.min(self.widest(room)).max(least);
+        let side = |length: f64, size: i64| (length.round() as i64).clamp(1, size);
+        let across = side(wide, self.size.0);
+        (across, side(across as f64 / self.ratio, self.size.1))
+    }
 }
 
 /// From where to where, for something that goes `by` pixels from `anchor`. It has the least length there may be and stays inside.
@@ -232,7 +343,63 @@ impl CropSession {
         let size = (shown_w.max(1) as i64, shown_h.max(1) as i64);
         let margin = |size: i64| (size / 10).min((size - LEAST as i64).max(0) / 2);
         let (x, y) = (margin(size.0), margin(size.1));
-        CropSession { format, size, edges: [x, y, size.0 - x, size.1 - y], held: None }
+        CropSession { format, size, edges: [x, y, size.0 - x, size.1 - y], aspect: Aspect::Free, pose: Pose::default(), held: None }
+    }
+
+    pub fn aspect(&self) -> Aspect {
+        self.aspect
+    }
+
+    pub fn pose(&self) -> Pose {
+        self.pose
+    }
+
+    /// The shape that a selection has to have. As long as nothing is chosen, somebody can still ask for a square.
+    fn shape(&self, is_square: bool) -> Option<Shape> {
+        let ratio = match self.aspect {
+            Aspect::Free if !is_square => return None,
+            Aspect::Free => 1.0,
+            Aspect::Original => self.size.0 as f64 / self.size.1 as f64,
+            Aspect::Ratio(wide, high) => wide as f64 / high as f64,
+        };
+        Some(Shape { ratio, size: self.size })
+    }
+
+    /// The selection takes on another shape. Its middle stays where it is, and it remains as large as it can.
+    pub fn set_aspect(&mut self, aspect: Aspect) {
+        self.aspect = aspect;
+        self.held = None;
+        let Some(shape) = self.shape(false) else { return };
+        let ([left, top, right, bottom], (w, h)) = (self.edges, self.size);
+        // Twice as far from the edge as the middle is.
+        let (x, y) = (left + right, top + bottom);
+        let area = (right - left) as f64 * (bottom - top) as f64;
+        let (wide, high) = shape.fit((area * shape.ratio).sqrt(), (x.min(2 * w - x), y.min(2 * h - y)));
+        let along = |middle: i64, length: i64, size: i64| ((middle - length) / 2).clamp(0, size - length);
+        let (left, top) = (along(x, wide, w), along(y, high, h));
+        self.edges = [left, top, left + wide, top + high];
+    }
+
+    /// The picture turns to the right, and the selection with it. It has the shape that was chosen afterwards as well.
+    pub fn turn_right(&mut self) {
+        let ([left, top, right, bottom], (w, h)) = (self.edges, self.size);
+        (self.edges, self.size) = ([h - bottom, left, h - top, right], (h, w));
+        self.pose = self.pose.turned_right();
+        self.set_aspect(self.aspect);
+    }
+
+    /// Left and right change places, and so do those of the selection.
+    pub fn mirror(&mut self) {
+        let [left, top, right, bottom] = self.edges;
+        self.edges = [self.size.0 - right, top, self.size.0 - left, bottom];
+        (self.pose, self.held) = (self.pose.mirrored(), None);
+    }
+
+    /// The same for above and below.
+    pub fn turn_over(&mut self) {
+        let [left, top, right, bottom] = self.edges;
+        self.edges = [left, self.size.1 - bottom, right, self.size.1 - top];
+        (self.pose, self.held) = (self.pose.upside_down(), None);
     }
 
     pub fn rect(&self) -> CropRect {
@@ -309,8 +476,10 @@ impl CropSession {
         self.held = None;
     }
 
-    /// The mouse has gone to this point since it took hold of something. `is_square` keeps both sides equally long.
+    /// The mouse has gone to this point since it took hold of something. `is_square` keeps both sides equally long, unless another shape was
+    /// chosen.
     pub fn drag(&mut self, point: (f32, f32), picture: Rect, is_square: bool) {
+        let shape = self.shape(is_square);
         let Some(held) = self.held.as_mut().filter(|_| picture.w > 0.0 && picture.h > 0.0) else { return };
         let ((w, h), [left, top, right, bottom], from) = (self.size, held.start, held.point);
         held.has_moved |= (point.0 - from.0).abs().max((point.1 - from.1).abs()) >= STILL;
@@ -320,7 +489,6 @@ impl CropSession {
         let across = |by: f32| (by as f64 / picture.w as f64 * w as f64).round() as i64;
         let down = |by: f32| (by as f64 / picture.h as f64 * h as f64).round() as i64;
         let by = (across(point.0 - from.0), down(point.1 - from.1));
-        let least = (LEAST as i64).min(w).min(h);
         let ((left, right), (top, bottom)) = match held.grip {
             Grip::Inside => {
                 let (x, y) = (by.0.clamp(-left, w - right), by.1.clamp(-top, h - bottom));
@@ -330,10 +498,11 @@ impl CropSession {
                 let anchor = (across(from.0 - picture.x).clamp(0, w), down(from.1 - picture.y).clamp(0, h));
                 let to = (across(point.0 - picture.x).clamp(0, w), down(point.1 - picture.y).clamp(0, h));
                 let mut by = (to.0 - anchor.0, to.1 - anchor.1);
-                if is_square {
+                if let Some(shape) = shape {
                     let room = |by: i64, anchor: i64, size: i64| if by < 0 { anchor } else { size - anchor };
-                    let side = by.0.abs().max(by.1.abs()).min(room(by.0, anchor.0, w)).min(room(by.1, anchor.1, h)).max(least);
-                    by = (if by.0 < 0 { -side } else { side }, if by.1 < 0 { -side } else { side });
+                    let wide = (by.0.abs() as f64).max(by.1.abs() as f64 * shape.ratio);
+                    let (wide, high) = shape.fit(wide, (room(by.0, anchor.0, w), room(by.1, anchor.1, h)));
+                    by = (if by.0 < 0 { -wide } else { wide }, if by.1 < 0 { -high } else { high });
                 }
                 (span(anchor.0, by.0, w), span(anchor.1, by.1, h))
             }
@@ -347,18 +516,19 @@ impl CropSession {
                 let (x, y) = (pull(across, by.0, left, right, w), pull(down, by.1, top, bottom, h));
                 let length = |which: i8, (_, by, room): (i64, i64, i64)| (if which < 0 { -by } else { by }).min(room);
                 let (mut wide, mut high) = (length(across, x), length(down, y));
-                if is_square {
-                    let side = match (across, down) {
-                        (_, 0) => wide,
-                        (0, _) => high,
-                        _ => wide.max(high),
+                if let Some(shape) = shape {
+                    let (along, up) = (wide as f64, high as f64 * shape.ratio);
+                    let wanted = match (across, down) {
+                        (_, 0) => along,
+                        (0, _) => up,
+                        _ => along.max(up),
                     };
-                    (wide, high) = (side.min(x.2).min(y.2).max(least), side.min(x.2).min(y.2).max(least));
+                    (wide, high) = shape.fit(wanted, (x.2, y.2));
                 }
                 let end_of = |which: i8, anchor: i64, length: i64, size: i64, middle: i64| match which {
                     -1 => span(anchor, -length.max(size.min(LEAST as i64)), size),
                     // It grows to both sides if nobody holds it.
-                    0 if is_square => span((middle - length) / 2, length, size),
+                    0 if shape.is_some() => span((middle - length) / 2, length, size),
                     _ => span(anchor, length.max(size.min(LEAST as i64)), size),
                 };
                 (end_of(across, x.0, wide, w, left + right), end_of(down, y.0, high, h, top + bottom))
@@ -450,6 +620,142 @@ mod tests {
                 assert_eq!((part.width, part.height, part.data == expected.data), (w, h, true), "{turn} {rect:?}");
             }
         }
+    }
+
+    /// Whatever somebody does and in whatever order, compared with doing the same to all of the picture, step by step.
+    #[test]
+    fn turning_and_mirroring_go_together() {
+        fn redone(pixels: &Pixels, size: (u32, u32), from: impl Fn(u32, u32) -> (u32, u32)) -> Pixels {
+            let data = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y))).flat_map(|(x, y)| { let (x, y) = from(x, y); at(pixels, x, y) }).collect();
+            Pixels { width: size.0, height: size.1, data }
+        }
+        let steps: [fn(&mut CropSession); 3] = [CropSession::turn_right, CropSession::mirror, CropSession::turn_over];
+        let file = numbered(47, 31);
+        let mut poses = std::collections::HashSet::new();
+        // How it was turned in the viewer before, and then up to four steps.
+        for (before, order) in (0..4u8).flat_map(|before| (0..81usize).map(move |order| (before, order))) {
+            let mut seen = decode::turned(file.clone(), before).unwrap();
+            let mut session = CropSession::new(seen.width, seen.height, CropFormat::Png);
+            session.edges = [3, 5, 3 + 17, 5 + 11];
+            let mut part = seen.crop(3, 5, 17, 11);
+            for step in [1, 3, 9, 27].map(|digit| order / digit % 3) {
+                steps[step](&mut session);
+                for all in [&mut seen, &mut part] {
+                    let (w, h) = (all.width, all.height);
+                    *all = match step {
+                        0 => redone(all, (h, w), |x, y| (y, h - 1 - x)),
+                        1 => redone(all, (w, h), |x, y| (w - 1 - x, y)),
+                        _ => redone(all, (w, h), |x, y| (x, h - 1 - y)),
+                    };
+                }
+                let pose = session.pose().after(before);
+                poses.insert((pose.turn, pose.is_mirrored));
+                let whole = crop_pixels(&file, pose, WHOLE).unwrap();
+                assert_eq!((whole.width, whole.height, whole.data == seen.data), (seen.width, seen.height, true), "{before} {order} {pose:?}");
+                // What was selected still is.
+                let cut = crop_pixels(&file, pose, session.rect()).unwrap();
+                assert_eq!((cut.width, cut.height, cut.data == part.data), (part.width, part.height, true), "{before} {order} {pose:?}");
+            }
+        }
+        assert_eq!(poses.len(), 8);
+    }
+
+    #[test]
+    fn a_shape_stays_what_it_is() {
+        let ratios = Aspect::ALL.map(|aspect| match aspect {
+            Aspect::Free => 0.0,
+            Aspect::Original => 2.0,
+            Aspect::Ratio(wide, high) => wide as f64 / high as f64,
+        });
+        assert_eq!(Aspect::ALL.map(Aspect::label), ["자유", "원본", "1:1", "4:3", "16:9", "3:2"]);
+        for (aspect, ratio) in Aspect::ALL.into_iter().zip(ratios).skip(1) {
+            let has_shape = |session: &CropSession| {
+                let (wide, high) = session.pixels();
+                assert!((wide as f64 / ratio - high as f64).abs() <= 1.0, "{aspect:?}: {wide} x {high}");
+            };
+            // Around the same middle, and not much smaller than it was.
+            let mut session = session();
+            session.set_aspect(aspect);
+            has_shape(&session);
+            let [left, top, right, bottom] = session.edges;
+            assert!((left + right - 1000).abs() <= 1 && (top + bottom - 500).abs() <= 1, "{aspect:?}: {:?}", session.edges);
+            assert!((right - left) * (bottom - top) > 240_000, "{aspect:?}: {:?}", session.edges);
+            // A new one, a corner, an edge, and the whole of it. Shift changes nothing about that.
+            for (from, to) in [((5.0, 5.0), (300.0, 40.0)), ((300.0, 5.0 + 295.0 / ratio as f32), (400.0, 480.0)), ((5.0, 60.0), (120.0, 60.0)), ((250.0, 150.0), (900.0, 200.0))] {
+                pull(&mut session, from, to, true);
+                has_shape(&session);
+            }
+            // The picture has turned, but what was chosen is still what comes out. Its own shape is another one now.
+            let before = session.pixels();
+            session.turn_right();
+            let (wide, high) = session.pixels();
+            let ratio = if aspect == Aspect::Original { 0.5 } else { ratio };
+            assert!((wide as f64 / ratio - high as f64).abs() <= 2.0, "{aspect:?}: {wide} x {high} after {before:?}");
+        }
+        let mut session = session();
+        session.set_aspect(Aspect::Ratio(16, 9));
+        assert_eq!(pull(&mut session, (5.0, 5.0), (325.0, 40.0), false), [5, 5, 325, 185]);
+        assert_eq!(pull(&mut session, (325.0, 185.0), (5000.0, 5000.0), false), [5, 5, 885, 500]);
+        // Whoever is free again keeps what there is.
+        session.set_aspect(Aspect::Free);
+        assert_eq!(session.edges, [5, 5, 885, 500]);
+        assert_eq!(pull(&mut session, (885.0, 250.0), (400.0, 250.0), false), [5, 5, 400, 500]);
+    }
+
+    /// Whatever somebody does with the mouse and the tools.
+    #[test]
+    fn no_shape_leaves_the_picture() {
+        let mut state = 11u32;
+        let mut next = |most: u32| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) % most
+        };
+        for (w, h) in [(1, 1), (3, 900), (4, 5), (17, 13), (640, 480), (6000, 4000), (30_000, 9)] {
+            let mut session = CropSession::new(w, h, CropFormat::Jpg);
+            for _ in 0..4000 {
+                match next(12) {
+                    0 => session.turn_right(),
+                    1 => session.mirror(),
+                    2 => session.turn_over(),
+                    3 | 4 => session.set_aspect(Aspect::ALL[next(6) as usize]),
+                    _ => {
+                        let mut point = || (next(900) as f32 - 100.0, next(500) as f32 - 100.0);
+                        let (from, to) = (point(), point());
+                        session.press(from, PICTURE);
+                        session.drag(to, PICTURE, next(2) == 0);
+                        session.release();
+                    }
+                }
+                let ([left, top, right, bottom], size) = (session.edges, session.size);
+                assert!(0 <= left && left < right && right <= size.0 && 0 <= top && top < bottom && bottom <= size.1, "{:?} of {size:?}", session.edges);
+                assert_eq!(size, if session.pose().turn & 1 == 1 { (h as i64, w as i64) } else { (w as i64, h as i64) });
+                let (wide, high) = session.pixels();
+                let (_, _, cut_w, cut_h) = pixel_rect(size.0 as u32, size.1 as u32, session.rect());
+                assert!((cut_w, cut_h) == (wide, high) || wide.min(high) < LEAST, "{wide} x {high}: {cut_w} x {cut_h}");
+                if let (Some(Shape { ratio, .. }), true) = (session.shape(false), w.min(h) >= 480) {
+                    assert!((wide as f64 / ratio - high as f64).abs() <= 1.0, "{:?}: {wide} x {high}", session.aspect());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn webp_needs_ffmpeg() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("crop-webp");
+        assert_eq!((CropFormat::possible(false).len(), CropFormat::possible(true).len()), (2, 3));
+        let (part, target) = (numbered(40, 30), Target::Beside(folder.0.join("a.png")));
+        assert_eq!(save_cropped(&part, CropFormat::Webp, &target, None).err().as_deref(), Some("WebP로 저장하려면 FFmpeg가 필요합니다"));
+        // Without it, no file is called like something that it is not.
+        assert_eq!(save_cropped(&part, CropFormat::Png, &Target::At(folder.0.join("b.webp")), None), Ok(folder.0.join("b.webp.png")));
+        let Some(tool) = crate::ffmpeg::find(None) else { return };
+        assert_eq!(save_cropped(&part, CropFormat::Webp, &target, Some(&tool)), Ok(folder.0.join("a 자르기.webp")));
+        assert_eq!(save_cropped(&part, CropFormat::Png, &Target::At(folder.0.join("b.webp")), Some(&tool)), Ok(folder.0.join("b.webp")));
+        for name in ["a 자르기.webp", "b.webp"] {
+            assert_eq!(decode::size_of(&std::fs::read(folder.0.join(name)).unwrap()), Some((40, 30)));
+        }
+        let long = Pixels { width: 4, height: 16_384, data: vec![255; 4 * 16_384 * 4] };
+        assert!(CropFormat::Webp.encode(&long, Some(&tool)).unwrap_err().starts_with("WebP로 저장하기에는"));
     }
 
     #[test]
@@ -610,22 +916,22 @@ mod tests {
         let rect = CropRect { left: 0.25, top: 0.0, right: 0.5, bottom: 0.5 };
         let part = cut_out(&before, "도봉산.가을.png", 0, rect).unwrap();
         for name in ["도봉산.가을 자르기.png", "도봉산.가을 자르기 (2).png", "도봉산.가을 자르기 (3).png"] {
-            assert_eq!(save_cropped(&part, CropFormat::Png, &Target::Beside(original.clone())), Ok(folder.0.join(name)));
+            assert_eq!(save_cropped(&part, CropFormat::Png, &Target::Beside(original.clone()), None), Ok(folder.0.join(name)));
         }
         let seen = see(&folder.0.join("도봉산.가을 자르기 (3).png"));
         assert_eq!((seen.width, seen.height, seen.data == part.data), (10, 15, true));
         assert_eq!((at(&seen, 0, 0), at(&seen, 9, 14)), ([10, 0, 7, 255], [19, 14, 7, 255]));
 
         // Somebody points at the picture itself, or at something that no name says anything about.
-        assert_eq!(save_cropped(&part, CropFormat::Jpg, &Target::At(original.clone())), Ok(folder.0.join("도봉산.가을 (2).png")));
-        assert_eq!(save_cropped(&part, CropFormat::Png, &Target::At(folder.0.join("a.JPG"))), Ok(folder.0.join("a.JPG")));
-        assert_eq!(save_cropped(&part, CropFormat::Jpg, &Target::At(folder.0.join("v2.0"))), Ok(folder.0.join("v2.0.jpg")));
+        assert_eq!(save_cropped(&part, CropFormat::Jpg, &Target::At(original.clone()), None), Ok(folder.0.join("도봉산.가을 (2).png")));
+        assert_eq!(save_cropped(&part, CropFormat::Png, &Target::At(folder.0.join("a.JPG")), None), Ok(folder.0.join("a.JPG")));
+        assert_eq!(save_cropped(&part, CropFormat::Jpg, &Target::At(folder.0.join("v2.0")), None), Ok(folder.0.join("v2.0.jpg")));
         assert!(std::fs::read(folder.0.join("도봉산.가을 (2).png")).unwrap().starts_with(b"\x89PNG"));
         assert!(["a.JPG", "v2.0.jpg"].iter().all(|name| std::fs::read(folder.0.join(name)).unwrap().starts_with(b"\xFF\xD8\xFF")));
 
         assert_eq!((std::fs::read(&original).unwrap(), original.metadata().unwrap().modified().unwrap()), (before, date));
         // Nothing half done is left behind, also where nothing can be written.
-        assert!(save_cropped(&part, CropFormat::Png, &Target::Beside(folder.0.join("gone/a.png"))).is_err());
+        assert!(save_cropped(&part, CropFormat::Png, &Target::Beside(folder.0.join("gone/a.png")), None).is_err());
         assert!(names_in(&folder).len() == 7 && !names_in(&folder).iter().any(|name| name.starts_with("~dz-")), "{:?}", names_in(&folder));
     }
 
@@ -640,12 +946,12 @@ mod tests {
         let part = cut_out(&png, "a.png", 1, WHOLE).unwrap();
         assert_eq!((part.width, part.height), (16, 48));
         let target = Target::Beside(folder.0.join("a.png"));
-        let seen = see(&save_cropped(&part, CropFormat::Jpg, &target).unwrap());
+        let seen = see(&save_cropped(&part, CropFormat::Jpg, &target, None).unwrap());
         for (y, wanted) in [(8, [0, 0, 255, 255]), (24, [255; 4]), (40, [255, 127, 127, 255])] {
             assert!(at(&seen, 8, y).iter().zip(wanted).all(|(a, b)| a.abs_diff(b) < 8), "{:?} instead of {wanted:?}", at(&seen, 8, y));
         }
         // In a PNG file it is still transparent.
-        assert_eq!(at(&see(&save_cropped(&part, CropFormat::Png, &target).unwrap()), 8, 24), [0; 4]);
+        assert_eq!(at(&see(&save_cropped(&part, CropFormat::Png, &target, None).unwrap()), 8, 24), [0; 4]);
         assert_eq!(names_in(&folder), ["a 자르기.jpg", "a 자르기.png"]);
     }
 
@@ -658,7 +964,7 @@ mod tests {
         assert_eq!(cut_out(&gif, "a.gif", 0, WHOLE).err().as_deref(), Some(MOVING.get()));
         assert_eq!(cut_out(b"nothing", "a.png", 0, WHOLE).err().as_deref(), Some("사진을 읽지 못했습니다"));
         let long = Pixels { width: 4, height: 65_501, data: vec![255; 4 * 65_501 * 4] };
-        assert!(CropFormat::Jpg.encode(&long).unwrap_err().starts_with("JPG로 저장하기에는") && CropFormat::Png.encode(&long).is_ok());
+        assert!(CropFormat::Jpg.encode(&long, None).unwrap_err().starts_with("JPG로 저장하기에는") && CropFormat::Png.encode(&long, None).is_ok());
         assert!(crate::decode::tests::with_parts(0, || crop_pixels(&numbered(9, 9), 0, WHOLE)).is_none());
     }
 

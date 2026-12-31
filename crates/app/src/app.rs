@@ -25,6 +25,7 @@ use crate::command::ConvertKind;
 use crate::compress::{left_out, CompressForm};
 use crate::config::{self, Config, Design, WindowSize};
 use crate::convert;
+use crate::convert::ConvertInput;
 use crate::convertform::{self, ConvertForm};
 use crate::dragdrop::{Dropped, Outgoing, Prepare};
 use crate::epub::{is_book_file, Fault};
@@ -1304,6 +1305,9 @@ impl App {
             };
             return self.dialog = Some(Dialog::settings(tab));
         }
+        if leave == Leave::Convert {
+            return self.convert_shown(ui);
+        }
         if let Leave::Elsewhere(node) = leave {
             let place = self.shelf.as_ref().map(|s| s.place.clone());
             let node = self.film_in_list().filter(|own| *own == node);
@@ -1383,6 +1387,31 @@ impl App {
             return;
         }
         self.close_viewer(ui);
+    }
+
+    /// Asks what the picture in the viewer is to become. The viewer stays where it is.
+    fn convert_shown(&mut self, ui: &mut Ui) {
+        let Some(Front::Show(show)) = &mut self.front else { return };
+        let Some(mut input) = show.to_convert() else { return };
+        match &mut input {
+            ConvertInput::File(path) if dz_engine::names::extension(&path.to_string_lossy()) == "gif" => {
+                if self.work.is_some() {
+                    // What the window itself says is hidden behind the pictures.
+                    return show.say(ui, tr("하던 작업이 끝나면 다시 해 주세요", "Please try again when the current task is done"));
+                }
+                let paths = vec![path.clone()];
+                return self.perform(ui, Go::ConvertCheckGif(paths));
+            }
+            ConvertInput::File(_) => {}
+            ConvertInput::Stored { folder, .. } => {
+                // An archive that was found in another one lies in a temporary folder, which is gone soon.
+                let shown = self.shelf.as_ref().and_then(|shelf| if let Place::Archive(bundle) = &shelf.place { Some(bundle) } else { None });
+                if let Some(bundle) = shown.filter(|bundle| bundle.info.path == show.album.origin.path()) {
+                    *folder = bundle.home();
+                }
+            }
+        }
+        self.dialog = Some(Dialog::Convert(Box::new(ConvertForm::of(vec![input]))));
     }
 
     /// The film that is running, as an entry of the list below. The list may have been read anew since it began.
@@ -1468,6 +1497,8 @@ impl App {
             Go::Place(place, folder) => self.visit(ui, Spot { place: Some(place), folder, ..Default::default() }),
             Go::Inside(folder) => self.visit(ui, Spot { place, folder, memory: Memory::default() }),
             Go::CloseViewer => self.leave_viewer(ui, Leave::Back),
+            // Nobody sees the list below the viewer. It is read when that is closed.
+            Go::Reload if self.front.is_some() => self.stale = true,
             Go::Reload => self.reload(ui, How::Update),
             Go::Encoding(code_page) => self.reopen(ui, code_page, false, None),
             Go::Unlock(then) => {
@@ -3551,6 +3582,69 @@ mod tests {
         assert!(app.work.is_some() && matches!(app.dialog.take(), Some(Dialog::Notice { .. })));
         settle(&mut app, &mut state, &c);
         assert!(matches!(app.dialog, Some(Dialog::Convert(_))));
+        drop(app);
+        drop(c);
+        gfx::shutdown();
+    }
+
+    /// Whoever converts the picture that they are looking at goes on looking at it.
+    #[test]
+    fn the_viewer_stays_while_its_picture_is_converted() {
+        use crate::convert::tests::gif;
+        use crate::place::Inside;
+        use crate::session::WindowSession;
+        let _com = shell::ShellThread::new();
+        let dir = Temp::new("app-convert-shown");
+        let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        (app.start, app.has_looked) = (None, true);
+        app.ask_no_more();
+        let mut state = State::default();
+        settle(&mut app, &mut state, &c);
+        let look = |app: &mut App, origin: Origin, name: &str| {
+            let store = Arc::new(Store::files(vec![dir.0.join(name)]));
+            let album = Album { store, entries: vec![viewer::Entry { id: 0, name: name.into(), size: 0 }], origin, whole: true, is_book: false, right_to_left: false };
+            (app.front, app.flight) = (Some(Front::Show(Box::new(Show::new(album, Begin::First, None, &Config::default(), Waker::none())))), None);
+        };
+        let convert = |app: &mut App, state: &mut State| {
+            state.later.clear();
+            app.leave_viewer(&mut Ui::begin(&c, DARK, state), Leave::Convert);
+        };
+
+        let photo = dir.write("a.png", "x");
+        look(&mut app, Origin::Folder(dir.0.clone()), "a.png");
+        convert(&mut app, &mut state);
+        assert!(app.front.is_some() && matches!(app.dialog.take(), Some(Dialog::Convert(form)) if form.sources() == [photo]));
+        // The new file is in the list as soon as somebody sees that.
+        app.stale = false;
+        app.perform(&mut Ui::begin(&c, DARK, &mut state), Go::Reload);
+        assert!(app.stale && app.loading.is_none() && app.front.is_some());
+
+        // Whether a GIF file moves is found out first.
+        let still = dir.write("still.gif", gif(1));
+        look(&mut app, Origin::Folder(dir.0.clone()), "still.gif");
+        convert(&mut app, &mut state);
+        assert!(app.work.is_some() && app.dialog.is_none());
+        settle(&mut app, &mut state, &c);
+        assert!(app.front.is_some() && matches!(app.dialog.take(), Some(Dialog::Convert(form)) if form.sources() == [still]));
+        dir.write("moving.gif", gif(2));
+        look(&mut app, Origin::Folder(dir.0.clone()), "moving.gif");
+        convert(&mut app, &mut state);
+        settle(&mut app, &mut state, &c);
+        assert_eq!((app.front.is_some(), app.dialog.is_none(), state.later.len()), (true, true, 1));
+
+        // Pictures in an archive go next to it. One in a temporary folder is not a place for anything, but the one around it is.
+        let (outer, inner) = (dir.pack(&[dir.0.join("a.png")], "outer.zip", Format::Zip, |_| {}), dir.write("temp/b.png", "x"));
+        let inner = dir.pack(&[inner], "temp/inner.zip", Format::Zip, |_| {});
+        let bundle = |path: &Path| if let Place::Archive(bundle) = open_place(path) { Rc::try_unwrap(bundle).ok().unwrap() } else { panic!() };
+        let nested = Bundle { inside: Some(Rc::new(Inside { outer: Rc::new(bundle(&outer)), member: "inner.zip".into(), session: WindowSession::new(Session::new().unwrap()) })), ..bundle(&inner) };
+        for (bundle, folder) in [(bundle(&inner), dir.0.join("temp")), (nested, dir.0.clone())] {
+            app.shelf = Some(Box::new(Shelf::new(Place::Archive(Rc::new(bundle)), 0, Waker::none())));
+            look(&mut app, Origin::Archive(inner.clone()), "b.png");
+            convert(&mut app, &mut state);
+            let Some(Dialog::Convert(form)) = app.dialog.take() else { panic!() };
+            assert_eq!((form.sources().len(), form.inputs()[0].name().as_str(), form.inputs()[0].folder()), (0, "b.png", folder.as_path()));
+        }
         drop(app);
         drop(c);
         gfx::shutdown();

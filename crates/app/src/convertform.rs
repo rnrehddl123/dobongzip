@@ -1,7 +1,9 @@
-//! Asks for the format that some files are to have, converts them, and says what has become of them. If a format needs ffmpeg and there is
-//! none, it can be brought here without leaving the question.
+//! Asks for the format that some pictures are to have, how large they are to be and where they go, converts them, and says what has become of
+//! them. If a format needs ffmpeg and there is none, it can be brought here without leaving the question.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use crate::app::Go;
 use crate::command::ConvertKind;
 use crate::config::Config;
-use crate::convert::{convert_photos, name_of, ConvertOutcome, PhotoFormat, PhotoPlan, Progress};
+use crate::convert::{convert_photos, ConvertInput, ConvertOutcome, MaxSize, PhotoFormat, PhotoPlan, PhotoQuality, PhotoResize, Progress};
 use crate::decode::ImagingThread;
 use crate::ffmpeg;
 use crate::gfx::{Align, Rect};
@@ -21,8 +23,8 @@ use crate::job::Notify;
 use crate::prompts::HEADING;
 use crate::session::{self, StayAlive};
 use crate::task::Task;
-use crate::theme::{BODY, SMALL, STRONG};
-use crate::ui::{Look, Ui};
+use crate::theme::{icon, BODY, SMALL, STRONG};
+use crate::ui::{id, Look, Ui};
 use crate::window::Waker;
 use crate::{shell, stills, update};
 
@@ -53,8 +55,8 @@ impl Default for Tools {
     }
 }
 
-/// Ffmpeg on its way here.
-struct Bringing(Task<Result<(), String>>, Arc<update::Progress>);
+/// Ffmpeg on its way here, and in the end where it is.
+struct Bringing(Task<Result<Option<PathBuf>, String>>, Arc<update::Progress>);
 
 /// Nobody waits for it any more.
 impl Drop for Bringing {
@@ -72,20 +74,31 @@ enum Step {
 }
 
 pub struct ConvertForm {
-    sources: Vec<PathBuf>,
+    sources: Vec<ConvertInput>,
     /// Which of [`PhotoFormat::ALL`] is chosen.
     format: usize,
+    /// The same for [`PhotoQuality::ALL`], [`PhotoResize::ALL`] and [`MaxSize::ALL`].
+    quality: usize,
+    resize: usize,
+    max_size: usize,
+    /// Where the new files go, unless that is next to the originals. It is not remembered.
+    folder: Option<PathBuf>,
+    /// Somebody has just chosen that.
+    picked: Rc<RefCell<Option<PathBuf>>>,
     step: Step,
+    /// Height of everything that can be chosen.
+    rows: f32,
     /// Height of the list with the reasons.
     reasons: f32,
     tools: Tools,
     /// Where ffmpeg is, or that it is nowhere. `None` until somebody chooses a format that needs it.
     ffmpeg: Option<Option<PathBuf>>,
+    /// Looks for it, which may take a moment on a slow disk.
+    finding: Option<Task<Option<PathBuf>>>,
     bringing: Option<Bringing>,
     /// Why it has not come.
     regret: Option<String>,
 }
-
 /// Whoever closes the window does not want the rest any more.
 impl Drop for ConvertForm {
     fn drop(&mut self) {
@@ -96,8 +109,45 @@ impl Drop for ConvertForm {
 }
 
 const WIDTH: f32 = 440.0;
+/// There is more to choose from than to be said afterwards.
+const WIDE: f32 = 520.0;
 const LINE: f32 = 20.0;
+/// Something that can be chosen, and the space below it.
+const ROW: f32 = 34.0;
+const GAP: f32 = 8.0;
+/// Width of what is written before it.
+const LABEL: f32 = 96.0;
+const QUALITY: Text = Text("품질", "Quality");
+const SIZE: Text = Text("크기", "Size");
+const MOST: Text = Text("최대 용량", "Max. file size");
+const PLACE: Text = Text("저장 폴더", "Save in");
+const BESIDE: Text = Text("원본과 같은 폴더", "Same folder as the original");
+const CHANGE: Text = Text("바꾸기…", "Change…");
+const CAMERA: Text = Text("촬영 정보와 위치 정보는 빠집니다.", "Camera details and location are not kept.");
 
+/// What a format is good for.
+fn about(format: PhotoFormat) -> Text {
+    match format {
+        PhotoFormat::Jpg => Text("용량이 작습니다. 투명한 곳은 흰색이 됩니다.", "Small files. Transparent areas become white."),
+        PhotoFormat::Png => Text("화질이 그대로지만 용량이 커집니다.", "Keeps the quality, but the files are larger."),
+        PhotoFormat::Webp => Text("용량이 작고, 투명한 곳도 그대로 둡니다.", "Small files that keep transparent areas."),
+    }
+}
+
+/// What could be done with files that have the format already.
+fn way_out(format: PhotoFormat) -> Text {
+    match format.is_lossy() {
+        true => Text("크기나 품질을 바꾸면 변환합니다.", "Choose another size or quality to convert."),
+        false => Text("크기를 바꾸면 변환합니다.", "Choose another size to convert."),
+    }
+}
+
+/// Writes the label of a row and lets somebody choose from the rest of it.
+fn choice(ui: &mut Ui, key: &str, mut row: Rect, label: Text, names: &[String], chosen: &mut usize) {
+    ui.c.text(row.cut_left(LABEL, 0.0), label.get(), BODY, Align::Left, ui.t.dim);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    ui.segments(key, row, &names, chosen);
+}
 /// What somebody wants who is asked for a format.
 #[derive(Clone, Copy, PartialEq)]
 enum Answer {
@@ -111,13 +161,36 @@ enum Answer {
 
 impl ConvertForm {
     pub fn new(sources: Vec<PathBuf>) -> ConvertForm {
+        ConvertForm::of(sources.into_iter().map(ConvertInput::from).collect())
+    }
+
+    /// Also for pictures that are no files.
+    pub fn of(sources: Vec<ConvertInput>) -> ConvertForm {
         ConvertForm::with(sources, Tools::default())
     }
 
-    fn with(sources: Vec<PathBuf>, tools: Tools) -> ConvertForm {
-        let mut form = ConvertForm { sources, format: 0, step: Step::Choose, reasons: 0.0, tools, ffmpeg: None, bringing: None, regret: None };
+    fn with(sources: Vec<ConvertInput>, tools: Tools) -> ConvertForm {
+        let usual = PhotoQuality::ALL.iter().position(|quality| *quality == PhotoQuality::default()).unwrap_or(0);
+        let mut form = ConvertForm {
+            sources,
+            format: 0,
+            quality: usual,
+            resize: 0,
+            max_size: 0,
+            folder: None,
+            picked: Rc::default(),
+            step: Step::Choose,
+            rows: 0.0,
+            reasons: 0.0,
+            tools,
+            ffmpeg: None,
+            finding: None,
+            bringing: None,
+            regret: None,
+        };
         // The first one that has something to do.
-        form.format = (0..PhotoFormat::ALL.len()).find(|format| form.same(*format) < form.sources.len()).unwrap_or(0);
+        let has_work = |format: &usize| form.sources.iter().any(|source| !PhotoFormat::ALL[*format].is_format_of(&source.name()));
+        form.format = (0..PhotoFormat::ALL.len()).find(has_work).unwrap_or(0);
         form
     }
 
@@ -131,23 +204,45 @@ impl ConvertForm {
     #[cfg(debug_assertions)]
     pub fn lacking(mut self) -> ConvertForm {
         self.tools.find = Arc::new(|| None);
+        self.ffmpeg = Some(None);
         self.format = PhotoFormat::ALL.iter().position(|format| format.needs_ffmpeg()).unwrap_or(0);
         self
     }
 
+    /// Those of them that are files.
     #[cfg(test)]
-    pub fn sources(&self) -> &[PathBuf] {
+    pub fn sources(&self) -> Vec<PathBuf> {
+        self.sources.iter().filter_map(|source| if let ConvertInput::File(path) = source { Some(path.clone()) } else { None }).collect()
+    }
+
+    #[cfg(test)]
+    pub fn inputs(&self) -> &[ConvertInput] {
         &self.sources
     }
 
-    /// How many of them have this format already.
-    fn same(&self, format: usize) -> usize {
-        self.sources.iter().filter(|source| PhotoFormat::ALL[format].is_format_of(&source.to_string_lossy())).count()
+    fn chosen(&self) -> PhotoFormat {
+        PhotoFormat::ALL[self.format]
+    }
+
+    fn plan(&self) -> PhotoPlan {
+        PhotoPlan {
+            quality: PhotoQuality::ALL[self.quality],
+            resize: PhotoResize::ALL[self.resize],
+            max_size: MaxSize::ALL[self.max_size],
+            folder: self.folder.clone(),
+            ..PhotoPlan::new(self.chosen()).with_ffmpeg(self.ffmpeg.clone().flatten())
+        }
+    }
+
+    /// How many of them there is nothing to do for.
+    fn same(&self) -> usize {
+        let plan = self.plan();
+        self.sources.iter().filter(|source| plan.is_done_with(&source.name())).count()
     }
 
     fn what(&self) -> String {
         match self.sources.as_slice() {
-            [one] => name_of(one),
+            [one] => one.name(),
             all => trf!("사진 {}장", all.len(); "{}", many(all.len() as u64, "picture")),
         }
     }
@@ -156,8 +251,7 @@ impl ConvertForm {
         let (progress, alive) = (Arc::<Progress>::default(), StayAlive::new());
         let (own, stops) = (progress.clone(), progress.clone());
         let unfinished = session::Unfinished::new(move || stops.control.cancel());
-        let plan = PhotoPlan::new(PhotoFormat::ALL[self.format]).with_ffmpeg(self.ffmpeg.clone().flatten());
-        let sources = self.sources.clone();
+        let (plan, sources) = (self.plan(), self.sources.clone());
         // Whoever goes on with another format does not need it.
         self.bringing = None;
         let task = Task::start(waker, move || {
@@ -168,7 +262,6 @@ impl ConvertForm {
         });
         self.step = Step::Working(progress, task);
     }
-
     /// Goes on when the work is over. True if there is nothing to be said about it.
     fn check(&mut self, ui: &mut Ui) -> bool {
         let Step::Working(_, task) = &self.step else { return false };
@@ -179,42 +272,56 @@ impl ConvertForm {
         matches!(&self.step, Step::Done(outcome) if outcome.was_stopped && outcome.converted.is_empty() && outcome.failed.is_empty())
     }
 
-    /// Nothing but ffmpeg is missing for the format that is chosen.
+    /// Nothing but ffmpeg is missing for the format that is chosen. As long as somebody looks for it, nobody knows that.
     fn is_lacking(&self) -> bool {
-        PhotoFormat::ALL[self.format].needs_ffmpeg() && !matches!(self.ffmpeg, Some(Some(_)))
+        self.chosen().needs_ffmpeg() && (self.ffmpeg == Some(None) || self.bringing.is_some())
+    }
+
+    fn has_tool(&self) -> bool {
+        !self.chosen().needs_ffmpeg() || matches!(self.ffmpeg, Some(Some(_)))
     }
 
     fn bring(&mut self, waker: Waker) {
         self.regret = None;
         let (tools, progress) = (self.tools.clone(), Arc::<update::Progress>::default());
         let own = progress.clone();
-        // It may have come in the meantime.
-        let get = move || if (tools.find)().is_some() { Ok(()) } else { (tools.bring)(&own) };
+        let get = move || {
+            // It may have come in the meantime.
+            if let Some(there) = (tools.find)() {
+                return Ok(Some(there));
+            }
+            (tools.bring)(&own)?;
+            Ok((tools.find)())
+        };
         self.bringing = Some(Bringing(Task::start(waker, get), progress));
     }
 
-    /// Looks for ffmpeg as soon as somebody needs it, but not in every frame, and goes on when it has come.
-    fn look_after_ffmpeg(&mut self, ui: &mut Ui) {
+    /// Looks for ffmpeg as soon as somebody needs it, but never within a frame, and goes on when it has come.
+    fn look_after_ffmpeg(&mut self, ui: &mut Ui, waker: Waker) {
         if let Some(Bringing(task, _)) = &self.bringing {
             let trouble = || tr("FFmpeg를 받지 못했습니다.", "Could not download FFmpeg.").to_string();
             match task.poll() {
                 None => return ui.wake_in(0.1),
-                Some(Ok(Ok(()))) => {
-                    self.ffmpeg = Some((self.tools.find)());
-                    self.regret = matches!(self.ffmpeg, Some(None)).then(trouble);
+                Some(Ok(Ok(found))) => {
+                    self.regret = found.is_none().then(trouble);
+                    self.ffmpeg = Some(found);
                     // Pictures that could not be shown for want of it are worth another try.
                     stills::helper_has_come();
                 }
-                Some(Ok(Err(why))) => self.regret = Some(why),
-                Some(Err(_)) => self.regret = Some(trouble()),
+                Some(Ok(Err(why))) => (self.ffmpeg, self.regret) = (Some(None), Some(why)),
+                Some(Err(_)) => (self.ffmpeg, self.regret) = (Some(None), Some(trouble())),
             }
             self.bringing = None;
             ui.s.animating = true;
-        } else if self.ffmpeg.is_none() && PhotoFormat::ALL[self.format].needs_ffmpeg() {
-            self.ffmpeg = Some((self.tools.find)());
+        } else if let Some(found) = self.finding.as_ref().and_then(Task::poll) {
+            self.finding = None;
+            self.ffmpeg = Some(found.unwrap_or(None));
+            ui.s.animating = true;
+        } else if self.ffmpeg.is_none() && self.finding.is_none() && self.chosen().needs_ffmpeg() {
+            let find = self.tools.find.clone();
+            self.finding = Some(Task::start(waker, move || find()));
         }
     }
-
     /// `Some` closes it, with something to do or without.
     pub fn frame(&mut self, ui: &mut Ui, waker: Waker) -> Option<Option<Go>> {
         if self.check(ui) {
@@ -222,7 +329,7 @@ impl ConvertForm {
         }
         match &self.step {
             Step::Choose => {
-                self.look_after_ffmpeg(ui);
+                self.look_after_ffmpeg(ui, waker);
                 match self.choose(ui)? {
                     Answer::Close => return Some(None),
                     Answer::Convert => self.start(waker),
@@ -249,38 +356,34 @@ impl ConvertForm {
         }
     }
 
-    fn choose(&mut self, ui: &mut Ui) -> Option<Answer> {
+    /// Everything between the title and the buttons.
+    fn height(&self) -> f32 {
         /// Room for what is said about ffmpeg if there is none.
-        const HELP: f32 = 12.0 + LINE + 4.0 + 18.0;
+        const HELP: f32 = 10.0 + LINE + 4.0 + 18.0;
+        let rows = if self.chosen().is_lossy() { 4.0 } else { 2.0 };
+        36.0 + 10.0 + LINE + 10.0 + rows * (ROW + GAP) + 2.0 * (LINE + 2.0) + if self.is_lacking() { HELP } else { 0.0 }
+    }
+
+    fn choose(&mut self, ui: &mut Ui) -> Option<Answer> {
+        const HEAD: f32 = 20.0 + 24.0 + 2.0 + 18.0 + 14.0;
+        const FOOT: f32 = 12.0 + 36.0 + 20.0;
+        if let Some(folder) = self.picked.take() {
+            self.folder = Some(folder);
+        }
         let mut answer = None;
         let what = self.what();
         let chosen = self.format;
         let is_lacking = self.is_lacking();
-        ui.dialog("convert", WIDTH, 272.0 + if is_lacking { HELP } else { 0.0 }, |ui, card| {
+        ui.dialog("convert", WIDE, HEAD + self.height() + FOOT, |ui, card| {
             let (c, t) = (ui.c, ui.t);
             let mut body = card.inset_xy(24.0, 20.0);
             c.text(body.cut_top(24.0, 2.0), tr("다른 형식으로 변환", "Convert to another format"), HEADING, Align::Left, t.text);
             c.text(body.cut_top(18.0, 14.0), &what, SMALL, Align::Left, t.dim);
-            ui.segments("convert-format", body.cut_top(36.0, 12.0), &PhotoFormat::ALL.map(PhotoFormat::label), &mut self.format);
-            let format = PhotoFormat::ALL[self.format];
-            let (same, label) = (self.same(self.format), format.label());
-            let about = match format {
-                PhotoFormat::Jpg => tr("용량이 작습니다. 투명한 곳은 흰색이 됩니다.", "Small files. Transparent areas become white."),
-                PhotoFormat::Png => tr("화질이 그대로지만 용량이 커집니다.", "Keeps the quality, but the files are larger."),
-                PhotoFormat::Webp => tr("용량이 작고, 투명한 곳도 그대로 둡니다.", "Small files that keep transparent areas."),
-            };
-            let skips = match same {
-                0 => tr("같은 폴더에 새 파일로 저장합니다. 원본은 그대로 둡니다.", "New files go to the same folder. The originals stay.").to_string(),
-                _ if same == self.sources.len() => trf!("이미 모두 {label} 파일입니다.", "Already in {label} format."),
-                _ => trf!("이미 {label}인 {same}개는 건너뜁니다. 원본은 그대로 둡니다."; "Skips {} already in {label} format. The originals stay.", many(same as u64, "file")),
-            };
-            for text in [about, tr("촬영 정보와 위치 정보는 빠집니다.", "Camera details and location are not kept."), &skips] {
-                c.text(body.cut_top(LINE, 2.0), text, BODY, Align::Left, t.dim);
-            }
+            // A low window does not have room for all of it.
+            let view = Rect { h: (card.bottom() - FOOT - body.y).max(0.0), ..body };
+            self.rows = ui.scroll_area("convert-rows", view, self.rows, |ui, rows| self.options(ui, rows, is_lacking));
             let mut row = Rect::new(body.x, card.bottom() - 56.0, body.w, 36.0);
             if is_lacking {
-                body.cut_top(10.0, 0.0);
-                self.about_ffmpeg(ui, body);
                 let (wish, label, look) = match self.bringing {
                     Some(_) => (Answer::Stop, tr("받기 취소", "Stop download"), Look::Normal),
                     None => (Answer::Bring, tr("FFmpeg 받기", "Get FFmpeg"), Look::Primary),
@@ -290,7 +393,7 @@ impl ConvertForm {
                 }
             }
             // If it was chosen just now, nobody has looked for ffmpeg yet.
-            let is_possible = same < self.sources.len() && !self.is_lacking();
+            let is_possible = self.same() < self.sources.len() && self.has_tool();
             let yes = tr("변환", "Convert");
             let go = ui.button("convert-yes", row.cut_right(ui.button_width(yes, false).max(92.0), 8.0), None, yes, if is_possible { Look::Primary } else { Look::Normal });
             let close = ui.button("convert-no", row.cut_right(76.0, 0.0), None, tr("취소", "Cancel"), Look::Normal) || ui.key(VK_ESCAPE);
@@ -309,6 +412,55 @@ impl ConvertForm {
         answer
     }
 
+    /// All that can be chosen, and what comes of it. Returns where it ends.
+    fn options(&mut self, ui: &mut Ui, mut body: Rect, is_lacking: bool) -> f32 {
+        let (c, t) = (ui.c, ui.t);
+        ui.segments("convert-format", body.cut_top(36.0, 10.0), &PhotoFormat::ALL.map(PhotoFormat::label), &mut self.format);
+        let format = self.chosen();
+        c.text(body.cut_top(LINE, 10.0), about(format).get(), BODY, Align::Left, t.dim);
+        if format.is_lossy() {
+            choice(ui, "convert-quality", body.cut_top(ROW, GAP), QUALITY, &PhotoQuality::ALL.map(|quality| quality.label().get().to_string()), &mut self.quality);
+        }
+        choice(ui, "convert-size", body.cut_top(ROW, GAP), SIZE, &PhotoResize::ALL.map(PhotoResize::label), &mut self.resize);
+        if format.is_lossy() {
+            choice(ui, "convert-most", body.cut_top(ROW, GAP), MOST, &MaxSize::ALL.map(MaxSize::label), &mut self.max_size);
+        }
+        self.place(ui, body.cut_top(ROW, GAP));
+        let (same, label) = (self.same(), format.label());
+        let skips = match same {
+            0 => tr("새 파일로 저장합니다. 원본은 그대로 둡니다.", "Makes new files. The originals stay.").to_string(),
+            _ if same == self.sources.len() => trf!("이미 {label} 파일입니다. {}", "Already in {label} format. {}", way_out(format).get()),
+            _ => trf!("이미 {label}인 {same}개는 건너뜁니다. 원본은 그대로 둡니다."; "Skips {} already in {label} format. The originals stay.", many(same as u64, "file")),
+        };
+        for text in [CAMERA.get(), &skips] {
+            c.text(body.cut_top(LINE, 2.0), text, BODY, Align::Left, t.dim);
+        }
+        if is_lacking {
+            body.cut_top(10.0, 0.0);
+            self.about_ffmpeg(ui, body.cut_top(LINE + 4.0 + 18.0, 0.0));
+        }
+        body.y
+    }
+
+    /// Where the new files go.
+    fn place(&mut self, ui: &mut Ui, mut row: Rect) {
+        ui.c.text(row.cut_left(LABEL, 0.0), PLACE.get(), BODY, Align::Left, ui.t.dim);
+        let usual = self.sources.first().map(|source| source.folder().to_path_buf());
+        if ui.button("convert-folder", row.cut_right(ui.button_width(CHANGE.get(), false), 8.0), None, CHANGE.get(), Look::Normal) {
+            let (picked, folder) = (self.picked.clone(), self.folder.clone().or(usual.clone()));
+            ui.later(move |hwnd| *picked.borrow_mut() = shell::pick_folder(hwnd, tr("변환한 파일을 저장할 폴더", "Folder for the converted files"), folder.as_deref()));
+        }
+        // Whoever looks into an archive does not see a folder, so it is named.
+        let has_files = self.sources.iter().all(|source| matches!(source, ConvertInput::File(_)));
+        if self.folder.is_some() && ui.icon_button("convert-folder-reset", row.cut_right(34.0, 8.0), icon::CANCEL, tr("처음 폴더로", "Back to the first folder"), true) {
+            self.folder = None;
+        }
+        let path = self.folder.clone().or(usual.filter(|_| !has_files)).map(|folder| folder.to_string_lossy().into_owned());
+        ui.c.text(row, path.as_deref().unwrap_or(BESIDE.get()), BODY, Align::Left, ui.t.text);
+        if let Some(path) = path.filter(|path| ui.c.text_width(path, BODY) > row.w) {
+            ui.tip(id("convert-folder-path"), row, ui.is_over(row), &path);
+        }
+    }
     /// Why it is needed and where it comes from, or how much of it has come.
     fn about_ffmpeg(&self, ui: &mut Ui, mut rows: Rect) {
         const SOURCE: Text = Text("공식 출처 ffmpeg.org", "Official source: ffmpeg.org");
@@ -368,6 +520,7 @@ fn result_lines(outcome: &ConvertOutcome, format: PhotoFormat) -> Vec<String> {
     let count = |count: usize| many(count as u64, "file");
     let lines = [
         (outcome.converted.len(), trf!("{label} 파일 {}개를 만들었습니다.", outcome.converted.len(); "Made {}.", many(outcome.converted.len() as u64, &format!("{label} file")))),
+        (outcome.converted.len(), trf!("용량: {} → {}", "Size: {} → {}", format_size(outcome.source_bytes), format_size(outcome.output_bytes))),
         (outcome.skipped, trf!("이미 {label}인 {}개는 건너뛰었습니다.", outcome.skipped; "Skipped {} already in {label} format.", count(outcome.skipped))),
         (outcome.failed.len(), trf!("{}개는 변환하지 못했습니다.", outcome.failed.len(); "Could not convert {}.", count(outcome.failed.len()))),
     ];
@@ -430,7 +583,9 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use crate::gfx::{self, Canvas, Pixels};
+    use crate::config::Design;
+    use crate::decode::size_of;
+    use crate::gfx::{self, Canvas, Color, Pixels};
     use crate::stream::tests::Folder;
     use crate::theme::LIGHT;
     use crate::ui::{Key, State};
@@ -486,7 +641,9 @@ mod tests {
         assert!(desk.press(Some(VK_RETURN)).is_none() && matches!(desk.2.step, Step::Working(..)));
         assert!(desk.wait().is_none());
         let Step::Done(outcome) = &desk.2.step else { panic!() };
-        assert_eq!(result_lines(outcome, PhotoFormat::Jpg), ["JPG 파일 1개를 만들었습니다.", "이미 JPG인 1개는 건너뛰었습니다.", "1개는 변환하지 못했습니다."]);
+        let length = |name: &str| format_size(folder.0.join(name).metadata().unwrap().len());
+        let sizes = format!("용량: {} → {}", length("a.png"), length("a.jpg"));
+        assert_eq!(result_lines(outcome, PhotoFormat::Jpg), ["JPG 파일 1개를 만들었습니다.", &sizes, "이미 JPG인 1개는 건너뛰었습니다.", "1개는 변환하지 못했습니다."]);
         assert!(folder.0.join("a.jpg").is_file());
         // The list behind it has to show the new one.
         assert!(matches!(desk.press(Some(VK_RETURN)), Some(Some(Go::Reload))));
@@ -508,7 +665,20 @@ mod tests {
     fn look_for(desk: &mut Desk, format: PhotoFormat) {
         desk.2.format = PhotoFormat::ALL.iter().position(|other| *other == format).unwrap();
         desk.press(None);
+        let since = Instant::now();
+        while desk.2.finding.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(2));
+            desk.press(None);
+        }
         desk.press(None);
+    }
+
+    /// Chooses one of several by key.
+    fn choose(desk: &mut Desk, row: &str, at: u64) {
+        desk.1.focus = Some(id(row) ^ (10 + at));
+        assert!(desk.press(Some(VK_SPACE)).is_none());
+        desk.1.focus = None;
     }
 
     fn push(desk: &mut Desk, button: &str) -> Option<Option<Go>> {
@@ -552,7 +722,7 @@ mod tests {
             }
         };
         let mut desk = Desk::new(vec![png.clone()]);
-        desk.2 = ConvertForm::with(vec![png], Tools { find: Arc::new(move || seen.lock().unwrap().clone()), bring: Arc::new(bring) });
+        desk.2 = ConvertForm::with(vec![png.into()], Tools { find: Arc::new(move || seen.lock().unwrap().clone()), bring: Arc::new(bring) });
         // The others do not even ask for it.
         desk.press(None);
         assert!(desk.2.ffmpeg.is_none() && !desk.2.is_lacking());
@@ -608,7 +778,7 @@ mod tests {
         let tools = Tools { find: Arc::new(|| None), bring: Arc::new(bring) };
         for goes_on in [false, true] {
             let mut desk = Desk::new(Vec::new());
-            desk.2 = ConvertForm::with(vec![png.clone()], tools.clone());
+            desk.2 = ConvertForm::with(vec![png.clone().into()], tools.clone());
             look_for(&mut desk, PhotoFormat::Webp);
             push(&mut desk, "convert-ffmpeg");
             let progress = desk.2.bringing.as_ref().unwrap().1.clone();
@@ -625,6 +795,137 @@ mod tests {
             }
             assert!(progress.stop.is_cancelled());
         }
+        gfx::shutdown();
+    }
+
+    /// A slow disk holds up nobody, and nothing is said about ffmpeg before it is clear that there is none.
+    #[test]
+    fn ffmpeg_is_looked_for_outside_of_the_frame() {
+        let (free, asked) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(Vec::new())));
+        let (waits, asks) = (free.clone(), asked.clone());
+        let find = move || {
+            asks.lock().unwrap().push(std::thread::current().id());
+            let _free = waits.lock().unwrap();
+            None
+        };
+        let mut desk = Desk::new(Vec::new());
+        desk.2 = ConvertForm::with(vec![PathBuf::from("a.png").into()], Tools { find: Arc::new(find), bring: Arc::new(|_: &update::Progress| Ok(())) });
+        let held = free.lock().unwrap();
+        choose(&mut desk, "convert-format", 2);
+        for _ in 0..3 {
+            assert!(desk.press(Some(VK_RETURN)).is_none());
+        }
+        assert!(desk.2.finding.is_some() && !desk.2.is_lacking() && !desk.2.has_tool() && matches!(desk.2.step, Step::Choose));
+        drop(held);
+        look_for(&mut desk, PhotoFormat::Webp);
+        assert!(desk.2.is_lacking() && asked.lock().unwrap().len() == 1 && asked.lock().unwrap()[0] != std::thread::current().id());
+        gfx::shutdown();
+    }
+
+    /// From a JPG file to a smaller one in another folder.
+    #[test]
+    fn what_is_chosen_is_what_is_made() {
+        let (folder, other) = (Folder::new("convert-form-small"), Folder::new("convert-form-other"));
+        let data = {
+            let _imaging = ImagingThread::new();
+            gfx::jpeg(&Pixels { width: 400, height: 300, data: vec![200; 400 * 300 * 4] }, 0.9).unwrap()
+        };
+        let jpg = folder.write("a.jpg", &data);
+        let mut desk = Desk::new(vec![jpg.clone()]);
+        // By itself there is nothing to do.
+        choose(&mut desk, "convert-format", 0);
+        assert!(desk.press(Some(VK_RETURN)).is_none() && matches!(desk.2.step, Step::Choose) && desk.2.same() == 1);
+        choose(&mut desk, "convert-size", 2);
+        choose(&mut desk, "convert-quality", 3);
+        choose(&mut desk, "convert-most", 4);
+        let plan = desk.2.plan();
+        assert_eq!((plan.resize, plan.quality, plan.max_size, desk.2.same()), (PhotoResize::Percent(50), PhotoQuality::Small, MaxSize(Some(2)), 0));
+        // The dialog of Windows comes after the frame. This is what it leaves behind.
+        push(&mut desk, "convert-folder");
+        assert_eq!(desk.1.later.len(), 1);
+        *desk.2.picked.borrow_mut() = Some(other.0.clone());
+        desk.press(None);
+        assert_eq!(desk.2.folder.as_ref(), Some(&other.0));
+        desk.1.focus = None;
+        assert!(desk.press(Some(VK_RETURN)).is_none() && desk.wait().is_none());
+        let Step::Done(outcome) = &desk.2.step else { panic!() };
+        assert_eq!((outcome.converted.as_slice(), outcome.source_bytes), (&[other.0.join("a.jpg")][..], data.len() as u64));
+        assert_eq!(size_of(&std::fs::read(other.0.join("a.jpg")).unwrap()), Some((200, 150)));
+        assert!(std::fs::read(&jpg).unwrap() == data && std::fs::read_dir(&folder.0).unwrap().count() == 1);
+
+        // Whoever changes their mind gets it next to the original.
+        let mut desk = Desk::new(vec![jpg]);
+        *desk.2.picked.borrow_mut() = Some(other.0.clone());
+        desk.press(None);
+        push(&mut desk, "convert-folder-reset");
+        assert!(desk.2.folder.is_none());
+        gfx::shutdown();
+    }
+
+    /// In both designs, for every format, with ffmpeg and without it, and in a window that is too low for all of it.
+    #[test]
+    fn everything_has_its_place() {
+        let tools = |there: bool| Tools { find: Arc::new(move || there.then(|| r"C:\tools\ffmpeg.exe".into())), bring: Arc::new(|_: &update::Progress| Ok(())) };
+        for (design, (width, height)) in [Design::Default, Design::Classic].into_iter().flat_map(|design| [(640.0, 560.0), (620.0, 300.0)].map(|size| (design, size))) {
+            for (format, has_tool) in [(PhotoFormat::Jpg, true), (PhotoFormat::Png, true), (PhotoFormat::Webp, true), (PhotoFormat::Webp, false)] {
+                let mut desk = Desk::new(Vec::new());
+                desk.0 = Canvas::offscreen(width, height, 1.0).unwrap();
+                desk.1.style = design.style();
+                desk.2 = ConvertForm::with(vec![PathBuf::from("a.heic").into(), PathBuf::from("b.jpg").into()], tools(has_tool));
+                look_for(&mut desk, format);
+                // Those frames were drawn onto nothing, which is said at the end of the next one.
+                desk.0.begin(Color::BLACK);
+                let _ = desk.0.end(false);
+                for _ in 0..40 {
+                    (desk.1.time, desk.1.dt) = (desk.1.time + 0.05, 0.05);
+                    desk.0.begin(Color::BLACK);
+                    desk.press(None);
+                    desk.0.end(false).unwrap();
+                }
+                // The card is exactly as high as what is on it.
+                assert!((desk.2.rows - desk.2.height()).abs() < 0.5, "{format:?}: {} instead of {}", desk.2.rows, desk.2.height());
+                assert_eq!(desk.2.is_lacking(), !has_tool);
+                let pixels = desk.0.read_pixels().unwrap();
+                let card = |x: f32, y: f32| pixels.data[((y as u32 * pixels.width + x as u32) * 4) as usize];
+                assert!(card(width / 2.0 - WIDE / 2.0 + 8.0, height / 2.0) > 200 && card(4.0, 4.0) < 60, "{format:?}");
+            }
+        }
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn everything_can_be_read_in_both_languages() {
+        let c = Canvas::offscreen(100.0, 100.0, 1.0).unwrap();
+        let fits = |text: &str, font, room: f32| {
+            let width = c.text_width(text, font);
+            assert!(width <= room, "{text}: {width} of {room}");
+        };
+        let both = |text: Text| [text.0, text.1];
+        let (whole, row) = (WIDE - 48.0, WIDE - 48.0 - LABEL);
+        // The frame around them takes three on each side, and there is some space between two of them.
+        let cell = |count: usize| (row - 6.0) / count as f32 - 4.0;
+        for text in [QUALITY, SIZE, MOST, PLACE].into_iter().flat_map(both) {
+            fits(text, BODY, LABEL - 6.0);
+        }
+        for text in PhotoQuality::ALL.map(PhotoQuality::label).into_iter().flat_map(both) {
+            fits(text, STRONG, cell(4));
+        }
+        for text in PhotoResize::ALL.map(PhotoResize::label).iter().map(String::as_str).chain(["Original"]) {
+            fits(text, STRONG, cell(6));
+        }
+        for text in MaxSize::ALL.map(MaxSize::label).iter().map(String::as_str).chain(["No limit"]) {
+            fits(text, STRONG, cell(5));
+        }
+        for (place, change) in both(BESIDE).into_iter().zip(both(CHANGE)) {
+            fits(place, BODY, row - c.text_width(change, STRONG) - 32.0 - 8.0);
+        }
+        for text in PhotoFormat::ALL.map(about).into_iter().chain([CAMERA]).flat_map(both) {
+            fits(text, BODY, whole);
+        }
+        for text in PhotoFormat::ALL.map(way_out).into_iter().flat_map(both) {
+            fits(&format!("Already in WebP format. {text}"), BODY, whole);
+        }
+        drop(c);
         gfx::shutdown();
     }
 
