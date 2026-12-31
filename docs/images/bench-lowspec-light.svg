@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 612" width="880" height="612" role="img" aria-labelledby="title desc">
 <title id="title">저사양 PC의 도봉집 속도와 크기 비교</title>
-<desc id="desc">2코어 N100, 메모리 4GB, Windows 10 가상 PC에서 Silesia(211.9MB)를 보통 단계로 압축하고 푼 시간과 압축한 크기. ZIP 압축: B 1.95초 69.2MB(32.7%), 도봉집 Full 2.19초 68.9MB(32.5%), 도봉집 Lite 12.3초 65.9MB(31.1%), 7-Zip 26.06 14.3초 65.6MB(31.0%), N 14.4초 65.6MB(31.0%). ZIP 풀기: 7-Zip 26.06 1.23초, 도봉집 Full 1.32초, B 1.88초, 도봉집 Lite 1.93초, N 2.17초. 7z 압축(logs 67.1MB): B 34.4초 11.6MB(17.3%), 도봉집 Full 35.7초 11.6MB(17.4%), 도봉집 Lite 35.7초 11.6MB(17.4%), 7-Zip 26.06 35.8초 11.6MB(17.4%), N 36.1초 11.6MB(17.4%).</desc>
+<desc id="desc">도봉집 2.0.0, 2026-12-31. 2코어 N100, 메모리 4GB, Windows 10 가상 PC에서 Silesia(211.9MB)를 보통 단계로 압축하고 푼 시간과 압축한 크기. ZIP 압축: B 1.99초 69.2MB(32.7%), 도봉집 Full 2.31초 68.9MB(32.5%), 도봉집 Lite 12.6초 65.9MB(31.1%), N 14.7초 65.6MB(31.0%), 7-Zip 14.8초 65.6MB(31.0%). ZIP 풀기: 도봉집 Full 1.40초, 도봉집 Lite 1.99초, B 2.00초, 7-Zip 2.10초, N 2.14초. 7z 압축(logs 67.1MB): B 39.8초 11.6MB(17.3%), 도봉집 Full 40.0초 11.6MB(17.4%), 도봉집 Lite 40.0초 11.6MB(17.4%), 7-Zip 41.8초 11.6MB(17.4%), N 49.2초 11.6MB(17.4%).</desc>
 <style>
 text{font-family:'Pretendard', 'Pretendard Variable', 'Malgun Gothic', 'Apple SD Gothic Neo', 'Segoe UI', sans-serif;fill:#13201B}
 .t{font-size:23px;font-weight:700}
@@ -87,88 +87,89 @@ text{font-family:'Pretendard', 'Pretendard Variable', 'Malgun Gothic', 'Apple SD
 <text x="24" y="44" class="t">저사양 PC에서 잰 시간</text>
 <text x="24" y="70" class="s">2코어 N100 · 4GB · Win10 VM</text>
 <text x="24" y="91" class="s">Silesia 211.9MB · '보통' 단계</text>
+<text x="24" y="112" class="s">도봉집 2.0.0 · 2026-12-31</text>
 <g transform="translate(450 0)">
 <rect x=".5" y=".5" width="429" height="255" rx="18" class="card"/>
 <text x="24" y="39" class="h">ZIP 압축<tspan dx="10" class="s">↓ 짧을수록 빠름</tspan></text>
 <text x="406" y="39" class="s e">크기</text>
 <text x="24" y="81.5" class="n">B</text>
-<rect x="122" y="68" width="13.81" height="16" rx="5.00" class="other"/>
-<text x="143.8" y="81.5" class="v">1.95초</text>
+<rect x="122" y="68" width="13.71" height="16" rx="5.00" class="other"/>
+<text x="143.7" y="81.5" class="v">1.99초</text>
 <text x="354" y="81.5" class="z e">69.2MB</text>
 <text x="406" y="81.5" class="s e">32.7%</text>
 <text x="24" y="117.5" class="n b">도봉집 Full</text>
-<rect x="122" y="104" width="15.51" height="16" rx="5.00" fill="url(#full)"/>
-<text x="145.5" y="117.5" class="v g">2.19초</text>
+<rect x="122" y="104" width="15.92" height="16" rx="5.00" fill="url(#full)"/>
+<text x="145.9" y="117.5" class="v g">2.31초</text>
 <text x="354" y="117.5" class="z e">68.9MB</text>
 <text x="406" y="117.5" class="s e">32.5%</text>
 <text x="24" y="153.5" class="n b">도봉집 Lite</text>
-<rect x="122" y="140" width="87.13" height="16" rx="5.00" class="lite"/>
-<text x="217.1" y="153.5" class="v">12.3초</text>
+<rect x="122" y="140" width="86.84" height="16" rx="5.00" class="lite"/>
+<text x="216.8" y="153.5" class="v">12.6초</text>
 <text x="354" y="153.5" class="z e">65.9MB</text>
 <text x="406" y="153.5" class="s e">31.1%</text>
-<text x="24" y="189.5" class="n">7-Zip 26.06</text>
-<rect x="122" y="176" width="101.29" height="16" rx="5.00" class="other"/>
-<text x="231.3" y="189.5" class="v">14.3초</text>
+<text x="24" y="189.5" class="n">N</text>
+<rect x="122" y="176" width="101.31" height="16" rx="5.00" class="other"/>
+<text x="231.3" y="189.5" class="v">14.7초</text>
 <text x="354" y="189.5" class="z e">65.6MB</text>
 <text x="406" y="189.5" class="s e">31.0%</text>
-<text x="24" y="225.5" class="n">N</text>
+<text x="24" y="225.5" class="n">7-Zip</text>
 <rect x="122" y="212" width="102.00" height="16" rx="5.00" class="other"/>
-<text x="232.0" y="225.5" class="v">14.4초</text>
+<text x="232.0" y="225.5" class="v">14.8초</text>
 <text x="354" y="225.5" class="z e">65.6MB</text>
 <text x="406" y="225.5" class="s e">31.0%</text>
 </g>
 <g transform="translate(0 276)">
 <rect x=".5" y=".5" width="429" height="255" rx="18" class="card"/>
 <text x="24" y="39" class="h">ZIP 풀기<tspan dx="10" class="s">↓ 짧을수록 빠름</tspan></text>
-<text x="24" y="81.5" class="n">7-Zip 26.06</text>
-<rect x="122" y="68" width="119.04" height="16" rx="5.00" class="other"/>
-<text x="249.0" y="81.5" class="v">1.23초</text>
-<text x="24" y="117.5" class="n b">도봉집 Full</text>
-<rect x="122" y="104" width="127.75" height="16" rx="5.00" fill="url(#full)"/>
-<text x="257.7" y="117.5" class="v g">1.32초</text>
+<text x="24" y="81.5" class="n b">도봉집 Full</text>
+<rect x="122" y="68" width="137.38" height="16" rx="5.00" fill="url(#full)"/>
+<text x="267.4" y="81.5" class="v g">1.40초</text>
+<text x="24" y="117.5" class="n b">도봉집 Lite</text>
+<rect x="122" y="104" width="195.28" height="16" rx="5.00" class="lite"/>
+<text x="325.3" y="117.5" class="v">1.99초</text>
 <text x="24" y="153.5" class="n">B</text>
-<rect x="122" y="140" width="181.94" height="16" rx="5.00" class="other"/>
-<text x="311.9" y="153.5" class="v">1.88초</text>
-<text x="24" y="189.5" class="n b">도봉집 Lite</text>
-<rect x="122" y="176" width="186.78" height="16" rx="5.00" class="lite"/>
-<text x="316.8" y="189.5" class="v">1.93초</text>
+<rect x="122" y="140" width="196.26" height="16" rx="5.00" class="other"/>
+<text x="326.3" y="153.5" class="v">2.00초</text>
+<text x="24" y="189.5" class="n">7-Zip</text>
+<rect x="122" y="176" width="206.07" height="16" rx="5.00" class="other"/>
+<text x="336.1" y="189.5" class="v">2.10초</text>
 <text x="24" y="225.5" class="n">N</text>
 <rect x="122" y="212" width="210.00" height="16" rx="5.00" class="other"/>
-<text x="340.0" y="225.5" class="v">2.17초</text>
+<text x="340.0" y="225.5" class="v">2.14초</text>
 </g>
 <g transform="translate(450 276)">
 <rect x=".5" y=".5" width="429" height="255" rx="18" class="card"/>
 <text x="24" y="39" class="h">7z 압축<tspan dx="10" class="s">logs 67.1MB · ↓ 짧을수록 빠름</tspan></text>
 <text x="406" y="39" class="s e">크기</text>
 <text x="24" y="81.5" class="n">B</text>
-<rect x="122" y="68" width="97.20" height="16" rx="5.00" class="other"/>
-<text x="227.2" y="81.5" class="v">34.4초</text>
+<rect x="122" y="68" width="82.51" height="16" rx="5.00" class="other"/>
+<text x="212.5" y="81.5" class="v">39.8초</text>
 <text x="354" y="81.5" class="z e">11.6MB</text>
 <text x="406" y="81.5" class="s e">17.3%</text>
 <text x="24" y="117.5" class="n b">도봉집 Full</text>
-<rect x="122" y="104" width="100.87" height="16" rx="5.00" fill="url(#full)"/>
-<text x="230.9" y="117.5" class="v g">35.7초</text>
+<rect x="122" y="104" width="82.93" height="16" rx="5.00" fill="url(#full)"/>
+<text x="212.9" y="117.5" class="v g">40.0초</text>
 <text x="354" y="117.5" class="z e">11.6MB</text>
 <text x="406" y="117.5" class="s e">17.4%</text>
 <text x="24" y="153.5" class="n b">도봉집 Lite</text>
-<rect x="122" y="140" width="100.87" height="16" rx="5.00" class="lite"/>
-<text x="230.9" y="153.5" class="v">35.7초</text>
+<rect x="122" y="140" width="82.93" height="16" rx="5.00" class="lite"/>
+<text x="212.9" y="153.5" class="v">40.0초</text>
 <text x="354" y="153.5" class="z e">11.6MB</text>
 <text x="406" y="153.5" class="s e">17.4%</text>
-<text x="24" y="189.5" class="n">7-Zip 26.06</text>
-<rect x="122" y="176" width="101.15" height="16" rx="5.00" class="other"/>
-<text x="231.2" y="189.5" class="v">35.8초</text>
+<text x="24" y="189.5" class="n">7-Zip</text>
+<rect x="122" y="176" width="86.66" height="16" rx="5.00" class="other"/>
+<text x="216.7" y="189.5" class="v">41.8초</text>
 <text x="354" y="189.5" class="z e">11.6MB</text>
 <text x="406" y="189.5" class="s e">17.4%</text>
 <text x="24" y="225.5" class="n">N</text>
 <rect x="122" y="212" width="102.00" height="16" rx="5.00" class="other"/>
-<text x="232.0" y="225.5" class="v">36.1초</text>
+<text x="232.0" y="225.5" class="v">49.2초</text>
 <text x="354" y="225.5" class="z e">11.6MB</text>
 <text x="406" y="225.5" class="s e">17.4%</text>
 </g>
 <g transform="translate(0 552)">
 <rect x=".5" y=".5" width="879" height="59" rx="18" class="card"/>
-<text x="440" y="26" class="s m">기본 단계('알아서') Silesia ZIP 압축: 도봉집 Full 1.85초, Lite 2.88초 · 작은 파일 4,000개 '보통' 압축: Full 0.29초 (B 0.55초)</text>
+<text x="440" y="26" class="s m">기본 단계('알아서') Silesia ZIP 압축: 도봉집 Full 1.94초, Lite 3.00초 · 작은 파일 4,000개 '보통' 압축: Full 0.38초 (B 0.76초)</text>
 <text x="440" y="46" class="s m">Proxmox 가상 PC(2코어 · 4GB · SSD · 백신 켜짐)에서 CLI로 잰 값 · 막대의 눈금은 그래프마다 다름 · 크기의 %는 원본이 100%</text>
 </g>
 </svg>
