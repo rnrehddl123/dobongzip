@@ -1,7 +1,7 @@
 //! Looks for a name inside of all archives in a folder. None of them is unpacked: only their lists are read, on threads of their own, and
 //! what is found shows up while they are still at it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use dz_engine::lang::{many, tr, Text};
-use dz_engine::names::{self, VolumeSet};
+use dz_engine::names;
 use dz_engine::streams::{lock, Control};
 use dz_engine::trf;
 use dz_engine::util::{cpu_count, disk_info, format_count, format_size, is_remote};
@@ -241,7 +241,7 @@ impl Errand {
             }
             let Ok(entries) = std::fs::read_dir(&folder) else { continue };
             let mut archives = Vec::new();
-            let mut cloud_archives = Vec::new();
+            let mut in_cloud = HashSet::new();
             let mut siblings: HashMap<String, bool> = HashMap::new();
             for entry in entries.flatten() {
                 if self.stop.is_set() {
@@ -255,59 +255,46 @@ impl Errand {
                 if !file_type.is_dir() {
                     siblings.insert(name.to_lowercase(), local_file);
                 }
-                if attrs & HIDDEN_OR_SYSTEM != 0 {
+                // Links are left out, to files as well as to folders, so nobody goes around in circles.
+                if attrs & HIDDEN_OR_SYSTEM != 0 || file_type.is_symlink() {
                     continue;
                 }
                 let path = entry.path();
                 if file_type.is_dir() {
-                    // Links are none, so nobody goes around in circles. Cloud folders are skipped so read_dir never hydrates them.
+                    // Cloud folders are skipped so read_dir never hydrates them.
                     if self.subfolders && !is_in_cloud(attrs) {
                         folders.push_back(path);
                     }
                 } else if kind_of(&name) == Kind::Archive {
                     if is_in_cloud(attrs) {
-                        cloud_archives.push(path);
-                    } else if file_type.is_symlink() {
-                        // Only follow a symlink when its target is confirmed to be a local file.
-                        let target_local = path.metadata().is_ok_and(|m| m.is_file() && !is_in_cloud(m.file_attributes()));
-                        if target_local {
-                            siblings.insert(name.to_lowercase(), true);
-                            archives.push(path);
-                        }
-                    } else {
-                        archives.push(path);
+                        in_cloud.insert(path.clone());
                     }
+                    archives.push(path);
                 }
             }
             if self.stop.is_set() {
                 return;
             }
-            let dedup = |mut list: Vec<PathBuf>| -> Vec<PathBuf> {
-                list.sort_by_cached_key(|path| names::sort_key(&name_of(path)));
-                // Of all volumes, only those of RAR look like archives that have nothing to do with each other.
-                if list.iter().any(|path| name_of(path).to_lowercase().contains(".part")) {
-                    list = names::distinct_archives(&list);
-                }
-                list
-            };
-            let archives = dedup(archives);
-            let cloud_archives = dedup(cloud_archives);
-            let total = archives.len() + cloud_archives.len();
-            if total > 0 {
-                self.tell(News::More(total));
+            archives.sort_by_cached_key(|path| names::sort_key(&name_of(path)));
+            // Of all volumes, only those of RAR look like archives that have nothing to do with each other. Some of them may be in the cloud
+            // and others not, but they are still one archive.
+            if archives.iter().any(|path| name_of(path).to_lowercase().contains(".part")) {
+                archives = names::distinct_archives(&archives);
             }
-            for _ in cloud_archives {
-                if self.stop.is_set() {
-                    return;
-                }
-                self.tell(News::Checked(Err(Skip::Cloud)));
+            if !archives.is_empty() {
+                self.tell(News::More(archives.len()));
             }
             let siblings = Arc::new(siblings);
             for archive in archives {
                 if self.stop.is_set() {
                     return;
                 }
-                let _ = queue.send((archive, siblings.clone()));
+                if in_cloud.contains(&archive) {
+                    self.tell(News::Checked(Err(Skip::Cloud)));
+                } else {
+                    // If only another volume is in the cloud, that comes out before any of them is opened.
+                    let _ = queue.send((archive, siblings.clone()));
+                }
             }
         }
     }
@@ -319,6 +306,7 @@ impl Errand {
         }
         let parent = path.parent().map(Path::to_path_buf);
         let cloud_blocked = Arc::new(AtomicBool::new(false));
+        // Reading a single byte of a cloud file would download all of it. This is asked about every volume before any of them is opened.
         let allow_file = {
             let siblings = siblings.clone();
             let cloud_blocked = cloud_blocked.clone();
@@ -330,10 +318,6 @@ impl Errand {
                 allowed
             })
         };
-        // Reading a single byte of a cloud file would download all of it.
-        if VolumeSet::find(path).parts.iter().any(|part| !allow_file(part)) {
-            return Some(Err(Skip::Cloud));
-        }
         let control = self.stop.admit()?;
         let options = OpenOptions {
             usual_code_page: self.code_page,
@@ -817,6 +801,7 @@ impl ArchiveSearch {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::time::{Duration, Instant};
 
     use dz_engine::create::Kind as Format;
@@ -986,6 +971,33 @@ mod tests {
             dir.write(&format!("x.part{number}.rar"), "x");
         }
         assert_eq!(look(&dir, false, "도봉산").found.total, 2);
+    }
+
+    /// Whichever volumes are in the cloud, it is one archive that is skipped once, and nobody opens any of them.
+    #[test]
+    fn volumes_of_rar_that_are_partly_in_the_cloud_count_once() {
+        for away in [&[1][..], &[2], &[3], &[1, 3], &[2, 3], &[1, 2, 3]] {
+            let dir = Temp::new("search-mixed-rar");
+            let volumes = [1, 2, 3].map(|number| dir.write(&format!("x.part{number}.rar"), "x"));
+            away.iter().for_each(|number| put_in_cloud(&volumes[number - 1]));
+            // Whoever tried to open one of these would fail, and it would count as broken.
+            let _held = volumes.each_ref().map(|path| std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap());
+            let search = look(&dir, false, "도봉산");
+            assert_eq!((search.found.skipped, search.found.checked, search.found.total), ([0, 0, 1, 0], 1, 1), "{away:?}");
+        }
+    }
+
+    /// Neither is it looked into, nor does it count as one in the cloud.
+    #[test]
+    fn a_link_to_an_archive_is_left_out() {
+        let dir = Temp::new("search-file-link");
+        let zip = dir.pack(&[dir.write("도봉산.txt", "x")], "a.zip", Format::Zip, |_| {});
+        // Not everybody may make such links.
+        if std::os::windows::fs::symlink_file(&zip, dir.0.join("link.zip")).is_ok() {
+            let search = look(&dir, false, "도봉산");
+            assert_eq!(found(&search), pairs(&[("a.zip", "도봉산.txt")]));
+            assert_eq!((search.found.all_skipped(), search.found.total), (0, 1));
+        }
     }
 
     /// The extension does not say so, but it is a compressed tar.

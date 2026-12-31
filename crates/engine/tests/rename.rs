@@ -312,3 +312,20 @@ fn non_ascii_zip_item_comments_are_not_corrupted() {
     assert_eq!(comments[1].2, "도봉산".as_bytes());
     assert_eq!(comments[2].2, b"plain ascii");
 }
+
+/// 7-Zip would only keep what is in front of the first NUL of a comment.
+#[test]
+fn zip_item_comments_with_a_nul_are_not_cut_off() {
+    let dir = TempDir::new("rename-nul-comment");
+    for (number, comment) in [&b"before\0after"[..], b"\0leading"].into_iter().enumerate() {
+        let entry = RawEntry { comment, ..RawEntry::new(b"a/b.txt", b"hello") };
+        let path = dir.write(&format!("{number}.zip"), RawZip::default().add(entry).build());
+        let original = fs::read(&path).unwrap();
+        assert_eq!(made_by_and_comment(&original)[0].2, comment);
+        for (entry, name) in [(Entry::File(0), "c.txt"), (folder("a"), "c")] {
+            assert!(reason(change(open(&path).unwrap(), &entry, name)).contains("설명"), "{comment:?}");
+            assert!(fs::read(&path).unwrap() == original, "{comment:?}");
+        }
+    }
+    assert_eq!(dir.files(), ["0.zip", "1.zip"]);
+}

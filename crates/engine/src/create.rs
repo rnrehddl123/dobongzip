@@ -1279,7 +1279,7 @@ pub fn rename(archive: Archive, entry: &Entry, name: &str, progress: &Arc<Progre
         return Err(Error::Other(tr("다른 프로그램이 옛 방식(ZipCrypto)으로 암호화한 파일이라 이름을 바꾸면 암호를 확인할 수 없게 됩니다. 압축파일을 바꾸지 않았습니다.", "Another program has encrypted this with the old method (ZipCrypto) in a way that its password could not be checked any more under another name. The archive was not changed.").into()));
     }
     if kind == Kind::Zip && loses_non_ascii_comment(&archive, &named.items) {
-        return Err(Error::Other(tr("이 ZIP 항목에 한글이나 이모지 같은 설명이 들어 있어 이름을 바꾸면 설명이 깨집니다. 압축파일을 바꾸지 않았습니다.", "This ZIP item has a non-ASCII comment that would be corrupted when renaming it. The archive was not changed.").into()));
+        return Err(Error::Other(tr("이 ZIP 항목의 설명에 한글, 이모지나 특수 문자가 들어 있어 이름을 바꾸면 설명이 깨집니다. 압축파일을 바꾸지 않았습니다.", "This ZIP item has a comment with non-ASCII or special characters that would be corrupted when renaming it. The archive was not changed.").into()));
     }
     let mut renamed: HashMap<u32, Renamed> = named.items.iter().map(|item| (item.index, Renamed::new(&archive, item, named.renamed(&item.path, name)))).collect();
     let options = CreateOptions {
@@ -1321,16 +1321,17 @@ fn loses_password_check(archive: &Archive, items: &[&Item]) -> bool {
 }
 
 /// 7-Zip drops the UTF-8 flag when rewriting a ZIP item whose new name is ASCII, corrupting non-ASCII item comments
-/// (emojis turn into underscores, accented letters lose diacritics, Korean turns into the system code page).
+/// (emojis turn into underscores, accented letters lose diacritics, Korean turns into the system code page). Any comment ends for it at
+/// the first NUL.
 fn loses_non_ascii_comment(archive: &Archive, items: &[&Item]) -> bool {
-    let raw_comments: Option<Vec<bool>> = archive.zip_directory().map(|dir| dir.entries().map(|entry| !entry.comment.is_ascii()).collect());
+    let raw_comments: Option<Vec<bool>> = archive.zip_directory().map(|dir| dir.entries().map(|entry| entry.comment.iter().any(|b| *b == 0 || !b.is_ascii())).collect());
     items.iter().any(|item| {
         if let Some(comments) = &raw_comments {
-            if let Some(&has_non_ascii) = comments.get(item.index as usize) {
-                return has_non_ascii;
+            if let Some(&is_lost) = comments.get(item.index as usize) {
+                return is_lost;
             }
         }
-        archive.property(item.index, pid::COMMENT).as_string().is_some_and(|text| !text.is_ascii())
+        archive.property(item.index, pid::COMMENT).as_string().is_some_and(|text| !text.is_ascii() || text.contains('\0'))
     })
 }
 

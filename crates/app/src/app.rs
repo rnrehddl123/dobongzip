@@ -3326,109 +3326,114 @@ mod tests {
     /// The list is read again after that, still shows the same folder, and what has another name is selected in it.
     #[test]
     fn what_has_a_new_name_is_selected_again() {
-        let _com = shell::ShellThread::new();
-        let dir = Temp::new("app-rename");
-        let files = [dir.write("모음/a.txt", "a"), dir.write("모음/b.txt", "b"), dir.write("모음/속/c.txt", "c")];
-        let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
-        for (archive, kind) in [("x.zip", Format::Zip), ("x.7z", Format::SevenZip)] {
-            let path = dir.pack(&[files[0].parent().unwrap().to_path_buf()], archive, kind, |_| {});
-            let mut app = App::new(Start::Home, Config::default(), Waker::none());
-            (app.start, app.has_looked) = (None, true);
-            app.ask_no_more();
-            let mut state = State::default();
-            // Does something and waits until nothing is on its way any more. Returns whether a toast appeared during the work.
-            let mut perform = |app: &mut App, go: Go| -> bool {
-                let mut go = Some(go);
-                let mut saw_toast = false;
-                until(|| {
-                    (state.time, state.dt) = (state.time + 0.02, 0.02);
-                    c.begin(Color::BLACK);
-                    let mut ui = Ui::begin(&c, DARK, &mut state);
-                    if let Some(go) = go.take() {
-                        app.perform(&mut ui, go);
+        // Opening an archive is written down, and other tests look at everything in the registry of this process meanwhile.
+        crate::setup::tests::with_own_registry(|_| {
+            let _com = shell::ShellThread::new();
+            crate::portable::tests::with_portable(b"", |_| {
+                let dir = Temp::new("app-rename");
+                let files = [dir.write("모음/a.txt", "a"), dir.write("모음/b.txt", "b"), dir.write("모음/속/c.txt", "c")];
+                let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+                for (archive, kind) in [("x.zip", Format::Zip), ("x.7z", Format::SevenZip)] {
+                    let path = dir.pack(&[files[0].parent().unwrap().to_path_buf()], archive, kind, |_| {});
+                    let mut app = App::new(Start::Home, Config::default(), Waker::none());
+                    (app.start, app.has_looked) = (None, true);
+                    app.ask_no_more();
+                    let mut state = State::default();
+                    // Does something and waits until nothing is on its way any more. Returns whether a toast appeared during the work.
+                    let mut perform = |app: &mut App, go: Go| -> bool {
+                        let mut go = Some(go);
+                        let mut saw_toast = false;
+                        until(|| {
+                            (state.time, state.dt) = (state.time + 0.02, 0.02);
+                            c.begin(Color::BLACK);
+                            let mut ui = Ui::begin(&c, DARK, &mut state);
+                            if let Some(go) = go.take() {
+                                app.perform(&mut ui, go);
+                            }
+                            app.frame(&mut ui);
+                            saw_toast |= app.toast.is_some();
+                            ui.end();
+                            c.end(false).unwrap();
+                            app.loading.is_none() && app.work.is_none() && !app.outdated
+                        });
+                        saw_toast
+                    };
+                    perform(&mut app, Go::Path(path.clone()));
+                    let folder = app.shelf.as_ref().unwrap().place.tree().find("모음").unwrap();
+                    perform(&mut app, Go::Inside(folder));
+                    let shown = |app: &App| {
+                        let content = &app.shelf.as_ref().unwrap().content;
+                        (content.tree.path(content.folder), content.chosen.iter().map(|node| content.tree.path(*node)).collect::<Vec<_>>())
+                    };
+                    let a = open_place(&path);
+                    let Place::Archive(bundle) = &a else { panic!() };
+                    let a = bundle.info.items.iter().find(|item| item.path == "모음/a.txt").unwrap().index;
+                    for (entry, name) in [(Entry::File(a), "z.txt"), (Entry::Folder("모음/속".into()), "새 폴더")] {
+                        let saw_toast = perform(&mut app, Go::Rename(entry, name.into()));
+                        assert_eq!(
+                            (app.dialog.is_none(), saw_toast),
+                            (true, true),
+                            "rename failed or toast missed for {archive} ({name}): dialog={}",
+                            app.dialog.is_some()
+                        );
+                        assert_eq!(shown(&app), ("모음".to_string(), vec![format!("모음/{name}")]), "{archive}");
                     }
-                    app.frame(&mut ui);
-                    saw_toast |= app.toast.is_some();
-                    ui.end();
-                    c.end(false).unwrap();
-                    app.loading.is_none() && app.work.is_none() && !app.outdated
-                });
-                saw_toast
-            };
-            perform(&mut app, Go::Path(path.clone()));
-            let folder = app.shelf.as_ref().unwrap().place.tree().find("모음").unwrap();
-            perform(&mut app, Go::Inside(folder));
-            let shown = |app: &App| {
-                let content = &app.shelf.as_ref().unwrap().content;
-                (content.tree.path(content.folder), content.chosen.iter().map(|node| content.tree.path(*node)).collect::<Vec<_>>())
-            };
-            let a = open_place(&path);
-            let Place::Archive(bundle) = &a else { panic!() };
-            let a = bundle.info.items.iter().find(|item| item.path == "모음/a.txt").unwrap().index;
-            for (entry, name) in [(Entry::File(a), "z.txt"), (Entry::Folder("모음/속".into()), "새 폴더")] {
-                let saw_toast = perform(&mut app, Go::Rename(entry, name.into()));
-                assert_eq!(
-                    (app.dialog.is_none(), saw_toast),
-                    (true, true),
-                    "rename failed or toast missed for {archive} ({name}): dialog={}",
-                    app.dialog.is_some()
-                );
-                assert_eq!(shown(&app), ("모음".to_string(), vec![format!("모음/{name}")]), "{archive}");
-            }
-            let tree = open_place(&path).tree().clone();
-            assert!(["모음/z.txt", "모음/b.txt", "모음/새 폴더/c.txt"].iter().all(|path| (0..tree.nodes.len() as u32).any(|node| tree.path(node) == *path)));
-            // Somebody else was faster with that name.
-            let before = std::fs::read(&path).unwrap();
-            perform(&mut app, Go::Rename(Entry::Folder("모음/새 폴더".into()), "B.TXT".into()));
-            assert!(matches!(&app.dialog, Some(Dialog::Notice { text, .. }) if text.contains("이미")) && app.renamed.is_none());
-            assert!(std::fs::read(&path).unwrap() == before);
-            assert_eq!(shown(&app), ("모음".to_string(), vec!["모음/새 폴더".to_string()]), "{archive}");
-        }
-
-        // M1 regression: renaming A/a.txt -> b.txt during search must select ONLY A/b.txt (never B/b.txt),
-        // and renaming it out of the search filter must not select any unrelated entry.
-        let a_file = dir.write("검색/A/a.txt", "a");
-        let _b_file = dir.write("검색/B/b.txt", "b");
-        let search_zip = dir.pack(&[a_file.parent().unwrap().parent().unwrap().to_path_buf()], "search-rename.zip", Format::Zip, |_| {});
-        let mut app = App::new(Start::Home, Config::default(), Waker::none());
-        (app.start, app.has_looked) = (None, true);
-        app.ask_no_more();
-        let mut state = State::default();
-        let mut perform = |app: &mut App, go: Go| {
-            let mut go = Some(go);
-            until(|| {
-                (state.time, state.dt) = (state.time + 0.02, 0.02);
-                c.begin(Color::BLACK);
-                let mut ui = Ui::begin(&c, DARK, &mut state);
-                if let Some(go) = go.take() {
-                    app.perform(&mut ui, go);
+                    let tree = open_place(&path).tree().clone();
+                    assert!(["모음/z.txt", "모음/b.txt", "모음/새 폴더/c.txt"].iter().all(|path| (0..tree.nodes.len() as u32).any(|node| tree.path(node) == *path)));
+                    // Somebody else was faster with that name.
+                    let before = std::fs::read(&path).unwrap();
+                    perform(&mut app, Go::Rename(Entry::Folder("모음/새 폴더".into()), "B.TXT".into()));
+                    assert!(matches!(&app.dialog, Some(Dialog::Notice { text, .. }) if text.contains("이미")) && app.renamed.is_none());
+                    assert!(std::fs::read(&path).unwrap() == before);
+                    assert_eq!(shown(&app), ("모음".to_string(), vec!["모음/새 폴더".to_string()]), "{archive}");
                 }
-                app.frame(&mut ui);
-                ui.end();
-                c.end(false).unwrap();
-                app.loading.is_none() && app.work.is_none() && !app.outdated
-            });
-        };
-        perform(&mut app, Go::Path(search_zip.clone()));
-        app.shelf.as_mut().unwrap().content.search(".txt");
-        let place = open_place(&search_zip);
-        let Place::Archive(bundle) = &place else { panic!() };
-        let a_idx = bundle.info.items.iter().find(|item| item.path == "검색/A/a.txt").unwrap().index;
-        perform(&mut app, Go::Rename(Entry::File(a_idx), "b.txt".into()));
-        let chosen: Vec<_> = {
-            let content = &app.shelf.as_ref().unwrap().content;
-            content.chosen.iter().map(|node| content.tree.path(*node)).collect()
-        };
-        assert_eq!(chosen, vec!["검색/A/b.txt".to_string()]);
-        // Now rename it out of the ".txt" search filter -> nothing should be selected.
-        let place2 = open_place(&search_zip);
-        let Place::Archive(bundle2) = &place2 else { panic!() };
-        let ab_idx = bundle2.info.items.iter().find(|item| item.path == "검색/A/b.txt").unwrap().index;
-        perform(&mut app, Go::Rename(Entry::File(ab_idx), "c.log".into()));
-        assert!(app.shelf.as_ref().unwrap().content.chosen.is_empty());
 
-        drop(c);
-        gfx::shutdown();
+                // M1 regression: renaming A/a.txt -> b.txt during search must select ONLY A/b.txt (never B/b.txt),
+                // and renaming it out of the search filter must not select any unrelated entry.
+                let a_file = dir.write("검색/A/a.txt", "a");
+                let _b_file = dir.write("검색/B/b.txt", "b");
+                let search_zip = dir.pack(&[a_file.parent().unwrap().parent().unwrap().to_path_buf()], "search-rename.zip", Format::Zip, |_| {});
+                let mut app = App::new(Start::Home, Config::default(), Waker::none());
+                (app.start, app.has_looked) = (None, true);
+                app.ask_no_more();
+                let mut state = State::default();
+                let mut perform = |app: &mut App, go: Go| {
+                    let mut go = Some(go);
+                    until(|| {
+                        (state.time, state.dt) = (state.time + 0.02, 0.02);
+                        c.begin(Color::BLACK);
+                        let mut ui = Ui::begin(&c, DARK, &mut state);
+                        if let Some(go) = go.take() {
+                            app.perform(&mut ui, go);
+                        }
+                        app.frame(&mut ui);
+                        ui.end();
+                        c.end(false).unwrap();
+                        app.loading.is_none() && app.work.is_none() && !app.outdated
+                    });
+                };
+                perform(&mut app, Go::Path(search_zip.clone()));
+                app.shelf.as_mut().unwrap().content.search(".txt");
+                let place = open_place(&search_zip);
+                let Place::Archive(bundle) = &place else { panic!() };
+                let a_idx = bundle.info.items.iter().find(|item| item.path == "검색/A/a.txt").unwrap().index;
+                perform(&mut app, Go::Rename(Entry::File(a_idx), "b.txt".into()));
+                let chosen: Vec<_> = {
+                    let content = &app.shelf.as_ref().unwrap().content;
+                    content.chosen.iter().map(|node| content.tree.path(*node)).collect()
+                };
+                assert_eq!(chosen, vec!["검색/A/b.txt".to_string()]);
+                // Now rename it out of the ".txt" search filter -> nothing should be selected.
+                let place2 = open_place(&search_zip);
+                let Place::Archive(bundle2) = &place2 else { panic!() };
+                let ab_idx = bundle2.info.items.iter().find(|item| item.path == "검색/A/b.txt").unwrap().index;
+                perform(&mut app, Go::Rename(Entry::File(ab_idx), "c.log".into()));
+                assert!(app.shelf.as_ref().unwrap().content.chosen.is_empty());
+
+                drop(c);
+                gfx::shutdown();
+            });
+        });
     }
 
     /// Waits for something that is on its way, but not forever.

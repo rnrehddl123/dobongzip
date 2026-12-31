@@ -702,7 +702,7 @@ fn remove_program(folder: &Path, temp: &Path) -> Result<(), String> {
         return Ok(());
     }
     let folder_failure = |e: io::Error| {
-        trf!("프로그램 파일은 지우지 못했습니다. 이 폴더를 직접 지워 주세요.\n{}\n{}", "The program files could not be deleted. Please delete this folder yourself.\n{}\n{}", folder.display(), os_message(&e))
+        trf!("프로그램 파일을 모두 지우지 못했을 수 있습니다. 이 폴더를 열어 남은 도봉집 프로그램 파일이 있는지 확인하고 그 파일만 지워 주세요.\n{}\n{}", "Some program files may not have been deleted. Please open this folder, check for remaining DobongZip program files and delete only those.\n{}\n{}", folder.display(), os_message(&e))
     };
     let file_failure = |path: &Path, e: io::Error| {
         trf!("프로그램 파일을 지우지 못했습니다. 도봉집 창을 모두 닫은 뒤 이 파일을 직접 지워 주세요.\n{}\n{}", "A program file could not be deleted. Close all windows of DobongZip and delete this file yourself.\n{}\n{}", path.display(), os_message(&e))
