@@ -3396,6 +3396,19 @@ mod tests {
             stage.write("0.2");
             stage.press(VK_RETURN);
             play_for(&mut stage, 300);
+            // Pausing after playing forward from a Ctrl+G jump must keep the advanced position (not snap back to 0.2s).
+            stage.press(VK_SPACE);
+            stage.press(VK_OEM_4);
+            let jumped_then_paused = stage.player.trim_start.unwrap();
+            assert!((0.35..0.85).contains(&jumped_then_paused), "bf={bf} playing Ctrl+G then pause start was {jumped_then_paused}");
+            let (m4a, dur) = cut_m4a_duration(&late_video, jumped_then_paused);
+            assert!((dur - (6.0 - jumped_then_paused)).abs() < 0.15 && pcm_peak(&m4a) > 1000, "bf={bf} playing Ctrl+G pause dur={dur}");
+
+            stage.press(VK_SPACE);
+            stage.press_ctrl(VK_G);
+            stage.write("0.2");
+            stage.press(VK_RETURN);
+            play_for(&mut stage, 300);
             stage.press(VK_OEM_4);
             let jumped_playing = stage.player.trim_start.unwrap();
             assert!((0.35..0.85).contains(&jumped_playing), "bf={bf} playing Ctrl+G start was {jumped_playing}");
@@ -3410,6 +3423,21 @@ mod tests {
             assert!((0.35..0.85).contains(&sought_playing), "bf={bf} playing seek start was {sought_playing}");
             let (m4a, dur) = cut_m4a_duration(&late_video, sought_playing);
             assert!((dur - (6.0 - sought_playing)).abs() < 0.15 && pcm_peak(&m4a) > 1000, "bf={bf} playing seek dur={dur}");
+
+            // Full 6s playback from 0.0 finishes near 6.0s (not delayed by +1.5s to 7.5s) and advances audio in real time.
+            if bf == "0" {
+                let mut full = Stage::new(Films::around(&late_video).unwrap().0, 0, &quiet(), no_tools());
+                full.until(is_playing);
+                let started = Instant::now();
+                let start_t = full.time();
+                while !full.player.playback.is_over() && started.elapsed() < Duration::from_secs(9) {
+                    full.frame();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let elapsed = started.elapsed().as_secs_f64() + start_t;
+                assert!(full.player.playback.is_over() && (5.6..6.7).contains(&elapsed), "6s delayed-video playback took {elapsed:.3}s");
+                drop(full);
+            }
 
             // Once pictures begin (1.5..5.5s), both displayed frame and exact cut match at 2.5s (30), +1 (31), +2 (32), 3.5s (60), and normal seek(2.5).
             jump(&mut stage, "2.5");
