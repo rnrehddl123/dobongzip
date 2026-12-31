@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use dz_engine::streams::lock;
 use windows::core::{implement, s, w, IUnknown, Interface, Ref, Result, BOOL, BSTR, GUID, HRESULT};
@@ -486,6 +487,22 @@ const LARGEST_PICTURE: u64 = 512 << 20;
 /// No film has more tracks that anybody would look at.
 const MOST_TRACKS: u32 = 64;
 
+/// A picture that has to come while the film stands still. See [`Film::expect_picture`].
+#[derive(Clone, Copy)]
+struct Expected {
+    /// Where the film was sent, and how long a picture stays there.
+    place: f64,
+    frame: f64,
+    /// Since when it is there.
+    since: Option<Instant>,
+    is_reminded: bool,
+    /// How often it may still be sent there again.
+    tries: u8,
+}
+
+/// A picture that has not come so long after its film has arrived was forgotten.
+const FORGOTTEN: Duration = Duration::from_millis(60);
+
 /// See [`Film::ask_before_going`].
 type Gate = Box<dyn Fn(&AtomicBool) -> bool>;
 
@@ -515,6 +532,11 @@ pub struct Film {
     last: Cell<Option<f64>>,
     /// Somebody has sent it to another place since it was over for the last time.
     is_sent: Cell<bool>,
+    expected: Cell<Option<Expected>>,
+    /// Since when it is on its way to the next picture. It must not be sent elsewhere before that is over, or it steps on from there.
+    step: Cell<Option<Instant>>,
+    /// Somebody looks at single pictures. At the last one of all, Windows says that the film is over, but he is still looking at it.
+    is_looked_at: Cell<bool>,
 }
 
 const BLACK: MFARGB = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
@@ -558,6 +580,9 @@ impl Film {
                 gate: OnceCell::new(),
                 last: Cell::new(None),
                 is_sent: Cell::new(false),
+                expected: Cell::new(None),
+                step: Cell::new(None),
+                is_looked_at: Cell::new(false),
             };
             film.engine.SetSourceFromByteStream(&Bytes::start(source, film.rounds.clone()), &BSTR::from(name))?;
             if from > 0.0 {
@@ -577,18 +602,29 @@ impl Film {
         if self.is_sent.get() && (self.course.next().is_some() || self.is_seeking() || !self.is_at_end()) {
             events.retain(|event| *event != Event::Ended);
         }
+        if self.is_looked_at.get() {
+            events.retain(|event| *event != Event::Ended);
+        }
         if events.contains(&Event::Ended) {
             self.is_sent.set(false);
             // In units of 100 nanoseconds, and before zero if there has not been any.
             self.last.set(self.tick().map(|time| time as f64 / 1e7));
         }
-        if !events.is_empty() && !self.course.go_on(self.is_seeking(), |time| self.send(time)) {
+        // Whether or not a step has led to a picture, it is over by now.
+        self.step.set(self.step.get().filter(|since| since.elapsed() < FORGOTTEN));
+        if !self.course.go_on(self.is_seeking(), |time| self.send(time)) {
             events.push(Event::Lost);
         }
+        self.look_for_picture();
         events
     }
 
     pub fn play(&self) {
+        if self.is_looked_at.take() && self.is_at_end() {
+            // It would begin again from the beginning, and nobody has heard that it is over.
+            lock(&self.inbox.events).push(Event::Ended);
+            return self.inbox.waker.wake();
+        }
         if self.is_paused() {
             self.nudge();
         }
@@ -604,7 +640,7 @@ impl Film {
     }
 
     pub fn is_seeking(&self) -> bool {
-        unsafe { self.engine.IsSeeking() }.as_bool()
+        self.step.get().is_some() || unsafe { self.engine.IsSeeking() }.as_bool()
     }
 
     fn is_at_end(&self) -> bool {
@@ -624,7 +660,60 @@ impl Film {
     /// Whoever pulls the mouse along the film wants to go to many places in a moment. It goes to the last one of them. False if
     /// it does not go anywhere any more.
     pub fn seek(&self, time: f64) -> bool {
+        self.expected.set(None);
+        self.is_looked_at.set(false);
         self.course.go(time, self.is_seeking(), |time| self.send(time))
+    }
+
+    /// Makes sure that the picture at the place it was just sent to can be seen there, as long as the film stands still. About one time in
+    /// ten, Windows arrives and leaves the old one where it is. `frame` is how long a picture stays, in seconds.
+    pub fn expect_picture(&self, frame: f64) {
+        if self.is_paused() && self.has_pictures() {
+            self.expected.set(Some(Expected { place: self.time(), frame, since: None, is_reminded: false, tries: 2 }));
+            self.is_looked_at.set(true);
+        }
+    }
+
+    /// Windows says once that there is a new picture. If it never does, the next step leads to the picture that it has forgotten, and the
+    /// clock stays where it is.
+    fn look_for_picture(&self) {
+        let Some(expected) = self.expected.get().filter(|_| self.is_paused()) else { return self.expected.set(None) };
+        if self.is_seeking() || self.course.next().is_some() {
+            return;
+        }
+        if expected.is_reminded {
+            self.expected.set(None);
+            // The picture may have come at the same moment, or the old one was the right one. Then the step has led too far.
+            if (self.time() - expected.place).abs() > expected.frame / 4.0 && self.send(expected.place).is_ok() && expected.tries > 0 {
+                self.expected.set(Some(Expected { since: None, is_reminded: false, tries: expected.tries - 1, ..expected }));
+            }
+            return;
+        }
+        self.tick();
+        // It may have come right now.
+        if self.expected.get().is_none() {
+            return;
+        }
+        let since = expected.since.unwrap_or_else(Instant::now);
+        let is_reminded = since.elapsed() >= FORGOTTEN && unsafe { self.engine.FrameStep(true) }.is_ok();
+        if is_reminded {
+            self.step.set(Some(Instant::now()));
+        }
+        self.expected.set(Some(Expected { since: Some(since), is_reminded, ..expected }));
+    }
+
+    /// Hears of every answer to the question for a new picture. The old one may still be told on the way.
+    fn notice_picture(&self, time: Option<i64>) {
+        let Some(time) = time.filter(|time| *time >= 0) else { return };
+        if self.step.take().is_some() {
+            return;
+        }
+        let Some(expected) = self.expected.get().filter(|expected| !expected.is_reminded) else { return };
+        // It is told together with the place that somebody was sent to. Only the first picture of all may come later than that.
+        let is_first = expected.place < expected.frame && !self.is_seeking() && self.course.next().is_none();
+        if is_first || (time as f64 / 1e7 - expected.place).abs() < expected.frame / 2.0 {
+            self.expected.set(None);
+        }
     }
 
     /// From now on, `gate` is asked right before it is really sent to another place, which may be long after somebody wanted
@@ -819,6 +908,7 @@ impl Film {
         let fetched = &mut *self.fetched.borrow_mut();
         // The same time comes again until there is another picture.
         let time = unsafe { self.engine.OnVideoStreamTick() }.ok();
+        self.notice_picture(time);
         if time.is_some() && time != fetched.time {
             let (width, height) = c.pixels_in(area);
             // The memory of the last one is used again. What is seen of it lies on the graphics card.
@@ -845,6 +935,7 @@ impl Film {
         if time.is_some_and(|time| time >= 0) {
             self.fetched.borrow_mut().time = None;
         }
+        self.notice_picture(time);
         time
     }
 
@@ -869,7 +960,7 @@ impl Film {
     /// Whether the window has to be drawn again soon, although nothing in it has changed: the pictures do not come into it by
     /// themselves, or it is on its way to another place.
     pub fn needs_frames(&self) -> bool {
-        self.is_seeking() || !self.is_by_itself.get() && !self.is_paused()
+        self.is_seeking() || self.expected.get().is_some() || !self.is_by_itself.get() && !self.is_paused()
     }
 
     /// The picture that can be seen at the moment.

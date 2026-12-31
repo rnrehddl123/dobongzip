@@ -270,6 +270,8 @@ pub struct Playback {
     length: Option<f64>,
     /// Where somebody wants to go, and since when.
     wanted: Option<(f64, Instant)>,
+    /// The exact place that somebody has gone to. The clock of the player may be a little beside it.
+    aimed: Option<f64>,
     is_paused: bool,
     is_held: bool,
     is_over: bool,
@@ -312,6 +314,7 @@ impl Playback {
             from: 0.0,
             length: None,
             wanted: None,
+            aimed: None,
             is_paused: false,
             is_held: false,
             is_over: false,
@@ -383,6 +386,12 @@ impl Playback {
 
     /// In seconds. Where it is on its way to, if it is.
     pub fn time(&self) -> f64 {
+        let time = self.clock();
+        // Whoever goes on from there picture by picture would get further away from them each time.
+        self.aimed.filter(|aimed| self.is_paused && (aimed - time).abs() < BESIDE).unwrap_or(time)
+    }
+
+    fn clock(&self) -> f64 {
         if let Some((time, _)) = self.wanted {
             return time;
         }
@@ -518,6 +527,15 @@ impl Playback {
         }
     }
 
+    /// How many pictures a second has, as far as that is known by now. `None` if nobody says so.
+    pub fn frame_rate(&mut self) -> Option<f64> {
+        let rate = |tracks: &[Track]| tracks.iter().filter(|track| track.kind == Kind::Video).find_map(|track| track.rate).filter(|rate| (1.0..=240.0).contains(rate));
+        let own = self.study().and_then(|movie| rate(&movie.tracks));
+        // Nobody may have looked into the file yet, but somebody plays it.
+        let told = || self.helper().and_then(|helper| rate(&filminfo::from_ffmpeg(&helper.about.tracks)));
+        own.or_else(told).or_else(|| rate(&self.now.as_ref()?.film.as_ref()?.tracks()))
+    }
+
     /// Nothing more is to be found out about it.
     pub fn is_studied(&self) -> bool {
         self.study.own.as_ref().is_some_and(|(_, was_there)| *was_there) || matches!(self.stage, Stage::Failed(_)) && self.stream.is_none()
@@ -542,7 +560,7 @@ impl Playback {
 
     /// From the beginning again, if it is over.
     pub fn play(&mut self) {
-        self.is_paused = false;
+        (self.is_paused, self.aimed) = (false, None);
         if self.is_over {
             self.seek(0.0);
         } else if self.now.as_ref().is_some_and(|now| now.is_dead) && self.next.is_none() {
@@ -565,10 +583,37 @@ impl Playback {
     }
 
     pub fn seek(&mut self, time: f64) {
-        let time = time.max(0.0).min(self.last_place());
-        self.is_over = false;
+        self.set_out(time.max(0.0).min(self.last_place()));
+    }
+
+    fn set_out(&mut self, time: f64) {
+        (self.is_over, self.aimed) = (false, None);
         self.wanted = Some((time, Instant::now()));
         self.go_where_wanted();
+    }
+
+    /// Goes exactly there, also to the last moments of it. `frame` is how long a picture stays, in seconds. False if it stays where it is,
+    /// because ffmpeg cannot begin so close to the end.
+    pub fn seek_exactly(&mut self, time: f64, frame: f64) -> bool {
+        let time = time.min(self.duration().map_or(f64::MAX, |duration| duration - frame)).max(0.0);
+        // The times of pictures are rounded, and nobody wants to end up right before one.
+        let place = time + 0.0001;
+        if self.is_helped() && place > self.last_place() {
+            let Some(now) = self.now.as_mut().filter(|now| self.next.is_none() && now.is_free() && now.film.is_some()) else { return false };
+            let there = now.bridge.as_ref().and_then(|bridge| bridge.seek_place(place, now.time()));
+            if !there.is_some_and(|there| now.go(there)) {
+                return false;
+            }
+            (self.is_over, self.wanted, self.back) = (false, None, None);
+            self.run();
+        } else {
+            self.set_out(place);
+        }
+        self.aimed = Some(time);
+        if let Some(film) = self.now.as_ref().filter(|_| self.wanted.is_none() && self.next.is_none()).and_then(|now| now.film.as_ref()) {
+            film.expect_picture(frame);
+        }
+        true
     }
 
     /// From 0 to 1.
@@ -1247,6 +1292,9 @@ impl Playback {
 
 /// The clock of some films goes on behind their end.
 const TOO_FAR: f64 = 0.3;
+/// So far, a player may stand beside the place that somebody has gone to exactly. Before the first picture, Windows tells the time of that
+/// one, which may begin a few pictures late.
+const BESIDE: f64 = 0.5;
 
 impl Drop for Playback {
     fn drop(&mut self) {
@@ -2196,6 +2244,76 @@ mod tests {
         show.until(|p| !p.is_waiting());
         assert!(own(&show) != first && reached.len() > 3 && reached[reached.len() - 1] > 30.0, "{reached:?}");
         assert_eq!(show.news, [News::Helped]);
+        end();
+    }
+
+    /// Only with ffmpeg on this computer, which makes a film whose pictures say which one they are.
+    #[test]
+    fn every_little_step_leads_to_the_next_picture() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("steps");
+        let tiny = dir.write("tiny.mp4", TINY);
+        // What can be seen, once there is nothing on its way any more.
+        let number = |show: &mut Show| {
+            show.until(|p| !p.is_waiting() && !p.films().any(Film::needs_frames));
+            let picture = show.playback.picture().unwrap();
+            (0..8).filter(|bit| picture.data[((32 * picture.width + bit * 16 + 8) * 4) as usize] > 128).map(|bit| 1 << bit).sum::<i32>()
+        };
+        for (rate, fps, is_drawn) in [("30", 30.0, false), ("30000/1001", 30000.0 / 1001.0, true), ("24000/1001", 24000.0 / 1001.0, false)] {
+            let numbers = format!("color=black:s=128x64:r={rate}:d=3,format=yuv420p,geq=lum='if(bitand(N,pow(2,floor(X/16))),235,16)':cb=128:cr=128");
+            let how = ["-f", "lavfi", "-i", &numbers, "-map", "1:v", "-c:v", "libx264", "-g", "30", "-bf", "0"];
+            let Some(path) = made_with(&tool, &tiny, &how, &dir.0.join(format!("{}.mp4", fps as u32))) else { continue };
+            let mut show = Show::new(Origin::File(path), None, is_drawn);
+            show.until(is_playing);
+            show.playback.pause();
+            // Known at once, although nobody has looked into the file before.
+            assert!((show.playback.frame_rate().unwrap() - fps).abs() < 0.01, "{rate}: {:?}", show.playback.frame_rate());
+            let (frame, last) = (1.0 / fps, (show.playback.duration().unwrap() * fps).round() as i32 - 1);
+            assert!(show.playback.seek_exactly(20.0 * frame, frame));
+            assert_eq!(number(&mut show), 20, "{rate}");
+            for at in (21..45).chain((10..44).rev()) {
+                let step = if at > number(&mut show) { frame } else { -frame };
+                assert!(show.playback.seek_exactly(show.playback.time() + step, frame));
+                assert_eq!(number(&mut show), at, "{rate}");
+                // Nothing adds up on the way.
+                assert!((show.playback.time() - at as f64 * frame).abs() < 1e-6 && show.playback.is_paused(), "{rate}: {} at {at}", show.playback.time());
+            }
+            // Many of them in a moment, as from a key that is held down.
+            for _ in 0..15 {
+                assert!(show.playback.seek_exactly(show.playback.time() + frame, frame));
+                show.frame();
+            }
+            assert_eq!(number(&mut show), 25, "{rate}");
+            // The last picture of all is no end.
+            assert!(show.playback.seek_exactly(99.0, frame));
+            assert_eq!(number(&mut show), last, "{rate}");
+            assert!(!show.playback.is_over() && show.news.is_empty(), "{rate}: {:?}", show.news);
+            show.playback.play();
+            show.until(Playback::is_over);
+            assert_eq!(show.news, [News::Ended], "{rate}");
+        }
+        end();
+    }
+
+    /// Only with ffmpeg on this computer.
+    #[test]
+    fn little_steps_are_possible_with_ffmpeg_as_well() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("helped-steps");
+        let mut show = Show::new(Origin::File(strange(&tool, &dir, &[])), Some(tool.clone()), false);
+        show.until(|p| is_playing(p) && p.now.as_ref().unwrap().bridge.as_ref().unwrap().is_whole());
+        show.playback.pause();
+        let frame = 1.0 / show.playback.frame_rate().unwrap();
+        assert!((frame - 0.1).abs() < 0.001);
+        assert!(show.playback.seek_exactly(1.0, frame));
+        for at in 11..=25 {
+            assert!(show.playback.seek_exactly(show.playback.time() + frame, frame), "{at}: {:?}", show.news);
+            show.rests_at();
+            assert!((show.playback.time() - at as f64 / 10.0).abs() < 0.001, "{} at {at}", show.playback.time());
+        }
+        // Without what is there already, ffmpeg cannot begin so late, and it stays there instead of going back.
+        show.playback.next = Some(Reel::new(None, None, 2.5));
+        assert!(!show.playback.seek_exactly(2.6, frame));
         end();
     }
 
