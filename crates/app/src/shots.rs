@@ -608,6 +608,39 @@ fn packed_films(folder: &Path) -> PathBuf {
     archive
 }
 
+/// A folder with archives of all kinds, some of which nobody can look into. Made once.
+fn searched(archive: &Path) -> PathBuf {
+    let root = archive.parent().unwrap().parent().unwrap().join("searched").join("백업");
+    let source = archive.with_file_name("source");
+    if root.is_dir() {
+        return root;
+    }
+    let desk = workshop(archive.parent().unwrap());
+    let deep = desk.join("2026").join("가을 산행 사진과 영상 원본 모음");
+    let memo = desk.join("북한산 백운대 지나서 우이동으로 내려오는 길 메모.txt");
+    std::fs::create_dir_all(&deep).unwrap();
+    for file in [deep.join("산 정상에서.jpg"), deep.join("산길.mp4"), memo.clone()] {
+        std::fs::write(file, vec![7u8; 420_000]).unwrap();
+    }
+    let made = desk.join("made");
+    std::fs::create_dir_all(made.join("작년")).unwrap();
+    let pack = |sources: &[PathBuf], name: &str, kind: Kind, password: Option<&str>| {
+        let options = CreateOptions { password: password.map(str::to_string), encrypt_names: password.is_some(), ..CreateOptions::new(made.join(name), kind) };
+        create(sources, &options, &Default::default()).unwrap();
+    };
+    pack(&[source.join("준비물.txt"), desk.join("2026")], "산행 사진.zip", Kind::Zip, None);
+    pack(std::slice::from_ref(&memo), "문서 모음.7z", Kind::SevenZip, None);
+    pack(std::slice::from_ref(&memo), "비밀.7z", Kind::SevenZip, Some("1234"));
+    pack(&[memo, desk.join("2026")], "작년/작년에 다녀온 곳을 모두 모아 둔 아주 긴 이름의 압축파일.zip", Kind::Zip, None);
+    std::fs::write(made.join("서버 백업.tar.gz"), "x").unwrap();
+    std::fs::write(made.join("깨진 파일.zip"), "x").unwrap();
+    std::fs::write(made.join("등산 일지.txt"), "x").unwrap();
+    std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+    std::fs::rename(&made, &root).unwrap();
+    std::fs::remove_dir_all(&desk).unwrap();
+    root
+}
+
 /// Puts more parts into a PNG file, right at its beginning.
 fn with_parts(png: &[u8], parts: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let sum = |data: &[u8]| {
@@ -679,7 +712,7 @@ fn telling(folder: &Path) -> PathBuf {
 
 /// All of them, whatever is wanted: some pictures show the folder that they are in.
 fn samples(folder: &Path) {
-    demo(folder);
+    searched(&demo(folder));
     packed_films(folder);
     comics(folder);
     old_comic(folder);
@@ -1108,6 +1141,27 @@ fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBu
     stage.screen.mouse(420.0, row(1, 210.0));
     stage.run(0.6);
     stage.save(file("shelf-box"));
+
+    // Looking for a name in all archives of a folder.
+    let many = searched(archive);
+    for (name, size) in [("shelf-search", SIZE), ("shelf-search-small", (640.0, 470.0))] {
+        let mut stage = Stage::new(Start::Path(many.clone()), size, dark);
+        stage.settle();
+        stage.screen.state.input.keys.push(Key { code: VK_F.0, ctrl: true, shift: true, alt: false, again: false });
+        stage.run(0.5);
+        stage.save(file(&format!("{name}-empty")));
+        stage.write("산");
+        stage.save(file(&format!("{name}-begins")));
+        stage.settle();
+        // Also below the folder.
+        stage.screen.state.focus = Some(crate::ui::id("in-subfolders"));
+        stage.key(VK_SPACE);
+        stage.settle();
+        stage.key(VK_DOWN);
+        stage.key(VK_DOWN);
+        stage.run(0.4);
+        stage.save(file(name));
+    }
 
     // The button says what it takes to play a film, and the mouse asks why.
     for (name, archive) in [("shelf-film-stored", archive), ("shelf-film-packed", films)] {

@@ -26,7 +26,7 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 - `crates\codec`: ZIP을 더 빠르게 압축하고 푸는 `dz-codec.dll`입니다. zlib-rs를 씁니다. 작업 공간(workspace)에 들어 있지 않아 `check.ps1 -Tests all`과 `release.ps1`이 따로 빌드합니다. exe는 함께 빌드한 것과 SHA-256이 같은 코덱만 씁니다.
 - `crates\app`: Direct2D로 직접 그리는 UI입니다.
   - 바탕: `window.rs`, `gfx.rs`, `ui.rs`
-  - 창과 목록: `app.rs`, `shelf.rs`
+  - 창과 목록: `app.rs`, `shelf.rs`. 폴더의 압축파일들 안에서 찾는 것은 `archivesearch.rs`
   - 사진과 만화책: `viewer.rs`, `comic.rs`, `pairs.rs`, `flip.rs`, `loader.rs`, `decode.rs`
   - 전자책: `epub.rs`, `markup.rs`, `styles.rs`가 읽고, `typeset.rs`, `pages.rs`, `printer.rs`가 조판하고, `reader.rs`가 보여 줍니다. TXT는 `novel.rs`, PDF는 `pdf.rs`입니다.
   - 동영상: `player.rs`(화면), `playback.rs`(재생 방법 고르기), `media.rs`(Media Foundation), `ffmpeg.rs`, `subtitle.rs`

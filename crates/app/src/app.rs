@@ -18,6 +18,7 @@ use dz_engine::{recycle, Archive, ArchiveInfo};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_W};
 
+use crate::archivesearch::Target;
 use crate::chrome;
 use crate::comic;
 use crate::compress::{left_out, CompressForm};
@@ -127,6 +128,8 @@ pub enum Go {
     Leave,
     /// File or folder on disk.
     Path(PathBuf),
+    /// An archive on disk, and something in it to go to.
+    Found(PathBuf, Target),
     Place(Place, u32),
     /// Folder of the archive that is being shown.
     Inside(u32),
@@ -257,6 +260,8 @@ struct Arrival {
     inside: Option<Rc<Inside>>,
     /// How to continue there.
     then: Option<Go>,
+    /// What to go to in the archive. It is not opened to be read then.
+    target: Option<Target>,
 }
 
 struct Loading {
@@ -832,11 +837,15 @@ impl App {
                 ui.s.animating = true;
             }
             (_, how) => {
-                let spot = Spot { place: Some(place), folder: 0, memory: arrival.memory };
+                let target = arrival.target.and_then(|target| target.find(&tree));
+                let spot = Spot { place: Some(place), folder: target.map_or(0, |node| tree.get(node).parent), memory: arrival.memory };
                 if how == How::Replace {
                     self.arrive(ui, spot);
                 } else {
                     self.visit(ui, spot);
+                }
+                if let Some((shelf, node)) = self.shelf.as_mut().zip(target) {
+                    shelf.reveal(node);
                 }
             }
         }
@@ -961,7 +970,7 @@ impl App {
             Ok(Found::Films(films, at)) => self.watch(ui, films, at),
             Ok(Found::Paper(path)) => self.load(ui, Coming::Paper(Box::new(Paper::start(&path, None, self.common.waker))), arrival),
             Ok(Found::Archive(path)) => {
-                if arrival.how == How::Visit && arrival.then.is_none() {
+                if arrival.how == How::Visit && arrival.then.is_none() && arrival.target.is_none() {
                     arrival.then = reads(&path);
                 }
                 let looks = arrival.then.as_ref().is_some_and(Go::is_for_viewer);
@@ -1414,6 +1423,7 @@ impl App {
             Go::Leave if self.before.is_empty() => ui.s.close = true,
             Go::Leave => self.travel(ui, true),
             Go::Path(path) => self.open_path(ui, path, Arrival::default()),
+            Go::Found(path, target) => self.open_path(ui, path, Arrival { target: Some(target), ..Default::default() }),
             Go::Place(place, folder) => self.visit(ui, Spot { place: Some(place), folder, ..Default::default() }),
             Go::Inside(folder) => self.visit(ui, Spot { place, folder, memory: Memory::default() }),
             Go::CloseViewer => self.leave_viewer(ui, Leave::Back),
@@ -2753,6 +2763,121 @@ mod tests {
         crate::gfx::shutdown();
     }
 
+    /// From typing a name to the entry in its archive, and back to what was found.
+    #[test]
+    fn what_was_found_in_an_archive_is_gone_to() {
+        // Windows leaves keys of its own in the registry when somebody opens a folder. Another test would take them for ours.
+        crate::setup::tests::with_own_registry(|_| {
+            let _com = shell::ShellThread::new();
+            crate::portable::tests::with_portable(b"", |own| {
+                let c = Canvas::offscreen(1040.0, 700.0, 1.0).unwrap();
+                let dir = Temp::new("found");
+                let source = dir.0.join("원본");
+                for file in ["사진/산/정상.jpg", "사진/산/메모.txt", "다른/정상.jpg", "정상/메모.txt", "정상.jpg/x.txt"] {
+                    dir.write(&format!("원본/{file}"), "x");
+                }
+                // Many more in the same folder, so that somebody has to scroll there.
+                (0..60).for_each(|i| drop(dir.write(&format!("원본/사진/산/가 {i:02}.txt"), "x")));
+                dir.pack(&["사진", "다른", "정상", "정상.jpg"].map(|name| source.join(name)), "a.zip", Format::Zip, |_| {});
+                dir.pack(&[dir.write("원본/쪽.png", "x")], "b.cbz", Format::Zip, |_| {});
+                dz_engine::util::remove_tree(&source).unwrap();
+
+                struct Desk<'a>(App, State, &'a Canvas);
+                impl Desk<'_> {
+                    fn frame(&mut self) {
+                        (self.1.time, self.1.dt) = (self.1.time + 0.02, 0.02);
+                        self.2.begin(Color::BLACK);
+                        let mut ui = Ui::begin(self.2, DARK, &mut self.1);
+                        self.0.frame(&mut ui);
+                        ui.end();
+                        self.2.end(false).unwrap();
+                    }
+
+                    fn settle(&mut self) {
+                        let began = Instant::now();
+                        let is_busy = |app: &App| app.start.is_some() || app.loading.is_some() || app.shelf.as_ref().is_none_or(|shelf| shelf.is_loading());
+                        self.frame();
+                        self.frame();
+                        while is_busy(&self.0) {
+                            assert!(began.elapsed() < Duration::from_secs(30), "this takes too long");
+                            std::thread::sleep(Duration::from_millis(1));
+                            self.frame();
+                        }
+                        self.frame();
+                    }
+
+                    fn key(&mut self, code: u16, ctrl: bool, shift: bool, alt: bool) {
+                        self.1.input.keys.push(Key { code, ctrl, shift, alt, again: false });
+                        self.frame();
+                    }
+
+                    fn search(&mut self, text: &str) {
+                        self.key(VK_ESCAPE.0, false, false, false);
+                        self.1.input.text = text.into();
+                        self.settle();
+                    }
+                }
+                const F: u16 = b'F' as u16;
+                const DOWN: u16 = 0x28;
+                const ENTER: u16 = 0x0D;
+                const LEFT: u16 = 0x25;
+
+                let mut app = App::new(Start::Path(dir.0.clone()), Config::default(), Waker::none());
+                app.has_looked = true;
+                app.ask_no_more();
+                let mut state = State::default();
+                (state.active_window, state.time) = (true, 5.0);
+                let mut desk = Desk(app, state, &c);
+                desk.settle();
+                // Nobody has chosen a design yet.
+                desk.0.dialog = None;
+                desk.key(F, true, true, false);
+                desk.1.input.text = "정상".into();
+                desk.settle();
+                // Looking for something is not opening it.
+                let is_recent = |name: &str| String::from_utf8_lossy(&std::fs::read(own.root().join("DobongZip.ini")).unwrap()).contains(name);
+                assert!(!is_recent("a.zip") && !is_recent("b.cbz"));
+
+                let shown = |desk: &Desk| {
+                    let shelf = desk.0.shelf.as_ref().unwrap();
+                    let tree = shelf.place.tree();
+                    let row = shelf.content.cursor.map(|row| shelf.content.rows[row]);
+                    assert_eq!(shelf.content.chosen, row.into_iter().collect::<Vec<_>>());
+                    (tree.path(shelf.content.folder), row.map(|node| (tree.path(node), tree.get(node).is_dir())))
+                };
+                // Folder by folder: this is how they are found. The folder that is called like a picture is not taken for one.
+                let expected = [("", "정상", true), ("", "정상.jpg", true), ("다른", "다른/정상.jpg", false), ("사진/산", "사진/산/정상.jpg", false)];
+                for (i, (folder, path, is_dir)) in expected.into_iter().enumerate() {
+                    desk.key(DOWN, false, false, false);
+                    desk.key(ENTER, false, false, false);
+                    desk.settle();
+                    assert!(matches!(desk.0.shelf.as_ref().unwrap().place, Place::Archive(_)) && desk.0.front.is_none(), "{i}");
+                    assert_eq!(shown(&desk), (folder.to_string(), Some((path.to_string(), is_dir))), "{i}");
+                    // It can be seen.
+                    let ui = Ui::begin(&c, DARK, &mut desk.1);
+                    let scroll = desk.0.shelf.as_ref().unwrap().memory(&ui).scroll;
+                    assert_eq!(scroll > 0.0, folder == "사진/산", "{scroll}");
+                    // Back at what was found, where the next one is one further down.
+                    desk.key(LEFT, false, false, true);
+                    desk.settle();
+                    let ui = Ui::begin(&c, DARK, &mut desk.1);
+                    let shelf = desk.0.shelf.as_ref().unwrap();
+                    assert!(matches!(shelf.place, Place::Folder(_)) && shelf.memory(&ui).kept.unwrap().query == "정상");
+                }
+                assert!(is_recent("a.zip"));
+
+                // A comic is opened to be read, but not if somebody wants to go to something in it.
+                desk.search("쪽");
+                desk.key(ENTER, false, false, false);
+                desk.settle();
+                assert!(desk.0.front.is_none());
+                assert_eq!(shown(&desk), (String::new(), Some(("쪽.png".to_string(), false))));
+                drop(desk);
+                drop(c);
+                gfx::shutdown();
+            });
+        });
+    }
     /// The list and the start page close the window with the same key. In a static design the viewer is gone in the next frame, so what
     /// was still meant for it came to them.
     #[test]

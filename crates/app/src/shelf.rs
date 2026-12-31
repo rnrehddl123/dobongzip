@@ -13,6 +13,7 @@ use dz_engine::{ArchiveInfo, Item};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::app::{crumb_row, slim_title_bar, title_bar, Common, Go, Step, Then, BAR, SLIM};
+use crate::archivesearch::{ArchiveSearch, Kept};
 use crate::columns::{self, is_hidden, own_columns, Resizing};
 use crate::comic;
 use crate::command::{self, Facts, Where};
@@ -238,6 +239,8 @@ pub struct Memory {
     pub find: bool,
     /// Takes the place of `scroll` if the design is another one by then.
     pub anchor: Option<Anchor>,
+    /// A search in the archives of the folder.
+    pub kept: Option<Kept>,
 }
 
 pub struct Shelf {
@@ -257,6 +260,8 @@ pub struct Shelf {
     /// How much of every book was read, whether it is here or not.
     progress: HashMap<u64, u8>,
     search: Edit,
+    /// Looks into the archives as well, if this is a folder on disk.
+    in_archives: Option<ArchiveSearch>,
     menu: Option<Menu>,
     /// Chosen for this folder; otherwise it depends on what is inside.
     gallery: Option<bool>,
@@ -345,6 +350,7 @@ impl Shelf {
             covers: HashMap::new(),
             progress: config::progress(),
             search: Edit::quiet(),
+            in_archives: None,
             menu: None,
             gallery: None,
             grid: Grid::default(),
@@ -412,6 +418,7 @@ impl Shelf {
         self.menu = None;
         self.cells.clear();
         self.crumbs = self.way();
+        self.in_archives = ArchiveSearch::of(&self.place, self.waker);
     }
 
     /// Continues with a newer version of the same place, as if nothing had happened.
@@ -441,6 +448,7 @@ impl Shelf {
         self.content.renew(tree, info(&place), folder);
         self.forecast = forecast(&place, self.waker);
         self.place = place;
+        self.in_archives.iter_mut().for_each(ArchiveSearch::renew);
         self.released = false;
         self.covers.clear();
         self.pressed = None;
@@ -497,7 +505,8 @@ impl Shelf {
     pub fn memory(&self, ui: &Ui) -> Memory {
         let selected = self.content.chosen.iter().map(|n| self.content.tree.get(*n).name.clone()).collect();
         let anchor = self.design.and_then(|design| self.hold(ui, design));
-        Memory { scroll: ui.scroll_offset(self.key), selected, gallery: self.gallery, find: false, anchor }
+        let kept = self.in_archives.as_ref().and_then(|search| search.keep(ui));
+        Memory { scroll: ui.scroll_offset(self.key), selected, gallery: self.gallery, find: false, anchor, kept }
     }
 
     /// Where the list is at the moment, by the row that somebody looks at: the one with the keyboard, or else the first one.
@@ -542,6 +551,11 @@ impl Shelf {
         ui.scroll_to(self.key, memory.scroll);
         self.anchor = memory.anchor;
         self.goal = memory.find.then_some(true);
+        if let Some((search, kept)) = self.in_archives.as_mut().zip(memory.kept.as_ref()) {
+            self.search.set(&kept.query);
+            self.content.search(&kept.query);
+            search.restore(ui, kept);
+        }
     }
 
     /// Selects entries by name, e.g. ones that have just appeared.
@@ -633,7 +647,7 @@ impl Shelf {
 
     #[cfg(debug_assertions)]
     pub fn is_loading(&self) -> bool {
-        self.thumbs.as_ref().is_some_and(Loader::is_loading) || matches!(self.forecast, Some(Err(_)))
+        self.thumbs.as_ref().is_some_and(Loader::is_loading) || matches!(self.forecast, Some(Err(_))) || self.in_archives.as_ref().is_some_and(ArchiveSearch::is_busy)
     }
 
     /// Lets go of an archive that is about to be replaced, until the new version is there.
@@ -773,7 +787,8 @@ impl Shelf {
         }
         row.cut_left(5.0, 0.0);
         let width = (ui.window().w * 0.22).clamp(140.0, 240.0);
-        self.search_field(ui, row.cut_right(width, 8.0));
+        let field = row.cut_right(width + self.in_archives.as_ref().map_or(0.0, |_| SIDE + 2.0), 8.0);
+        self.search_field(ui, field);
         let mut views = row.cut_right(2.0 * SIDE + 1.0, 8.0);
         if ui.toggle_button("as-list", views.cut_left(SIDE, 1.0), icon::LIST, tr("목록으로 보기", "View as list"), true, !gallery) {
             self.gallery = Some(false);
@@ -851,15 +866,21 @@ impl Shelf {
 
     /// How much was found, or everything that is there.
     fn summary(&self) -> String {
-        if self.content.is_searching() {
+        if let Some(count) = self.in_archives.as_ref().and_then(ArchiveSearch::count) {
+            trf!("압축파일 안에서 {}개", format_count(count as u64); "{} in archives", many(count as u64, "item"))
+        } else if self.content.is_searching() {
             trf!("찾은 항목 {}개", format_count(self.content.rows.len() as u64); "Found {}", many(self.content.rows.len() as u64, "item"))
         } else {
             describe(&self.content.all, self.bundle().is_some())
         }
     }
 
-    fn search_field(&mut self, ui: &mut Ui, field: Rect) {
-        let hint = if self.bundle().is_some() { tr("압축파일 안에서 찾기", "Find in archive") } else { tr("이 폴더에서 찾기", "Find in this folder") };
+    fn search_field(&mut self, ui: &mut Ui, mut field: Rect) {
+        if let Some(search) = &mut self.in_archives {
+            let (side, gap) = if ui.style.hairlines { (28.0, 2.0) } else { (34.0, 4.0) };
+            search.button(ui, field.cut_right(side, gap));
+        }
+        let hint = if self.bundle().is_some() || self.in_archives.as_ref().is_some_and(ArchiveSearch::is_on) { tr("압축파일 안에서 찾기", "Find in archive") } else { tr("이 폴더에서 찾기", "Find in this folder") };
         let (changed, _) = ui.field("search", field, &mut self.search, Some(icon::SEARCH), hint, false);
         if changed {
             self.marquee = None;
@@ -884,6 +905,7 @@ impl Shelf {
             self.gallery = Some(true);
         }
         let width = (ui.window().w * 0.24).clamp(150.0, 260.0);
+        let width = width + self.in_archives.as_ref().map_or(0.0, |_| 38.0);
         let field = area.cut_right(width, 14.0).center(width, 34.0);
         self.search_field(ui, field);
 
@@ -934,6 +956,11 @@ impl Shelf {
         let design = common.config.design;
         let is_classic = design == Design::Classic;
         let mut view = if is_classic { card } else { card.inset(1.0) };
+        let nearby = self.content.rows.len();
+        if self.in_archives.as_mut().is_some_and(|search| search.frame(ui, &mut view, &self.search.text(), nearby, &mut common.icons, go)) {
+            self.step_aside(ui);
+            return;
+        }
         // How wide the rows are, and how far they are scrolled to the side.
         let (mut wide, mut across) = (view.w, 0.0);
         if !gallery && !self.content.rows.is_empty() {
@@ -1094,6 +1121,21 @@ impl Shelf {
         }
         if ui.s.input.down {
             self.marquee = Some(marquee);
+        }
+    }
+
+    /// Something else takes the place of the rows. What cannot be seen is neither selected nor made ready.
+    fn step_aside(&mut self, ui: &Ui) {
+        self.pressed = None;
+        self.marquee = None;
+        self.resizing = None;
+        self.cells.clear();
+        if !self.content.chosen.is_empty() {
+            self.content.clear();
+        }
+        if let Some(thumbs) = &mut self.thumbs {
+            thumbs.want(std::iter::empty());
+            thumbs.update(ui.c);
         }
     }
 
@@ -1549,10 +1591,12 @@ impl Shelf {
             ui.s.focus = Some(search_id());
             self.search.quiet = true;
             self.show_cursor = false;
+            let was_here = self.content.cursor == Some(i);
             self.marquee = (mouse.0 >= grip).then(|| Marquee::new(mouse, self.in_content(mouse), self.content.chosen.clone(), ctrl, shift));
             self.content.press(i, ctrl, shift);
             self.pressed = Some((i, mouse));
-            if touch.double && !ctrl && !shift {
+            // The first of two clicks may have been meant for the page before this one.
+            if touch.double && was_here && !ctrl && !shift {
                 (self.pressed, self.marquee) = (None, None);
                 *go = self.activate(node);
             }
@@ -1733,6 +1777,16 @@ impl Shelf {
         }
         if ui.key(VK_F5) || ui.key_with(VK_R, true, false) {
             *go = Some(Go::Reload);
+        }
+        if let Some(search) = &mut self.in_archives {
+            if ui.key_ctrl_shift(VK_F) {
+                search.toggle();
+                self.search.quiet = false;
+                ui.s.focus = Some(search_id());
+            }
+            if search.is_shown() {
+                search.keys(ui, free, go);
+            }
         }
         if ui.key_with(VK_F, true, false) || ui.key(VK_F3) {
             ui.s.focus = Some(search_id());
@@ -3749,6 +3803,82 @@ pub mod tests {
         gfx::shutdown();
     }
 
+    /// Both designs make room for what is in the archives of a folder, and a click leads there.
+    #[test]
+    fn the_archives_of_a_folder_are_searched_in_both_designs() {
+        // Windows leaves keys of its own in the registry when somebody opens a folder. Another test would take them for ours.
+        crate::setup::tests::with_own_registry(|_| {
+            let dir = Folder::new("in-archives");
+            let zip = dir.pack(&[dir.write("속/도봉산.txt", "x").parent().unwrap().to_path_buf()], "a.zip", Format::Zip, |_| {});
+            dir.write("b.tar.gz", "x");
+            let press = |desk: &mut Desk, code: VIRTUAL_KEY, both: bool| {
+                desk.state.input.keys.push(Key { code: code.0, ctrl: both, shift: both, alt: false, again: false });
+                desk.frame()
+            };
+            let designs = [(Design::Classic, &UiStyle::CLASSIC, SLIM + TOOLS + ADDRESS + 34.0), (Design::Default, &UiStyle::DEFAULT, BAR + HEAD + 1.0 + 44.0 + 6.0)];
+            for ((design, style, top), width) in designs.into_iter().flat_map(|design| [(design, 1040.0), (design, 640.0)]) {
+                let mut desk = Desk::new(folder(&dir), width);
+                (desk.common.config.design, desk.state.style) = (design, style);
+                choose(&mut desk.shelf, &["a.zip"]);
+                press(&mut desk, VK_F, true);
+                // As long as nothing is typed, the folder is there as always.
+                assert!(desk.shelf.in_archives.as_ref().unwrap().is_on() && desk.shelf.content.chosen.len() == 1, "{design:?}");
+                desk.state.input.text = "ㄷㅂㅅ".into();
+                desk.frame();
+                let mut frames = 0;
+                while desk.shelf.is_loading() {
+                    assert!(frames < 5000, "this takes too long");
+                    (frames, desk.state.time) = (frames + 1, desk.state.time + 0.1);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    desk.frame();
+                }
+                assert_eq!((desk.shelf.in_archives.as_ref().unwrap().count(), desk.shelf.summary().as_str()), (Some(1), "압축파일 안에서 1개"), "{design:?}");
+                // Nothing is selected that nobody can see, and no key brings that about.
+                press(&mut desk, VK_APPS, false);
+                assert!(desk.shelf.content.chosen.is_empty() && desk.shelf.menu.is_none(), "{design:?}");
+
+                desk.state.input.mouse = (300.0, top + 20.0);
+                desk.frame();
+                desk.frame();
+                desk.button(true, false);
+                (desk.state.input.down, desk.state.input.pressed, desk.state.input.released) = (false, false, true);
+                assert!(matches!(desk.frame(), Some(Go::Found(path, _)) if path == zip), "{design:?}, {width}");
+                assert!(matches!(press(&mut desk, VK_RETURN, false), Some(Go::Found(path, _)) if path == zip), "{design:?}");
+
+                assert!(press(&mut desk, VK_ESCAPE, false).is_none());
+                desk.frame();
+                assert!(desk.shelf.in_archives.as_ref().unwrap().count().is_none() && desk.shelf.content.rows.len() == 3, "{design:?}");
+                press(&mut desk, VK_F, true);
+                assert!(!desk.shelf.in_archives.as_ref().unwrap().is_on());
+            }
+            // An archive is searched all the way down anyway.
+            assert!(archive(&zip).in_archives.is_none());
+            gfx::shutdown();
+        });
+    }
+
+    /// What was found opens with one click. Whoever clicks twice does not mean the row that is there by then.
+    #[test]
+    fn both_clicks_of_a_double_click_belong_to_the_same_row() {
+        // Windows leaves keys of its own in the registry when somebody opens a folder. Another test would take them for ours.
+        crate::setup::tests::with_own_registry(|_| {
+            let dir = Folder::new("two-clicks");
+            dir.pack(&[dir.write("a.txt", "x")], "a.zip", Format::Zip, |_| {});
+            let mut desk = Desk::new(folder(&dir), 640.0);
+            desk.state.input.mouse = (100.0, SLIM + TOOLS + ADDRESS + LINE * 2.5);
+            desk.frame();
+            desk.frame();
+            let mut press = |double: bool| {
+                let input = &mut desk.state.input;
+                (input.down, input.pressed, input.double) = (true, true, double);
+                let go = desk.frame();
+                desk.button(false, false);
+                go.is_some()
+            };
+            assert!(!press(true) && press(true));
+            gfx::shutdown();
+        });
+    }
     /// It may be held down since it has closed something else.
     #[test]
     fn holding_escape_does_not_lead_out_of_the_list() {
