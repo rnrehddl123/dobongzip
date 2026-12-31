@@ -1,5 +1,5 @@
 //! Makes files of another format out of files in a folder. So far these are pictures. Windows does all of the work, except that it cannot
-//! write WebP. That is left to ffmpeg, which only gets to see the pixels.
+//! write WebP and AVIF. That is left to ffmpeg, which only gets to see the pixels.
 //!
 //! A new file lies next to the one it comes from, or in a folder that somebody has chosen. The original is only ever read, also if it is in
 //! an archive. Nothing that is there already is replaced, and nothing in here is written down anywhere.
@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dz_engine::error::os_message;
 use dz_engine::lang::{tr, Text};
-use dz_engine::{names, Control};
+use dz_engine::{names, trf, Control};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
 use crate::decode::{resize_pixels, tiff_pages};
@@ -23,6 +23,7 @@ use crate::ffmpeg::{self, Worker};
 use crate::gfx::{self, Pixels};
 use crate::imageinfo::{small, Found};
 use crate::keep::Unfinished;
+use crate::session::Session;
 use crate::stills::{self, Help};
 use crate::store::{Bytes, Store};
 use crate::stream::HEARS_AFTER;
@@ -33,22 +34,25 @@ pub enum PhotoFormat {
     Png,
     /// Only with ffmpeg.
     Webp,
+    /// The same.
+    Avif,
 }
 
 impl PhotoFormat {
-    pub const ALL: [PhotoFormat; 3] = [PhotoFormat::Jpg, PhotoFormat::Png, PhotoFormat::Webp];
+    pub const ALL: [PhotoFormat; 4] = [PhotoFormat::Jpg, PhotoFormat::Png, PhotoFormat::Webp, PhotoFormat::Avif];
 
     pub fn label(self) -> &'static str {
         match self {
             PhotoFormat::Jpg => "JPG",
             PhotoFormat::Png => "PNG",
             PhotoFormat::Webp => "WebP",
+            PhotoFormat::Avif => "AVIF",
         }
     }
 
     /// Whether Windows cannot write it by itself.
     pub fn needs_ffmpeg(self) -> bool {
-        self == PhotoFormat::Webp
+        matches!(self, PhotoFormat::Webp | PhotoFormat::Avif)
     }
 
     /// Whether it leaves something out to become smaller.
@@ -56,11 +60,12 @@ impl PhotoFormat {
         self != PhotoFormat::Png
     }
 
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             PhotoFormat::Jpg => "jpg",
             PhotoFormat::Png => "png",
             PhotoFormat::Webp => "webp",
+            PhotoFormat::Avif => "avif",
         }
     }
 
@@ -69,7 +74,7 @@ impl PhotoFormat {
         let extension = names::extension(name);
         match self {
             PhotoFormat::Jpg => ["jpg", "jpeg", "jpe", "jfif"].contains(&extension.as_str()),
-            PhotoFormat::Png | PhotoFormat::Webp => extension == self.extension(),
+            PhotoFormat::Png | PhotoFormat::Webp | PhotoFormat::Avif => extension == self.extension(),
         }
     }
 }
@@ -264,6 +269,13 @@ impl PhotoPlan {
                 let tool = self.ffmpeg.as_deref().ok_or(tr("WebP로 변환하려면 FFmpeg가 필요합니다.", "FFmpeg is needed to convert to WebP."))?;
                 return webp(tool, pixels, quality, stop);
             }
+            PhotoFormat::Avif if longest > LONGEST_AVIF => {
+                return Err(tr("AVIF로 저장하기에는 가로나 세로가 너무 깁니다. PNG로 변환해 보세요.", "It is too wide or too high for an AVIF file. Try PNG instead.").into());
+            }
+            PhotoFormat::Avif => {
+                let tool = self.ffmpeg.as_deref().ok_or(tr("AVIF로 변환하려면 FFmpeg가 필요합니다.", "FFmpeg is needed to convert to AVIF."))?;
+                return avif(tool, pixels, quality, stop);
+            }
             PhotoFormat::Jpg => gfx::jpeg(pixels, quality),
             PhotoFormat::Png => gfx::png(pixels),
         };
@@ -273,6 +285,9 @@ impl PhotoPlan {
 
 /// This is all that fits into a WebP file.
 pub const LONGEST_WEBP: u32 = 16_383;
+
+/// No decoder has to know longer ones. The format itself has room for more, but then only a few programs would show the file.
+pub const LONGEST_AVIF: u32 = 16_384;
 
 fn reason_of(e: windows::core::Error) -> String {
     if e.code() == E_OUTOFMEMORY { no_memory() } else { e.message() }
@@ -351,20 +366,102 @@ fn time_of(ticks: u64) -> Option<SystemTime> {
     let since = ticks.checked_sub(TO_1970)?;
     UNIX_EPOCH.checked_add(Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100))
 }
+
 /// Lets ffmpeg make the file. It hears nothing but the size of the picture, and hands over what it has made without writing it anywhere.
 /// Whoever stops it does not have to wait for its end.
 pub fn webp(tool: &Path, pixels: &Pixels, quality: f32, stop: &Control) -> Result<Vec<u8>, String> {
-    /// What it says if something goes wrong is not any longer.
-    const MOST_SAID: u64 = 16 << 10;
     let failed = || tr("FFmpeg가 WebP 파일을 만들지 못했습니다.", "FFmpeg could not make the WebP file.").to_string();
+    let mut command = fed_with(tool, pixels);
+    command.args(["-frames:v", "1", "-c:v", "libwebp", "-quality", &format!("{:.0}", quality * 100.0), "-f", "webp", "pipe:1"]);
+    let work = run(command, pixels, stop)?.ok_or_else(failed)?;
+    if work.is_done && is_whole_webp(&work.output) {
+        return Ok(work.output);
+    }
+    Err(match () {
+        _ if work.said.contains("unknown encoder") => tr("이 FFmpeg에는 WebP를 만드는 기능이 없습니다.", "This FFmpeg cannot make WebP files.").into(),
+        _ if work.said.contains("cannot allocate memory") => no_memory(),
+        _ => failed(),
+    })
+}
+
+/// The same for an AVIF file. Ffmpeg goes back and forth in that one while it writes it, which cannot be done in a pipe. So it lies in a
+/// temporary folder for a moment, and goes away with it, whatever happens in here.
+///
+/// The encoder is always libaom, which every usual ffmpeg brings along. SVT-AV1 cannot write what is transparent, nor pictures that are
+/// higher than 8704 pixels or as small as a single one, and it takes several times as much memory.
+pub fn avif(tool: &Path, pixels: &Pixels, quality: f32, stop: &Control) -> Result<Vec<u8>, String> {
+    /// Says how the numbers are meant. Otherwise everybody who shows the file would have to guess, and the encoder does not take the
+    /// transparency at all.
+    const MEANT: &str = "setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=smpte170m";
+    let failed = || tr("FFmpeg가 AVIF 파일을 만들지 못했습니다.", "FFmpeg could not make the AVIF file.").to_string();
+    // Whoever tidies up may have taken away the folder around it just now, and does not do so twice.
+    let folder = Session::new().or_else(|_| Session::new()).map_err(|e| trf!("임시 폴더를 만들지 못했습니다: {}", "Could not create a temporary folder: {}", os_message(&e)))?;
+    let path = folder.root.join("picture.avif");
+    // With half as many colors in both directions, like in photos, every decoder can show it. That also goes for an odd size.
+    let color = format!("scale=out_color_matrix=bt601:out_range=pc:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p,{MEANT}");
+    let mut command = fed_with(tool, pixels);
+    if pixels.data.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255) {
+        // What is transparent is a picture of its own, in gray.
+        command.args(["-filter_complex", &format!("[0:v]split[c][t];[c]{color}[color];[t]alphaextract,format=gray,{MEANT}[alpha]"), "-map", "[color]", "-map", "[alpha]"]);
+    } else {
+        command.args(["-vf", &color]);
+    }
+    command.args(["-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1", "-usage", "allintra", "-cpu-used", "6", "-row-mt", "1"]);
+    command.args(["-crf", &crf(quality).to_string(), "-f", "avif"]).arg(&path);
+    // By the time this returns, ffmpeg has ended and let go of the file.
+    let work = run(command, pixels, stop)?.ok_or_else(failed)?;
+    if work.is_done {
+        let file = std::fs::read(&path).map_err(|e| if e.kind() == io::ErrorKind::OutOfMemory { no_memory() } else { failed() })?;
+        return if is_whole_avif(&file) { Ok(file) } else { Err(failed()) };
+    }
+    Err(match () {
+        _ if lacks_avif(&work.said) => tr("이 FFmpeg에는 AVIF를 만드는 기능(libaom-av1)이 없습니다.", "This FFmpeg cannot make AVIF files, because it lacks libaom-av1.").into(),
+        _ if ["cannot allocate memory", "memory allocation error"].iter().any(|text| work.said.contains(text)) => no_memory(),
+        _ => failed(),
+    })
+}
+
+/// How much the encoder may leave out, from 0 for nothing to 63. In between those that are written down here, it goes evenly.
+fn crf(quality: f32) -> u32 {
+    const KNOWN: [(f32, f32); 6] = [(1.0, 10.0), (0.95, 18.0), (0.90, 26.0), (0.80, 34.0), (0.65, 42.0), (0.45, 54.0)];
+    let part = KNOWN.windows(2).find(|part| quality >= part[1].0).unwrap_or(&KNOWN[KNOWN.len() - 2..]);
+    let ((better, few), (worse, many)) = (part[0], part[1]);
+    (few + (better - quality) / (better - worse) * (many - few)).round().clamp(0.0, 63.0) as u32
+}
+
+/// Whether ffmpeg has complained about something that it does not know: the encoder, the kind of file, or in a very old one what they are
+/// told. `said` is in small letters.
+fn lacks_avif(said: &str) -> bool {
+    ["unknown encoder", "requested output format", "unrecognized option", "unable to parse \"usage\""].iter().any(|text| said.contains(text))
+}
+
+/// Ffmpeg, about to read these pixels.
+fn fed_with(tool: &Path, pixels: &Pixels) -> Command {
     let mut command = ffmpeg::quiet(tool);
     command.args(["-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{}", pixels.width, pixels.height), "-i", "pipe:0"]);
-    command.args(["-frames:v", "1", "-c:v", "libwebp", "-quality", &format!("{:.0}", quality * 100.0), "-f", "webp", "pipe:1"]);
+    command
+}
+
+/// What has come of it when ffmpeg has ended by itself.
+struct Work {
+    /// It has seen all of the pixels, and nothing went wrong.
+    is_done: bool,
+    /// What it has handed over.
+    output: Vec<u8>,
+    /// What it has complained about, in small letters.
+    said: String,
+}
+
+/// Hands over the pixels and listens. `Ok(None)` if somebody has stopped it, or if nobody can say what went wrong. Ffmpeg is gone when this
+/// returns.
+fn run(mut command: Command, pixels: &Pixels, stop: &Control) -> Result<Option<Work>, String> {
+    /// What it says if something goes wrong is not any longer.
+    const MOST_SAID: u64 = 16 << 10;
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     std::thread::scope(|scope| {
         // It ends with this closure, whatever happens in here. Then the pipes break, and nobody waits for the threads for long.
         let mut worker = Worker::start(command).map_err(|_| tr("FFmpeg를 실행하지 못했습니다.", "Could not start FFmpeg."))?;
-        let (Some(input), Some(mut output), Some(complaints)) = (worker.child.stdin.take(), worker.child.stdout.take(), worker.child.stderr.take()) else { return Err(failed()) };
+        let (Some(input), Some(mut output), Some(complaints)) = (worker.child.stdin.take(), worker.child.stdout.take(), worker.child.stderr.take()) else { return Ok(None) };
         let writer = scope.spawn(move || write_straight(input, pixels));
         let listener = scope.spawn(move || {
             let (mut said, mut complaints) = (Vec::new(), complaints);
@@ -378,28 +475,21 @@ pub fn webp(tool: &Path, pixels: &Pixels, quality: f32, stop: &Control) -> Resul
             let mut file = Vec::new();
             let _ = sender.send(output.read_to_end(&mut file).map(|_| file));
         });
-        let file = loop {
+        let output = loop {
             if stop.is_cancelled() {
-                return Err(failed());
+                return Ok(None);
             }
             match receiver.recv_timeout(HEARS_AFTER) {
-                Ok(file) => break file.map_err(|_| failed())?,
+                Ok(Ok(output)) => break output,
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(failed()),
+                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return Ok(None),
             }
         };
         let has_ended_well = worker.child.wait().is_ok_and(|status| status.success());
         drop(worker);
         let has_seen_all = writer.join().is_ok_and(|written| written.is_ok());
-        if has_ended_well && has_seen_all && is_whole_webp(&file) {
-            return Ok(file);
-        }
         let said = String::from_utf8_lossy(&listener.join().unwrap_or_default()).to_lowercase();
-        Err(match () {
-            _ if said.contains("unknown encoder") => tr("이 FFmpeg에는 WebP를 만드는 기능이 없습니다.", "This FFmpeg cannot make WebP files.").into(),
-            _ if said.contains("cannot allocate memory") => no_memory(),
-            _ => failed(),
-        })
+        Ok(Some(Work { is_done: has_ended_well && has_seen_all, output, said }))
     })
 }
 
@@ -425,6 +515,22 @@ fn write_straight(mut to: impl Write, pixels: &Pixels) -> io::Result<()> {
 /// It says at its beginning how long it is.
 fn is_whole_webp(file: &[u8]) -> bool {
     file.starts_with(b"RIFF") && file.get(8..12) == Some(b"WEBP") && small(file, 4, 4).is_some_and(|length| length + 8 == file.len())
+}
+
+/// It consists of boxes that say how long they are. The first one names the format, and there have to be the one about the picture and the
+/// one with its data. The last one ends with the file.
+fn is_whole_avif(file: &[u8]) -> bool {
+    let (mut rest, mut kinds) = (file, Vec::new());
+    while !rest.is_empty() {
+        let Some((head, _)) = rest.split_first_chunk::<8>() else { return false };
+        let length = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if length < 8 || length > rest.len() {
+            return false;
+        }
+        kinds.push(&rest[4..8]);
+        rest = &rest[length..];
+    }
+    kinds.first() == Some(&&b"ftyp"[..]) && file.get(8..12) == Some(b"avif") && [b"meta", b"mdat"].iter().all(|kind| kinds.contains(&&kind[..]))
 }
 
 /// Whether there is more than one picture in a GIF file. It is read, but only as far as the second one, so this is nothing for every frame.
@@ -663,6 +769,22 @@ pub mod tests {
         by(&PhotoPlan::new(PhotoFormat::Webp).with_ffmpeg(ffmpeg), source)
     }
 
+    fn to_avif(source: &Path, ffmpeg: Option<PathBuf>) -> Converted {
+        by(&PhotoPlan::new(PhotoFormat::Avif).with_ffmpeg(ffmpeg), source)
+    }
+
+    /// By ffmpeg alone, whatever Windows knows. Colors are as bright as they were, also where they are transparent.
+    pub fn seen_by_ffmpeg(tool: &Path, picture: &Path, (width, height): (u32, u32)) -> Pixels {
+        let seen = ffmpeg::quiet(tool).args(["-loglevel", "error", "-i"]).arg(picture).args(["-frames:v", "1", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"]).stdout(Stdio::piped()).output().unwrap();
+        assert!(seen.status.success() && seen.stdout.len() == (width * height * 4) as usize, "{picture:?}: {} bytes", seen.stdout.len());
+        Pixels { width, height, data: seen.stdout }
+    }
+
+    /// A program that complains like ffmpeg does, and makes nothing.
+    pub fn complaining(folder: &Folder, says: &str) -> PathBuf {
+        folder.write("tools/ffmpeg.cmd", format!("@echo {says} 1>&2\r\n@exit /b 1\r\n"))
+    }
+
     fn made(converted: Converted) -> PathBuf {
         if let Converted::Done(path) = converted { path } else { panic!("{converted:?}") }
     }
@@ -872,24 +994,181 @@ pub mod tests {
         assert_eq!(names_in(&folder), ["a.png"]);
     }
 
+    /// Only with ffmpeg on this computer. Both ffmpeg and whoever shows pictures here see what was in the original.
+    #[test]
+    fn avif_keeps_what_is_transparent_in_every_size() {
+        let _imaging = ImagingThread::new();
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("convert-avif");
+        for (width, height) in [(64, 48), (33, 27)] {
+            let png = folder.write(&format!("도봉산.{width}.png"), sample(width, height));
+            let old = SystemTime::now() - Duration::from_secs(1_000_000);
+            File::options().write(true).open(&png).unwrap().set_modified(old).unwrap();
+            let before = std::fs::read(&png).unwrap();
+            let avif = folder.0.join(format!("도봉산.{width}.avif"));
+            assert_eq!(to_avif(&png, Some(tool.clone())), Converted::Done(avif.clone()));
+            let data = std::fs::read(&avif).unwrap();
+            assert!(&data[4..12] == b"ftypavif" && Found::read(&data).format == "AVIF");
+            assert_eq!(avif.metadata().unwrap().modified().unwrap(), png.metadata().unwrap().modified().unwrap());
+            let (left, right, above, below) = (width / 5, width * 4 / 5, height / 6, height * 5 / 6);
+            let seen = seen_by_ffmpeg(&tool, &avif, (width, height));
+            near(&seen, left, above, [0, 0, 255, 255]);
+            near(&seen, left, below, [0, 0, 255, 255]);
+            near(&seen, right, below, [255, 0, 0, 128]);
+            assert!(seen.data[((above * width + right) * 4 + 3) as usize] < 4);
+            let shown = stills::all_pixels(&data, "a.avif", &Control::default()).unwrap().unwrap();
+            assert_eq!((shown.width, shown.height), (width, height));
+            for (x, y, wanted) in [(left, above, [0, 0, 255, 255]), (right, above, [0; 4]), (right, below, [128, 0, 0, 128])] {
+                near(&shown, x, y, wanted);
+            }
+            // It has this format now, the next one gets another name, and the original is what it was.
+            assert_eq!(to_avif(&avif, Some(tool.clone())), Converted::Same);
+            assert_eq!(to_avif(&png, Some(tool.clone())), Converted::Done(folder.0.join(format!("도봉산.{width} (2).avif"))));
+            assert!(std::fs::read(&png).unwrap() == before);
+        }
+        assert_eq!(names_in(&folder).len(), 6);
+    }
+
+    /// Without anything transparent there is nothing in the file about that, and the colors are the same. Not one row or column gets lost.
+    #[test]
+    fn avif_has_the_colors_and_the_size_of_the_original() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("convert-avif-colors");
+        let stop = Control::default();
+        for (width, height) in [(1, 1), (2, 1), (1, 40), (7, 5), (33, 27), (130, 67)] {
+            let colors = [[40, 120, 220, 255], [255; 4], [0, 0, 0, 255], [30, 200, 60, 255]];
+            for color in &colors[..if width > 30 { 4 } else { 1 }] {
+                let pixels = Pixels { width, height, data: color.repeat((width * height) as usize) };
+                let file = avif(&tool, &pixels, 0.9, &stop).unwrap();
+                assert!(!file.windows(4).any(|part| part == b"auxC"), "{width} x {height}");
+                let seen = seen_by_ffmpeg(&tool, &folder.write("a.avif", &file), (width, height));
+                for (x, y) in [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)] {
+                    near(&seen, x, y, *color);
+                }
+            }
+            // A single pixel that lets something through is enough.
+            let mut pixels = Pixels { width, height, data: vec![255; (width * height * 4) as usize] };
+            pixels.data[..4].copy_from_slice(&[100, 100, 100, 100]);
+            let file = avif(&tool, &pixels, 0.9, &stop).unwrap();
+            assert!(file.windows(4).any(|part| part == b"auxC"), "{width} x {height}");
+            seen_by_ffmpeg(&tool, &folder.write("a.avif", &file), (width, height));
+        }
+    }
+
+    /// As long as it can be, and one more.
+    #[test]
+    fn avif_has_its_limits() {
+        let _imaging = ImagingThread::new();
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("convert-avif-long");
+        for (name, (width, height)) in [("high", (4, LONGEST_AVIF)), ("wide", (LONGEST_AVIF, 4))] {
+            let made = made(to_avif(&folder.write(&format!("{name}.bmp"), bitmap(width, height)), Some(tool.clone())));
+            seen_by_ffmpeg(&tool, &made, (width, height));
+        }
+        let longer = folder.write("longer.bmp", bitmap(4, LONGEST_AVIF + 1));
+        assert!(failure(to_avif(&longer, Some(tool))).starts_with("AVIF로 저장하기에는"));
+        assert_eq!(names_in(&folder), ["high.avif", "high.bmp", "longer.bmp", "wide.avif", "wide.bmp"]);
+    }
+
+    #[test]
+    fn without_the_right_ffmpeg_there_is_no_avif() {
+        let _imaging = ImagingThread::new();
+        let folder = Folder::new("convert-no-avif");
+        let png = folder.write("a.png", sample(20, 20));
+        assert_eq!(failure(to_avif(&png, None)), "AVIF로 변환하려면 FFmpeg가 필요합니다.");
+        assert_eq!(failure(to_avif(&png, Some(folder.0.join("gone.exe")))), "FFmpeg를 실행하지 못했습니다.");
+        let other = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\where.exe");
+        assert_eq!(failure(to_avif(&png, Some(other))), "FFmpeg가 AVIF 파일을 만들지 못했습니다.");
+        // What different ones say that were made without it, or before there was any.
+        const LACKING: &str = "이 FFmpeg에는 AVIF를 만드는 기능(libaom-av1)이 없습니다.";
+        for (says, reason) in [
+            ("[vost#0:0 @ 000001e7cf99ad40] Unknown encoder 'libaom-av1'", LACKING),
+            ("[AVFormatContext @ 0000025] Requested output format 'avif' is not known.", LACKING),
+            ("Unrecognized option 'still-picture'.", LACKING),
+            ("[libaom-av1 @ 00000173] Unable to parse \"usage\" option value \"allintra\"", LACKING),
+            ("Error while opening encoder: Cannot allocate memory", "메모리가 부족합니다."),
+            ("Something else", "FFmpeg가 AVIF 파일을 만들지 못했습니다."),
+        ] {
+            assert_eq!(failure(to_avif(&png, Some(complaining(&folder, says)))), reason, "{says}");
+        }
+        assert_eq!(names_in(&folder), ["a.png", "tools"]);
+        // The real one says the same about an encoder that it does not know.
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let pixels = noise(16, 16);
+        let mut command = fed_with(&tool, &pixels);
+        command.args(["-frames:v", "1", "-c:v", "libnothing", "-f", "null", "-"]);
+        let work = run(command, &pixels, &Control::default()).unwrap().unwrap();
+        assert!(!work.is_done && lacks_avif(&work.said), "{}", work.said);
+    }
+
+    #[test]
+    fn half_of_an_avif_file_is_none() {
+        let part = |kind: &[u8; 4], body: &[u8]| [&(body.len() as u32 + 8).to_be_bytes()[..], kind, body].concat();
+        let whole = [part(b"ftyp", b"avif\0\0\0\0avifmif1miaf"), part(b"meta", &[0; 20]), part(b"mdat", &[7; 30])].concat();
+        assert!(is_whole_avif(&whole) && (0..whole.len()).all(|length| !is_whole_avif(&whole[..length])));
+        let other = [part(b"ftyp", b"heic\0\0\0\0mif1heic"), part(b"meta", &[0; 20]), part(b"mdat", &[7; 30])].concat();
+        assert!(!is_whole_avif(&other) && !is_whole_avif(&[whole.as_slice(), &[0; 8]].concat()));
+    }
+
+    #[test]
+    fn better_avif_files_leave_out_less() {
+        assert_eq!(PhotoQuality::ALL.map(|quality| crf(quality.percent() as f32 / 100.0)), [18, 26, 34, 42]);
+        // Never the other way round, for whatever may be tried in between.
+        assert!((0..=100).map(|percent| crf(percent as f32 / 100.0)).is_sorted_by(|a, b| a >= b));
+        assert_eq!((crf(1.0), crf(0.45), crf(0.0)), (10, 54, 63));
+    }
+
+    /// Out of a folder, out of an archive, and a picture that somebody has dropped and that was never on a disk.
+    #[test]
+    fn avif_files_come_from_everywhere() {
+        let _imaging = ImagingThread::new();
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("convert-avif-from");
+        let picture = folder.write("원본/바다.png", sample(65, 41));
+        let archive = folder.pack(std::slice::from_ref(&picture), "a.zip", Kind::Zip, |_| {});
+        let info = Archive::open(&archive, &OpenOptions::default()).unwrap().info.clone();
+        let id = info.items.iter().find(|item| item.path.ends_with(".png")).unwrap().index;
+        let stored = |store: Store, id, name: &str| ConvertInput::Stored { store: Arc::new(store), id, name: name.into(), folder: folder.0.clone() };
+        let sources = [
+            picture.clone().into(),
+            stored(Store::archive(info, None, &[id]), id, "압축.png"),
+            stored(Store::memory(Arc::new(sample(65, 41)), "웹.png".into()), 0, "웹.png"),
+        ];
+        let into = folder.0.join("새 폴더");
+        std::fs::create_dir(&into).unwrap();
+        let plan = PhotoPlan { resize: PhotoResize::Percent(50), folder: Some(into.clone()), ..PhotoPlan::new(PhotoFormat::Avif).with_ffmpeg(Some(tool.clone())) };
+        let outcome = convert_photos(&sources, &plan, &Progress::default());
+        assert_eq!((&outcome.converted, &outcome.failed), (&["바다.avif", "압축.avif", "웹.avif"].map(|name| into.join(name)).to_vec(), &Vec::new()));
+        for path in &outcome.converted {
+            near(&seen_by_ffmpeg(&tool, path, (33, 21)), 5, 10, [0, 0, 255, 255]);
+        }
+        assert!(std::fs::read(&picture).unwrap() == sample(65, 41));
+    }
+
     /// Whoever stops it does not wait until a large one is ready.
     #[test]
-    fn webp_can_be_stopped_in_the_middle() {
+    fn large_files_can_be_stopped_in_the_middle() {
         let _imaging = ImagingThread::new();
         let Some(tool) = ffmpeg::find(None) else { return };
         let noise = |i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8 | 1;
         let pixels = Pixels { width: 8000, height: 6000, data: (0..8000 * 6000 * 4).map(|i| if i % 4 == 3 { 255 } else { noise(i) }).collect() };
-        let (stop, since) = (Control::default(), std::time::Instant::now());
-        let stopped = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(400));
-                stop.cancel();
-                std::time::Instant::now()
+        for make in [webp, avif] {
+            let (stop, since) = (Control::default(), std::time::Instant::now());
+            let stopped = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(400));
+                    stop.cancel();
+                    std::time::Instant::now()
+                });
+                make(&tool, &pixels, 0.85, &stop).is_err()
             });
-            webp(&tool, &pixels, 0.85, &stop).is_err()
-        });
-        let took = since.elapsed();
-        assert!(stopped && took < Duration::from_secs(3), "{took:?}");
+            let took = since.elapsed();
+            assert!(stopped && took < Duration::from_secs(3), "{took:?}");
+        }
+        let stopped = Control::default();
+        stopped.cancel();
+        let (small, plan) = (Pixels { width: 20, height: 20, data: vec![200; 20 * 20 * 4] }, PhotoPlan::new(PhotoFormat::Avif).with_ffmpeg(Some(tool)));
+        assert!(plan.encode_with(&small, 90, &stopped).is_err() && plan.encode_within(&small, 1, &stopped).is_err());
     }
 
     #[test]
@@ -974,7 +1253,7 @@ pub mod tests {
         let _imaging = ImagingThread::new();
         let (pixels, stop) = (noise(200, 150), Control::default());
         let tool = ffmpeg::find(None);
-        for format in [PhotoFormat::Jpg, PhotoFormat::Webp] {
+        for format in [PhotoFormat::Jpg, PhotoFormat::Webp, PhotoFormat::Avif] {
             if format.needs_ffmpeg() && tool.is_none() {
                 continue;
             }
@@ -987,42 +1266,55 @@ pub mod tests {
         assert!(png(PhotoQuality::Best) == png(PhotoQuality::Small));
     }
 
-    /// The quality goes first, and then the size.
     #[test]
-    fn files_are_never_larger_than_wanted() {
-        let _imaging = ImagingThread::new();
-        let (pixels, stop, tool) = (noise(900, 600), Control::default(), ffmpeg::find(None));
-        for format in [PhotoFormat::Jpg, PhotoFormat::Webp] {
-            if format.needs_ffmpeg() && tool.is_none() {
-                continue;
-            }
-            let plan = PhotoPlan::new(format).with_ffmpeg(tool.clone());
-            let with = |percent| plan.encode_with(&pixels, percent, &stop).unwrap().len();
-            let (usual, worst) = (with(90), with(45));
-            let within = |most: usize| {
-                let file = plan.encode_within(&pixels, most, &stop).unwrap().unwrap();
-                assert!(file.len() <= most, "{format:?}: {} of {most}", file.len());
-                (file.len(), size_of(&file).unwrap())
-            };
-            // Nothing has to be done for the first one. Less quality is enough for the others, and most of the room is used.
-            assert_eq!(within(usual), (usual, (900, 600)));
-            for most in [usual - 1, (usual + worst) / 2, worst] {
-                let (length, size) = within(most);
-                assert!(size == (900, 600) && length * 10 > most * 8, "{format:?}: {length} of {most}");
-            }
-            // Now some of the pixels have to go. It keeps its shape.
-            for most in [worst - 1, worst / 3, 5000] {
-                let (_, (width, height)) = within(most);
-                assert!(width < 900 && (width as f32 / height as f32 - 1.5).abs() < 0.05, "{format:?}: {width} x {height}");
-            }
-            assert_eq!(plan.encode_within(&pixels, 10, &stop).err().as_deref(), Some("고른 용량 이하로 줄일 수 없습니다."));
-        }
+    fn jpg_files_are_never_larger_than_wanted() {
+        never_larger_than_wanted(PhotoFormat::Jpg, (900, 600));
         // Whoever stops it does not wait for the best one.
         let stopped = Control::default();
         stopped.cancel();
-        assert_eq!(PhotoPlan::new(PhotoFormat::Jpg).encode_within(&pixels, 5000, &stopped), Ok(None));
+        assert_eq!(PhotoPlan::new(PhotoFormat::Jpg).encode_within(&noise(900, 600), 5000, &stopped), Ok(None));
     }
 
+    #[test]
+    fn webp_files_are_never_larger_than_wanted() {
+        never_larger_than_wanted(PhotoFormat::Webp, (900, 600));
+    }
+
+    #[test]
+    fn avif_files_are_never_larger_than_wanted() {
+        never_larger_than_wanted(PhotoFormat::Avif, (450, 300));
+    }
+
+    /// The quality goes first, and then the size. Those that need ffmpeg are only made if it is there.
+    fn never_larger_than_wanted(format: PhotoFormat, whole: (u32, u32)) {
+        let _imaging = ImagingThread::new();
+        let (pixels, stop, tool) = (noise(whole.0, whole.1), Control::default(), ffmpeg::find(None));
+        if format.needs_ffmpeg() && tool.is_none() {
+            return;
+        }
+        let plan = PhotoPlan::new(format).with_ffmpeg(tool);
+        let with = |percent| plan.encode_with(&pixels, percent, &stop).unwrap().len();
+        let (usual, worst) = (with(90), with(45));
+        let within = |most: usize| {
+            let file = plan.encode_within(&pixels, most, &stop).unwrap().unwrap();
+            assert!(file.len() <= most, "{format:?}: {} of {most}", file.len());
+            // Not every Windows knows AVIF files.
+            (file.len(), size_of(&file).or_else(|| Found::read(&file).shown_size()).unwrap())
+        };
+        // Nothing has to be done for the first one. Less quality is enough for the others, and most of the room is used.
+        assert_eq!(within(usual), (usual, whole));
+        for most in [usual - 1, (usual + worst) / 2, worst] {
+            let (length, size) = within(most);
+            assert!(size == whole && length * 10 > most * 8, "{format:?}: {length} of {most}");
+        }
+        // Now some of the pixels have to go. It keeps its shape.
+        for most in [worst - 1, worst / 3, 5000] {
+            let (_, (width, height)) = within(most);
+            assert!(width < whole.0 && (width as f32 / height as f32 - 1.5).abs() < 0.05, "{format:?}: {width} x {height}");
+        }
+        // A small one is at its last pixel sooner.
+        assert_eq!(plan.encode_within(&noise(12, 8), 10, &stop).err().as_deref(), Some("고른 용량 이하로 줄일 수 없습니다."));
+    }
     /// The limits that can be chosen, for a photo that has too many bytes for the last one.
     #[test]
     fn a_large_photo_fits_into_two_megabytes() {
