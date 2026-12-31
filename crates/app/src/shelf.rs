@@ -30,6 +30,7 @@ use crate::media;
 use crate::paper::opens_here;
 use crate::place::{Bundle, Place};
 use crate::player::plays_here;
+use crate::renameform::RenameForm;
 use crate::shell;
 use crate::stills;
 use crate::store::affordable;
@@ -1733,6 +1734,9 @@ impl Shelf {
             self.content.move_to(to, shift);
             self.goal = Some(false);
         }
+        if ui.key(VK_F2) {
+            *go = self.command(command::RENAME, config);
+        }
         if !self.content.chosen.is_empty() && ui.key_with(VK_C, true, false) {
             *go = self.command(command::COPY, config);
         }
@@ -1980,6 +1984,7 @@ impl Shelf {
             (command::COPY, Place::Archive(_)) => Some(Go::Fetch(chosen, Then::Clipboard)),
             (command::COPY, Place::Folder(folder)) => Some(Go::CopyFiles(folder.paths(&chosen))),
             (command::REMOVE, Place::Folder(folder)) => Some(Go::Recycle(folder.paths(&chosen))),
+            (command::RENAME, Place::Archive(bundle)) => Some(Go::Ask(Dialog::Rename(Box::new(RenameForm::new(bundle, chosen[0]))))),
             (command::REMOVE, Place::Archive(bundle)) if bundle.can_change() => {
                 let name = &self.content.tree.get(chosen[0]).name;
                 let what = if chosen.len() == 1 { format!("‘{name}’") } else { trf!("‘{name}’ 외 {}개", "‘{name}’ and {} more", chosen.len() - 1) };
@@ -2034,6 +2039,9 @@ impl Shelf {
                 items.push(MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint("Ctrl+C"));
                 if bundle.can_change() {
                     items.push(MenuItem::separator());
+                    if one && !bundle.is_locked() {
+                        items.push(MenuItem::new(command::RENAME, Some(icon::RENAME), tr("이름 바꾸기", "Rename")).hint("F2"));
+                    }
                     items.push(MenuItem::new(command::REMOVE, Some(icon::TRASH), tr("압축파일에서 삭제", "Delete from archive")).hint("Del"));
                 }
             }
@@ -2580,11 +2588,11 @@ pub fn is_ours(path: &Path, config: &Config) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::rc::Rc;
 
-    use dz_engine::create::{Kind as Format, Level};
+    use dz_engine::create::{Entry, Kind as Format, Level};
     use dz_engine::{Archive, OpenOptions};
 
     use crate::gfx::{self, Canvas};
@@ -2787,7 +2795,7 @@ mod tests {
         Shelf::new(Place::Folder(Rc::new(crate::place::Folder::read(&dir.0).unwrap())), 0, Waker::none())
     }
 
-    fn bundle(path: &Path, inside: Option<Rc<Inside>>) -> Rc<Bundle> {
+    pub fn bundle(path: &Path, inside: Option<Rc<Inside>>) -> Rc<Bundle> {
         let info = open(path);
         let (tree, store) = (Arc::new(Tree::build(&info)), Arc::new(Store::files(Vec::new())));
         Rc::new(Bundle { info, tree, store, password: None, code_page: None, way: Vec::new(), inside, book: None })
@@ -2838,6 +2846,38 @@ mod tests {
             }
         }
         assert!(seen > 300, "{seen}");
+    }
+
+    /// By key and by menu, for a file and for a folder.
+    #[test]
+    fn one_entry_of_an_archive_can_get_another_name() {
+        let dir = Folder::new("shelf-rename");
+        let files = [dir.write("a.txt", "x"), dir.write("b.txt", "x"), dir.write("속/c.txt", "x").parent().unwrap().to_path_buf()];
+        let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
+        let secret = dir.pack(&files, "b.zip", Format::Zip, |o| o.password = Some("abc".into()));
+        let config = Config::default();
+        let (canvas, mut state) = (Canvas::offscreen(640.0, 700.0, 1.0).unwrap(), State::default());
+        let mut press = |shelf: &mut Shelf| {
+            state.focus = Some(search_id());
+            state.input.keys = vec![Key { code: VK_F2.0, ctrl: false, shift: false, alt: false, again: false }];
+            let mut go = None;
+            shelf.keys(&mut Ui::begin(&canvas, DARK, &mut state), &config, &mut go);
+            go
+        };
+        let is_offered = |shelf: &Shelf| shelf.entry_menu().iter().any(|item| item.id == command::RENAME);
+        let mut shelf = archive(&zip);
+        let a = open(&zip).items.iter().find(|item| item.path == "a.txt").unwrap().index;
+        for (name, entry) in [("a.txt", Entry::File(a)), ("속", Entry::Folder("속".into()))] {
+            choose(&mut shelf, &[name]);
+            assert!(is_offered(&shelf));
+            for go in [press(&mut shelf), shelf.command(command::RENAME, &config)] {
+                assert!(matches!(go, Some(Go::Ask(Dialog::Rename(form))) if form.has(&entry, name)), "{name}");
+            }
+        }
+        for (shelf, names) in [(&mut shelf, &[][..]), (&mut archive(&zip), &["a.txt", "b.txt"]), (&mut archive(&secret), &["a.txt"]), (&mut folder(&dir), &["a.txt"])] {
+            choose(shelf, names);
+            assert!(press(shelf).is_none() && (names.is_empty() || !is_offered(shelf)), "{names:?}");
+        }
     }
 
     #[test]

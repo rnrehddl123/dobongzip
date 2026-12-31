@@ -437,6 +437,16 @@ impl Archive {
         &self.handler
     }
 
+    /// What 7-Zip says about an item, also if that is nothing.
+    pub(crate) fn property(&self, index: u32, id: u32) -> PropVar {
+        item_property(&self.handler, index, id)
+    }
+
+    /// The list at the end of a ZIP archive as it is written, if it is there and right.
+    pub(crate) fn zip_directory(&self) -> Option<zipnames::Directory> {
+        zipnames::Directory::read(&mut SourceReader::new(self.source.clone())).ok().flatten().filter(|directory| directory.is_exact)
+    }
+
     /// Runs one extraction pass. `indices` must be sorted. Nothing is read that is not needed for these items. Where an archive has only one
     /// checksum for all of them, it is not looked at, see [`Archive::run_to_end`].
     pub fn run(&self, indices: &[u32], test: bool, sink: Arc<dyn Sink>) -> Result<()> {

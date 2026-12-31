@@ -62,6 +62,13 @@ impl Edit {
         self.caret = self.units.len();
     }
 
+    /// Selects only the beginning, and it stays like that when the field gets the keyboard.
+    pub fn select_first(&mut self, units: usize) {
+        self.anchor = 0;
+        self.caret = units.min(self.units.len());
+        self.had_focus = true;
+    }
+
     fn selection(&self) -> std::ops::Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }

@@ -1159,6 +1159,16 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     stage.save(file("dialog-info"));
     stage.key(VK_ESCAPE);
     stage.run(0.1);
+    // By key, for whatever comes first in there. The second one is a name that nothing can have.
+    stage.key(VK_DOWN);
+    stage.key(VK_F2);
+    stage.run(0.8);
+    stage.save(file("dialog-rename"));
+    stage.write("a?");
+    stage.run(0.1);
+    stage.save(file("dialog-rename-refused"));
+    stage.key(VK_ESCAPE);
+    stage.run(0.1);
     // Only with the new design, because it looks the same in both of them but for the shapes.
     if window::design() == Design::Classic {
         stage.app.ask(Dialog::Design);

@@ -64,6 +64,7 @@ mod reach;
 mod reader;
 mod recipe;
 mod registry;
+mod renameform;
 mod session;
 mod settings;
 mod setup;

@@ -49,6 +49,8 @@ pub const MENU_VIEW: u32 = 36;
 pub const MENU_ENCODING: u32 = 37;
 /// Everything that is known about the archive.
 pub const ARCHIVE_INFO: u32 = 38;
+/// Gives an entry of an archive another name.
+pub const RENAME: u32 = 39;
 /// Shows or hides a column of the classic design. Followed by one for each of them.
 pub const COLUMN: u32 = 40;
 pub const RESET_COLUMNS: u32 = 50;
@@ -135,6 +137,12 @@ impl Facts {
                 Some(why) => Some(why.get()),
                 None => unless(self.chosen > 0, Text("삭제할 항목을 선택하세요", "Select what to delete")),
             },
+            RENAME if !in_archive => Some(tr("압축파일에서만 쓸 수 있습니다", "Only available in archives")),
+            RENAME => match self.fixed {
+                Some(why) => Some(why.get()),
+                None if self.locked => Some(tr("먼저 암호를 입력하세요", "Enter the password first")),
+                None => unless(self.chosen == 1, Text("한 항목을 선택하세요", "Select one item")),
+            },
             TEST => unless(in_archive, Text("압축파일에서만 검사할 수 있습니다", "Only archives can be tested")),
             LOOK => unless(self.pictures, Text("볼 사진이 없습니다", "There are no pictures to view")),
             WATCH => self.films.err().map(Text::get),
@@ -174,6 +182,7 @@ impl Facts {
             ADD => tr("파일 추가…", "Add files…"),
             REMOVE if in_archive => tr("압축파일에서 삭제", "Delete from archive"),
             REMOVE => tr("휴지통으로 보내기", "Move to Recycle Bin"),
+            RENAME => tr("이름 바꾸기…", "Rename…"),
             TEST => tr("이상 없는지 검사", "Test for errors"),
             LOOK => tr("사진 보기", "View pictures"),
             WATCH => self.films.map_or(tr("재생", "Play"), Text::get),
@@ -214,7 +223,7 @@ mod tests {
 
     /// Every command there is.
     fn all() -> impl Iterator<Item = u32> {
-        (OPEN..=ARCHIVE_INFO).chain(ENCODING..ENCODING + 6)
+        (OPEN..=RENAME).chain(ENCODING..ENCODING + 6)
     }
 
     fn usable(facts: Facts) -> Vec<u32> {
@@ -272,6 +281,24 @@ mod tests {
         assert_eq!((ARCHIVE.why_not(UNLOCK), Facts { locked: true, ..ARCHIVE }.why_not(UNLOCK)), (Some("잠긴 압축파일이 아닙니다"), None));
         for (facts, command) in [(Facts { comment: true, ..ARCHIVE }, COMMENT), (Facts { encoding: true, ..ARCHIVE }, MENU_ENCODING), (Facts { encoding: true, ..ARCHIVE }, ENCODING + 5)] {
             assert!(facts.why_not(command).is_none() && ARCHIVE.why_not(command).is_some(), "{command}");
+        }
+    }
+
+    /// Names are only changed in archives, one at a time.
+    #[test]
+    fn a_new_name_needs_one_entry_of_an_open_archive() {
+        let one = Facts { chosen: 1, ..ARCHIVE };
+        assert_eq!(one.why_not(RENAME), None);
+        for (facts, why) in [
+            (Facts::HOME, "먼저 폴더나 압축파일을 여세요"),
+            (Facts { chosen: 1, ..Facts::FOLDER }, "압축파일에서만 쓸 수 있습니다"),
+            (ARCHIVE, "한 항목을 선택하세요"),
+            (Facts { chosen: 2, ..ARCHIVE }, "한 항목을 선택하세요"),
+            (Facts { fixed: Some(FIXED), ..one }, "분할"),
+            (Facts { fixed: Some(FIXED), locked: true, ..one }, "분할"),
+            (Facts { locked: true, ..one }, "먼저 암호를 입력하세요"),
+        ] {
+            assert_eq!(facts.why_not(RENAME), Some(why), "{facts:?}");
         }
     }
 

@@ -118,6 +118,8 @@ impl Bundle {
             Some(Text("다른 압축파일 안에 있어 바꿀 수 없습니다", "It is inside another archive, so it cannot be changed"))
         } else if self.info.is_split() {
             Some(Text("분할된 압축파일은 바꿀 수 없습니다", "Split archives cannot be changed"))
+        } else if self.info.missing_volume.is_some() {
+            Some(Text("분할된 압축파일의 일부가 없어 바꿀 수 없습니다", "A volume is missing, so the archive cannot be changed"))
         } else if self.info.damaged {
             Some(Text("손상된 압축파일은 바꿀 수 없습니다", "Damaged archives cannot be changed"))
         } else if !matches!(self.info.format.as_str(), "zip" | "7z") {
