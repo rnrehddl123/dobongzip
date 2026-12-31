@@ -66,13 +66,25 @@ function Receive-All($jobs) {
     }
 }
 
+# These look at single pictures of films. With dozens of other films at the same time, the graphics card now and then hands over a picture of
+# one of those. Nobody watches that many, so these get the card for themselves, one after the other.
+$alone = 'playback::tests::every_little_step_leads_to_the_next_picture', 'playback::tests::little_steps_are_possible_with_ffmpeg_as_well',
+    'playback::tests::pictures_are_shown_when_ffmpeg_shows_them', 'playback::tests::pictures_stay_where_they_are_when_ffmpeg_helps',
+    'playback::tests::pictures_that_stay_for_different_times_come_one_by_one', 'player::tests::a_part_begins_with_the_picture_that_was_chosen',
+    'player::tests::sound_before_or_after_pictures_can_still_be_marked'
+$single = @($alone | Where-Object { (-not $Filter -or $_.Contains($Filter)) -and (-not $Skip -or -not $_.Contains($Skip)) })
 $own, $others = $programs.Where({ (Split-Path $_ -Leaf) -like 'DobongZip*' }, 'Split')
-foreach ($together in $own, $others) {
-    Receive-All @($together | Where-Object { $_ } | ForEach-Object {
-        Start-ThreadJob -ThrottleLimit 12 -ArgumentList $_, $Filter, $Skip {
-            param($program, $filter, $skip)
+$usual = @(if ($Filter) { $Filter }; if ($Skip) { '--skip', $Skip })
+$rounds = @(
+    @{ Programs = $own; Arguments = $usual + @($alone | ForEach-Object { '--skip', $_ }) }
+    if ($single) { @{ Programs = $own; Arguments = @('--exact', '--test-threads=1') + $single } }
+    @{ Programs = $others; Arguments = $usual }
+)
+foreach ($round in $rounds) {
+    Receive-All @($round.Programs | Where-Object { $_ } | ForEach-Object {
+        Start-ThreadJob -ThrottleLimit 12 -ArgumentList $_, $round.Arguments {
+            param($program, $arguments)
             $clock = [Diagnostics.Stopwatch]::StartNew()
-            $arguments = @(if ($filter) { $filter }; if ($skip) { '--skip', $skip })
             $text = & $program @arguments 2>&1
             $code = $LASTEXITCODE
             if ($code -ne 0) { $text | Select-Object -Last 60 }
