@@ -383,12 +383,7 @@ pub struct ProbeInfo {
 }
 
 /// Looks into a file. Most of them say enough about themselves. ffmpeg is only asked about the others, if it is there. May take a
-/// moment, so this belongs on a thread of its own.
-pub fn probe_media(path: &Path) -> ProbeInfo {
-    probe_media_with(path, &Control::default())
-}
-
-/// The same for whoever may not want to wait for it any more. After `stop` was cancelled, nothing of what it says counts.
+/// moment, so this belongs on a thread of its own. After `stop` was cancelled, nothing of what it says counts.
 pub fn probe_media_with(path: &Path, stop: &Control) -> ProbeInfo {
     Original::open(path).map(|original| original.look_with(&|| ffmpeg::find(Config::load().ffmpeg_path.as_deref()), stop)).unwrap_or_default()
 }

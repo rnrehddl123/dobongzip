@@ -489,8 +489,7 @@ impl MediaForm {
                 if stop.is_cancelled() {
                     return ProbeInfo::default();
                 }
-                // Becomes `encode::probe_media_with(&source, &stop)` as soon as that is there, so that a slow one ends as well.
-                encode::probe_media(&source)
+                encode::probe_media_with(&source, &stop)
             };
             self.probe = Some(Task::start(waker, look));
         }
