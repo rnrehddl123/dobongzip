@@ -570,9 +570,9 @@ pub fn best<'a>(tracks: impl Iterator<Item = &'a Track>) -> Option<usize> {
 
 // ---- drawing ----
 
-/// Writes into the lower part of the window. `lift` makes room for whatever is down there, and `percent` is how large the
-/// letters are to be.
-pub fn draw(c: &Canvas, window: Rect, lift: f32, text: &str, percent: u32) {
+/// Writes into the lower part of the window. `lift` makes room for whatever is down there, `percent` is how large the
+/// letters are to be, and `backdrop` puts a dark box behind them instead of a thin outline.
+pub fn draw(c: &Canvas, window: Rect, lift: f32, text: &str, percent: u32, backdrop: bool) {
     if text.is_empty() {
         return;
     }
@@ -587,7 +587,18 @@ pub fn draw(c: &Canvas, window: Rect, lift: f32, text: &str, percent: u32) {
     let bottom = window.bottom() - (window.h * 0.045).max(14.0) - lift;
     let (beside, above) = (size * 0.5, size * 0.18);
     let place = Rect::new(window.cx() - width / 2.0, bottom - above - height, width, height);
-    c.fill(c.snapped(place.inset_xy(-beside, -above)), size * 0.32, Color::BLACK.alpha(0.58));
+    if backdrop {
+        c.fill(c.snapped(place.inset_xy(-beside, -above)), size * 0.32, Color::BLACK.alpha(0.58));
+    } else {
+        // Without a box behind them, a thin dark rim and soft shadow keep white letters readable on bright scenes.
+        let rim = (size * 0.055).clamp(1.0, 2.4);
+        let diag = rim * std::f32::consts::FRAC_1_SQRT_2;
+        let shifted = |dx, dy| Rect::new(place.x + dx, place.y + dy, place.w, place.h);
+        c.paragraph(shifted(0.0, rim * 1.25), text, font, Align::Center, Color::BLACK.alpha(0.45), line, lines);
+        for (dx, dy) in [(-rim, 0.0), (rim, 0.0), (0.0, -rim), (0.0, rim), (-diag, -diag), (diag, -diag), (-diag, diag), (diag, diag)] {
+            c.paragraph(shifted(dx, dy), text, font, Align::Center, Color::BLACK.alpha(0.78), line, lines);
+        }
+    }
     c.paragraph(place, text, font, Align::Center, Color::WHITE, line, lines);
 }
 
@@ -831,5 +842,40 @@ Dialogue: 0,0:00:06.00,0:00:07.00,Sign,,0,0,0,,{\an5\p2}m 0 0 l 1 1
         assert_eq!(best([track(Some("영어")), track(None), track(Some(KOREAN))].iter()), Some(2));
         assert_eq!((best([track(Some("영어")), track(None)].iter()), best([].iter())), (Some(0), None));
         assert!(is_subtitle("a.SRT") && is_subtitle("b.ko.ssa") && !is_subtitle("srt") && !is_subtitle("a.sub"));
+    }
+
+    #[test]
+    fn outlined_subtitles_have_no_box_but_stay_readable_on_white() {
+        let sample = "자막 테스트 Subtitle";
+        let count_dark = |backdrop: bool| {
+            let canvas = Canvas::offscreen(640.0, 360.0, 1.0).unwrap();
+            let size = (360.0_f32 * 0.043).clamp(14.0, 64.0);
+            let half_text = (canvas.text_width(sample, Font::new(size, 600)) / 2.0).ceil() as usize;
+            canvas.begin(Color::WHITE);
+            draw(&canvas, Rect::new(0.0, 0.0, 640.0, 360.0), 0.0, sample, 100, backdrop);
+            canvas.end(false).unwrap();
+            let pixels = canvas.read_pixels().unwrap();
+            let dark = pixels.data.as_chunks::<4>().0.iter().filter(|p| p[0] < 200 && p[1] < 200 && p[2] < 200).count();
+            // Check just outside the text glyph span (inside the backdrop's horizontal padding, outside the outline).
+            let (w, h) = (pixels.width as usize, pixels.height as usize);
+            let offset = half_text + 5;
+            let mut pad_dark = 0usize;
+            for y in (h - 46)..(h - 14) {
+                for x in [w / 2 - offset, w / 2 + offset] {
+                    let p = &pixels.data[(y * w + x) * 4..][..4];
+                    if p[0] < 200 {
+                        pad_dark += 1;
+                    }
+                }
+            }
+            (dark, pad_dark)
+        };
+        let (outline_dark, outline_pad) = count_dark(false);
+        let (box_dark, box_pad) = count_dark(true);
+        // Outline leaves crisp dark edges around the white letters without darkening the surrounding box.
+        assert!(outline_dark > 300, "expected readable dark outline on white, got {outline_dark}");
+        assert!(box_dark > outline_dark * 2, "box ({box_dark}) should cover much more area than outline ({outline_dark})");
+        assert_eq!(outline_pad, 0, "outline mode must not paint a wide background box (pad_dark={outline_pad})");
+        assert!(box_pad > 10, "backdrop mode should paint the rounded dark box (pad_dark={box_pad})");
     }
 }

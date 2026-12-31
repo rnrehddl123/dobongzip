@@ -479,6 +479,8 @@ settings! {
     video_subtitles: bool = true, "VideoSubtitles";
     /// Compared with the usual size.
     subtitle_size: u32 = 100, "SubtitleSize", 60..=200;
+    /// A dark box behind subtitles; off draws a thin outline instead.
+    subtitle_background: bool = false, "SubtitleBackground";
     /// In megabytes. Up to this size, a film that has to be unpacked stays in memory. A larger one goes into a file for as long
     /// as it is watched.
     video_memory: u32 = 1024, "VideoMemory", 64..=65536;
@@ -1360,6 +1362,7 @@ pub(crate) mod tests {
             video_loop: true,
             video_subtitles: false,
             subtitle_size: 140,
+            subtitle_background: true,
             video_memory: 4096,
             ffmpeg_path: Some(r"D:\도구\ffmpeg".into()),
             remember_video: false,

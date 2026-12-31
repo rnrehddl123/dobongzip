@@ -94,6 +94,7 @@ mod command {
     pub const FRAME_NEXT: u32 = 22;
     /// What had no room in the menu of a low window.
     pub const MORE: u32 = 23;
+    pub const SUBTITLE_BOX: u32 = 24;
     /// From here on they are counted.
     pub const SPEED: u32 = 100;
     pub const SOUND: u32 = 500;
@@ -1483,7 +1484,7 @@ impl Player {
             let has_room = !is_song || view.h >= Deck::LOW;
             if let Some(text) = self.captions.at(self.playback.time()).filter(|_| self.config.video_subtitles && self.is_open() && has_room) {
                 let lift = if when == Controls::Always { 0.0 } else { (FOOT - 22.0) * foot };
-                subtitle::draw(c, area, lift, &text, self.config.subtitle_size);
+                subtitle::draw(c, area, lift, &text, self.config.subtitle_size, self.config.subtitle_background);
             }
             if !is_song {
                 self.middle(ui, area, if when == Controls::Near { out.foot } else { !shown.at_rest });
@@ -1850,7 +1851,7 @@ impl Player {
         // Some films have dozens of them. Shift+C still gets to those that have no room here.
         let room = ((ui.window().h - 60.0) / 21.0) as usize;
         self.listed = choices.iter().map(|choice| choice.which).collect();
-        for (i, choice) in choices.iter().enumerate().take(room.saturating_sub(6).max(4)) {
+        for (i, choice) in choices.iter().enumerate().take(room.saturating_sub(7).max(4)) {
             let item = MenuItem::new(command::TRACK + i as u32, None, shorten(&choice.label, 30));
             items.push(item.hint(&shorten(&choice.detail, 28)).checked(choice.is_chosen));
         }
@@ -1861,6 +1862,7 @@ impl Player {
             items.push(MenuItem::new(command::IN_TIME, None, tr("싱크 되돌리기", "Reset timing")).hint(&trf!("{:+}초", "{:+} s", self.captions.delay)));
         }
         items.push(MenuItem::separator());
+        items.push(MenuItem::new(command::SUBTITLE_BOX, None, tr("자막 배경", "Subtitle background")).checked(self.config.subtitle_background));
         items.push(MenuItem::new(command::OPEN, Some(icon::FOLDER_OPEN), tr("자막 열기…", "Open subtitles…")));
         self.menu = Some(Menu::below(anchor, items));
     }
@@ -1935,6 +1937,12 @@ impl Player {
             command::SUBTITLES => {
                 self.show_subtitles(true);
                 self.tell_subtitles(ui);
+            }
+            command::SUBTITLE_BOX => {
+                let shown = !self.config.subtitle_background;
+                self.config.subtitle_background = shown;
+                write_down(|c| c.subtitle_background = shown);
+                self.say(ui, if shown { tr("자막 배경을 켰습니다", "Subtitle background on") } else { tr("자막 배경을 껐습니다", "Subtitle background off") });
             }
             command::LATER => self.move_subtitles(ui, self.captions.delay + NUDGE),
             command::SOONER => self.move_subtitles(ui, self.captions.delay - NUDGE),

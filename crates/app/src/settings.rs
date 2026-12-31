@@ -593,6 +593,7 @@ fn videos(page: &mut Page, picked: &Picked) {
     page.heading(tr("자막", "Subtitles"));
     page.switch(All, tr("자막 보기", "Show subtitles"), tr("이름이 비슷한 자막 파일을 알아서 찾습니다 · 보다가 C를 눌러도 바뀝니다", "Finds subtitle files with similar names · C switches them while watching"), |c| &mut c.video_subtitles);
     page.number(All, tr("글자 크기", "Subtitle size"), tr("창의 크기에 맞춘 크기가 100%입니다", "100% is the size that suits the window"), &[60, 80, 100, 120, 140, 170, 200], percent, |c| &mut c.subtitle_size);
+    page.switch(All, tr("자막 배경", "Subtitle background"), tr("자막 뒤에 어두운 상자를 깔아 줍니다", "Puts a dark box behind subtitles"), |c| &mut c.subtitle_background);
 
     page.heading(tr("압축파일 안의 동영상", "Videos in archives"));
     // Half of what this computer has is the most.
