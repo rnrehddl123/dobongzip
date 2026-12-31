@@ -149,7 +149,7 @@ impl Facts {
             EXTRACT_DELETE => unless(self.archives_only, Text("압축파일을 선택하세요", "Select archives")),
             COMPRESS => unless(!in_archive, Text("폴더에서만 쓸 수 있습니다", "Only available in folders")),
             CONVERT => unless(self.convert_kind.is_some(), Text("같은 종류의 사진·동영상·음악 파일만 선택하세요", "Select files of one kind: pictures, videos, or music")),
-            CONCAT if in_archive => self.why_not(CONVERT),
+            CONCAT if in_archive => Some(tr("압축을 푼 뒤 폴더에서 쓸 수 있습니다", "Extract first to use this in a folder")),
             CONCAT => unless(self.chosen > 1 && self.convert_kind == Some(ConvertKind::Video), Text("동영상을 두 개 이상 선택하세요", "Select at least two videos")),
             ADD if in_archive => self.fixed.map(Text::get),
             ADD => Some(tr("압축파일에만 추가할 수 있습니다", "Files can only be added to archives")),
