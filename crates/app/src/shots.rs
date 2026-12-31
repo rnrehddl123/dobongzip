@@ -1089,6 +1089,25 @@ fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBu
     let mut stage = Stage::new(Start::Path(archive.to_path_buf()), (640.0, 470.0), dark);
     stage.settle();
     stage.save(file("shelf-small"));
+    if is_classic {
+        // The other end of a list that is wider than the window.
+        stage.screen.mouse(300.0, 300.0);
+        stage.run(0.1);
+        (stage.screen.state.input.wheel, stage.screen.state.input.shift) = (9.0, true);
+        stage.run(0.1);
+        stage.screen.state.input.shift = false;
+        stage.save(file("shelf-small-end"));
+    }
+    // A box from the empty place below the rows, with the button still down.
+    let mut stage = Stage::new(Start::Path(archive.to_path_buf()), SIZE, dark);
+    stage.settle();
+    stage.screen.mouse(900.0, 560.0);
+    stage.run(0.1);
+    (stage.screen.state.input.down, stage.screen.state.input.pressed) = (true, true);
+    stage.run(0.1);
+    stage.screen.mouse(420.0, row(1, 210.0));
+    stage.run(0.6);
+    stage.save(file("shelf-box"));
 
     // The button says what it takes to play a film, and the mouse asks why.
     for (name, archive) in [("shelf-film-stored", archive), ("shelf-film-packed", films)] {

@@ -81,7 +81,7 @@ impl Setting for Option<PathBuf> {
 }
 
 /// How wide the columns of the classic design are, by the numbers of [`crate::content::Column`]. 0 stands for the usual width, so whoever
-/// has never changed one gets what a later version thinks of it.
+/// has never changed one gets what a later version thinks of it. For the name, which 1.10 has always left at 0, that is the rest of the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColumnWidths(pub [u16; 7]);
 
@@ -1434,6 +1434,9 @@ pub(crate) mod tests {
         for (text, expected) in [("", [0; 7]), ("0,90", [0, 90, 0, 0, 0, 0, 0]), ("0,x,-5,70000, 80", [0, 0, 0, 0, 80, 0, 0]), ("1,2,3,4,5,6,7,8", [1, 2, 3, 4, 5, 6, 7])] {
             assert_eq!(widths(text), expected, "{text}");
         }
+        // The name has a width of its own as well.
+        let named = ColumnWidths([320, 90, 0, 0, 0, 0, 0]);
+        assert_eq!((named.store(), widths("320,90,0,0,0,0,0")), (Value::Text("320,90,0,0,0,0,0".into()), named.0));
         // A portable copy keeps them in a file.
         let mut ini = Ini::default();
         all_changed().write(&Config::default(), &mut |name, value| match value {
