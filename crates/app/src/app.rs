@@ -771,7 +771,11 @@ impl App {
         self.home = None;
         match self.shelf.as_mut().filter(|s| s.place.is_same(&place)) {
             Some(shelf) => shelf.enter(spot.folder),
-            None => self.shelf = Some(Box::new(Shelf::new(place, spot.folder, self.common.waker))),
+            None => {
+                self.produced.clear();
+                self.outdated = false;
+                self.shelf = Some(Box::new(Shelf::new(place, spot.folder, self.common.waker)));
+            }
         }
         if let Some(shelf) = &mut self.shelf {
             shelf.restore(ui, &spot.memory);
@@ -812,7 +816,14 @@ impl App {
     /// Reads the current place again.
     fn reload(&mut self, ui: &Ui, how: How) {
         match self.shelf.as_ref().map(|s| s.place.clone()) {
-            Some(Place::Folder(folder)) => self.open_path(ui, folder.path.clone(), Arrival { how, ..Default::default() }),
+            Some(Place::Folder(folder)) => {
+                let memory = if how == How::Update && !self.produced.is_empty() {
+                    Memory { selected: self.produced.clone(), ..Default::default() }
+                } else {
+                    Memory::default()
+                };
+                self.open_path(ui, folder.path.clone(), Arrival { how, memory, ..Default::default() });
+            }
             Some(Place::Archive(bundle)) if how != How::Quietly => self.reopen(ui, bundle.code_page, false, None),
             _ => {}
         }
@@ -1882,8 +1893,12 @@ impl App {
             }
             Some(Place::Folder(folder)) if output.parent() == Some(&folder.path) || folder.path == output => {
                 self.produced.push(name);
-                let memory = Memory { selected: self.produced.clone(), ..Default::default() };
-                self.open_path(ui, folder.path.clone(), Arrival { how: How::Update, memory, ..Default::default() });
+                if self.dropped.is_some() || self.loading.as_ref().is_some_and(|l| l.arrival.how != How::Quietly) {
+                    self.outdated = true;
+                } else {
+                    let memory = Memory { selected: self.produced.clone(), ..Default::default() };
+                    self.open_path(ui, folder.path.clone(), Arrival { how: How::Update, memory, ..Default::default() });
+                }
             }
             _ => {
                 let text = match report.purpose {
