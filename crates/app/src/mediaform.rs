@@ -75,10 +75,56 @@ pub struct EncoderSupport {
     pub flac: bool,
     pub libwebp: bool,
     pub gif: bool,
+    pub libopus: bool,
+    /// Those of graphics cards. Nearly every ffmpeg has all of them, so [`EncoderSupport::ask_with`] only leaves those that work here.
+    pub h264_nvenc: bool,
+    pub h264_qsv: bool,
+    pub h264_amf: bool,
+    pub hevc_nvenc: bool,
+    pub hevc_qsv: bool,
+    pub hevc_amf: bool,
 }
 
 impl EncoderSupport {
-    pub const ALL: EncoderSupport = EncoderSupport { libx264: true, libx265: true, aac: true, libmp3lame: true, flac: true, libwebp: true, gif: true };
+    pub const ALL: EncoderSupport = EncoderSupport {
+        libx264: true,
+        libx265: true,
+        aac: true,
+        libmp3lame: true,
+        flac: true,
+        libwebp: true,
+        gif: true,
+        libopus: true,
+        h264_nvenc: true,
+        h264_qsv: true,
+        h264_amf: true,
+        hevc_nvenc: true,
+        hevc_qsv: true,
+        hevc_amf: true,
+    };
+
+    /// In the order of [`encode::gpu_encoders`].
+    fn on_gpu(&mut self, codec: VideoCodec) -> [&mut bool; 3] {
+        match codec {
+            VideoCodec::H264 => [&mut self.h264_nvenc, &mut self.h264_qsv, &mut self.h264_amf],
+            VideoCodec::Hevc => [&mut self.hevc_nvenc, &mut self.hevc_qsv, &mut self.hevc_amf],
+        }
+    }
+
+    /// Whether a graphics card can make this.
+    fn has_gpu(mut self, codec: VideoCodec) -> bool {
+        self.on_gpu(codec).into_iter().any(|is_there| *is_there)
+    }
+
+    /// Leaves only the one that `works` says for each codec, which is only asked if there are any.
+    fn keep_working(&mut self, works: impl Fn(VideoCodec) -> Option<&'static str>) {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let found = if self.has_gpu(codec) { works(codec) } else { None };
+            for (is_there, name) in self.on_gpu(codec).into_iter().zip(encode::gpu_encoders(codec)) {
+                *is_there &= found == Some(name);
+            }
+        }
+    }
 
     /// Asks ffmpeg, which takes a moment. `None` if it does not answer, or if nobody wants to know any more. It ends at once then.
     pub fn ask_with(tool: &Path, stop: &Control) -> Option<EncoderSupport> {
@@ -104,7 +150,9 @@ impl EncoderSupport {
                 Err(_) => return None,
             }
         };
-        Some(EncoderSupport::read(&String::from_utf8_lossy(&said))).filter(|found| *found != EncoderSupport::default())
+        let mut found = Some(EncoderSupport::read(&String::from_utf8_lossy(&said))).filter(|found| *found != EncoderSupport::default())?;
+        found.keep_working(|codec| encode::working_gpu(tool, codec, stop));
+        (!stop.is_cancelled()).then_some(found)
     }
 
     /// " V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)"
@@ -124,6 +172,13 @@ impl EncoderSupport {
                 "flac" => found.flac = true,
                 "libwebp" => found.libwebp = true,
                 "gif" => found.gif = true,
+                "libopus" => found.libopus = true,
+                "h264_nvenc" => found.h264_nvenc = true,
+                "h264_qsv" => found.h264_qsv = true,
+                "h264_amf" => found.h264_amf = true,
+                "hevc_nvenc" => found.hevc_nvenc = true,
+                "hevc_qsv" => found.hevc_qsv = true,
+                "hevc_amf" => found.hevc_amf = true,
                 _ => {}
             }
         }
@@ -140,6 +195,7 @@ impl EncoderSupport {
             Preset::SoundM4a | Preset::M4a => &[(self.aac, "aac")],
             Preset::Gif => &[(self.gif, "gif")],
             Preset::WebP => &[(self.libwebp, "libwebp")],
+            Preset::SoundOpus | Preset::Opus => &[(self.libopus, "libopus")],
             Preset::Flac => &[(self.flac, "flac")],
             // Every ffmpeg can do that.
             Preset::Wav => &[],
@@ -163,6 +219,8 @@ pub enum Preset {
     M4a,
     Flac,
     Wav,
+    SoundOpus,
+    Opus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,9 +235,18 @@ impl Preset {
     /// The first one is the usual one.
     pub fn all(kind: FormKind) -> &'static [Preset] {
         match kind {
-            FormKind::Video => &[Preset::Mp4, Preset::Mp4Small, Preset::SoundMp3, Preset::SoundM4a, Preset::Gif, Preset::WebP],
-            FormKind::Audio => &[Preset::Mp3, Preset::M4a, Preset::Flac, Preset::Wav],
+            FormKind::Video => &[Preset::Mp4, Preset::Mp4Small, Preset::SoundMp3, Preset::SoundM4a, Preset::SoundOpus, Preset::Gif, Preset::WebP],
+            FormKind::Audio => &[Preset::Mp3, Preset::M4a, Preset::Opus, Preset::Flac, Preset::Wav],
             FormKind::AnimatedGif => &[Preset::Mp4, Preset::Mp4Small, Preset::WebP],
+        }
+    }
+
+    /// How many of them stand next to each other in each row. What belongs together does, and no small screen has room for another row.
+    fn rows(kind: FormKind) -> &'static [usize] {
+        match kind {
+            FormKind::Video => &[2, 3, 2],
+            FormKind::Audio => &[3, 2],
+            FormKind::AnimatedGif => &[2, 1],
         }
     }
 
@@ -189,21 +256,27 @@ impl Preset {
             "m4a" | "m4b" | "aac" => Preset::M4a,
             "flac" => Preset::Flac,
             "wav" => Preset::Wav,
+            "opus" => Preset::Opus,
             _ => Preset::Mp3,
         }
     }
 
     /// What it is called, and what is good about it.
     fn texts(self) -> (Text, Text) {
+        const ANYWHERE: Text = Text("어디서나 재생", "Plays anywhere");
+        const BETTER: Text = Text("MP3보다 좋은 소리", "Better than MP3");
+        const SMALLEST: Text = Text("작아도 좋은 소리", "Good, yet small");
         match self {
             Preset::Mp4 => (Text("MP4 · 어디서나 재생", "MP4 · plays anywhere"), Text("거의 모든 기기에서 열립니다", "Opens on almost any device")),
             Preset::Mp4Small => (Text("MP4 · 작게", "MP4 · smaller"), Text("1080p까지, 용량을 줄입니다", "Up to 1080p, smaller files")),
-            Preset::SoundMp3 => (Text("소리만 꺼내기 (MP3)", "Sound only (MP3)"), Text("어디서나 들을 수 있습니다", "Plays anywhere")),
-            Preset::SoundM4a => (Text("소리만 꺼내기 (M4A)", "Sound only (M4A)"), Text("같은 용량에 소리가 더 좋습니다", "Sounds better at the same size")),
+            Preset::SoundMp3 => (Text("소리만 · MP3", "Sound · MP3"), ANYWHERE),
+            Preset::SoundM4a => (Text("소리만 · M4A", "Sound · M4A"), BETTER),
+            Preset::SoundOpus => (Text("소리만 · Opus", "Sound · Opus"), SMALLEST),
             Preset::Gif => (Text("움짤 (GIF)", "Animation (GIF)"), Text("60초까지, 어디에나 올라갑니다", "Up to 60 s, works anywhere")),
             Preset::WebP => (Text("움짤 (WebP)", "Animation (WebP)"), Text("60초까지, GIF보다 작습니다", "Up to 60 s, smaller than GIF")),
-            Preset::Mp3 => (Text::same("MP3"), Text("어디서나 들을 수 있습니다", "Plays anywhere")),
-            Preset::M4a => (Text::same("M4A"), Text("같은 용량에 소리가 더 좋습니다", "Sounds better at the same size")),
+            Preset::Mp3 => (Text::same("MP3"), ANYWHERE),
+            Preset::M4a => (Text::same("M4A"), BETTER),
+            Preset::Opus => (Text::same("Opus"), SMALLEST),
             Preset::Flac => (Text::same("FLAC"), Text("소리 그대로, WAV보다 작습니다", "Lossless, smaller than WAV")),
             Preset::Wav => (Text::same("WAV"), Text("소리 그대로, 용량이 큽니다", "Lossless, large files")),
         }
@@ -217,10 +290,13 @@ impl Preset {
         matches!(self, Preset::Gif | Preset::WebP)
     }
 
+    fn is_opus(self) -> bool {
+        matches!(self, Preset::SoundOpus | Preset::Opus)
+    }
 
     /// The others that are only heard lose nothing, so there is nothing to choose.
     fn has_bitrate(self) -> bool {
-        matches!(self, Preset::SoundMp3 | Preset::SoundM4a | Preset::Mp3 | Preset::M4a)
+        matches!(self, Preset::SoundMp3 | Preset::SoundM4a | Preset::Mp3 | Preset::M4a) || self.is_opus()
     }
 }
 
@@ -238,6 +314,7 @@ struct Details {
     fps: u32,
     max_width: Option<u32>,
     loop_once: bool,
+    target_mb: Option<u32>,
 }
 
 impl Details {
@@ -250,12 +327,14 @@ impl Details {
             max_height,
             max_fps: None,
             mute: false,
-            audio_kbps: 192,
+            // Nobody hears more than that in Opus.
+            audio_kbps: if preset.is_opus() { 128 } else { 192 },
             mono: false,
             sample_rate: None,
             fps: 15,
             max_width: Some(480),
             loop_once: false,
+            target_mb: None,
         }
     }
 }
@@ -288,6 +367,10 @@ pub struct MediaRequest {
     pub fps: u32,
     pub max_width: Option<u32>,
     pub loop_once: bool,
+    /// Lets the graphics card make an MP4 file if it can. Never together with the next one, for which only the processor is exact enough.
+    pub hw_encode: bool,
+    /// How many megabytes an MP4 file may have.
+    pub target_mb: Option<u32>,
     /// `None` puts every new file next to its original.
     pub folder: Option<PathBuf>,
     pub ffmpeg: PathBuf,
@@ -439,6 +522,8 @@ pub struct MediaForm {
     /// that it begins with would be missing otherwise. So it counts as long as nobody has written anything else.
     marked: [(Option<f64>, String); 2],
     fast: bool,
+    /// What makes MP4 files is the graphics card, wherever it can.
+    gpu: bool,
     /// Another one than that of the originals.
     folder: Option<PathBuf>,
     /// Answer of the folder dialog, which runs outside of any frame.
@@ -469,6 +554,12 @@ const HEAD: f32 = 74.0;
 const FOOT: f32 = 66.0;
 /// What is said about them stands in front of the rows.
 const LABEL: f32 = 82.0;
+/// The sound of a film and the limit for its size share a row, and the second one has more to say.
+const SOUND_WIDTH: f32 = 250.0;
+const SOUND_GAP: f32 = 14.0;
+const SIZE_LABEL: f32 = 62.0;
+/// In front of the text of a check box.
+const MARK: f32 = 27.0;
 /// For a time.
 const FIELD: f32 = 92.0;
 /// The card about ffmpeg.
@@ -483,6 +574,7 @@ const WIDE_GAP: f32 = 14.0;
 
 
 const FAST: Text = Text("화질 그대로 빠르게 (앞에 몇 초가 더 들어갈 수 있습니다)", "Fast, same quality (may add a few seconds at the start)");
+const ON_GPU: Text = Text("하드웨어 가속 사용 (GPU)", "Use GPU acceleration");
 const ORIGINALS_STAY: Text = Text("새 파일로 저장합니다. 원본은 그대로 둡니다.", "Saved as a new file. The original stays as it is.");
 
 impl MediaForm {
@@ -511,6 +603,7 @@ impl MediaForm {
             preset,
             details: Details::of(preset),
             fast: false,
+            gpu: true,
             folder: None,
             picked: Rc::default(),
             tool: Tool::Unsought,
@@ -678,7 +771,44 @@ impl MediaForm {
 
     /// Whether the check box for cutting without encoding is there.
     fn offers_fast(&self) -> bool {
-        self.may_offer_fast() && self.preset == Preset::Mp4 && self.details().codec == VideoCodec::H264
+        // Nobody knows how large it would be.
+        self.may_offer_fast() && self.preset == Preset::Mp4 && self.details().codec == VideoCodec::H264 && self.details().target_mb.is_none()
+    }
+
+    /// Whether the check box for the graphics card is there. It may say that it cannot be used just now.
+    fn offers_gpu(&self) -> bool {
+        self.preset.is_film() && self.has_gpu(self.details().codec)
+    }
+
+    /// With another preset or codec it might be.
+    fn may_offer_gpu(&self) -> bool {
+        let can_be_hevc = self.config.expert && self.has_hevc();
+        self.input.kind != FormKind::Audio && (self.has_gpu(VideoCodec::H264) || can_be_hevc && self.has_gpu(VideoCodec::Hevc))
+    }
+
+    fn has_gpu(&self, codec: VideoCodec) -> bool {
+        matches!(&self.tool, Tool::Ready(_, support) if support.has_gpu(codec))
+    }
+
+    /// Why the graphics card has nothing to do, although there is one.
+    fn why_no_gpu(&self) -> Option<Text> {
+        if self.is_fast() {
+            Some(Text("그대로 복사하므로 필요 없습니다", "Not needed, nothing is encoded"))
+        } else if self.details().target_mb.is_some() {
+            Some(Text("용량 상한은 CPU로만 맞출 수 있습니다", "Only the CPU can meet a max size"))
+        } else {
+            None
+        }
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        self.gpu && self.offers_gpu() && self.why_no_gpu().is_none()
+    }
+
+    /// Experts have the check boxes next to each other, because small screens have no room for another row.
+    fn check_rows(&self) -> f32 {
+        let (fast, gpu) = (self.may_offer_fast() as u8, self.may_offer_gpu() as u8);
+        if self.config.expert { fast.max(gpu) as f32 } else { (fast + gpu) as f32 }
     }
 
     /// With another preset or codec it might be.
@@ -724,6 +854,8 @@ impl MediaForm {
             _ if self.is_fast() => Details { mute: chosen.mute, ..plain },
             preset if preset.is_film() => Details { mono: false, sample_rate: None, ..chosen },
             preset if preset.is_animation() => Details { quality: chosen.quality, fps: chosen.fps, max_width: chosen.max_width, loop_once: chosen.loop_once, ..plain },
+            // It always has the same number of samples.
+            preset if preset.is_opus() => Details { audio_kbps: chosen.audio_kbps, mono: chosen.mono, ..plain },
             _ => Details { audio_kbps: chosen.audio_kbps, mono: chosen.mono, sample_rate: chosen.sample_rate, ..plain },
         };
         if self.preset == Preset::Mp4Small {
@@ -748,6 +880,8 @@ impl MediaForm {
             fps: details.fps,
             max_width: details.max_width,
             loop_once: details.loop_once,
+            hw_encode: self.is_on_gpu(),
+            target_mb: details.target_mb,
             folder: self.folder.clone(),
             ffmpeg: ffmpeg.clone(),
         })
@@ -759,17 +893,15 @@ impl MediaForm {
         if self.needs_tool() {
             rows += CARD + WIDE_GAP;
         }
-        let tiles = Preset::all(self.input.kind).len().div_ceil(2) as f32;
+        let tiles = Preset::rows(self.input.kind).len() as f32;
         rows += tiles * TILE + (tiles - 1.0) * GAP + WIDE_GAP;
         if can_trim(&self.input) {
             rows += ROW + GAP;
             if self.is_part {
                 rows += ROW + GAP;
             }
-            if self.may_offer_fast() {
-                rows += CHECK + GAP;
-            }
         }
+        rows += self.check_rows() * (CHECK + GAP);
         rows += self.detail_rows() * (ROW + GAP);
         rows += ROW + GAP + SAID + 4.0;
         (if self.config.expert { WIDE } else { WIDTH }, HEAD + rows + FOOT)
@@ -856,6 +988,7 @@ impl MediaForm {
         }
         self.presets(ui, body);
         let enter = can_trim(&self.input) && self.part(ui, body);
+        self.checks(ui, body);
         let details = self.detail_rows() * (ROW + GAP);
         if details > 0.0 {
             self.detail(ui, *body);
@@ -928,12 +1061,13 @@ impl MediaForm {
     }
 
     fn presets(&mut self, ui: &mut Ui, body: &mut Rect) {
-        let all = Preset::all(self.input.kind);
-        for (i, pair) in all.chunks(2).enumerate() {
-            let is_last = (i + 1) * 2 >= all.len();
-            let mut row = body.cut_top(TILE, if is_last { WIDE_GAP } else { GAP });
-            let width = (row.w - GAP) / 2.0;
-            for preset in pair {
+        let mut rest = Preset::all(self.input.kind);
+        for count in Preset::rows(self.input.kind) {
+            let (some, others) = rest.split_at(*count);
+            rest = others;
+            let mut row = body.cut_top(TILE, if rest.is_empty() { WIDE_GAP } else { GAP });
+            let width = tile_width(row.w, *count);
+            for preset in some {
                 if self.tile(ui, row.cut_left(width, GAP), *preset) && self.preset != *preset {
                     self.choose(*preset);
                     ui.s.animating = true;
@@ -1005,13 +1139,34 @@ impl MediaForm {
             c.text(row, if short { KEYS_SHORT } else { KEYS }.get(), SMALL, Align::Left, t.faint);
             ui.tip(id("media-keys"), row, ui.is_over(row), KEYS_ARE.get());
         }
-        if self.may_offer_fast() {
-            let row = body.cut_top(CHECK, GAP);
+        first || second
+    }
+
+    /// The two ways to be faster. Their rows stay empty where a preset has nothing to do with them, so that nothing moves.
+    fn checks(&mut self, ui: &mut Ui, body: &mut Rect) {
+        let (has_fast, has_gpu) = (self.may_offer_fast(), self.may_offer_gpu());
+        let mut row = Rect::default();
+        if has_fast {
+            row = body.cut_top(CHECK, GAP);
+            let own = row.cut_left(MARK + ui.c.text_width(FAST.get(), BODY), COLUMN_GAP);
             if self.offers_fast() {
-                ui.checkbox("media-fast", row, FAST.get(), &mut self.fast);
+                ui.checkbox("media-fast", own, FAST.get(), &mut self.fast);
+            } else if self.preset == Preset::Mp4 && self.details().target_mb.is_some() {
+                no_checkbox(ui, "media-fast", own, FAST, Text("용량 상한을 맞추려면 새로 인코딩해야 합니다", "A max size needs encoding"));
             }
         }
-        first || second
+        if !has_gpu {
+            return;
+        }
+        if !has_fast || !self.config.expert {
+            row = body.cut_top(CHECK, GAP);
+        }
+        if self.offers_gpu() {
+            match self.why_no_gpu() {
+                Some(reason) => no_checkbox(ui, "media-gpu", row, ON_GPU, reason),
+                None => _ = ui.checkbox("media-gpu", row, ON_GPU.get(), &mut self.gpu),
+            }
+        }
     }
 
     /// Rows for experts.
@@ -1025,6 +1180,7 @@ impl MediaForm {
         const SAMPLES: [Option<u32>; 3] = [None, Some(44_100), Some(48_000)];
         const SPEEDS: [u32; 5] = [10, 15, 20, 24, 30];
         const WIDTHS: [Option<u32>; 5] = [None, Some(1080), Some(720), Some(480), Some(360)];
+        const MOST_SIZES: [Option<u32>; 5] = [None, Some(10), Some(25), Some(50), Some(100)];
         let (preset, is_fast, has_hevc) = (self.preset, self.is_fast(), self.has_hevc());
         let mut next = || body.cut_top(ROW, GAP);
         let details = &mut self.details;
@@ -1042,7 +1198,12 @@ impl MediaForm {
             } else {
                 only_h264(ui, row);
             }
-            quality(ui, right, &QUALITIES, &mut details.quality);
+            if details.target_mb.is_some() {
+                let row = labelled(ui, right, QUALITY.get());
+                fixed(ui, row, BY_SIZE.get());
+            } else {
+                quality(ui, right, &QUALITIES, &mut details.quality);
+            }
             let [left, right] = halves(next());
             let row = labelled(ui, left, RESOLUTION.get());
             // The smaller one never has more than 1080 lines, so there is nothing else to choose either.
@@ -1051,12 +1212,17 @@ impl MediaForm {
             let row = labelled(ui, right, FPS_LIMIT.get());
             pick(ui, "media-most-fps", row, &texts(MOST_FPS_NAMES), &MOST_FPS, &mut details.max_fps);
             // There is nothing to be heard in a GIF.
+            let mut last = next();
             if self.input.kind == FormKind::Video {
-                let row = labelled(ui, next(), SOUND.get());
+                let row = labelled(ui, last.cut_left(SOUND_WIDTH, SOUND_GAP), SOUND.get());
                 let mut sound = (!details.mute).then_some(details.audio_kbps);
                 pick(ui, "media-sound", row, &texts(SOUND_NAMES), &SOUNDS, &mut sound);
                 (details.mute, details.audio_kbps) = (sound.is_none(), sound.unwrap_or(details.audio_kbps));
+                ui.c.text(last.cut_left(SIZE_LABEL, 0.0), SIZE_LIMIT.get(), BODY, Align::Left, ui.t.dim);
+            } else {
+                last = labelled(ui, last, SIZE_LIMIT.get());
             }
+            pick(ui, "media-size", last, &texts(SIZE_NAMES), &MOST_SIZES, &mut details.target_mb);
         } else if preset.is_animation() {
             let [left, right] = halves(next());
             quality(ui, left, &QUALITIES, &mut details.quality);
@@ -1075,10 +1241,14 @@ impl MediaForm {
             let row = labelled(ui, left, CHANNELS.get());
             pick(ui, "media-channels", row, &texts(CHANNEL_NAMES), &[false, true], &mut details.mono);
             let row = labelled(ui, right, SAMPLING.get());
-            pick(ui, "media-samples", row, &texts(SAMPLE_NAMES), &SAMPLES, &mut details.sample_rate);
+            if preset.is_opus() {
+                fixed(ui, row, ALWAYS_48.get());
+            } else {
+                pick(ui, "media-samples", row, &texts(SAMPLE_NAMES), &SAMPLES, &mut details.sample_rate);
+            }
         }
-
     }
+
     /// Where the new files go.
     fn place(&mut self, ui: &mut Ui, row: Rect) {
         let mut row = labelled(ui, row, tr("저장할 곳", "Save in"));
@@ -1116,6 +1286,9 @@ const WIDTH_LIMIT: Text = Text("가로 상한", "Width");
 const BITRATE: Text = Text("음질", "Sound");
 const CHANNELS: Text = Text("채널", "Channels");
 const SAMPLING: Text = Text("샘플레이트", "Sampling");
+const SIZE_LIMIT: Text = Text("용량 상한", "Max size");
+const BY_SIZE: Text = Text("용량 상한에 맞춤", "Set by the max size");
+const ALWAYS_48: Text = Text("항상 48 kHz", "Always 48 kHz");
 
 const ORIGINAL: Text = Text("원본", "Source");
 const CODEC_NAMES: [&str; 2] = ["H.264", "HEVC (H.265)"];
@@ -1127,9 +1300,10 @@ const FAST_SOUND_NAMES: [Text; 2] = [Text("원본 그대로", "As it is"), Text(
 const WIDTH_NAMES: [Text; 5] = [ORIGINAL, Text::same("1080"), Text::same("720"), Text::same("480"), Text::same("360")];
 const LOOP_NAMES: [Text; 2] = [Text("무한 반복", "Forever"), Text("1회만", "Once")];
 const CHANNEL_NAMES: [Text; 2] = [ORIGINAL, Text("모노", "Mono")];
+const SIZE_NAMES: [Text; 5] = [Text("제한 없음", "No limit"), Text::same("10 MB"), Text::same("25 MB"), Text::same("50 MB"), Text::same("100 MB")];
 const SAMPLE_NAMES: [Text; 3] = [ORIGINAL, Text::same("44.1 kHz"), Text::same("48 kHz")];
 
-const NOT_POSSIBLE: Text = Text("이 FFmpeg로는 못 만듭니다", "Not possible with this FFmpeg");
+const NOT_POSSIBLE: Text = Text("만들 수 없습니다", "Not available");
 
 /// Only one part of a single file. A GIF is short enough as it is.
 fn can_trim(input: &MediaInput) -> bool {
@@ -1147,6 +1321,12 @@ fn write_down(change: impl FnOnce(&mut Config)) {
 fn labelled(ui: &Ui, mut row: Rect, label: &str) -> Rect {
     ui.c.text(row.cut_left(LABEL, 0.0), label, BODY, Align::Left, ui.t.dim);
     row
+}
+
+/// Of so many in a row. One that is alone is no wider than one of two.
+fn tile_width(row: f32, count: usize) -> f32 {
+    let count = count.max(2) as f32;
+    (row - (count - 1.0) * GAP) / count
 }
 
 fn halves(mut row: Rect) -> [Rect; 2] {
@@ -1170,6 +1350,27 @@ fn only_h264(ui: &mut Ui, mut row: Rect) {
     c.text(row.cut_left(row.w / 2.0, 0.0), CODEC_NAMES[0], STRONG, Align::Center, t.text);
     c.text(row, CODEC_NAMES[1], BODY, Align::Center, t.faint);
     ui.tip(id("media-codec"), row, ui.is_over(row), &trf!("이 FFmpeg에는 {} 인코더가 없습니다", "This FFmpeg has no {} encoder", "libx265"));
+}
+
+/// Where there is usually something to choose, but only this one thing is possible.
+fn fixed(ui: &Ui, row: Rect, text: &str) {
+    ui.c.fill(row, ui.style.control, ui.t.text.fade(0.055));
+    ui.c.text(row, text, BODY, Align::Center, ui.t.dim);
+}
+
+/// A check box that cannot be used just now. The reason stands behind it if there is room, and is told to whoever points at it anyway.
+fn no_checkbox(ui: &mut Ui, key: &str, mut row: Rect, label: Text, reason: Text) {
+    let (c, t, style) = (ui.c, ui.t, ui.style);
+    let whole = row;
+    let square = Rect::new(row.x, row.cy() - 9.0, 18.0, 18.0);
+    c.border(square, style.mark, t.text.fade(0.18), style.edge(c));
+    row.cut_left(MARK, 0.0);
+    c.text(row.cut_left(c.text_width(label.get(), BODY).min(row.w), 8.0), label.get(), BODY, Align::Left, t.faint);
+    let said = format!("·  {}", reason.get());
+    if c.text_width(&said, SMALL) <= row.w {
+        c.text(row, &said, SMALL, Align::Left, t.dim);
+    }
+    ui.tip(id(key), whole, ui.is_over(whole), reason.get());
 }
 
 fn pick<T: PartialEq + Copy>(ui: &mut Ui, key: &str, row: Rect, names: &[&str], values: &[T], value: &mut T) {
@@ -1235,6 +1436,7 @@ pub fn to_encode_options(request: &MediaRequest) -> encode::EncodeOptions {
         Preset::SoundM4a | Preset::M4a => encode::Preset::AudioM4a,
         Preset::Flac => encode::Preset::AudioFlac,
         Preset::Wav => encode::Preset::AudioWav,
+        Preset::SoundOpus | Preset::Opus => encode::Preset::AudioOpus,
         Preset::Gif => encode::Preset::Gif,
         Preset::WebP => encode::Preset::AnimWebp,
     };
@@ -1284,9 +1486,12 @@ pub fn to_encode_options(request: &MediaRequest) -> encode::EncodeOptions {
         gif_fps: request.fps,
         gif_width: request.max_width.unwrap_or(0),
         loop_once: request.loop_once,
+        hw_encode: request.hw_encode,
+        target_mb: request.target_mb,
         output_dir: request.folder.clone(),
     }
 }
+
 fn build_requests(request: MediaRequest) -> Vec<Request> {
     let options = Arc::new(to_encode_options(&request));
     let ffmpeg = Arc::new(request.ffmpeg);
@@ -1303,21 +1508,20 @@ fn build_requests(request: MediaRequest) -> Vec<Request> {
                     tick(ConvertTick { ratio: progress.fraction.unwrap_or(0.0) as f32, done, total, speed: progress.speed });
                 })
                 .map_err(|e| e.to_string())?;
-                let note = match (output.keyframe_note, output.is_short) {
-                    (true, true) => Some(format!(
-                        "{} {}",
-                        tr("화질 그대로 빠르게 잘라 앞쪽 키프레임부터 몇 초가 더 들어갈 수 있습니다.", "Copied without re-encoding, so a few extra seconds from an earlier keyframe may be included."),
-                        tr("원본이 손상되었을 수 있어 끝부분이 짧아졌습니다.", "The output is shorter than expected; the original file may be damaged."),
-                    )),
-                    (true, false) => Some(tr("화질 그대로 빠르게 잘라 앞쪽 키프레임부터 몇 초가 더 들어갈 수 있습니다.", "Copied without re-encoding, so a few extra seconds from an earlier keyframe may be included.").into()),
-                    (false, true) => Some(tr("원본이 손상되었을 수 있어 끝부분이 짧아졌습니다.", "The output is shorter than expected; the original file may be damaged.").into()),
-                    (false, false) => None,
-                };
-                Ok(ConvertDone { output: output.path, source_bytes: output.source_bytes, output_bytes: output.bytes, note })
+                Ok(ConvertDone { note: note_about(&output), output: output.path, source_bytes: output.source_bytes, output_bytes: output.bytes })
             });
             Request::Convert(ConvertRequest { source, display_name, runner })
         })
         .collect()
+}
+
+/// Everything that somebody should know about a new file.
+fn note_about(output: &encode::EncodeOutput) -> Option<String> {
+    let early = tr("화질 그대로 빠르게 잘라 앞쪽 키프레임부터 몇 초가 더 들어갈 수 있습니다.", "Copied without re-encoding, so a few extra seconds from an earlier keyframe may be included.");
+    let short = tr("원본이 손상되었을 수 있어 끝부분이 짧아졌습니다.", "The output is shorter than expected; the original file may be damaged.");
+    let all = [output.keyframe_note.then_some(early), output.is_short.then_some(short), output.note.as_deref()];
+    let all: Vec<&str> = all.into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 fn open_with_probe(input: MediaInput, config: Config, over: Option<isize>, probe: bool, on_start: OnStart) {
@@ -1385,6 +1589,10 @@ mod tests {
         };
         MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name)], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, original_audio_ext: None }
     }
+
+    /// There is no graphics card that could do it.
+    const NO_GPU: EncoderSupport =
+        EncoderSupport { h264_nvenc: false, h264_qsv: false, h264_amf: false, hevc_nvenc: false, hevc_qsv: false, hevc_amf: false, ..EncoderSupport::ALL };
 
     /// Nothing reaches out of these tests.
     fn tools(support: EncoderSupport) -> Tools {
@@ -1480,17 +1688,19 @@ mod tests {
     #[test]
     fn every_kind_has_its_own_formats() {
         use Preset::*;
-        assert_eq!(Preset::all(FormKind::Video), [Mp4, Mp4Small, SoundMp3, SoundM4a, Gif, WebP]);
-        assert_eq!(Preset::all(FormKind::Audio), [Mp3, M4a, Flac, Wav]);
+        assert_eq!(Preset::all(FormKind::Video), [Mp4, Mp4Small, SoundMp3, SoundM4a, SoundOpus, Gif, WebP]);
+        assert_eq!(Preset::all(FormKind::Audio), [Mp3, M4a, Opus, Flac, Wav]);
         assert_eq!(Preset::all(FormKind::AnimatedGif), [Mp4, Mp4Small, WebP]);
         assert_eq!(KINDS.map(|kind| form(input(kind)).preset), [Mp4, Mp3, Mp4]);
+        // Every one of them has its place.
+        assert!(KINDS.iter().all(|kind| Preset::rows(*kind).iter().sum::<usize>() == Preset::all(*kind).len()));
 
         // A part of a song stays what the song is.
         let part_of = |ending: Option<&str>, name: &str| {
             let sources = vec![PathBuf::from(name)];
             form(MediaInput { sources, initial_trim: Some((Some(1.0), None)), original_audio_ext: ending.map(str::to_string), ..input(FormKind::Audio) }).preset
         };
-        for (ending, expected) in [("mp3", Mp3), ("M4A", M4a), (".aac", M4a), ("flac", Flac), ("WAV", Wav), ("wma", Mp3), ("ape", Mp3)] {
+        for (ending, expected) in [("mp3", Mp3), ("M4A", M4a), (".aac", M4a), ("flac", Flac), ("WAV", Wav), ("opus", Opus), (".OPUS", Opus), ("wma", Mp3), ("ape", Mp3)] {
             assert_eq!(part_of(Some(ending), "a.xyz"), expected, "{ending}");
         }
         assert_eq!(part_of(None, "a.Flac"), Flac);
@@ -1746,6 +1956,7 @@ mod tests {
             fps: 30,
             max_width: Some(1080),
             loop_once: true,
+            target_mb: Some(25),
         };
         let mut options = |preset| {
             film.choose(preset);
@@ -1770,6 +1981,9 @@ mod tests {
                 gif_fps: 30,
                 gif_width: 1080,
                 loop_once: true,
+                target_mb: Some(25),
+                // Only the processor can do that.
+                hw_encode: false,
                 ..plain(preset, own)
             };
             assert_eq!(options(preset), expected);
@@ -1781,6 +1995,13 @@ mod tests {
             let sound = encode::EncodeOptions { channels: encode::AudioChannels::Mono, sample_rate: encode::SampleRate::K44, ..plain(preset, own) };
             assert_eq!(options(preset), encode::EncodeOptions { audio_bitrate: encode::AudioBitrate::K128, ..sound });
         }
+        // Whatever was chosen, it has the only number of samples that it can have.
+        let opus = options(Preset::SoundOpus);
+        assert_eq!((opus.preset, opus.channels, opus.sample_rate, opus.target_mb), (encode::Preset::AudioOpus, encode::AudioChannels::Mono, encode::SampleRate::Original, None));
+        let mut song = form(input(FormKind::Audio));
+        song.choose(Preset::Opus);
+        let opus = to_encode_options(&song.request().unwrap());
+        assert_eq!((opus.preset, opus.audio_bitrate), (encode::Preset::AudioOpus, encode::AudioBitrate::K128));
 
         // Every number that can be chosen is known on the other side.
         let request = form(input(FormKind::Video)).request().unwrap();
@@ -1813,6 +2034,84 @@ mod tests {
     }
 
     #[test]
+    fn the_graphics_card_is_used_where_it_can() {
+        let film = MediaInput { can_fast_copy: true, initial_trim: Some((Some(1.0), Some(3.0))), ..input(FormKind::Video) };
+        let on_gpu = |form: &MediaForm| form.request().unwrap().hw_encode;
+        let mut form = form_with(film.clone(), true, EncoderSupport::ALL);
+        assert!(form.offers_gpu() && on_gpu(&form) && to_encode_options(&form.request().unwrap()).hw_encode);
+        form.gpu = false;
+        assert!(form.offers_gpu() && !on_gpu(&form));
+        form.gpu = true;
+        // It has nothing to do if everything is copied, and cannot hit a size. Whoever looks is told why.
+        form.fast = true;
+        assert!(form.offers_gpu() && form.why_no_gpu().unwrap().1.contains("nothing is encoded") && !on_gpu(&form));
+        form.fast = false;
+        form.details.target_mb = Some(10);
+        assert!(form.offers_gpu() && form.why_no_gpu().unwrap().1.contains("CPU") && !on_gpu(&form));
+        form.details.target_mb = None;
+        for preset in Preset::all(FormKind::Video) {
+            form.choose(*preset);
+            assert_eq!((form.offers_gpu(), form.may_offer_gpu()), (preset.is_film(), true), "{preset:?}");
+        }
+
+        // Only one of the two codecs.
+        let only = EncoderSupport { hevc_amf: true, ..NO_GPU };
+        let mut form = form_with(film.clone(), true, only);
+        assert!(!form.offers_gpu() && form.may_offer_gpu() && !on_gpu(&form));
+        form.details.codec = VideoCodec::Hevc;
+        assert!(form.offers_gpu() && on_gpu(&form));
+        // Beginners never get HEVC, so there is nothing to be seen of it.
+        form.config.expert = false;
+        assert!(!form.offers_gpu() && !form.may_offer_gpu() && !on_gpu(&form));
+        let none = form_with(film, false, NO_GPU);
+        assert!(!none.may_offer_gpu() && !on_gpu(&none));
+        assert!(!form_with(input(FormKind::Audio), true, EncoderSupport::ALL).may_offer_gpu());
+
+        // Most ffmpegs know all of them, whatever is in the computer.
+        let mut found = EncoderSupport::ALL;
+        found.keep_working(|codec| (codec == VideoCodec::H264).then_some("h264_qsv"));
+        assert_eq!(found, EncoderSupport { h264_qsv: true, ..NO_GPU });
+        let mut none = NO_GPU;
+        none.keep_working(|_| panic!());
+        assert_eq!(none, NO_GPU);
+    }
+
+    #[test]
+    fn a_film_can_have_a_limit_for_its_size() {
+        let film = MediaInput { can_fast_copy: true, initial_trim: Some((Some(1.0), Some(3.0))), ..input(FormKind::Video) };
+        let mut form = form_with(film, true, EncoderSupport::ALL);
+        assert_eq!(form.request().unwrap().target_mb, None);
+        form.fast = true;
+        assert!(form.request().unwrap().fast_copy);
+        for most in [10, 25, 50, 100] {
+            form.details.target_mb = Some(most);
+            let request = form.request().unwrap();
+            let options = to_encode_options(&request);
+            assert_eq!((request.target_mb, request.fast_copy, request.hw_encode, options.target_mb, options.fast_copy), (Some(most), false, false, Some(most), false));
+        }
+        // Beginners do not see it, and nothing else than a film has it.
+        form.config.expert = false;
+        assert!(form.request().is_some_and(|r| r.target_mb.is_none() && r.fast_copy));
+        form.config.expert = true;
+        for preset in [Preset::Gif, Preset::SoundMp3, Preset::SoundOpus] {
+            form.choose(preset);
+            form.details.target_mb = Some(10);
+            assert_eq!(form.request().unwrap().target_mb, None, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn everything_about_a_new_file_is_told() {
+        let of = |keyframe_note, is_short, note: Option<&str>| {
+            note_about(&encode::EncodeOutput { path: PathBuf::new(), source_bytes: 1, bytes: 1, was_copied: false, keyframe_note, is_short, note: note.map(String::from) })
+        };
+        assert_eq!(of(false, false, None), None);
+        assert_eq!(of(false, false, Some("큼")).as_deref(), Some("큼"));
+        let all = of(true, true, Some("큼")).unwrap();
+        assert!(all.contains("키프레임") && all.contains("짧아졌습니다. 큼") && !of(false, true, None).unwrap().contains("키프레임"), "{all}");
+    }
+
+    #[test]
     fn copying_can_leave_out_the_sound() {
         let film = MediaInput { can_fast_copy: true, initial_trim: Some((Some(1.0), Some(3.0))), ..input(FormKind::Video) };
         let mut form = form_with(film, true, EncoderSupport::ALL);
@@ -1834,7 +2133,7 @@ mod tests {
             }
             Some(r"C:\tools\ffmpeg.exe".into())
         });
-        let mut form = MediaForm::with(input(FormKind::Video), config(false), Tools { find, ..tools(EncoderSupport::ALL) });
+        let mut form = MediaForm::with(input(FormKind::Video), config(false), Tools { find, ..tools(NO_GPU) });
         let size = form.size();
         assert!(matches!(form.tool, Tool::Unsought) && lock(&asked_by).is_empty());
         until(&mut form, |_| !lock(&asked_by).is_empty());
@@ -1942,9 +2241,12 @@ mod tests {
 
     #[test]
     fn a_format_that_ffmpeg_does_not_know_cannot_be_chosen() {
-        let said = " Encoders:\r\n V..... = Video\r\n A..... = Audio\r\n ------\r\n V....D gif                  GIF (Graphics Interchange Format)\r\n V....D libx264rgb           libx264 H.264 RGB (codec h264)\r\n V....D libx264              libx264 H.264 (codec h264)\r\n A....D aac                  AAC (Advanced Audio Coding)\r\n A....D flac                 FLAC\r\n S..... ass                  libmp3lame\r\n";
+        let said = " Encoders:\r\n V..... = Video\r\n A..... = Audio\r\n ------\r\n V....D gif                  GIF (Graphics Interchange Format)\r\n V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\r\n V..... hevc_qsv             HEVC (codec hevc)\r\n A..X.D opus                 Opus\r\n V....D libx264rgb           libx264 H.264 RGB (codec h264)\r\n V....D libx264              libx264 H.264 (codec h264)\r\n A....D aac                  AAC (Advanced Audio Coding)\r\n A....D flac                 FLAC\r\n S..... ass                  libmp3lame\r\n";
         let some = EncoderSupport::read(said);
-        assert_eq!(some, EncoderSupport { libx265: false, libmp3lame: false, libwebp: false, ..EncoderSupport::ALL });
+        assert_eq!(some, EncoderSupport { libx265: false, libmp3lame: false, libwebp: false, libopus: false, h264_nvenc: true, hevc_qsv: true, ..NO_GPU });
+        assert!(some.has_gpu(VideoCodec::H264) && some.has_gpu(VideoCodec::Hevc) && !NO_GPU.has_gpu(VideoCodec::H264));
+        assert_eq!((some.lacks(Preset::Opus, FormKind::Audio), some.lacks(Preset::SoundOpus, FormKind::Video)), (Some("libopus"), Some("libopus")));
+        assert!(EncoderSupport::read(" A....D libopus              libopus Opus (codec opus)\r\n").libopus);
         assert!(EncoderSupport::read(" V....D libx265              libx265 H.265 / HEVC (codec hevc)\r\n").libx265);
         assert_eq!(EncoderSupport::read("Unrecognized option 'encoders'."), EncoderSupport::default());
 
@@ -1965,6 +2267,10 @@ mod tests {
         // The real one, if there is one.
         if let Some(tool) = ffmpeg::find(None) {
             assert!(EncoderSupport::ask_with(&tool, &Control::default()).is_some_and(|found| found.aac && found.flac && found.gif));
+            let found = EncoderSupport::ask_with(&tool, &Control::default()).unwrap();
+            for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+                assert_eq!(found.has_gpu(codec), encode::working_gpu(&tool, codec, &Control::default()).is_some());
+            }
         }
     }
 
@@ -2107,6 +2413,14 @@ mod tests {
                     for preset in Preset::all(kind) {
                         desk.window.form.choose(*preset);
                         desk.window.form.fast = !desk.window.form.fast;
+                        // Nothing moves when there is a limit for the size.
+                        desk.window.form.details.target_mb = Some(25);
+                        desk.frame();
+                        desk.check_height();
+                        if expert && *preset == Preset::Mp4 {
+                            keep(&desk, format!("{design:?}-{scale}-{kind:?}-{}-limit", if is_part { "part" } else { "all" }));
+                        }
+                        desk.window.form.details.target_mb = None;
                         desk.frame();
                         desk.check_height();
                         // It never changes its size only because of that.
@@ -2125,11 +2439,11 @@ mod tests {
                         desk.frame();
                         desk.check_height();
                     }
-                    for support in [EncoderSupport::default(), EncoderSupport { libx265: false, ..EncoderSupport::ALL }] {
+                    for support in [EncoderSupport::default(), NO_GPU, EncoderSupport { libx265: false, ..EncoderSupport::ALL }] {
                         let mut desk = Desk::new(form_with(input.clone(), expert, support), design, theme, scale);
                         desk.frame();
                         desk.check_height();
-                        if expert && kind == FormKind::Video && support.libx264 {
+                        if expert && kind == FormKind::Video && support.libx264 && !support.libx265 {
                             keep(&desk, format!("{design:?}-{scale}-without-hevc-{is_part}"));
                         }
                     }
@@ -2151,14 +2465,36 @@ mod tests {
         let both = |text: Text| [text.0, text.1];
         // Whoever is no expert has less room.
         const INNER: f32 = WIDTH - 48.0;
-        let tile = (INNER - GAP) / 2.0 - 24.0;
-        for preset in KINDS.into_iter().flat_map(Preset::all) {
-            let (title, detail) = preset.texts();
-            assert!(both(title).iter().all(|text| c.text_width(text, STRONG) <= tile), "{title:?}");
-            assert!(both(detail).iter().all(|text| c.text_width(text, SMALL) <= tile), "{detail:?}");
+        for kind in KINDS {
+            let mut rest = Preset::all(kind);
+            for count in Preset::rows(kind) {
+                let (some, others) = rest.split_at(*count);
+                rest = others;
+                let tile = tile_width(INNER, *count) - 24.0;
+                for preset in some {
+                    let (title, detail) = preset.texts();
+                    for (text, font) in both(title).into_iter().map(|text| (text, STRONG)).chain([detail, NOT_POSSIBLE].into_iter().flat_map(both).map(|text| (text, SMALL))) {
+                        assert!(c.text_width(text, font) <= tile, "{text}: {} in {tile}", c.text_width(text, font));
+                    }
+                }
+            }
         }
-        assert!(both(NOT_POSSIBLE).iter().all(|text| c.text_width(text, SMALL) <= tile));
-        assert!(both(FAST).iter().all(|text| c.text_width(text, BODY) <= INNER - 27.0));
+        assert!(both(FAST).iter().all(|text| c.text_width(text, BODY) <= INNER - MARK));
+        // Experts have both next to each other. The reasons why there is no such choice stand behind it where it has a row for itself.
+        for (fast, gpu) in both(FAST).into_iter().zip(both(ON_GPU)) {
+            let widths = [fast, gpu].map(|text| MARK + c.text_width(text, BODY));
+            assert!(widths[0] + COLUMN_GAP + widths[1] <= WIDE - 48.0, "{gpu}: {widths:?}");
+        }
+        let mut form = form_with(MediaInput { can_fast_copy: true, initial_trim: Some((Some(1.0), Some(3.0))), ..input(FormKind::Video) }, true, EncoderSupport::ALL);
+        form.fast = true;
+        let mut reasons = vec![form.why_no_gpu().unwrap()];
+        form.details.target_mb = Some(10);
+        reasons.push(form.why_no_gpu().unwrap());
+        for reason in reasons {
+            for (label, reason) in both(ON_GPU).into_iter().zip(both(reason)) {
+                assert!(MARK + c.text_width(label, BODY) + 8.0 + c.text_width(&format!("·  {reason}"), SMALL) <= INNER, "{reason}");
+            }
+        }
         use Problem::*;
         for problem in [NoTool, Asking, NoEncoder, Start, End, Order, Beyond, TooShort, Several, UnknownLength, TooLong] {
             for text in KINDS.into_iter().flat_map(|kind| both(problem.text(kind))) {
@@ -2182,10 +2518,15 @@ mod tests {
         for names in [&CODEC_NAMES.map(Text::same)[..], &QUALITY_NAMES, &HEIGHT_NAMES, &MOST_FPS_NAMES, &LOOP_NAMES, &CHANNEL_NAMES, &SAMPLE_NAMES] {
             fit(names, half);
         }
-        for names in [&SOUND_NAMES[..], &FAST_SOUND_NAMES, &WIDTH_NAMES] {
+        for names in [&FAST_SOUND_NAMES[..], &WIDTH_NAMES, &SIZE_NAMES] {
             fit(names, whole);
         }
-        for label in [CODEC, QUALITY, RESOLUTION, FPS_LIMIT, SOUND, LOOP, SPEED, WIDTH_LIMIT, BITRATE, CHANNELS, SAMPLING].into_iter().flat_map(both) {
+        // These share a row.
+        fit(&SOUND_NAMES, SOUND_WIDTH - LABEL);
+        fit(&SIZE_NAMES, wide - SOUND_WIDTH - SOUND_GAP - SIZE_LABEL);
+        assert!(both(SIZE_LIMIT).iter().all(|text| c.text_width(text, BODY) + 6.0 <= SIZE_LABEL));
+        assert!([BY_SIZE, ALWAYS_48].into_iter().flat_map(both).all(|text| c.text_width(text, BODY) + 8.0 <= half));
+        for label in [CODEC, QUALITY, RESOLUTION, FPS_LIMIT, SOUND, LOOP, SPEED, WIDTH_LIMIT, BITRATE, CHANNELS, SAMPLING, SIZE_LIMIT].into_iter().flat_map(both) {
             assert!(c.text_width(label, BODY) + 6.0 <= LABEL, "{label}: {}", c.text_width(label, BODY));
         }
         // Behind the two fields for the times.
@@ -2236,6 +2577,8 @@ mod tests {
             fps: 15,
             max_width: Some(480),
             loop_once: false,
+            hw_encode: false,
+            target_mb: None,
             folder: Some(folder.0.clone()),
             ffmpeg: tool,
         };
