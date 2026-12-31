@@ -5,7 +5,7 @@
 //! is complete. Nothing that is there already is replaced, and nothing in here is written down anywhere.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,7 +20,7 @@ use dz_engine::streams::{open_shared, Files, ReadAt};
 use dz_engine::{names, trf, util, Control, Error, Result};
 
 use crate::config::Config;
-use crate::containers::bytes;
+use crate::containers::{boxes, bytes};
 use crate::ffmpeg::{self, Input, Inquiry, Worker, FILMS};
 use crate::filminfo::{self, Kind, Movie, Track};
 #[cfg(test)]
@@ -177,7 +177,7 @@ impl EncodeOptions {
         let is_small = preset == Preset::Mp4Small;
         EncodeOptions {
             preset,
-            quality: Quality::Normal,
+            quality: if is_small { Quality::Small } else { Quality::Normal },
             max_height: if is_small { MaxHeight::P1080 } else { MaxHeight::Original },
             audio_bitrate: if is_small { AudioBitrate::K128 } else { AudioBitrate::K192 },
             trim: None,
@@ -262,8 +262,8 @@ struct Span {
 
 impl Span {
     fn of(trim: Option<Trim>, duration: Option<f64>) -> std::result::Result<Span, String> {
-        /// Shorter than that, there may not be a single picture in it.
-        const SHORTEST: f64 = 0.1;
+        /// In milliseconds, because 0.3 - 0.2 is less than 0.1 otherwise. Shorter than that, there may not be a single picture in it.
+        const SHORTEST: i64 = 100;
         let Trim { start, end } = trim.unwrap_or_default();
         let start = start.unwrap_or(0.0);
         if !start.is_finite() || start < 0.0 || end.is_some_and(|end| !end.is_finite()) {
@@ -277,8 +277,8 @@ impl Span {
         }
         let end = end.filter(|end| duration.is_none_or(|duration| *end < duration));
         let span = Span { start, end, until: end.or(duration) };
-        if span.is_cut() && span.length().is_some_and(|length| length < SHORTEST) {
-            return Err(tr("구간이 너무 짧습니다. 0.1초보다 길게 고르세요.", "The piece is too short. Choose more than 0.1 seconds.").into());
+        if span.is_cut() && span.length().is_some_and(|length| ((length * 1000.0).round() as i64) < SHORTEST) {
+            return Err(tr("구간이 너무 짧습니다. 0.1초 이상으로 고르세요.", "The piece is too short. Choose at least 0.1 seconds.").into());
         }
         Ok(span)
     }
@@ -374,6 +374,8 @@ pub struct ProbeInfo {
     /// Which of its tracks with sound is meant, counted from zero.
     audio_at: usize,
     audio_bits: Option<u32>,
+    /// The samples are fractions, and no format for whole numbers keeps them as they are.
+    is_float: bool,
     channels: Option<u32>,
     samples: Option<u32>,
     /// How ffmpeg calls the colors and the brightness of films with [`ProbeInfo::is_hdr`].
@@ -383,7 +385,12 @@ pub struct ProbeInfo {
 /// Looks into a file. Most of them say enough about themselves. ffmpeg is only asked about the others, if it is there. May take a
 /// moment, so this belongs on a thread of its own.
 pub fn probe_media(path: &Path) -> ProbeInfo {
-    Original::open(path).map(|original| original.look(&|| ffmpeg::find(Config::load().ffmpeg_path.as_deref()))).unwrap_or_default()
+    probe_media_with(path, &Control::default())
+}
+
+/// The same for whoever may not want to wait for it any more. After `stop` was cancelled, nothing of what it says counts.
+pub fn probe_media_with(path: &Path, stop: &Control) -> ProbeInfo {
+    Original::open(path).map(|original| original.look_with(&|| ffmpeg::find(Config::load().ffmpeg_path.as_deref()), stop)).unwrap_or_default()
 }
 
 impl ProbeInfo {
@@ -450,9 +457,70 @@ fn depth_of(line: &str) -> Option<u32> {
         match words.next()?.split(' ').next()? {
             "s32" | "s32p" => Some(32),
             "s16" | "s16p" => Some(16),
+            "flt" if has_fractions(line) => Some(32),
+            "dbl" if has_fractions(line) => Some(64),
             _ => None,
         }
     })
+}
+
+/// "pcm_f32le, 48000 Hz, stereo, flt". Sound that has lost something is unpacked into fractions as well, but that says nothing about it.
+fn has_fractions(line: &str) -> bool {
+    line.contains("Audio: pcm_f")
+}
+
+/// What stands in front of the samples of a WAV file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Wave {
+    is_float: bool,
+    /// For each sample as it is stored.
+    bits: u32,
+    seconds: f64,
+}
+
+impl Wave {
+    /// `None` if it is no WAV file, or if its samples are packed.
+    fn read(source: &dyn Source) -> Option<Wave> {
+        let start: [u8; 12] = bytes(source, 0)?;
+        if !is_wave(&start) {
+            return None;
+        }
+        let (mut at, mut long, mut format) = (12, None, None);
+        // Some programs write a lot in front of the samples, but nobody has that many parts.
+        for _ in 0..1000 {
+            let head: [u8; 8] = bytes(source, at)?;
+            let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+            at += 8;
+            match &head[..4] {
+                // Files of more than 4 GB have their real size here.
+                b"ds64" => long = bytes::<16>(source, at).map(|data| u64::from_le_bytes(data[8..].try_into().unwrap_or_default())),
+                b"fmt " => {
+                    let data: [u8; 16] = bytes(source, at)?;
+                    let number = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+                    let kind = match number(0) {
+                        // The newer way to say it has the same number at the beginning of a longer one.
+                        0xFFFE if length >= 40 => bytes::<2>(source, at + 24).map(u16::from_le_bytes)?,
+                        kind => kind,
+                    };
+                    let speed = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as u64 * number(12) as u64;
+                    let is_plain = matches!(kind, 1 | 3) && number(14) > 0 && speed > 0;
+                    format = is_plain.then_some((kind == 3, number(14) as u32, speed));
+                }
+                b"data" => {
+                    let (is_float, bits, speed) = format?;
+                    let length = long.filter(|_| length == u32::MAX).unwrap_or(length as u64);
+                    return Some(Wave { is_float, bits, seconds: length as f64 / speed as f64 });
+                }
+                _ => {}
+            }
+            at += length as u64 + length as u64 % 2;
+        }
+        None
+    }
+}
+
+fn is_wave(start: &[u8; 12]) -> bool {
+    matches!(start, [b'R', b'I' | b'F', b'F' | b'6', b'F' | b'4', _, _, _, _, b'W', b'A', b'V', b'E'])
 }
 
 /// The file that is made into something else. As long as it is open, nobody can write to it.
@@ -467,6 +535,12 @@ struct Held {
     file: Files,
     /// Without anything to read, ffmpeg has nothing to do.
     is_paused: AtomicBool,
+}
+
+impl Held {
+    fn of(file: File) -> io::Result<Held> {
+        Ok(Held { file: Files::from_file(file)?, is_paused: AtomicBool::new(false) })
+    }
 }
 
 impl Source for Held {
@@ -500,7 +574,7 @@ impl Original {
         let file = open_shared(path).map_err(failed)?;
         let about = file.metadata().map_err(failed)?;
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let source = Arc::new(Held { file: Files::from_file(file).map_err(failed)?, is_paused: AtomicBool::new(false) });
+        let source = Arc::new(Held::of(file).map_err(failed)?);
         Ok(Original { source, name, bytes: about.len(), date: about.modified().ok() })
     }
 
@@ -509,37 +583,70 @@ impl Original {
         Server::start(self.source.clone(), &self.name).map(Arc::new).map_err(failed)
     }
 
+    #[cfg(test)]
     fn look(&self, find: &dyn Fn() -> Option<PathBuf>) -> ProbeInfo {
+        self.look_with(find, &Control::default())
+    }
+
+    /// Whoever cancels `stop` does not have to wait for ffmpeg, and gets less than there is.
+    fn look_with(&self, find: &dyn Fn() -> Option<PathBuf>, stop: &Control) -> ProbeInfo {
         let source = &*self.source;
         let start: [u8; 12] = bytes(source, 0).unwrap_or_default();
-        let info = if start.starts_with(b"GIF8") {
+        let mut info = if start.starts_with(b"GIF8") {
             let mut data = util::try_vec(self.bytes as usize).unwrap_or_default();
             let count = source.read_at(&mut data, 0, &PATIENT).unwrap_or(0);
             ProbeInfo::of_gif(&Found::read(&data[..count]))
         } else {
             let mut movie = Movie::read(source, u64::MAX).unwrap_or_default();
-            if !tells_enough(&movie) {
-                self.ask(&mut movie, find);
-            }
-            ProbeInfo::of(&movie, &self.name)
+            let floats = if tells_enough(&movie) { Vec::new() } else { self.ask(&mut movie, find, stop) };
+            let info = ProbeInfo::of(&movie, &self.name);
+            ProbeInfo { is_float: floats.get(info.audio_at) == Some(&true), ..info }
         };
-        ProbeInfo { bytes: self.bytes, is_wav: matches!(&start, [b'R', b'I' | b'F', b'F' | b'6', b'F' | b'4', _, _, _, _, b'W', b'A', b'V', b'E']), ..info }
+        (info.bytes, info.is_wav) = (self.bytes, is_wave(&start));
+        // It says so itself, and ffmpeg does not say everything.
+        if let Some(wave) = Wave::read(source) {
+            (info.audio_bits, info.is_float) = (Some(wave.bits), wave.is_float);
+        }
+        info
     }
 
-    /// Everything that ffmpeg says about the tracks takes the place of what is known already.
-    fn ask(&self, movie: &mut Movie, find: &dyn Fn() -> Option<PathBuf>) {
-        let Some((tool, server)) = find().zip(self.serve().ok()) else { return };
-        let Some(about) = ffmpeg::inquire(&tool, &Input::Served(server), &Inquiry::default()) else { return };
-        let mut tracks = filminfo::from_ffmpeg(&about.tracks);
+    /// Everything that ffmpeg says about the tracks takes the place of what is known already. Returns which of the tracks with sound
+    /// have fractions as their samples.
+    fn ask(&self, movie: &mut Movie, find: &dyn Fn() -> Option<PathBuf>, stop: &Control) -> Vec<bool> {
+        let Some((tool, server)) = find().zip(self.serve().ok()) else { return Vec::new() };
+        let Some(about) = answer(&tool, &Input::Served(server), stop) else { return Vec::new() };
+        let (mut tracks, mut floats) = (filminfo::from_ffmpeg(&about.tracks), Vec::new());
         let lines = about.tracks.iter().map(|(line, _)| line).filter(|line| line.contains(": Audio: "));
         for (track, line) in tracks.iter_mut().filter(|track| track.kind == Kind::Sound).zip(lines) {
             track.bits = track.bits.or_else(|| depth_of(line));
+            floats.push(has_fractions(line));
         }
         movie.duration = movie.duration.or(about.duration);
         if !tracks.is_empty() {
             movie.tracks = tracks;
         }
+        floats
     }
+}
+
+/// What ffmpeg says about the file. `None` as soon as somebody cancels `stop`, and then ffmpeg has ended as well.
+fn answer(tool: &Path, input: &Input, stop: &Control) -> Option<ffmpeg::About> {
+    let (inquiry, (sender, receiver)) = (Inquiry::default(), channel());
+    std::thread::scope(|scope| {
+        let inquiry = &inquiry;
+        scope.spawn(move || _ = sender.send(ffmpeg::inquire(tool, input, inquiry)));
+        loop {
+            if stop.is_cancelled() {
+                inquiry.stop();
+                return None;
+            }
+            match receiver.recv_timeout(HEARS_AFTER) {
+                Ok(about) => return about,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    })
 }
 
 /// Whether everything stands in the file itself that decides how it is made into something else.
@@ -547,8 +654,8 @@ fn tells_enough(movie: &Movie) -> bool {
     let is_clear = |track: &Track| match track.kind {
         // Fine colors may mean a brightness that has to be changed, and that may only stand in the pictures themselves.
         Kind::Video => !track.chroma.is_empty() && track.bits.is_some_and(|bits| bits == 8 || track.colors.is_some()),
-        // These say 16 whatever they have.
-        Kind::Sound => !track.codec.is_empty() && track.codec != "ALAC",
+        // The first says 16 whatever it has, and the second does not say whether its samples are fractions.
+        Kind::Sound => !["", "ALAC", "PCM"].contains(&track.codec.as_str()),
         Kind::Subtitles => true,
     };
     !movie.tracks.is_empty() && movie.duration.is_some() && movie.tracks.iter().all(is_clear)
@@ -571,6 +678,17 @@ struct Plan<'a> {
     options: &'a EncodeOptions,
     info: &'a ProbeInfo,
     span: Span,
+}
+
+/// One way to make the new file.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Way {
+    /// Nothing is packed anew.
+    copies: bool,
+    /// Unpacks everything in front of the piece, instead of going there at once.
+    from_beginning: bool,
+    /// The film has a track for sound, but there is nothing on it in this piece.
+    is_silent: bool,
 }
 
 /// What ffmpeg is told, in front of the original and behind it.
@@ -602,6 +720,9 @@ impl<'a> Plan<'a> {
         if !preset.is_sound() && info.video_codec.is_none() {
             return Err(tr("화면이 없는 파일입니다. 음악 형식을 고르세요.", "There are no pictures in this file. Choose a format for music.").into());
         }
+        if preset == Preset::AudioFlac && info.is_float {
+            return Err(tr("부동소수점 음원은 FLAC으로 무손실 저장할 수 없습니다. WAV를 선택해 주세요.", "Floating-point audio cannot be saved losslessly as FLAC. Choose WAV instead.").into());
+        }
         let span = Span::of(options.trim, info.duration)?;
         if preset.is_moving_picture() {
             match span.length() {
@@ -619,25 +740,32 @@ impl<'a> Plan<'a> {
     /// Whether what is packed already can stay as it is.
     fn may_copy(&self) -> bool {
         let (options, info, is_cut) = (self.options, self.info, self.span.is_cut());
-        // Music that somebody wants to be smaller has to be packed again. A piece of it is only cut.
-        let is_small_enough = || is_cut || info.kind != Some(MediaKind::Audio) || info.audio_bitrate.is_none_or(|rate| rate <= options.audio_bitrate.kilobits() as u64 * 1100);
+        // Sound that somebody wants to be smaller has to be packed again. It never hits its bitrate exactly. If nobody knows what that is,
+        // only those who have asked for less than usual want it to be smaller.
+        let is_small_enough = || {
+            let wanted = options.audio_bitrate.kilobits() as u64 * 1000;
+            info.audio_bitrate.map_or(options.audio_bitrate != AudioBitrate::K128, |rate| rate <= wanted + wanted / 8)
+        };
         match options.preset {
+            // Whoever wants it to be fast gets the pictures as they are, however large they are.
+            Preset::Mp4Compat if is_cut => options.fast_copy && info.can_fast_copy,
             Preset::Mp4Compat => {
                 let fits = options.most_lines().is_none_or(|most| info.size.is_some_and(|(width, height)| width.min(height) <= most));
-                fits && if is_cut { options.fast_copy && info.can_fast_copy } else { info.can_remux_mp4 && options.quality != Quality::Small }
+                fits && info.can_remux_mp4 && options.quality != Quality::Small
             }
             Preset::AudioMp3 => info.audio_codec.as_deref() == Some("MP3") && is_small_enough(),
             Preset::AudioM4a => info.is_aac() && is_small_enough(),
-            Preset::AudioWav => info.is_wav && info.audio_codec.as_deref() == Some("PCM"),
+            // Copying goes by packets of thousands of samples, and a piece has to begin and end at the right one.
+            Preset::AudioWav => !is_cut && info.is_wav && info.audio_codec.as_deref() == Some("PCM"),
             // A piece of a FLAC file would still say how long the whole was.
             Preset::AudioFlac | Preset::Mp4Small | Preset::Gif | Preset::AnimWebp => false,
         }
     }
 
     /// Where to begin in the original, and how much of what comes from there has to be left out.
-    fn seek(&self, copies: bool) -> (f64, f64) {
+    fn seek(&self, way: Way) -> (f64, f64) {
         let start = self.span.start;
-        if self.options.preset.is_sound() && copies || self.info.is_animated_gif {
+        if way.from_beginning || self.options.preset.is_sound() && way.copies || self.info.is_animated_gif {
             // Otherwise it would begin where the pictures can. There is no such place in a GIF.
             (0.0, start)
         } else if self.info.needs_coarse_seek {
@@ -648,8 +776,26 @@ impl<'a> Plan<'a> {
         }
     }
 
-    fn words(&self, copies: bool) -> Words {
-        let (first, rest) = self.seek(copies);
+    /// Whether the place to begin was only guessed. Without a list, the last picture that can be drawn alone may lie further in front of it.
+    fn is_guess(&self, way: Way) -> bool {
+        self.info.needs_coarse_seek && self.seek(way).0 > 0.0
+    }
+
+    /// Whether pictures are missing that should be there.
+    fn lacks_pictures(&self, made: &Made) -> bool {
+        if self.options.preset.is_sound() {
+            return false;
+        }
+        let Some(pictures) = made.pictures else { return true };
+        let rate = self.info.rate.filter(|rate| *rate > 0.0).unwrap_or(10.0);
+        let rate = if self.options.preset.is_moving_picture() { rate.min(self.options.gif_fps.clamp(1, 50) as f64) } else { rate };
+        // One of them may be missing at either end. Sound often goes on for a moment after the last one of the film.
+        let (allowed, at_end) = (0.1 + 2.0 / rate, if self.span.end.is_none() { 1.0 } else { 0.0 });
+        pictures.begins > allowed || self.span.length().is_some_and(|length| pictures.seconds < length - allowed - at_end)
+    }
+
+    fn words(&self, way: Way) -> Words {
+        let (copies, (first, rest)) = (way.copies, self.seek(way));
         let length = self.span.end.map(|end| end - self.span.start);
         let (preset, mut words) = (self.options.preset, Words::default());
         time(&mut words.before, "-ss", Some(first));
@@ -657,7 +803,7 @@ impl<'a> Plan<'a> {
         time(&mut words.after, "-t", length);
         let after = &mut words.after;
         if preset.is_mp4() {
-            self.film(copies, after);
+            self.film(way, after);
         } else {
             self.sound(copies, after);
         }
@@ -668,14 +814,14 @@ impl<'a> Plan<'a> {
         format!("0:a:{}", self.info.audio_at)
     }
 
-    fn film(&self, copies: bool, words: &mut Vec<String>) {
+    fn film(&self, way: Way, words: &mut Vec<String>) {
         // A large V leaves out the covers of albums.
         add(words, &["-map", "0:V:0"]);
-        let has_sound = self.info.audio_codec.is_some();
+        let has_sound = self.info.audio_codec.is_some() && !way.is_silent;
         if has_sound {
             add(words, &["-map", &self.track()]);
         }
-        if copies {
+        if way.copies {
             add(words, &["-c", "copy"]);
             if self.span.is_cut() {
                 add(words, &["-avoid_negative_ts", "make_zero"]);
@@ -685,9 +831,9 @@ impl<'a> Plan<'a> {
                 (false, Quality::High) => "18",
                 (false, Quality::Normal) => "20",
                 (false, Quality::Small) => "23",
-                (true, Quality::High) => "23",
-                (true, Quality::Normal) => "26",
-                (true, Quality::Small) => "29",
+                (true, Quality::High) => "20",
+                (true, Quality::Normal) => "23",
+                (true, Quality::Small) => "26",
             };
             add(words, &["-c:v", "libx264", "-preset", "fast", "-crf", crf, "-pix_fmt", "yuv420p", "-vf", &self.film_filter()]);
             if has_sound {
@@ -739,8 +885,10 @@ impl<'a> Plan<'a> {
             _ if copies => add(words, &["-c:a", "copy"]),
             Preset::AudioMp3 => self.packed("libmp3lame", words),
             Preset::AudioM4a => self.packed("aac", words),
+            // Unless it is told all of this, it makes 24 out of 32 bits and only warns about it.
+            Preset::AudioFlac if bits > 24 => add(words, &["-c:a", "flac", "-strict", "-2", "-sample_fmt", "s32", "-bits_per_raw_sample", "32"]),
             Preset::AudioFlac => add(words, &["-c:a", "flac", "-sample_fmt", if bits > 16 { "s32" } else { "s16" }]),
-            _ => add(words, &["-c:a", if bits > 24 { "pcm_s32le" } else if bits > 16 { "pcm_s24le" } else { "pcm_s16le" }]),
+            _ => add(words, &["-c:a", plain_samples(self.info.is_float, bits)]),
         }
         match self.options.preset {
             // Windows does not read the texts of the newer version.
@@ -754,8 +902,8 @@ impl<'a> Plan<'a> {
 
     /// For moving pictures, everything that is not wanted has to stay out of the filters: the one that looks for the best colors
     /// goes by all that it gets to see.
-    fn moving(&self) -> (Vec<String>, String) {
-        let (first, rest) = self.seek(false);
+    fn moving(&self, way: Way) -> (Vec<String>, String) {
+        let (first, rest) = self.seek(way);
         let mut before = Vec::new();
         time(&mut before, "-ss", Some(first));
         time(&mut before, "-t", self.span.end.map(|end| end - first));
@@ -781,8 +929,18 @@ impl<'a> Plan<'a> {
         (before, if filter.is_empty() { "null".into() } else { filter })
     }
 
-    fn webp(&self) -> Words {
-        let (before, filter) = self.moving();
+    /// How the best colors are looked for, and how the pictures are drawn with them.
+    fn colors(&self) -> (&'static str, &'static str) {
+        match self.options.quality {
+            Quality::High => ("palettegen=max_colors=256:stats_mode=diff", "paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"),
+            Quality::Normal => ("palettegen=max_colors=192:stats_mode=diff", "paletteuse=dither=bayer:bayer_scale=2:diff_mode=rectangle"),
+            // Dots of other colors take up most of the room.
+            Quality::Small => ("palettegen=max_colors=64:stats_mode=diff", "paletteuse=dither=none:diff_mode=rectangle"),
+        }
+    }
+
+    fn webp(&self, way: Way) -> Words {
+        let (before, filter) = self.moving(way);
         let quality = match self.options.quality {
             Quality::High => "85",
             Quality::Normal => "75",
@@ -794,6 +952,236 @@ impl<'a> Plan<'a> {
         add(&mut after, &["-map", "0:V:0", "-an", "-vf", &filter, "-c:v", "libwebp", "-quality", quality, "-pix_fmt", pixels, "-loop", "0", "-f", "webp"]);
         Words { before, after }
     }
+}
+
+/// What ffmpeg calls samples that are not packed.
+fn plain_samples(is_float: bool, bits: u32) -> &'static str {
+    match (is_float, bits) {
+        (true, ..=32) => "pcm_f32le",
+        (true, _) => "pcm_f64le",
+        (false, ..=8) => "pcm_u8",
+        (false, ..=16) => "pcm_s16le",
+        (false, ..=24) => "pcm_s24le",
+        (false, ..=32) => "pcm_s32le",
+        (false, _) => "pcm_s64le",
+    }
+}
+
+// ---- what has come out of it ----
+
+/// Pictures or sound of a new file, in seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Part {
+    /// So much later than the file itself.
+    begins: f64,
+    seconds: f64,
+}
+
+/// What there really is in a new file. ffmpeg may be content with one that has nothing but a header, and with one without pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Made {
+    pictures: Option<Part>,
+    sound: Option<Part>,
+}
+
+type Place = (u64, u64);
+
+impl Made {
+    /// `None` if it is damaged, or if there is nothing in it.
+    fn read(path: &Path, preset: Preset) -> Option<Made> {
+        let file = File::open(path).ok()?;
+        let only = |seconds: f64| Some(Part { begins: 0.0, seconds });
+        if preset == Preset::Gif {
+            return Some(Made { pictures: only(gif_seconds(&mut BufReader::new(file)).ok()??), sound: None });
+        }
+        let source = Held::of(file).ok()?;
+        Some(match preset {
+            Preset::Mp4Compat | Preset::Mp4Small | Preset::AudioM4a => return in_mp4(&source),
+            Preset::Gif | Preset::AnimWebp => Made { pictures: only(webp_seconds(&source)?), sound: None },
+            Preset::AudioMp3 => Made { sound: only(mp3_seconds(&source)?), pictures: None },
+            Preset::AudioFlac => Made { sound: only(flac_seconds(&source)?), pictures: None },
+            Preset::AudioWav => Made { sound: only(Wave::read(&source)?.seconds).filter(|part| part.seconds > 0.0), pictures: None },
+        })
+    }
+
+    fn has_what_it_needs(&self, preset: Preset) -> bool {
+        if preset.is_sound() { self.sound.is_some() } else { self.pictures.is_some() }
+    }
+
+    /// How long it plays.
+    fn seconds(&self) -> f64 {
+        [self.pictures, self.sound].into_iter().flatten().map(|part| part.begins + part.seconds).fold(0.0, f64::max)
+    }
+}
+
+/// The first box at the end of this path.
+fn inner(source: &dyn Source, mut place: Place, path: &[&[u8; 4]]) -> Option<Place> {
+    for name in path {
+        let mut found = None;
+        boxes(source, place.0, place.1, |kind, from, to| {
+            found = (kind == **name).then_some((from, to));
+            found.is_none()
+        });
+        place = found?;
+    }
+    Some(place)
+}
+
+/// How many ticks a second has, which stands behind two dates of either length.
+fn ticks_of(source: &dyn Source, (from, _): Place) -> Option<f64> {
+    let is_long = bytes::<1>(source, from)? == [1];
+    let ticks = u32::from_be_bytes(bytes(source, from + if is_long { 20 } else { 12 })?);
+    (ticks > 0).then_some(ticks as f64)
+}
+
+/// Goes by the samples of each track and not by what the header says about the whole.
+fn in_mp4(source: &dyn Source) -> Option<Made> {
+    let moov = inner(source, (0, source.size()?), &[b"moov"])?;
+    let (clock, mut tracks, mut made) = (ticks_of(source, inner(source, moov, &[b"mvhd"])?)?, Vec::new(), Made::default());
+    boxes(source, moov.0, moov.1, |kind, from, to| {
+        tracks.extend((&kind == b"trak").then_some((from, to)));
+        true
+    });
+    for track in tracks {
+        let Some((from, _)) = inner(source, track, &[b"mdia", b"hdlr"]) else { continue };
+        let target = match &bytes::<4>(source, from + 8)? {
+            b"vide" => &mut made.pictures,
+            b"soun" => &mut made.sound,
+            _ => continue,
+        };
+        let ticks = ticks_of(source, inner(source, track, &[b"mdia", b"mdhd"])?)?;
+        let (from, to) = inner(source, track, &[b"mdia", b"minf", b"stbl", b"stts"])?;
+        // So many samples that take so many ticks each.
+        let mut runs = util::try_vec((to - from).min(64 << 20) as usize)?;
+        let count = source.read_at(&mut runs, from, &PATIENT).ok()?;
+        let (mut samples, mut length) = (0, 0);
+        for run in runs[..count].get(8..)?.as_chunks::<8>().0 {
+            let [count, each] = [0, 4].map(|at| u32::from_be_bytes([run[at], run[at + 1], run[at + 2], run[at + 3]]) as u64);
+            (samples, length) = (samples + count, length + count * each);
+        }
+        // A track that begins later has a hole at the beginning of its list.
+        let hole = inner(source, track, &[b"edts", b"elst"]).and_then(|(from, _)| {
+            let [version, _, _, _, _, _, _, count] = bytes(source, from)?;
+            let (length, begin) = match version {
+                1 => (u64::from_be_bytes(bytes(source, from + 8)?), i64::from_be_bytes(bytes(source, from + 16)?)),
+                _ => (u32::from_be_bytes(bytes(source, from + 8)?) as u64, i32::from_be_bytes(bytes(source, from + 12)?) as i64),
+            };
+            (count > 0 && begin == -1).then_some(length as f64 / clock)
+        });
+        if samples > 0 && target.is_none() {
+            *target = Some(Part { begins: hole.unwrap_or(0.0), seconds: length as f64 / ticks });
+        }
+    }
+    Some(made)
+}
+
+/// ffmpeg writes a silent piece at the beginning that says how many others follow.
+fn mp3_seconds(source: &dyn Source) -> Option<f64> {
+    const KILOBITS: [[u64; 15]; 2] = [
+        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ];
+    let at = match bytes::<10>(source, 0)? {
+        // Seven bits of each byte count.
+        [b'I', b'D', b'3', _, _, _, a, b, c, d] => [a, b, c, d].iter().fold(0, |size, byte| size << 7 | *byte as u64 & 0x7F) + 10,
+        _ => 0,
+    };
+    let [0xFF, second, third, fourth] = bytes(source, at)? else { return None };
+    if second & 0xE6 != 0xE2 {
+        return None;
+    }
+    let (is_first, is_mono) = (second >> 3 & 3 == 3, fourth >> 6 == 3);
+    let samples = [44_100, 48_000, 32_000].get((third >> 2 & 3) as usize)? >> [2, 0, 1, 0][(second >> 3 & 3) as usize];
+    let each = if is_first { 1152 } else { 576 };
+    let behind = match (is_first, is_mono) {
+        (true, false) => 32,
+        (true, true) | (false, false) => 17,
+        (false, true) => 9,
+    };
+    let list = bytes::<12>(source, at + 4 + behind).filter(|list| matches!(&list[..4], b"Xing" | b"Info") && list[7] & 1 == 1);
+    if let Some([.., a, b, c, d]) = list {
+        let count = u32::from_be_bytes([a, b, c, d]);
+        return (count > 0).then_some(count as f64 * each as f64 / samples as f64);
+    }
+    // All pieces are as large as the first one, or at least nobody says anything else.
+    let kilobits = *KILOBITS[!is_first as usize].get((third >> 4) as usize).filter(|kilobits| **kilobits > 0)?;
+    Some((source.size()? - at) as f64 / (kilobits * 125) as f64)
+}
+
+fn flac_seconds(source: &dyn Source) -> Option<f64> {
+    let start: [u8; 26] = bytes(source, 0)?;
+    // Only after everything is packed, ffmpeg goes back and writes here how much it was.
+    let about = u64::from_be_bytes(start[18..].try_into().ok()?);
+    let (rate, count) = (about >> 44, about & 0xF_FFFF_FFFF);
+    (start.starts_with(b"fLaC") && rate > 0 && count > 0).then_some(count as f64 / rate as f64)
+}
+
+/// `None` if there is not a single picture in it.
+fn gif_seconds(file: &mut BufReader<File>) -> io::Result<Option<f64>> {
+    fn take<const N: usize>(file: &mut BufReader<File>) -> io::Result<[u8; N]> {
+        let mut data = [0; N];
+        file.read_exact(&mut data).map(|()| data)
+    }
+    /// What comes in small pieces with their lengths in front of them.
+    fn skip(file: &mut BufReader<File>) -> io::Result<()> {
+        loop {
+            match take::<1>(file)? {
+                [0] => return Ok(()),
+                [length] => file.seek_relative(length as i64)?,
+            }
+        }
+    }
+    // Sizes of lists of colors are powers of two.
+    let colors = |flags: u8| if flags & 0x80 == 0 { 0 } else { 3 * (2 << (flags & 7)) };
+    let head: [u8; 13] = take(file)?;
+    if !head.starts_with(b"GIF8") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file.seek_relative(colors(head[10]))?;
+    let (mut pictures, mut seconds) = (0, 0.0);
+    loop {
+        match take::<1>(file)? {
+            [0x21] => {
+                if take::<1>(file)? == [0xF9] {
+                    let [_, _, low, high, _] = take(file)?;
+                    // Nobody shows them faster than that.
+                    let time = u16::from_le_bytes([low, high]);
+                    seconds += if time < 2 { 0.1 } else { time as f64 / 100.0 };
+                }
+                skip(file)?;
+            }
+            [0x2C] => {
+                let about: [u8; 9] = take(file)?;
+                file.seek_relative(colors(about[8]) + 1)?;
+                skip(file)?;
+                pictures += 1;
+            }
+            [0x3B] => return Ok((pictures > 0).then_some(seconds)),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+/// A single picture does not say how long it is there.
+fn webp_seconds(source: &dyn Source) -> Option<f64> {
+    let start: [u8; 12] = bytes(source, 0)?;
+    if !start.starts_with(b"RIFF") || &start[8..] != b"WEBP" {
+        return None;
+    }
+    let (mut at, end, mut seconds) = (12, source.size()?, None);
+    while at + 8 <= end {
+        let [a, b, c, d, length @ ..] = bytes::<8>(source, at)?;
+        match &[a, b, c, d] {
+            b"ANMF" => {
+                let [low, middle, high] = bytes(source, at + 8 + 12)?;
+                *seconds.get_or_insert(0.0) += u32::from_le_bytes([low, middle, high, 0]) as f64 / 1000.0;
+            }
+            b"VP8 " | b"VP8L" => _ = seconds.get_or_insert(0.0),
+            _ => {}
+        }
+        at += 8 + (u32::from_le_bytes(length) as u64).next_multiple_of(2);
+    }
+    seconds
 }
 
 // ---- the work ----
@@ -829,21 +1217,24 @@ pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Con
         return Err(Error::Cancelled);
     }
     let original = Original::open(source)?;
-    let info = original.look(&|| Some(tool.to_path_buf()));
+    let info = original.look_with(&|| Some(tool.to_path_buf()), control);
+    if control.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let plan = Plan::new(options, &info).map_err(Error::Other)?;
     let folder = options.output_dir.as_deref().or(source.parent()).unwrap_or(Path::new("."));
     let work = Work { tool, original: &original, server: original.serve()?, plan: &plan, partial: Partial::new(folder)?, control };
     let may_copy = plan.may_copy();
-    let (until, was_copied) = match may_copy.then(|| work.make(true, on_progress)) {
-        Some(Ok(until)) => (until, true),
-        Some(Err(e)) if e == Error::Cancelled || work.server.failures() > 0 => return Err(e),
+    let (made, was_copied) = match may_copy.then(|| work.make(true, on_progress)) {
+        Some(Ok(made)) => (made, true),
+        Some(Err(e)) if work.is_hopeless(&e) => return Err(e),
         // Some old files cannot be copied into a new one, because their pictures have no times.
         _ => (work.make(false, on_progress)?, false),
     };
     let Work { partial, server, .. } = work;
     drop(server);
     let bytes = partial.path.metadata().map_or(0, |about| about.len());
-    let span = plan.span.is_cut().then(|| (plan.span.start, plan.span.until.unwrap_or(plan.span.start + until)));
+    let span = plan.span.is_cut().then(|| (plan.span.start, plan.span.until.unwrap_or(plan.span.start + made.seconds())));
     // From here on there is no way back, and nobody hears that it was cancelled if it is there after all.
     let _sealed = control.seal().ok_or(Error::Cancelled)?;
     let path = partial.finish(folder, &output_name(&original.name, options.preset, span), original.date)?;
@@ -853,7 +1244,7 @@ pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Con
         bytes,
         was_copied,
         keyframe_note: was_copied && options.preset.is_mp4() && plan.span.is_cut(),
-        is_short: plan.span.length().is_some_and(|length| until < length * 0.98 - 1.0),
+        is_short: plan.span.length().is_some_and(|length| made.seconds() < length * 0.98 - 1.0),
     })
 }
 
@@ -867,47 +1258,92 @@ struct Work<'a> {
     control: &'a Control,
 }
 
+/// Why nothing has come out of it that anybody could use.
+enum Trouble {
+    /// There is nothing in this piece, or pictures are missing.
+    Nothing,
+    /// Everything is fine, except that there is no sound in this piece of the film.
+    NoSound,
+    Failed(Error),
+}
+
+impl From<Error> for Trouble {
+    fn from(e: Error) -> Trouble {
+        Trouble::Failed(e)
+    }
+}
+
 impl Work<'_> {
-    /// How many seconds have come out of it.
-    fn make(&self, copies: bool, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<f64> {
-        let failures = self.server.failures();
-        let mut clock = Clock::new(self.plan.span.length());
+    /// Whether it would go wrong in any other way as well.
+    fn is_hopeless(&self, e: &Error) -> bool {
+        *e == Error::Cancelled || self.server.failures() > 0
+    }
+
+    /// What has come out of it.
+    fn make(&self, copies: bool, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
+        let way = Way { copies, ..Default::default() };
+        match self.with_or_without_sound(way, on_progress) {
+            // It has begun behind the picture that the first ones are drawn from. That takes longer, but then nothing is missing.
+            Err(e) if self.plan.is_guess(way) && !self.is_hopeless(&e) => self.with_or_without_sound(Way { from_beginning: true, ..way }, on_progress),
+            result => result,
+        }
+    }
+
+    fn with_or_without_sound(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
+        let made = match self.once(way, on_progress) {
+            Err(Trouble::NoSound) => self.once(Way { is_silent: true, ..way }, on_progress),
+            made => made,
+        };
+        made.map_err(|trouble| match trouble {
+            Trouble::Failed(e) => e,
+            Trouble::Nothing | Trouble::NoSound => Error::Other(tr("고른 구간에 변환할 내용이 없습니다.", "There is nothing to convert in this piece.").into()),
+        })
+    }
+
+    fn once(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> std::result::Result<Made, Trouble> {
+        let (plan, failures) = (self.plan, self.server.failures());
+        // What is copied and left out counts for ffmpeg as if it were there.
+        let mut clock = Clock::new(plan.span.length(), if way.copies { plan.seek(way).1 } else { 0.0 });
         on_progress(clock.now(0.0, None));
-        let result = self.attempt(copies, &mut clock, on_progress);
+        let result = self.attempt(way, &mut clock, on_progress);
         // ffmpeg takes it for the end of the file, and does not mind.
         if self.server.failures() != failures && !self.control.is_cancelled() {
-            return Err(Error::Other(tr("원본 파일을 끝까지 읽지 못해서 변환을 그만두었습니다.", "The conversion was stopped because the original file could not be read to its end.").into()));
+            return Err(Error::Other(tr("원본 파일을 끝까지 읽지 못해서 변환을 그만두었습니다.", "The conversion was stopped because the original file could not be read to its end.").into()).into());
         }
         result?;
         // An empty film has a header as well.
-        if self.partial.path.metadata().map_or(0, |about| about.len()) == 0 || clock.done <= 0.0 {
-            return Err(Error::Other(tr("고른 구간에 변환할 내용이 없습니다.", "There is nothing to convert in this piece.").into()));
+        let made = Made::read(&self.partial.path, plan.options.preset).filter(|made| made.has_what_it_needs(plan.options.preset)).ok_or(Trouble::Nothing)?;
+        if plan.is_guess(way) && plan.lacks_pictures(&made) {
+            return Err(Trouble::Nothing);
         }
-        on_progress(EncodeProgress { fraction: Some(1.0), remaining: Some(0.0), ..clock.now(clock.done, clock.speed) });
-        Ok(clock.done)
+        // The last bit of sound in front of a silent piece is copied with it, and then there would be nothing to be seen until the pictures begin.
+        if way.copies && made.pictures.zip(made.sound).is_some_and(|(pictures, sound)| sound.begins + sound.seconds < pictures.begins) {
+            return Err(Trouble::NoSound);
+        }
+        on_progress(EncodeProgress { fraction: Some(1.0), remaining: Some(0.0), ..clock.now(made.seconds(), clock.speed) });
+        Ok(made)
     }
 
-    fn attempt(&self, copies: bool, clock: &mut Clock, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<()> {
+    fn attempt(&self, way: Way, clock: &mut Clock, on_progress: &mut dyn FnMut(EncodeProgress)) -> std::result::Result<(), Trouble> {
         let mut follow = |data: &[u8]| clock.feed(data, on_progress);
         match self.plan.options.preset {
             Preset::Gif => {
                 // Twice through the original. Going through it once would mean to keep all of its pictures in the memory.
-                let ((before, filter), mut palette) = (self.plan.moving(), Vec::new());
+                let ((before, filter), (look, draw), mut palette) = (self.plan.moving(way), self.plan.colors(), Vec::new());
                 let mut command = self.command(&before);
-                command.args(["-map", "0:V:0", "-an", "-vf", &format!("{filter},palettegen=stats_mode=diff"), "-c:v", "png", "-f", "image2pipe", "pipe:1"]);
+                command.args(["-map", "0:V:0", "-an", "-vf", &format!("{filter},{look}"), "-c:v", "png", "-f", "image2pipe", "pipe:1"]);
                 self.run(command, None, |data| palette.extend_from_slice(data))?;
                 if palette.is_empty() {
-                    // Said above, as nothing has come out of it.
-                    return Ok(());
+                    return Err(Trouble::Nothing);
                 }
                 let mut command = self.command(&before);
                 command.args(["-protocol_whitelist", "pipe", "-f", "png_pipe", "-i", "pipe:0", "-progress", "pipe:1"]);
-                command.args(["-filter_complex", &format!("[0:V:0]{filter}[s];[s][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"), "-loop", "0", "-f", "gif"]);
+                command.args(["-filter_complex", &format!("[0:V:0]{filter}[s];[s][1:v]{draw}"), "-loop", "0", "-f", "gif"]);
                 command.arg(self.partial.argument());
                 self.run(command, Some(&|input: &mut dyn Write| input.write_all(&palette)), &mut follow)
             }
             preset => {
-                let words = if preset == Preset::AnimWebp { self.plan.webp() } else { self.plan.words(copies) };
+                let words = if preset == Preset::AnimWebp { self.plan.webp(way) } else { self.plan.words(way) };
                 let mut command = self.command(&words.before);
                 command.args(["-progress", "pipe:1"]).args(words.after).arg(self.partial.argument());
                 self.run(command, None, &mut follow)
@@ -922,16 +1358,35 @@ impl Work<'_> {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
         command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         // The empty file that it writes to is there already, and is ours.
-        command.args(["-y", "-nostats", "-loglevel", "error"]).args(before);
+        command.args(["-y", "-nostats", "-loglevel", "error"]).args(NOTHING_IS_WRONG).args(before);
         let formats = if self.plan.info.is_animated_gif { format!("{FILMS},gif") } else { FILMS.to_string() };
         command.args(["-protocol_whitelist", "http,tcp,pipe", "-format_whitelist", &formats, "-i", &self.server.address()]);
         command
     }
 
-    fn run(&self, command: Command, feed: Option<&Feed>, take: impl FnMut(&[u8])) -> Result<()> {
+    fn run(&self, command: Command, feed: Option<&Feed>, take: impl FnMut(&[u8])) -> std::result::Result<(), Trouble> {
         let ended = run(command, feed, self.control, &self.original.source.is_paused, take)?;
-        if ended.is_good { Ok(()) } else { Err(Error::Other(reason(&ended.said.replace(&self.server.address(), &self.original.name)))) }
+        if ended.is_good {
+            return Ok(());
+        }
+        Err(what_is_empty(&ended.said).unwrap_or_else(|| Trouble::Failed(Error::Other(reason(&ended.said.replace(&self.server.address(), &self.original.name))))))
     }
+}
+
+/// Otherwise ffmpeg is content with a file that has nothing but a header, and with a film that has lost its pictures.
+const NOTHING_IS_WRONG: [&str; 2] = ["-abort_on", "empty_output+empty_output_stream"];
+
+/// "[aost#0:1/aac @ 00000208f43ff8c0] Empty output stream". `None` if it complains about anything else before that, because then this only
+/// follows from it.
+fn what_is_empty(said: &str) -> Option<Trouble> {
+    const EMPTY: &str = "Empty output stream";
+    let lines: Vec<&str> = said.lines().filter(|line| !line.trim().is_empty()).collect();
+    if !lines.first()?.contains(EMPTY) {
+        return None;
+    }
+    // Sound always comes behind the pictures, and if it is alone, it is the first one.
+    let is_sound = lines.iter().all(|line| line.contains(EMPTY) && line.contains("0:1"));
+    Some(if is_sound { Trouble::NoSound } else { Trouble::Nothing })
 }
 
 /// What ffmpeg complains about first is what has gone wrong. Everything after that only follows from it.
@@ -950,14 +1405,16 @@ fn reason(said: &str) -> String {
 /// Reads how far ffmpeg has come: lines like "out_time_us=2000000", and after each round one with "progress=".
 struct Clock {
     length: Option<f64>,
+    /// So much of what ffmpeg counts does not get into the new file.
+    skipped: f64,
     pending: Vec<u8>,
     done: f64,
     speed: Option<f64>,
 }
 
 impl Clock {
-    fn new(length: Option<f64>) -> Clock {
-        Clock { length, pending: Vec::new(), done: 0.0, speed: None }
+    fn new(length: Option<f64>, skipped: f64) -> Clock {
+        Clock { length, skipped, pending: Vec::new(), done: 0.0, speed: None }
     }
 
     fn now(&self, done: f64, speed: Option<f64>) -> EncodeProgress {
@@ -974,7 +1431,7 @@ impl Clock {
             let line = String::from_utf8_lossy(&line);
             match line.trim().split_once('=') {
                 // Nobody knows it before the first picture is there.
-                Some(("out_time_us", value)) => self.done = value.parse::<i64>().map_or(self.done, |micros| (micros as f64 / 1e6).max(self.done)),
+                Some(("out_time_us", value)) => self.done = value.parse::<i64>().map_or(self.done, |micros| (micros as f64 / 1e6 - self.skipped).max(self.done)),
                 Some(("speed", value)) => self.speed = value.trim().trim_end_matches('x').parse().ok().filter(|speed: &f64| *speed > 0.0),
                 Some(("progress", _)) => on_progress(self.now(self.done, self.speed)),
                 _ => {}
@@ -1117,7 +1574,8 @@ pub fn encode_pixels_webp(tool: &Path, pixels: &Pixels, quality: u8, control: &C
         return Err(tr("사진을 읽지 못했습니다", "Could not read the picture").into());
     }
     let mut command = ffmpeg::quiet(tool);
-    command.args(["-nostats", "-loglevel", "error", "-protocol_whitelist", "pipe", "-f", "rawvideo", "-pixel_format", "bgra"]);
+    command.args(["-nostats", "-loglevel", "error"]).args(NOTHING_IS_WRONG);
+    command.args(["-protocol_whitelist", "pipe", "-f", "rawvideo", "-pixel_format", "bgra"]);
     command.args(["-video_size", &format!("{width}x{height}"), "-framerate", "1", "-i", "pipe:0", "-frames:v", "1", "-c:v", "libwebp"]);
     command.args(["-quality", &quality.min(100).to_string(), "-f", "webp", "pipe:1"]);
     // Some rows at a time. All of them would need as much memory as the picture itself again.
@@ -1206,6 +1664,13 @@ mod tests {
         assert!(piece.is_cut() && piece.length() == Some(3.0));
         // To the end, whether or not anybody knows where that is.
         assert_eq!((of(cut(5.0, None), Some(20.0)).unwrap().length(), of(cut(5.0, None), None).unwrap().length()), (Some(15.0), None));
+        // The difference of these is a little less than 0.1.
+        for (start, end) in [(0.1, 0.2), (0.2, 0.3), (1.0, 1.1), (19.9, 20.0)] {
+            assert!(of(cut(start, end), Some(20.0)).is_ok(), "{start} {end}");
+        }
+        for (start, end) in [(1.0, 1.05), (0.2, 0.29), (19.95, 20.0)] {
+            assert!(of(cut(start, end), Some(20.0)).unwrap_err().contains("너무 짧"), "{start} {end}");
+        }
         for (trim, reason) in [(cut(9.0, 9.0), "뒤여야"), (cut(9.0, 3.0), "뒤여야"), (cut(20.0, None), "0:20"), (cut(5.0, 5.05), "너무 짧"), (cut(f64::NAN, None), "올바르지"), (cut(-1.0, None), "올바르지")] {
             assert!(of(trim, Some(20.0)).unwrap_err().contains(reason), "{trim:?}");
         }
@@ -1227,6 +1692,35 @@ mod tests {
     fn the_depth_of_sound_is_read() {
         let lines = ["0: Audio: flac, 44100 Hz, mono, s32 (24 bit)", "0: Audio: pcm_s16le ([1][0][0][0] / 0x0001), 44100 Hz, 5.1(side), s16, 4 kb/s", "0: Audio: pcm_s32le, 44100 Hz, mono, s32, 1 kb/s", "0: Audio: mp3 (mp3float), 44100 Hz, mono, fltp", "nothing"];
         assert_eq!(lines.map(depth_of), [Some(24), Some(16), Some(32), None, None]);
+        let floats = ["0: Audio: pcm_f32le ([3][0][0][0] / 0x0003), 48000 Hz, mono, flt, 1536 kb/s", "0: Audio: pcm_f64le, 48000 Hz, mono, dbl, 3072 kb/s"];
+        assert_eq!((floats.map(depth_of), floats.map(has_fractions), lines.map(has_fractions)), ([Some(32), Some(64)], [true; 2], [false; 5]));
+    }
+
+    #[test]
+    fn wav_files_say_what_their_samples_are() {
+        let file = |start: &[u8; 4], format: &[u8], size: u32, front: &[u8]| {
+            let mut all = [&start[..], &[0; 4], b"WAVE", front, b"fmt ", &(format.len() as u32).to_le_bytes(), format].concat();
+            all.extend([&b"LIST\x03\0\0\0abc\0data"[..], &size.to_le_bytes(), &[0; 8]].concat());
+            all
+        };
+        let format = |kind: u16, bits: u16| {
+            let each = bits / 8 * 2;
+            [&kind.to_le_bytes()[..], &[2, 0], &48_000u32.to_le_bytes(), &(48_000 * each as u32).to_le_bytes(), &each.to_le_bytes(), &bits.to_le_bytes()].concat()
+        };
+        let of = |data: Vec<u8>| Wave::read(&data);
+        for (kind, bits, is_float) in [(1, 8, false), (1, 16, false), (1, 24, false), (1, 32, false), (3, 32, true), (3, 64, true)] {
+            let wave = Wave { is_float, bits: bits as u32, seconds: 2.0 };
+            let size = 48_000 * bits as u32 / 8 * 2 * 2;
+            assert_eq!(of(file(b"RIFF", &format(kind, bits), size, b"")), Some(wave), "{kind} {bits}");
+            // The same in the newer way, whose number stands further behind.
+            let long = [&format(0xFFFE, bits)[..], &[22, 0, bits as u8, 0, 3, 0, 0, 0], &kind.to_le_bytes(), &[0; 14]].concat();
+            assert_eq!(of(file(b"RIFF", &long, size, b"")), Some(wave), "{kind} {bits}");
+            // Larger than any number with 32 bits.
+            let front = [&b"ds64\x10\0\0\0"[..], &[0; 8], &(size as u64).to_le_bytes()].concat();
+            assert_eq!(of(file(b"RF64", &long, u32::MAX, &front)), Some(wave), "{kind} {bits}");
+        }
+        assert_eq!((of(file(b"RIFF", &format(2, 4), 100, b"")), of(b"RIFF\0\0\0\0WAVE".to_vec()), of(b"RIFF\0\0\0\0AVI ".to_vec())), (None, None, None));
+        assert_eq!([(false, 8), (false, 16), (false, 24), (false, 32), (true, 32), (true, 64)].map(|(is_float, bits)| plain_samples(is_float, bits)), ["pcm_u8", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le"]);
     }
 
     fn film(codec: &str, bits: u32, sound: &str) -> Movie {
@@ -1266,7 +1760,7 @@ mod tests {
 
     fn line(options: &EncodeOptions, info: &ProbeInfo) -> (bool, String, String) {
         let plan = Plan::new(options, info).unwrap();
-        let words = plan.words(plan.may_copy());
+        let words = plan.words(Way { copies: plan.may_copy(), ..Default::default() });
         (plan.may_copy(), words.before.join(" "), words.after.join(" "))
     }
 
@@ -1298,11 +1792,29 @@ mod tests {
         assert_eq!(line(&piece, &stream), said(false, "-ss 2.500", &format!("-ss 4.000 -t 3.000 {anew}")));
         assert_eq!(line(&options(Preset::Mp4Compat, cut(3.0, None)), &stream), said(false, "", &format!("-ss 3.000 {anew}")));
         assert_eq!(line(&fast, &stream), line(&piece, &stream));
+        // The window does not show how large it may be as long as it is to be fast.
+        assert!(line(&EncodeOptions { max_height: MaxHeight::P720, ..fast.clone() }, &plain).0);
+        assert!(!line(&EncodeOptions { max_height: MaxHeight::P720, ..piece.clone() }, &plain).0 && !line(&EncodeOptions { preset: Preset::Mp4Small, ..fast.clone() }, &plain).0);
+        // If nothing was found that way, everything is read from the beginning. And there may be no sound in this piece.
+        let plan = Plan::new(&piece, &stream).unwrap();
+        let (near, far) = (Way::default(), Way { from_beginning: true, ..Default::default() });
+        assert_eq!((plan.is_guess(near), plan.is_guess(far), plan.words(far)), (true, false, Words { before: vec![], after: format!("-ss 6.500 -t 3.000 {anew}").split(' ').map(String::from).collect() }));
+        assert!(!Plan::new(&piece, &plain).unwrap().is_guess(near));
+        let silent = plan.words(Way { is_silent: true, ..far }).after.join(" ");
+        assert!(silent.contains(" -an ") && !silent.contains("0:a:0") && !silent.contains("aac"), "{silent}");
+        let made = |begins, seconds| Made { pictures: Some(Part { begins, seconds }), sound: Some(Part { begins: 0.0, seconds: 3.0 }) };
+        assert_eq!([made(0.0, 3.0), made(0.04, 2.92), made(1.0, 2.0), made(0.0, 2.0), Made { pictures: None, ..made(0.0, 0.0) }].map(|made| plan.lacks_pictures(&made)), [false, false, true, true, true]);
 
         let small = line(&options(Preset::Mp4Small, None), &plain);
         assert!(!small.0 && small.2.contains("-crf 26") && small.2.contains("min(ih,1080)") && small.2.contains("-b:a 128k"), "{small:?}");
         // It is a small one whatever else is said.
         assert!(line(&EncodeOptions { max_height: MaxHeight::Original, ..options(Preset::Mp4Small, None) }, &plain).2.contains("min(ih,1080)"));
+        for (preset, all) in [(Preset::Mp4Compat, ["18", "20", "23"]), (Preset::Mp4Small, ["20", "23", "26"])] {
+            for (quality, crf) in [Quality::High, Quality::Normal, Quality::Small].into_iter().zip(all) {
+                let (copies, _, after) = line(&EncodeOptions { quality, ..options(preset, None) }, &hevc);
+                assert!(!copies && after.contains(&format!("-crf {crf} ")), "{preset:?} {quality:?}: {after}");
+            }
+        }
 
         // Sound that is copied out of a film is looked for behind the original.
         assert_eq!(line(&options(Preset::AudioM4a, cut(6.5, 9.5)), &plain), said(true, "", "-ss 6.500 -t 3.000 -map 0:a:0 -vn -c:a copy -movflags +faststart -f ipod"));
@@ -1313,12 +1825,24 @@ mod tests {
         let music = |codec: &str, bits, rate| ProbeInfo { kind: Some(MediaKind::Audio), duration: Some(100.0), audio_codec: Some(codec.into()), audio_bits: bits, audio_bitrate: rate, is_wav: codec == "PCM", ..Default::default() };
         let flac = line(&options(Preset::AudioFlac, cut(6.5, 9.5)), &music("FLAC", Some(24), None));
         assert_eq!(flac, said(false, "-ss 6.500", "-t 3.000 -map 0:a:0 -vn -c:a flac -sample_fmt s32 -f flac"));
-        assert_eq!(line(&options(Preset::AudioWav, cut(6.5, 9.5)), &music("PCM", Some(24), None)).2, "-ss 6.500 -t 3.000 -map 0:a:0 -vn -c:a copy -rf64 auto -f wav");
+        assert_eq!(line(&options(Preset::AudioWav, cut(6.5, 9.5)), &music("PCM", Some(24), None)), said(false, "-ss 6.500", "-t 3.000 -map 0:a:0 -vn -c:a pcm_s24le -rf64 auto -f wav"));
+        assert_eq!(line(&options(Preset::AudioWav, None), &music("PCM", Some(24), None)), said(true, "", "-map 0:a:0 -vn -c:a copy -rf64 auto -f wav"));
+        let fine = line(&options(Preset::AudioFlac, None), &music("PCM", Some(32), None)).2;
+        assert!(fine.contains("-c:a flac -strict -2 -sample_fmt s32 -bits_per_raw_sample 32 -f flac"), "{fine}");
+        let float = ProbeInfo { is_float: true, ..music("PCM", Some(32), None) };
+        assert!(why_not(&options(Preset::AudioFlac, None), &float).unwrap().contains("부동소수점") && line(&options(Preset::AudioWav, cut(1.0, 2.0)), &float).2.contains("pcm_f32le"));
         assert!(line(&options(Preset::AudioWav, None), &music("FLAC", Some(24), None)).2.contains("-c:a pcm_s24le") && line(&options(Preset::AudioWav, None), &music("MP3", None, None)).2.contains("-c:a pcm_s16le"));
-        // A piece of a song is only cut. All of it becomes smaller if somebody wants that.
-        let rich = music("MP3", None, Some(320_000));
-        assert!(line(&options(Preset::AudioMp3, cut(1.0, 2.0)), &rich).0 && !line(&options(Preset::AudioMp3, None), &rich).0);
-        assert!(line(&EncodeOptions { audio_bitrate: AudioBitrate::K320, ..options(Preset::AudioMp3, None) }, &rich).0);
+        // Sound becomes smaller if somebody wants that, whether it is a piece or all of it, and out of a film as well.
+        for (kind, preset, codec) in [(MediaKind::Audio, Preset::AudioMp3, "MP3"), (MediaKind::Video, Preset::AudioM4a, "AAC")] {
+            for trim in [None, cut(1.0, 2.0)] {
+                let copies = |rate, audio_bitrate| line(&EncodeOptions { audio_bitrate, ..options(preset, trim) }, &ProbeInfo { kind: Some(kind), ..music(codec, None, rate) }).0;
+                use AudioBitrate::*;
+                assert_eq!([K128, K192, K320].map(|wanted| copies(Some(320_000), wanted)), [false, false, true], "{codec} {trim:?}");
+                assert_eq!([K128, K192, K320].map(|wanted| copies(Some(140_000), wanted)), [true; 3], "{codec} {trim:?}");
+                // Nobody knows what it has.
+                assert_eq!([K128, K192, K320].map(|wanted| copies(None, wanted)), [false, true, true], "{codec} {trim:?}");
+            }
+        }
 
         // Only films with more light than usual are made darker.
         let bright = ProbeInfo { is_hdr: true, light: ("bt2020", "smpte2084"), ..hevc.clone() };
@@ -1341,7 +1865,7 @@ mod tests {
 
         let moving = |trim, info: &ProbeInfo| {
             let options = EncodeOptions { trim, ..EncodeOptions::new(Preset::Gif) };
-            let (before, filter) = Plan::new(&options, info).unwrap().moving();
+            let (before, filter) = Plan::new(&options, info).unwrap().moving(Way::default());
             (before.join(" "), filter)
         };
         let (before, filter) = moving(cut(10.0, 15.0), &long);
@@ -1360,11 +1884,16 @@ mod tests {
         assert_eq!((MediaKind::of_name("a.MKV"), MediaKind::of_name("a.flac"), MediaKind::of_name("a.gif"), MediaKind::of_name("a.png")), (Some(MediaKind::Video), Some(MediaKind::Audio), Some(MediaKind::AnimatedGif), None));
         assert!(reason("\n[libx264 @ 000001d2f765c800] width not divisible by 2 (3x3)\nConversion failed!").ends_with("FFmpeg: width not divisible by 2 (3x3)"));
         assert!(reason("av_interleaved_write_frame(): No space left on device").contains("공간") && reason(" \n").contains("까닭"));
+        // Only a film without sound can do without it, and only if nothing else has gone wrong.
+        let (pictures, sound) = ("[vost#0:0/libx264 @ 000001a1df8c5100] Empty output stream\n", "[aost#0:1/aac @ 00000208f43ff8c0] Empty output stream\n");
+        let alone = "[aost#0:0/copy @ 000001b03b427500] Empty output stream\n[out#0/ipod @ 000001b03b4120c0] Output file is empty, nothing was encoded\n";
+        let of = |said: &str| what_is_empty(said).map(|trouble| matches!(trouble, Trouble::NoSound));
+        assert_eq!([of(sound), of(pictures), of(&[pictures, sound].concat()), of(alone), of(&["[aac @ 00] Error\n", sound].concat()), of("")], [Some(true), Some(false), Some(false), Some(false), None, None]);
     }
 
     #[test]
     fn it_is_known_how_far_it_has_come() {
-        let (mut clock, mut seen) = (Clock::new(Some(10.0)), Vec::new());
+        let (mut clock, mut seen) = (Clock::new(Some(10.0), 0.0), Vec::new());
         let said = "frame=1\nout_time_us=N/A\nspeed=N/A\nprogress=continue\r\nout_time_us=2500000\nspeed=   5x\nprogress=continue\nout_time_us=-20\nspeed=0x\nprogress=continue\nout_time_us=10200000\nspeed=2.04e+03x\nprogress=end\n";
         // However it is cut on the way.
         for part in said.as_bytes().chunks(7) {
@@ -1373,7 +1902,11 @@ mod tests {
         assert_eq!(seen[0], EncodeProgress { fraction: Some(0.0), ..Default::default() });
         assert_eq!(seen[1], EncodeProgress { fraction: Some(0.25), done: 2.5, speed: Some(5.0), remaining: Some(1.5) });
         assert_eq!((seen[2].done, seen[2].speed, seen[3].fraction, seen[3].remaining, seen.len()), (2.5, None, Some(0.999), Some(0.0), 4));
-        let mut endless = Clock::new(None);
+        // What was left out in front of the piece does not count.
+        let (mut late, mut seen) = (Clock::new(Some(3.0), 3.0), Vec::new());
+        late.feed(b"out_time_us=1000000\nprogress=continue\nout_time_us=4500000\nprogress=continue\nout_time_us=6060000\nprogress=end\n", &mut |progress| seen.push((progress.done * 100.0).round()));
+        assert_eq!(seen, [0.0, 150.0, 306.0]);
+        let mut endless = Clock::new(None, 0.0);
         endless.feed(b"out_time_us=1000000\nspeed=1x\nprogress=continue\n", &mut |progress| assert_eq!((progress.fraction, progress.done, progress.remaining), (None, 1.0, None)));
     }
 
@@ -1544,7 +2077,7 @@ mod tests {
         }
         // Music stays as good as it is, and says how long it is now.
         for (name, how, preset, was_copied) in [
-            ("a.wav", "-c:a pcm_s24le", Preset::AudioWav, true),
+            ("a.wav", "-c:a pcm_s24le", Preset::AudioWav, false),
             ("a.flac", "-c:a flac -sample_fmt s32", Preset::AudioFlac, false),
             ("a.mp3", "-c:a libmp3lame -b:a 128k", Preset::AudioMp3, true),
         ] {
@@ -1559,6 +2092,250 @@ mod tests {
         // Every sample of the piece is the one that was there.
         let samples = |path: &Path, from: &str| Command::new(&tool).args(["-loglevel", "error", "-i"]).arg(path).args(["-ss", from, "-t", "2", "-f", "s32le", "pipe:1"]).output().unwrap().stdout;
         assert!(samples(&folder.0.join("a.flac"), "2") == samples(&folder.0.join("a 00-00-02~00-00-05.flac"), "0"));
+    }
+
+    /// Every sample as it comes out of the file.
+    fn samples(tool: &Path, path: &Path, format: &str) -> Vec<u8> {
+        Command::new(tool).args(["-loglevel", "error", "-i"]).arg(path).args(["-map", "0:a:0", "-f", format, "pipe:1"]).output().unwrap().stdout
+    }
+
+    /// Eighteen seconds with a place to begin only every ten seconds: far more than anybody goes back to look for one.
+    #[test]
+    fn no_pictures_are_lost_in_front_of_a_piece() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-far");
+        let how = "-f lavfi -i testsrc2=s=320x240:r=25:d=18 -f lavfi -i sine=frequency=440:duration=18 -c:v libx264 -preset ultrafast -g 250 -keyint_min 250 -sc_threshold 0 -pix_fmt yuv420p -c:a aac";
+        let mkv = make(&tool, &folder, "a.mkv", how).unwrap();
+        let stream = make(&tool, &folder, "b.ts", &format!("-i {} -c copy", mkv.display())).unwrap();
+        assert!(info(&tool, &stream).needs_coarse_seek);
+        let wanted = picture(&tool, &mkv, 6.0);
+        for (preset, end) in [(Preset::Mp4Compat, 9.0), (Preset::Mp4Compat, 12.0), (Preset::Mp4Small, 9.0), (Preset::Gif, 12.0), (Preset::AnimWebp, 12.0)] {
+            let (options, length) = (EncodeOptions { trim: cut(6.0, end), gif_width: 160, ..EncodeOptions::new(preset) }, end - 6.0);
+            let mut seen = Vec::new();
+            let done = encode(&tool, &stream, &options, &Control::default(), &mut |progress| seen.push(progress)).unwrap();
+            let made = Made::read(&done.path, preset).unwrap();
+            let pictures = made.pictures.unwrap();
+            assert!(!done.is_short && pictures.begins < 0.1 && (pictures.seconds - length).abs() < 0.1, "{preset:?} {end}: {made:?}");
+            assert_eq!(made.sound.is_some(), preset.is_mp4());
+            // Nobody hears that it is done before it is.
+            assert_eq!(seen.iter().filter(|progress| progress.fraction == Some(1.0)).count(), 1, "{preset:?} {end}");
+            if preset != Preset::AnimWebp {
+                let apart = difference(&picture(&tool, &done.path, 0.0), &wanted);
+                assert!(apart < 20.0, "{preset:?} {end}: {apart}");
+            }
+        }
+        // To the end of the file, and with sound alone.
+        let rest = convert(&tool, &stream, &EncodeOptions { trim: cut(9.0, None), ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+        let pictures = Made::read(&rest.path, Preset::Mp4Compat).unwrap().pictures.unwrap();
+        assert!(pictures.begins < 0.1 && (pictures.seconds - 9.0).abs() < 0.2, "{pictures:?}");
+        lasts(&tool, &convert(&tool, &stream, &EncodeOptions { trim: cut(6.0, 9.0), ..EncodeOptions::new(Preset::AudioMp3) }).unwrap().path, 3.0, 0.1);
+        assert!(names_in(&folder).iter().all(|name| !name.starts_with("~dz-")));
+    }
+
+    /// Only the first three of eighteen seconds have sound.
+    #[test]
+    fn silence_does_not_become_an_empty_file() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-silent");
+        let how = "-f lavfi -i testsrc2=s=160x120:r=25:d=18 -f lavfi -i sine=frequency=440:duration=3 -c:v libx264 -preset ultrafast -g 25 -pix_fmt yuv420p";
+        let mp4 = make(&tool, &folder, "aac.mp4", &format!("{how} -c:a aac")).unwrap();
+        let mkv = make(&tool, &folder, "mp3.mkv", &format!("{how} -c:a libmp3lame")).unwrap();
+        for source in [&mp4, &mkv] {
+            for preset in [Preset::AudioM4a, Preset::AudioMp3, Preset::AudioWav, Preset::AudioFlac] {
+                let result = convert(&tool, source, &EncodeOptions { trim: cut(5.0, 7.0), ..EncodeOptions::new(preset) });
+                assert!(result.as_ref().is_err_and(|e| e.to_string().contains("변환할 내용이 없습니다")), "{} {preset:?}: {result:?}", source.display());
+                assert_eq!(names_in(&folder), ["aac.mp4", "mp3.mkv"]);
+            }
+        }
+        // Where there is some, it still comes out as it is.
+        for (source, preset) in [(&mp4, Preset::AudioM4a), (&mkv, Preset::AudioMp3)] {
+            let done = convert(&tool, source, &EncodeOptions { trim: cut(1.0, 2.0), ..EncodeOptions::new(preset) }).unwrap();
+            assert!(done.was_copied && (Made::read(&done.path, preset).unwrap().seconds() - 1.0).abs() < 0.06);
+        }
+        // The pictures of such a piece are there nevertheless.
+        for (fast_copy, was_copied) in [(false, false), (true, true)] {
+            let done = convert(&tool, &mp4, &EncodeOptions { trim: cut(5.0, 7.0), fast_copy, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+            let made = Made::read(&done.path, Preset::Mp4Compat).unwrap();
+            assert!(done.was_copied == was_copied && made.sound.is_none() && !done.is_short && (made.seconds() - 2.0).abs() < 0.1, "{fast_copy}: {done:?} {made:?}");
+        }
+    }
+
+    /// Copying goes by packets of 4096 samples, and there may be more in one of them than somebody wants to hear.
+    #[test]
+    fn pieces_of_wav_files_are_cut_at_the_sample() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-wav");
+        let how = "-f lavfi -i aevalsrc='if(between(t,0.01,0.06),0.5*sin(2*PI*440*t),0)':s=44100:d=3 -c:a pcm_s16le";
+        let source = make(&tool, &folder, "a.wav", how).unwrap();
+        let all = samples(&tool, &source, "s16le");
+        for (start, end, from, count) in [(0.01, 0.12, 441, 4851), (1.0, 2.0, 44_100, 44_100)] {
+            let done = convert(&tool, &source, &EncodeOptions { trim: cut(start, end), ..EncodeOptions::new(Preset::AudioWav) }).unwrap();
+            let piece = samples(&tool, &done.path, "s16le");
+            assert_eq!((done.was_copied, done.is_short, piece.len() / 2), (false, false, count), "{start}");
+            assert!(piece == all[from * 2..][..count * 2], "{start}");
+            // The sound is in its first 50 ms.
+            let loud = |part: &[u8]| part.as_chunks::<2>().0.iter().filter(|sample| i16::from_le_bytes(**sample).unsigned_abs() > 1000).count();
+            assert_eq!(loud(&piece[..1764 * 2]) > 1500, start < 1.0, "{}", loud(&piece));
+        }
+        // All of it stays as it is.
+        let whole = convert(&tool, &source, &EncodeOptions { output_dir: Some(folder.0.clone()), ..EncodeOptions::new(Preset::AudioWav) }).unwrap();
+        assert!(whole.was_copied && samples(&tool, &whole.path, "s16le") == all);
+
+        // Whatever its samples are, they stay that.
+        for (codec, bits, is_float) in [("pcm_u8", 8, false), ("pcm_s16le", 16, false), ("pcm_s24le", 24, false), ("pcm_s32le", 32, false), ("pcm_f32le", 32, true), ("pcm_f64le", 64, true)] {
+            let source = make(&tool, &folder, &format!("{codec}.wav"), &format!("-f lavfi -i aevalsrc='0.7*sin(441*t)*cos(3*t)':s=48000:d=3 -c:a {codec}")).unwrap();
+            let done = convert(&tool, &source, &EncodeOptions { trim: cut(1.0, 2.0), ..EncodeOptions::new(Preset::AudioWav) }).unwrap();
+            let wave = Wave::read(&Held::of(File::open(&done.path).unwrap()).unwrap()).unwrap();
+            assert_eq!(wave, Wave { is_float, bits, seconds: 1.0 }, "{codec}");
+            assert!(samples(&tool, &done.path, "f64le") == samples(&tool, &source, "f64le")[48_000 * 8..][..48_000 * 8], "{codec}");
+        }
+    }
+
+    #[test]
+    fn fine_sound_stays_as_fine_as_it_is() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-fine");
+        let sound = "-f lavfi -i aevalsrc='0.7*sin(2764*t)+0.0000001*sin(77*t)':s=48000:d=3";
+        let wav = make(&tool, &folder, "whole.wav", &format!("{sound} -c:a pcm_s32le")).unwrap();
+        let bits_of = |path: &Path| {
+            let file = std::fs::read(path).unwrap();
+            (u64::from_be_bytes(file[18..26].try_into().unwrap()) >> 36 & 31) + 1
+        };
+        let all = samples(&tool, &wav, "s32le");
+        assert!(all.as_chunks::<4>().0.iter().any(|sample| sample[0] != 0));
+        let flac = convert(&tool, &wav, &EncodeOptions::new(Preset::AudioFlac)).unwrap().path;
+        assert!(bits_of(&flac) == 32 && info(&tool, &flac).audio_bits == Some(32) && samples(&tool, &flac, "s32le") == all);
+        let piece = convert(&tool, &flac, &EncodeOptions { trim: cut(1.0, 2.0), ..EncodeOptions::new(Preset::AudioFlac) }).unwrap().path;
+        assert!(bits_of(&piece) == 32 && samples(&tool, &piece, "s32le") == all[48_000 * 4..][..48_000 * 4]);
+
+        // Fractions do not fit into it, whatever they lie in. What has lost something already is no such case.
+        for name in ["float.wav", "float.mkv", "float.mov"] {
+            let float = make(&tool, &folder, name, &format!("{sound} -c:a pcm_f32le")).unwrap();
+            let about = info(&tool, &float);
+            assert_eq!((about.is_float, about.audio_bits), (true, Some(32)), "{name}");
+            let before = names_in(&folder);
+            assert!(convert(&tool, &float, &EncodeOptions::new(Preset::AudioFlac)).unwrap_err().to_string().contains("부동소수점"));
+            assert_eq!(names_in(&folder), before);
+            let piece = convert(&tool, &float, &EncodeOptions { trim: cut(1.0, 2.0), ..EncodeOptions::new(Preset::AudioWav) }).unwrap().path;
+            assert!(info(&tool, &piece).is_float, "{name}");
+            // Matroska only knows whole milliseconds, so there it may begin a few samples beside the place.
+            let (piece, whole, most) = (samples(&tool, &piece, "f32le"), samples(&tool, &float, "f32le"), if name == "float.mkv" { 48 } else { 0 });
+            let is_like = |from: usize| whole[from * 4..].starts_with(&piece);
+            assert!((piece.len() / 4).abs_diff(48_000) <= most && (48_000 - most..=48_000 + most).any(is_like), "{name}: {}", piece.len() / 4);
+        }
+        let packed = make(&tool, &folder, "packed.mp3", &format!("{sound} -c:a libmp3lame")).unwrap();
+        assert!(bits_of(&convert(&tool, &packed, &EncodeOptions::new(Preset::AudioFlac)).unwrap().path) == 16);
+    }
+
+    #[test]
+    fn sound_is_as_small_as_somebody_wants_it() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-rate");
+        let noise = "-f lavfi -i anoisesrc=r=44100:d=10:a=0.5:seed=1";
+        let song = make(&tool, &folder, "a.mp3", &format!("{noise} -ac 2 -c:a libmp3lame -b:a 320k")).unwrap();
+        let film = make(&tool, &folder, "b.mp4", &format!("-f lavfi -i testsrc2=s=160x120:r=10:d=10 {noise} -c:v libx264 -pix_fmt yuv420p -ac 2 -c:a aac -b:a 256k")).unwrap();
+        assert!(info(&tool, &film).audio_bitrate.unwrap() > 200_000);
+        for (source, preset, trim) in [(&song, Preset::AudioMp3, cut(3.0, 6.0)), (&film, Preset::AudioM4a, None), (&film, Preset::AudioM4a, cut(3.0, 6.0))] {
+            for (audio_bitrate, was_copied) in [(AudioBitrate::K128, false), (AudioBitrate::K320, true)] {
+                let done = convert(&tool, source, &EncodeOptions { trim, audio_bitrate, ..EncodeOptions::new(preset) }).unwrap();
+                let rate = info(&tool, &done.path).audio_bitrate.unwrap();
+                assert!(done.was_copied == was_copied && (rate < 145_000) != was_copied && rate > 110_000, "{preset:?} {trim:?} {audio_bitrate:?}: {rate}");
+            }
+        }
+    }
+
+    /// What ffmpeg says about the time does not count the last picture, and counts what is left out in front of the first one.
+    #[test]
+    fn only_what_is_short_is_called_short() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-length");
+        let slow = make(&tool, &folder, "slow.mp4", "-f lavfi -i testsrc2=s=160x120:r=1:d=18 -c:v libx264 -pix_fmt yuv420p").unwrap();
+        for preset in [Preset::Mp4Compat, Preset::Gif, Preset::AnimWebp] {
+            let done = convert(&tool, &slow, &EncodeOptions { trim: cut(3.0, 11.0), ..EncodeOptions::new(preset) }).unwrap();
+            let seconds = Made::read(&done.path, preset).unwrap().seconds();
+            assert!(!done.is_short && (seconds - 8.0).abs() < 0.05, "{preset:?}: {seconds}");
+        }
+        let film = sample(&tool, &folder, "a.mkv");
+        let mut seen = Vec::new();
+        let done = encode(&tool, &film, &EncodeOptions { trim: cut(3.0, 6.0), ..EncodeOptions::new(Preset::AudioM4a) }, &Control::default(), &mut |progress| seen.push(progress)).unwrap();
+        assert!(done.was_copied && !done.is_short && seen.iter().all(|progress| progress.done < 3.5 && progress.fraction.unwrap() <= 1.0), "{seen:?}");
+        assert!((seen.last().unwrap().done - 3.0).abs() < 0.1);
+        // The sound ends long before the film does.
+        let early = make(&tool, &folder, "early.mp4", "-f lavfi -i testsrc2=s=160x120:r=10:d=12 -f lavfi -i sine=d=4 -c:v libx264 -pix_fmt yuv420p -c:a aac").unwrap();
+        for (preset, is_short) in [(Preset::AudioMp3, true), (Preset::AudioM4a, true), (Preset::Mp4Compat, false)] {
+            assert_eq!(convert(&tool, &early, &EncodeOptions { trim: cut(2.0, 10.0), ..EncodeOptions::new(preset) }).unwrap().is_short, is_short, "{preset:?}");
+        }
+    }
+
+    /// The length that is found in a new file is the one that ffmpeg finds there.
+    #[test]
+    fn new_files_are_measured() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-measure");
+        for (name, how, preset) in [
+            ("a.mp3", "-c:a libmp3lame -b:a 128k", Preset::AudioMp3),
+            ("mono.mp3", "-c:a libmp3lame -ar 22050 -ac 1", Preset::AudioMp3),
+            ("old.mp3", "-c:a libmp3lame -b:a 128k -write_xing 0 -id3v2_version 0", Preset::AudioMp3),
+            ("a.m4a", "-c:a aac", Preset::AudioM4a),
+            ("a.flac", "-c:a flac", Preset::AudioFlac),
+            ("a.wav", "-c:a pcm_s16le", Preset::AudioWav),
+        ] {
+            let path = make(&tool, &folder, name, &format!("{SOUND} {how}")).unwrap();
+            let made = Made::read(&path, preset).unwrap();
+            assert!(made.has_what_it_needs(preset) && (made.seconds() - 12.0).abs() < 0.1, "{name}: {made:?}");
+        }
+        for (name, preset) in [("a.gif", Preset::Gif), ("a.webp", Preset::AnimWebp), ("one.gif", Preset::Gif), ("one.webp", Preset::AnimWebp)] {
+            let is_one = name.starts_with("one");
+            let path = make(&tool, &folder, name, &format!("-f lavfi -i testsrc2=s=64x48:r=10:d=2 {}-loop 0", if is_one { "-frames:v 1 " } else { "" })).unwrap();
+            let made = Made::read(&path, preset).unwrap();
+            assert!(made.has_what_it_needs(preset) && (is_one || (made.seconds() - 2.0).abs() < 0.01), "{name}: {made:?}");
+        }
+        // Damaged ones, and those that are something else.
+        for preset in [Preset::Mp4Compat, Preset::AudioMp3, Preset::AudioM4a, Preset::AudioFlac, Preset::AudioWav, Preset::Gif, Preset::AnimWebp] {
+            for (name, data) in [("empty", &b""[..]), ("short", b"GIF89a"), ("other", &[7; 5000])] {
+                assert_eq!(Made::read(&folder.write(name, data), preset), None, "{preset:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_gifs_are_small() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-gifs");
+        let film = make(&tool, &folder, "a.mp4", "-f lavfi -i mandelbrot=s=320x240:r=15 -t 2 -c:v libx264 -pix_fmt yuv420p").unwrap();
+        let sizes = [Quality::High, Quality::Normal, Quality::Small].map(|quality| {
+            let done = convert(&tool, &film, &EncodeOptions { quality, ..EncodeOptions::new(Preset::Gif) }).unwrap();
+            assert!((Made::read(&done.path, Preset::Gif).unwrap().seconds() - 2.0).abs() < 0.1);
+            done.bytes
+        });
+        assert!(sizes[2] < sizes[1] && sizes[1] < sizes[0] && sizes[2] * 10 < sizes[0] * 9, "{sizes:?}");
+    }
+
+    /// Nobody has to wait for an ffmpeg that does not answer.
+    #[test]
+    fn looking_into_a_file_can_be_stopped() {
+        let folder = Folder::new("encode-ask");
+        let slow = folder.write("slow.cmd", "@ping -n 8 127.0.0.1 >nul\r\n");
+        // Only ffmpeg knows what is in a WAV file.
+        let source = folder.write("a.wav", [&b"RIFF\0\0\0\0WAVE"[..], &[0; 100]].concat());
+        let stopped = |ask: &dyn Fn(&Control)| {
+            let control = Control::default();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    control.cancel();
+                });
+                let began = Instant::now();
+                ask(&control);
+                assert!((Duration::from_millis(20)..Duration::from_millis(1500)).contains(&began.elapsed()), "{:?}", began.elapsed());
+            });
+        };
+        stopped(&|control| assert_eq!(Original::open(&source).unwrap().look_with(&|| Some(slow.clone()), control).kind, None));
+        stopped(&|control| assert_eq!(encode(&slow, &source, &EncodeOptions::new(Preset::AudioMp3), control, &mut |_| panic!()), Err(Error::Cancelled)));
+        assert_eq!(names_in(&folder), ["a.wav", "slow.cmd"]);
+        // Nobody holds on to the file any more.
+        std::fs::remove_file(&source).unwrap();
+        assert_eq!(probe_media_with(&source, &Control::default()), ProbeInfo::default());
     }
 
     #[test]
