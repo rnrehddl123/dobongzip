@@ -17,6 +17,7 @@ use crate::convert::{convert_photos, name_of, ConvertOutcome, PhotoFormat, Photo
 use crate::decode::ImagingThread;
 use crate::ffmpeg;
 use crate::gfx::{Align, Rect};
+use crate::job::Notify;
 use crate::prompts::HEADING;
 use crate::session::{self, StayAlive};
 use crate::task::Task;
@@ -25,15 +26,15 @@ use crate::ui::{Look, Ui};
 use crate::window::Waker;
 use crate::{shell, stills, update};
 
-/// Opens the window that converts films, music and animated pictures. Runs outside of any frame.
-pub fn open_media_convert(sources: Vec<PathBuf>, kind: ConvertKind, over: Option<isize>, config: &Config) -> Result<(), String> {
+/// Opens the window that converts films, music and animated pictures. Runs outside of any frame. `notify` hears of every file that is done.
+pub fn open_media_convert(sources: Vec<PathBuf>, kind: ConvertKind, over: Option<isize>, notify: Option<Notify>, config: &Config) -> Result<(), String> {
     let form_kind = match kind {
         ConvertKind::Video => crate::mediaform::FormKind::Video,
         ConvertKind::Audio => crate::mediaform::FormKind::Audio,
         ConvertKind::AnimatedGif => crate::mediaform::FormKind::AnimatedGif,
         ConvertKind::Photo => return Err(tr("이 종류의 파일은 여기에서 변환할 수 없습니다.", "Files of this kind cannot be converted here.").into()),
     };
-    crate::mediaform::launch(sources, form_kind, None, None, over, config);
+    crate::mediaform::launch(sources, form_kind, None, None, over, notify, config);
     Ok(())
 }
 

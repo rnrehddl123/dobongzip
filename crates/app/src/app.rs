@@ -24,14 +24,15 @@ use crate::comic;
 use crate::command::ConvertKind;
 use crate::compress::{left_out, CompressForm};
 use crate::config::{self, Config, Design, WindowSize};
-use crate::convertform;
+use crate::convert;
+use crate::convertform::{self, ConvertForm};
 use crate::dragdrop::{Dropped, Outgoing, Prepare};
 use crate::epub::{is_book_file, Fault};
 use crate::forms::Dialog;
 use crate::gfx::{Align, Color, Rect};
 use crate::home::Home;
 use crate::icons::Icons;
-use crate::job::{Original, Purpose, Report, Request};
+use crate::job::{Notify, Original, Purpose, Report, Request};
 use crate::jobview;
 use crate::media;
 use crate::mountain::emblem;
@@ -175,6 +176,8 @@ pub enum Go {
     Compress(Vec<PathBuf>),
     /// Films, music or animated pictures in a folder are to have another format.
     ConvertMedia(Vec<PathBuf>, ConvertKind),
+    /// The same for GIF files, which are only pictures unless they move. Nobody has looked into them yet.
+    ConvertCheckGif(Vec<PathBuf>),
     CopyFiles(Vec<PathBuf>),
     Recycle(Vec<PathBuf>),
     Launch(PathBuf),
@@ -314,6 +317,8 @@ enum Doing {
     Change(Task<Result<Modified>>, String),
     Recycle(Task<Result<()>>, usize),
     Drag(Arc<Ending>),
+    /// Whether any of these GIF files moves.
+    CheckGif(Task<bool>, Vec<PathBuf>),
 }
 
 /// Work that belongs to this window and is shown at its lower edge.
@@ -1515,23 +1520,26 @@ impl App {
             Go::Add(_) | Go::AddPicture(..) | Go::Remove(_) | Go::Rename(..) => self.change(ui, go),
 
             Go::Jobs(requests) => {
-                self.produced.clear();
-                let reports = self.reports.0.clone();
-                let notify = move |report: &Report| {
-                    let _ = reports.send(report.clone());
-                    waker.wake();
-                };
-                ui.later(move |_| jobview::open(requests, waker.owner(), Some(Box::new(notify))));
+                let notify = self.listen();
+                ui.later(move |_| jobview::open(requests, waker.owner(), Some(notify)));
             }
             Go::Compress(sources) => self.dialog = Some(Dialog::Compress(Box::new(CompressForm::new(sources)))),
             Go::ConvertMedia(paths, kind) => {
                 // It gets a window of its own, and those are only opened after the frame.
-                let config = self.common.config.clone();
+                let (config, notify) = (self.common.config.clone(), self.listen());
                 self.common.ask_outside(ui, move |hwnd| {
                     let over = (!hwnd.0.is_null()).then_some(hwnd.0 as isize);
-                    let failed = convertform::open_media_convert(paths, kind, over, &config).err()?;
+                    let failed = convertform::open_media_convert(paths, kind, over, Some(notify), &config).err()?;
                     Some(Go::Ask(Dialog::notice(tr("변환하지 못했습니다", "Could not convert"), &failed)))
                 });
+            }
+            Go::ConvertCheckGif(paths) => {
+                if self.is_busy(ui) {
+                    return;
+                }
+                let own = paths.clone();
+                let task = Task::start(waker, move || convert::are_animated_gifs(&own));
+                self.work(ui, tr("파일을 확인하는 중", "Checking files"), Arc::default(), Doing::CheckGif(task, paths));
             }
             Go::CopyFiles(paths) => {
                 let count = paths.len();
@@ -1579,6 +1587,16 @@ impl App {
                 (!sources.is_empty()).then_some(Go::Compress(sources))
             }),
         }
+    }
+
+    /// What a job in another window tells this one with, see [`App::reported`]. Only what comes out of that job is selected from now on.
+    fn listen(&mut self) -> Notify {
+        self.produced.clear();
+        let (reports, waker) = (self.reports.0.clone(), self.common.waker);
+        Box::new(move |report: &Report| {
+            let _ = reports.send(report.clone());
+            waker.wake();
+        })
     }
 
     fn work(&mut self, ui: &Ui, label: &'static str, progress: Arc<Progress>, doing: Doing) {
@@ -1806,6 +1824,19 @@ impl App {
                         self.renew(ui);
                     }
                 }
+            }
+            // Nobody has to wait for a slow disk after giving up, because nothing is changed there.
+            Doing::CheckGif(..) if work.progress.control.is_cancelled() => self.work = None,
+            // The question does not take the place of another one.
+            Doing::CheckGif(..) if self.dialog.is_some() => {}
+            Doing::CheckGif(task, paths) => {
+                let Some(result) = task.poll() else { return };
+                let paths = paths.clone();
+                self.work = None;
+                // If nobody could find out, they are pictures like all others.
+                let go = if result.unwrap_or(false) { Go::ConvertMedia(paths, ConvertKind::AnimatedGif) } else { Go::Ask(Dialog::Convert(Box::new(ConvertForm::new(paths)))) };
+                self.perform(ui, go);
+                ui.s.animating = true;
             }
         }
     }
@@ -3446,6 +3477,130 @@ mod tests {
                 perform(&mut app, Go::Rename(Entry::File(ab_idx), "c.log".into()));
                 assert!(app.shelf.as_ref().unwrap().content.chosen.is_empty());
 
+                drop(c);
+                gfx::shutdown();
+            });
+        });
+    }
+
+    /// Draws frames until nothing is on its way any more.
+    fn settle(app: &mut App, state: &mut State, c: &Canvas) {
+        until(|| {
+            (state.time, state.dt) = (state.time + 0.02, 0.02);
+            c.begin(Color::BLACK);
+            let mut ui = Ui::begin(c, DARK, state);
+            app.frame(&mut ui);
+            ui.end();
+            c.end(false).unwrap();
+            app.loading.is_none() && app.work.is_none() && !app.outdated
+        });
+    }
+
+    /// The window for those that move is opened by an action after the frame, which does not run in here.
+    #[test]
+    fn gif_files_are_looked_into_outside_of_the_frame() {
+        use crate::convert::tests::gif;
+        let _com = shell::ShellThread::new();
+        let dir = Temp::new("app-gif");
+        let (moving, still) = (dir.write("moving.gif", gif(2)), dir.write("still.gif", gif(1)));
+        let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        (app.start, app.has_looked) = (None, true);
+        app.ask_no_more();
+        let mut state = State::default();
+        let ask = |app: &mut App, state: &mut State, paths: &[&PathBuf]| {
+            state.later.clear();
+            app.perform(&mut Ui::begin(&c, DARK, state), Go::ConvertCheckGif(paths.iter().map(|path| path.to_path_buf()).collect()));
+        };
+
+        // The window gets its title after the first frame.
+        settle(&mut app, &mut state, &c);
+        ask(&mut app, &mut state, &[&still]);
+        // Whatever the disk says, nothing comes of it before another frame.
+        assert!(app.work.is_some() && app.dialog.is_none() && state.later.is_empty());
+        settle(&mut app, &mut state, &c);
+        assert!(matches!(app.dialog.take(), Some(Dialog::Convert(form)) if form.sources() == [still.clone()]) && state.later.is_empty());
+
+        ask(&mut app, &mut state, &[&still, &moving]);
+        settle(&mut app, &mut state, &c);
+        assert_eq!((app.dialog.is_none(), state.later.len()), (true, 1));
+
+        // Whoever does not want to wait any more is not asked, and what is there already stays there.
+        ask(&mut app, &mut state, &[&still]);
+        app.work.as_ref().unwrap().progress.control.cancel();
+        settle(&mut app, &mut state, &c);
+        assert!(app.dialog.is_none() && state.later.is_empty());
+        ask(&mut app, &mut state, &[&still]);
+        app.dialog = Some(Dialog::notice("", ""));
+        app.supervise(&mut Ui::begin(&c, DARK, &mut state));
+        assert!(app.work.is_some() && matches!(app.dialog.take(), Some(Dialog::Notice { .. })));
+        settle(&mut app, &mut state, &c);
+        assert!(matches!(app.dialog, Some(Dialog::Convert(_))));
+        drop(app);
+        drop(c);
+        gfx::shutdown();
+    }
+
+    /// Next to the original, the list shows the new file. Anywhere else, there is a way to it.
+    #[test]
+    fn a_converted_file_is_told_to_the_window_that_it_came_from() {
+        use crate::job::tests::converted;
+        use crate::job::Finished;
+        // Opening a folder is written down, and other tests look at everything in the registry of this process meanwhile.
+        crate::setup::tests::with_own_registry(|_| {
+            let _com = shell::ShellThread::new();
+            crate::portable::tests::with_portable(b"", |_| {
+                let dir = Temp::new("app-converted");
+                let source = dir.write("영상/a.mkv", "x");
+                let folder = source.parent().unwrap().to_path_buf();
+                let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+                let mut app = App::new(Start::Home, Config::default(), Waker::none());
+                (app.start, app.has_looked) = (None, true);
+                app.ask_no_more();
+                let mut state = State::default();
+                app.perform(&mut Ui::begin(&c, DARK, &mut state), Go::Path(folder.clone()));
+                settle(&mut app, &mut state, &c);
+                let report = |output: &Path| {
+                    let about = converted(&output.to_string_lossy(), 1, 1, None).unwrap();
+                    let done = Finished {
+                        output: output.to_path_buf(),
+                        files: 1,
+                        bytes: 1,
+                        problems: Vec::new(),
+                        had_failures: false,
+                        warning: None,
+                        original: Original::Untouched,
+                        picture: None,
+                        converted: Some(about),
+                    };
+                    Report { purpose: Purpose::Convert, archive: source.clone(), result: Ok(done), left: Vec::new() }
+                };
+                let shown = |app: &App| {
+                    let shelf = app.shelf.as_ref().unwrap();
+                    let mut names: Vec<_> = shelf.content.chosen.iter().map(|node| shelf.content.tree.path(*node)).collect();
+                    names.sort();
+                    (shelf.place.path().to_path_buf(), names)
+                };
+
+                // What came out of something else before is not selected together with it.
+                app.produced = vec!["a.mkv".into()];
+                let notify = app.listen();
+                let mut wanted = Vec::new();
+                for name in ["a.mp4", "b.mp4"] {
+                    notify(&report(&dir.write(&format!("영상/{name}"), "x")));
+                    settle(&mut app, &mut state, &c);
+                    wanted.push(name.to_string());
+                    assert_eq!((shown(&app), app.toast.is_none()), ((folder.clone(), wanted.clone()), true));
+                }
+
+                let other = dir.write("다른 곳/c.mp4", "x");
+                notify(&report(&other));
+                settle(&mut app, &mut state, &c);
+                let toast = app.toast.as_ref().unwrap();
+                assert_eq!(toast.text, "‘c.mp4’ 파일을 변환했습니다");
+                assert!(matches!(&toast.action, Some((label, Go::Path(path))) if label == "열어 보기" && *path == other));
+                assert_eq!(shown(&app), (folder, wanted));
+                drop(app);
                 drop(c);
                 gfx::shutdown();
             });

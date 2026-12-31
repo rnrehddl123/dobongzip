@@ -19,7 +19,6 @@ use crate::comic;
 use crate::command::{self, ConvertKind, Facts, Where};
 use crate::config::{self, Config, Design, NewFolder, ViewMode};
 use crate::content::{Column, Content, Totals};
-use crate::convert;
 use crate::convertform::ConvertForm;
 use crate::edit::Edit;
 use crate::epub::is_book_file;
@@ -2564,10 +2563,11 @@ fn convertible_kind(sum: &Totals) -> Option<ConvertKind> {
     }
 }
 
-/// Only here does anybody look into the files, because somebody wants to convert them now.
+/// Goes by the names alone as well. Only GIF files may move, and [`Go::ConvertCheckGif`] looks into them without holding up the window.
 fn convert(files: Vec<PathBuf>, kind: ConvertKind) -> Go {
+    let is_gif = |path: &PathBuf| path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("gif"));
     match kind {
-        ConvertKind::Photo if convert::are_animated_gifs(&files) => Go::ConvertMedia(files, ConvertKind::AnimatedGif),
+        ConvertKind::Photo if files.iter().all(is_gif) => Go::ConvertCheckGif(files),
         ConvertKind::Photo => Go::Ask(Dialog::Convert(Box::new(ConvertForm::new(files)))),
         ConvertKind::Video | ConvertKind::Audio | ConvertKind::AnimatedGif => Go::ConvertMedia(files, kind),
     }
@@ -3032,14 +3032,22 @@ pub mod tests {
         dir.write("wrong.gif", "x");
         let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
         let config = Config::default();
-        // What opens, for which files, and with which picture in the menu. `None` in the middle stands for the question about photos.
-        type Opened = Option<(Option<ConvertKind>, Vec<PathBuf>, Option<char>)>;
+        /// What opens. GIF files are only looked into after that.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Way {
+            Photos,
+            Media(ConvertKind),
+            Gifs,
+        }
+        // For which files, and with which picture in the menu.
+        type Opened = Option<(Way, Vec<PathBuf>, Option<char>)>;
         let look = |shelf: &mut Shelf, names: &[&str]| -> Opened {
             choose(shelf, names);
             let glyph = if names.is_empty() { None } else { shelf.entry_menu().into_iter().find(|item| item.id == command::CONVERT).map(|item| item.glyph) };
             let opened = match shelf.command(command::CONVERT, &config) {
-                Some(Go::Ask(Dialog::Convert(form))) => Some((None, form.sources().to_vec())),
-                Some(Go::ConvertMedia(files, kind)) => Some((Some(kind), files)),
+                Some(Go::Ask(Dialog::Convert(form))) => Some((Way::Photos, form.sources().to_vec())),
+                Some(Go::ConvertMedia(files, kind)) => Some((Way::Media(kind), files)),
+                Some(Go::ConvertCheckGif(files)) => Some((Way::Gifs, files)),
                 Some(_) => panic!("{names:?}"),
                 None => None,
             };
@@ -3048,18 +3056,18 @@ pub mod tests {
         };
         let mut shelf = folder(&dir);
         for (names, kind, glyph) in [
-            (&["a.jpg"][..], None, icon::PICTURE),
-            (&["a.jpg", "b.heic"], None, icon::PICTURE),
-            (&["d.mp4"], Some(ConvertKind::Video), icon::FILM),
-            (&["d.mp4", "e.mkv"], Some(ConvertKind::Video), icon::FILM),
-            (&["f.mp3"], Some(ConvertKind::Audio), icon::MUSIC),
-            (&["f.mp3", "g.flac"], Some(ConvertKind::Audio), icon::MUSIC),
-            // Nobody has looked into them yet when the menu opens.
-            (&["moving.GIF"], Some(ConvertKind::AnimatedGif), icon::PICTURE),
-            (&["moving.GIF", "still.gif"], Some(ConvertKind::AnimatedGif), icon::PICTURE),
-            (&["still.gif"], None, icon::PICTURE),
-            (&["still.gif", "wrong.gif"], None, icon::PICTURE),
-            (&["moving.GIF", "a.jpg"], None, icon::PICTURE),
+            (&["a.jpg"][..], Way::Photos, icon::PICTURE),
+            (&["a.jpg", "b.heic"], Way::Photos, icon::PICTURE),
+            (&["d.mp4"], Way::Media(ConvertKind::Video), icon::FILM),
+            (&["d.mp4", "e.mkv"], Way::Media(ConvertKind::Video), icon::FILM),
+            (&["f.mp3"], Way::Media(ConvertKind::Audio), icon::MUSIC),
+            (&["f.mp3", "g.flac"], Way::Media(ConvertKind::Audio), icon::MUSIC),
+            // Nobody has looked into them yet, whatever is in there.
+            (&["moving.GIF"], Way::Gifs, icon::PICTURE),
+            (&["moving.GIF", "still.gif"], Way::Gifs, icon::PICTURE),
+            (&["still.gif"], Way::Gifs, icon::PICTURE),
+            (&["still.gif", "wrong.gif"], Way::Gifs, icon::PICTURE),
+            (&["moving.GIF", "a.jpg"], Way::Photos, icon::PICTURE),
         ] {
             let (opened, mut files, seen) = look(&mut shelf, names).unwrap_or_else(|| panic!("{names:?}"));
             files.sort();

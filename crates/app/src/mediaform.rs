@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 
 use dz_engine::lang::{tr, Text};
 use dz_engine::names;
+use dz_engine::streams::lock;
 use dz_engine::trf;
 use dz_engine::util::format_size;
+use dz_engine::Control;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 
 use crate::compress::{draw_ground, TOP};
@@ -21,12 +24,13 @@ use crate::edit::Edit;
 use crate::encode::{self, ProbeInfo};
 use crate::ffmpeg::{self, Worker};
 use crate::gfx::{Align, Rect};
-use crate::job::{ConvertDone, ConvertRequest, ConvertTick, Request};
+use crate::job::{ConvertDone, ConvertRequest, ConvertTick, Notify, Request};
 use crate::jobview;
 use crate::options;
 use crate::playback::Finder;
 use crate::prompts::HEADING;
 use crate::shell;
+use crate::stream::HEARS_AFTER;
 use crate::task::Task;
 use crate::theme::{icon, BODY, SMALL, STRONG};
 use crate::ui::{id, Cursor, Look, Ui};
@@ -74,14 +78,30 @@ pub struct EncoderSupport {
 impl EncoderSupport {
     pub const ALL: EncoderSupport = EncoderSupport { libx264: true, aac: true, libmp3lame: true, flac: true, libwebp: true, gif: true };
 
-    /// Asks ffmpeg, which takes a moment. `None` if it does not answer.
-    pub fn ask(tool: &Path) -> Option<EncoderSupport> {
+    /// Asks ffmpeg, which takes a moment. `None` if it does not answer, or if nobody wants to know any more. It ends at once then.
+    pub fn ask_with(tool: &Path, stop: &Control) -> Option<EncoderSupport> {
         const MOST: u64 = 1 << 20;
         let mut command = ffmpeg::quiet(tool);
         command.arg("-encoders").stdout(Stdio::piped());
+        if stop.is_cancelled() {
+            return None;
+        }
+        // Whatever leads out of here ends it, and then there is nothing left to read for the other thread either.
         let mut worker = Worker::start(command).ok()?;
-        let mut said = Vec::new();
-        worker.child.stdout.take()?.take(MOST).read_to_end(&mut said).ok()?;
+        let answer = worker.child.stdout.take()?;
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let read = answer.take(MOST).read_to_end(&mut said);
+            let _ = sender.send(read.map(|_| said));
+        });
+        let said = loop {
+            match receiver.recv_timeout(HEARS_AFTER) {
+                Ok(read) => break read.ok()?,
+                Err(RecvTimeoutError::Timeout) if !stop.is_cancelled() => {}
+                Err(_) => return None,
+            }
+        };
         Some(EncoderSupport::read(&String::from_utf8_lossy(&said))).filter(|found| *found != EncoderSupport::default())
     }
 
@@ -288,6 +308,13 @@ fn time_for_field(seconds: Option<f64>) -> String {
     seconds.map_or(String::new(), |s| write_time(s, 3).trim_end_matches('0').trim_end_matches('.').to_string())
 }
 
+/// Whether a part is shorter than a tenth of a second, in which there may not be a single picture. Counted in whole milliseconds, because
+/// 0.3 - 0.2 is not quite 0.1.
+pub fn is_too_short(start: f64, end: f64) -> bool {
+    let milliseconds = ((end - start) * 1000.0).round() as i64;
+    milliseconds < 100
+}
+
 // ---- the form ----
 
 /// The longest GIF or WebP, in seconds.
@@ -304,6 +331,7 @@ enum Problem {
     End,
     Order,
     Beyond,
+    TooShort,
     /// An animation is made of a single film only, because nobody can choose a part of several.
     Several,
     UnknownLength,
@@ -312,7 +340,7 @@ enum Problem {
 
 impl Problem {
     fn is_about_time(self) -> bool {
-        matches!(self, Problem::Start | Problem::End | Problem::Order | Problem::Beyond)
+        matches!(self, Problem::Start | Problem::End | Problem::Order | Problem::Beyond | Problem::TooShort)
     }
 
     fn text(self, kind: FormKind) -> Text {
@@ -324,6 +352,7 @@ impl Problem {
             Problem::End => Text("끝 시각은 83, 1:23.5, 1:02:03처럼 적어 주세요. 비워 두면 끝까지입니다.", "Write the end like 83, 1:23.5 or 1:02:03. Empty means up to the end."),
             Problem::Order => Text("끝 시각은 시작 시각보다 뒤여야 합니다.", "The end has to be later than the start."),
             Problem::Beyond => Text("시작 시각이 파일의 길이를 넘습니다.", "The start is beyond the end of the file."),
+            Problem::TooShort => Text("구간이 너무 짧습니다. 0.1초 이상 골라 주세요.", "The part is too short. Choose at least 0.1 seconds."),
             Problem::Several => Text("움짤은 한 번에 동영상 하나로만 만들 수 있습니다.", "Animations can only be made from one video at a time."),
             Problem::UnknownLength => Text("파일의 길이를 알 수 없습니다. 구간에 끝 시각을 적어 주세요. 움짤은 60초까지입니다.", "The length of the file is unknown. Enter where the part ends. Animations can have up to 60 seconds."),
             // There is no part to choose.
@@ -333,17 +362,20 @@ impl Problem {
     }
 }
 
-type Outcome = Task<Result<(), String>>;
+/// Where it is after that, or why it is not there.
+type Outcome = Task<Result<PathBuf, String>>;
 type Bring = Arc<dyn Fn(&Progress) -> Result<(), String> + Send + Sync>;
-type Ask = Arc<dyn Fn(&Path) -> Option<EncoderSupport> + Send + Sync>;
+type Ask = Arc<dyn Fn(&Path, &Control) -> Option<EncoderSupport> + Send + Sync>;
 
 /// What there is to work with.
 enum Tool {
+    /// Nobody has looked for it yet.
+    Unsought,
+    /// The disk is asked for it, and that may be a slow one.
+    Finding(Task<Option<PathBuf>>),
     /// And why it could not be brought here.
     Missing(Option<String>),
     Bringing(Outcome, Arc<Progress>),
-    /// Nobody has asked it yet.
-    Found(PathBuf),
     Asking(PathBuf, Task<Option<EncoderSupport>>),
     Ready(PathBuf, EncoderSupport),
 }
@@ -359,13 +391,7 @@ struct Tools {
 impl Tools {
     fn new(config: &Config) -> Tools {
         let chosen = config.ffmpeg_path.clone();
-        Tools { find: Arc::new(move || ffmpeg::find(chosen.as_deref())), bring: Arc::new(update::bring_ffmpeg), ask: Arc::new(EncoderSupport::ask) }
-    }
-}
-
-impl Tool {
-    fn look(tools: &Tools) -> Tool {
-        (tools.find)().map_or(Tool::Missing(None), Tool::Found)
+        Tools { find: Arc::new(move || ffmpeg::find(chosen.as_deref())), bring: Arc::new(update::bring_ffmpeg), ask: Arc::new(EncoderSupport::ask_with) }
     }
 }
 
@@ -387,6 +413,8 @@ pub struct MediaForm {
     tool: Tool,
     /// Looks into a single file in the background so opening this window never waits for disk or ffmpeg.
     probe: Option<Task<ProbeInfo>>,
+    /// Ends whatever still looks into the file or asks ffmpeg.
+    stop: Arc<Control>,
     /// Height of everything between the heading and the buttons.
     content: f32,
 }
@@ -394,6 +422,7 @@ pub struct MediaForm {
 /// Whoever closes the window does not wait for ffmpeg any more.
 impl Drop for MediaForm {
     fn drop(&mut self) {
+        self.stop.cancel();
         self.stop_bringing();
     }
 }
@@ -445,26 +474,46 @@ impl MediaForm {
             fast: false,
             folder: None,
             picked: Rc::default(),
-            tool: Tool::look(&tools),
+            tool: Tool::Unsought,
             tools,
             probe: None,
+            stop: Arc::default(),
             content: 0.0,
         }
     }
 
     fn probe_in_background(&mut self, waker: Waker) {
         if self.input.sources.len() == 1 {
-            let source = self.input.sources[0].clone();
-            self.probe = Some(Task::start(waker, move || encode::probe_media(&source)));
+            let (source, stop) = (self.input.sources[0].clone(), self.stop.clone());
+            let look = move || {
+                if stop.is_cancelled() {
+                    return ProbeInfo::default();
+                }
+                // Becomes `encode::probe_media_with(&source, &stop)` as soon as that is there, so that a slow one ends as well.
+                encode::probe_media(&source)
+            };
+            self.probe = Some(Task::start(waker, look));
         }
     }
 
     fn bring(&mut self, waker: Waker) {
         let (Tools { find, bring, .. }, progress) = (self.tools.clone(), Arc::<Progress>::default());
         let own = progress.clone();
-        // It may have come in the meantime.
-        let get = move || if find().is_some() { Ok(()) } else { bring(&own) };
+        let get = move || {
+            // It may have come in the meantime.
+            if let Some(path) = find() {
+                return Ok(path);
+            }
+            bring(&own)?;
+            find().ok_or_else(|| tr("받은 FFmpeg를 찾지 못했습니다.", "The downloaded FFmpeg could not be found.").into())
+        };
         self.tool = Tool::Bringing(Task::start(waker, get), progress);
+    }
+
+    /// What it can make is only known to itself.
+    fn ask(&mut self, path: PathBuf, waker: Waker) {
+        let (ask, own, stop) = (self.tools.ask.clone(), path.clone(), self.stop.clone());
+        self.tool = Tool::Asking(path, Task::start(waker, move || ask(&own, &stop)));
     }
 
     fn stop_bringing(&mut self) {
@@ -488,10 +537,18 @@ impl MediaForm {
             }
         }
         match &self.tool {
-            Tool::Found(path) => {
-                let (ask, own) = (self.tools.ask.clone(), path.clone());
-                self.tool = Tool::Asking(path.clone(), Task::start(waker, move || ask(&own)));
-                changed = true;
+            Tool::Unsought => {
+                let find = self.tools.find.clone();
+                self.tool = Tool::Finding(Task::start(waker, move || find()));
+            }
+            Tool::Finding(task) => {
+                if let Some(found) = task.poll() {
+                    match found.ok().flatten() {
+                        Some(path) => self.ask(path, waker),
+                        None => self.tool = Tool::Missing(None),
+                    }
+                    changed = true;
+                }
             }
             Tool::Asking(path, task) => {
                 if let Some(answer) = task.poll() {
@@ -511,12 +568,7 @@ impl MediaForm {
             Tool::Bringing(task, _) => {
                 if let Some(result) = task.poll() {
                     match result.unwrap_or_else(|_| Err(tr("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.").into())) {
-                        Ok(()) => {
-                            self.tool = Tool::look(&self.tools);
-                            if matches!(self.tool, Tool::Missing(_)) {
-                                self.tool = Tool::Missing(Some(tr("받은 FFmpeg를 찾지 못했습니다.", "The downloaded FFmpeg could not be found.").into()));
-                            }
-                        }
+                        Ok(path) => self.ask(path, waker),
                         Err(reason) => self.tool = Tool::Missing(Some(reason)),
                     }
                     changed = true;
@@ -556,7 +608,14 @@ impl MediaForm {
             return Err(Problem::Beyond);
         }
         let trim = (start.filter(|s| *s > 0.0), end.filter(|end| duration.is_none_or(|duration| *end < duration)));
-        Ok(Some(trim).filter(|trim| *trim != (None, None)))
+        if trim == (None, None) {
+            return Ok(None);
+        }
+        // The file may end before the part has been long enough.
+        if trim.1.or(duration).is_some_and(|end| is_too_short(trim.0.unwrap_or(0.0), end)) {
+            return Err(Problem::TooShort);
+        }
+        Ok(Some(trim))
     }
 
     /// In seconds, as far as that is known.
@@ -596,7 +655,7 @@ impl MediaForm {
         }
         match &self.tool {
             Tool::Missing(_) | Tool::Bringing(..) => Some(Problem::NoTool),
-            Tool::Found(_) | Tool::Asking(..) => Some(Problem::Asking),
+            Tool::Unsought | Tool::Finding(_) | Tool::Asking(..) => Some(Problem::Asking),
             Tool::Ready(..) => self.lacks(self.preset).map(|_| Problem::NoEncoder),
         }
     }
@@ -608,13 +667,20 @@ impl MediaForm {
             return None;
         }
         let details = self.details();
+        let (quality, max_height) = match self.preset {
+            // Nobody sees what was chosen before that, and it would keep the pictures from being copied.
+            _ if self.is_fast() => (Quality::Usual, None),
+            // That is what its name promises.
+            Preset::Mp4Small => (details.quality, details.max_height.or(Some(1080))),
+            preset => (details.quality, details.max_height.filter(|_| preset.is_film())),
+        };
         Some(MediaRequest {
             sources: self.input.sources.clone(),
             kind: self.input.kind,
             duration: self.input.duration,
             preset: self.preset,
-            quality: details.quality,
-            max_height: details.max_height.filter(|_| self.preset.is_film()),
+            quality,
+            max_height,
             audio_kbps: details.audio_kbps,
             trim,
             fast_copy: self.is_fast() && trim.is_some(),
@@ -655,6 +721,7 @@ impl MediaForm {
         }
     }
 
+    /// Not while somebody is still looking for it. Most of the time it is there, and the window would only get higher for a moment.
     fn needs_tool(&self) -> bool {
         matches!(self.tool, Tool::Missing(_) | Tool::Bringing(..))
     }
@@ -899,7 +966,9 @@ impl MediaForm {
         }
         if preset.is_film() {
             let row = labelled(ui, body.cut_top(ROW, GAP), tr("해상도 상한", "Resolution"));
-            pick(ui, "media-height", row, &[original, "1080p", "720p"], &HEIGHTS, &mut self.details.max_height);
+            // The smaller one never has more than 1080 lines, so there is nothing else to choose either.
+            let from = (preset == Preset::Mp4Small) as usize;
+            pick(ui, "media-height", row, &[original, "1080p", "720p"][from..], &HEIGHTS[from..], &mut self.details.max_height);
         }
         if preset.has_bitrate() {
             let row = labelled(ui, body.cut_top(ROW, GAP), tr("음질", "Sound"));
@@ -983,8 +1052,8 @@ impl ConvertWindow {
 }
 
 /// Opens the convert window for these files and starts a progress window as soon as the user confirms.
-/// Probes single-file metadata in the background so calling this never blocks the UI thread.
-pub fn launch(sources: Vec<PathBuf>, kind: FormKind, initial_trim: Option<Trim>, duration: Option<f64>, over: Option<isize>, config: &Config) {
+/// Probes single-file metadata in the background so calling this never blocks the UI thread. `notify` hears of every file that is done.
+pub fn launch(sources: Vec<PathBuf>, kind: FormKind, initial_trim: Option<Trim>, duration: Option<f64>, over: Option<isize>, notify: Option<Notify>, config: &Config) {
     if sources.is_empty() {
         return;
     }
@@ -992,13 +1061,20 @@ pub fn launch(sources: Vec<PathBuf>, kind: FormKind, initial_trim: Option<Trim>,
         .then(|| names::extension(&sources[0].to_string_lossy()))
         .filter(|ext| !ext.is_empty());
     let input = MediaInput { sources, kind, duration, can_fast_copy: false, initial_trim, original_audio_ext };
-    let on_start: OnStart = Arc::new(move |request| {
+    let on_start = starter(notify, move |requests, notify| jobview::open(requests, over, notify));
+    open_with_probe(input, config.clone(), over, true, on_start);
+}
+
+/// The window begins only once, so whoever is to hear of the work goes with the first request.
+fn starter(notify: Option<Notify>, open: impl Fn(Vec<Request>, Option<Notify>) + Send + Sync + 'static) -> OnStart {
+    let notify = Mutex::new(notify);
+    Arc::new(move |request| {
         let requests = build_requests(request);
         if !requests.is_empty() {
-            jobview::open(requests, over, None);
+            let notify = lock(&notify).take();
+            open(requests, notify);
         }
-    });
-    open_with_probe(input, config.clone(), over, true, on_start);
+    })
 }
 
 /// Turns what the user chose in the window into options for [`encode::encode`].
@@ -1007,10 +1083,10 @@ pub fn to_encode_options(request: &MediaRequest) -> encode::EncodeOptions {
         (Preset::Mp4, Quality::Good) => (encode::Preset::Mp4Compat, encode::Quality::High),
         (Preset::Mp4, Quality::Usual) => (encode::Preset::Mp4Compat, encode::Quality::Normal),
         (Preset::Mp4, Quality::Small) => (encode::Preset::Mp4Compat, encode::Quality::Small),
-        // `MP4 · 작게` defaults to `Quality::Small` in the form, which means CRF 26 (`Mp4Small` + `Normal`).
-        (Preset::Mp4Small, Quality::Good) => (encode::Preset::Mp4Compat, encode::Quality::Normal),
-        (Preset::Mp4Small, Quality::Usual) => (encode::Preset::Mp4Small, encode::Quality::High),
-        (Preset::Mp4Small, Quality::Small) => (encode::Preset::Mp4Small, encode::Quality::Normal),
+        // Whatever the quality is, it stays the smaller one, with its limit of 1080 lines.
+        (Preset::Mp4Small, Quality::Good) => (encode::Preset::Mp4Small, encode::Quality::High),
+        (Preset::Mp4Small, Quality::Usual) => (encode::Preset::Mp4Small, encode::Quality::Normal),
+        (Preset::Mp4Small, Quality::Small) => (encode::Preset::Mp4Small, encode::Quality::Small),
         (Preset::SoundMp3 | Preset::Mp3, _) => (encode::Preset::AudioMp3, encode::Quality::Normal),
         (Preset::SoundM4a | Preset::M4a, _) => (encode::Preset::AudioM4a, encode::Quality::Normal),
         (Preset::Flac, _) => (encode::Preset::AudioFlac, encode::Quality::Normal),
@@ -1025,6 +1101,7 @@ pub fn to_encode_options(request: &MediaRequest) -> encode::EncodeOptions {
     let max_height = match request.max_height {
         Some(1080) => encode::MaxHeight::P1080,
         Some(720) => encode::MaxHeight::P720,
+        _ if request.preset == Preset::Mp4Small => encode::MaxHeight::P1080,
         _ => encode::MaxHeight::Original,
     };
     let audio_bitrate = match request.audio_kbps {
@@ -1054,7 +1131,7 @@ fn build_requests(request: MediaRequest) -> Vec<Request> {
         .map(|source| {
             let display_name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| source.to_string_lossy().into_owned());
             let (own_source, own_ffmpeg, own_options) = (source.clone(), ffmpeg.clone(), options.clone());
-            let runner = Arc::new(move |control: &dz_engine::Control, tick: &mut dyn FnMut(ConvertTick)| {
+            let runner = Arc::new(move |control: &Control, tick: &mut dyn FnMut(ConvertTick)| {
                 let output = encode::encode(&own_ffmpeg, &own_source, &own_options, control, &mut |progress| {
                     let done = (progress.done.max(0.0) * 1000.0) as u64;
                     let total = progress.fraction.filter(|f| *f > 0.0).map(|f| ((progress.done / f) * 1000.0) as u64).unwrap_or(0);
@@ -1125,7 +1202,6 @@ impl View for ConvertWindow {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use crate::config::Design;
@@ -1147,7 +1223,7 @@ mod tests {
 
     /// Nothing reaches out of these tests.
     fn tools(support: EncoderSupport) -> Tools {
-        Tools { find: Arc::new(|| Some(r"C:\tools\ffmpeg.exe".into())), bring: Arc::new(|_| Err("연결 없음".into())), ask: Arc::new(move |_| Some(support)) }
+        Tools { find: Arc::new(|| Some(r"C:\tools\ffmpeg.exe".into())), bring: Arc::new(|_| Err("연결 없음".into())), ask: Arc::new(move |_, _| Some(support)) }
     }
 
     fn without_ffmpeg() -> Tools {
@@ -1285,6 +1361,14 @@ mod tests {
             ("3:00", "9:00", Ok(Some((Some(180.0), None))), Some(20.0)),
             // That is all of it.
             ("", "", Ok(None), Some(200.0)),
+            // A tenth of a second is enough, although 0.3 - 0.2 is a little less than that.
+            ("0.1", "0.2", Ok(Some((Some(0.1), Some(0.2)))), Some(0.2 - 0.1)),
+            ("0.2", "0.3", Ok(Some((Some(0.2), Some(0.3)))), Some(0.3 - 0.2)),
+            ("1.0", "1.05", Err(Problem::TooShort), None),
+            ("", "0.05", Err(Problem::TooShort), None),
+            // The film is over before that.
+            ("3:19.95", "", Err(Problem::TooShort), None),
+            ("3:19.95", "9:00", Err(Problem::TooShort), None),
             ("1:42", "1:00", Err(Problem::Order), None),
             ("1:00", "1:00", Err(Problem::Order), None),
             ("", "0", Err(Problem::Order), None),
@@ -1300,6 +1384,11 @@ mod tests {
         // What is written there does not matter any more.
         form.is_part = false;
         assert_eq!(form.request().unwrap().trim, None);
+
+        // All of it may be as short as it is.
+        form.input.duration = Some(0.05);
+        part(&mut form, "", "1:00");
+        assert_eq!((form.trim(), form.request().is_some()), (Ok(None), true));
 
         // Nobody knows where the film ends.
         form.input.duration = None;
@@ -1386,6 +1475,133 @@ mod tests {
         assert!(!form(MediaInput { kind: FormKind::Audio, ..film() }).offers_fast());
     }
 
+    /// What was chosen before that cannot be seen any more, and would make all pictures anew.
+    #[test]
+    fn copying_leaves_out_what_was_chosen_before() {
+        let film = MediaInput { can_fast_copy: true, initial_trim: Some((Some(1.0), Some(3.0))), ..input(FormKind::Video) };
+        let mut form = form_with(film, true, EncoderSupport::ALL);
+        (form.details.quality, form.details.max_height) = (Quality::Small, Some(720));
+        let chosen = |form: &MediaForm| form.request().map(|r| (r.fast_copy, r.quality, r.max_height)).unwrap();
+        assert_eq!(chosen(&form), (false, Quality::Small, Some(720)));
+        form.fast = true;
+        assert_eq!(chosen(&form), (true, Quality::Usual, None));
+        assert_eq!(to_encode_options(&form.request().unwrap()).max_height, encode::MaxHeight::Original);
+        // It is still there for whoever changes their mind.
+        form.fast = false;
+        assert_eq!(chosen(&form), (false, Quality::Small, Some(720)));
+    }
+
+    #[test]
+    fn the_smaller_film_never_has_more_than_1080_lines() {
+        let mut form = form_with(input(FormKind::Video), true, EncoderSupport::ALL);
+        form.choose(Preset::Mp4Small);
+        let qualities = [(Quality::Good, encode::Quality::High), (Quality::Usual, encode::Quality::Normal), (Quality::Small, encode::Quality::Small)];
+        for (quality, expected) in qualities {
+            for (height, lines) in [(None, encode::MaxHeight::P1080), (Some(1080), encode::MaxHeight::P1080), (Some(720), encode::MaxHeight::P720)] {
+                (form.details.quality, form.details.max_height) = (quality, height);
+                let request = form.request().unwrap();
+                assert_eq!(request.max_height, height.or(Some(1080)));
+                // Also if somebody else asks for it without a limit.
+                for request in [MediaRequest { max_height: height, ..request.clone() }, request] {
+                    let options = to_encode_options(&request);
+                    assert_eq!((options.preset, options.quality, options.max_height), (encode::Preset::Mp4Small, expected, lines), "{quality:?} {height:?}");
+                }
+            }
+        }
+        // The other one may be as large as the original.
+        form.choose(Preset::Mp4);
+        assert_eq!(to_encode_options(&form.request().unwrap()).max_height, encode::MaxHeight::Original);
+    }
+
+    /// The disk is only asked in the background, and the window has its usual size meanwhile.
+    #[test]
+    fn nobody_waits_until_ffmpeg_is_found() {
+        let (may_find, asked_by) = (Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<std::thread::ThreadId>>>::default());
+        let (free, seen) = (may_find.clone(), asked_by.clone());
+        let find: Finder = Arc::new(move || {
+            lock(&seen).push(std::thread::current().id());
+            while !free.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Some(r"C:\tools\ffmpeg.exe".into())
+        });
+        let mut form = MediaForm::with(input(FormKind::Video), config(false), Tools { find, ..tools(EncoderSupport::ALL) });
+        let size = form.size();
+        assert!(matches!(form.tool, Tool::Unsought) && lock(&asked_by).is_empty());
+        until(&mut form, |_| !lock(&asked_by).is_empty());
+        form.update(Waker::none());
+        assert!(matches!(form.tool, Tool::Finding(_)) && *lock(&asked_by) != [std::thread::current().id()]);
+        assert_eq!((form.problem(), form.needs_tool(), form.size()), (Some(Problem::Asking), false, size));
+        may_find.store(true, Ordering::Relaxed);
+        until(&mut form, |form| matches!(form.tool, Tool::Ready(..)));
+        assert_eq!((form.problem(), form.size(), lock(&asked_by).len()), (None, size, 1));
+    }
+
+    #[test]
+    fn whoever_closes_the_window_ends_what_it_was_asking() {
+        // One that answers only when nobody wants to know any more.
+        let (began, ended) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let (begins, ends) = (began.clone(), ended.clone());
+        let ask = move |_: &Path, stop: &Control| {
+            begins.store(true, Ordering::Relaxed);
+            while !stop.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ends.store(true, Ordering::Relaxed);
+            None
+        };
+        let mut form = MediaForm::with(input(FormKind::Video), config(false), Tools { ask: Arc::new(ask), ..tools(EncoderSupport::ALL) });
+        until(&mut form, |_| began.load(Ordering::Relaxed));
+        let stop = form.stop.clone();
+        assert!(!stop.is_cancelled() && !ended.load(Ordering::Relaxed));
+        drop(form);
+        assert!(stop.is_cancelled());
+        let since = Instant::now();
+        while !ended.load(Ordering::Relaxed) {
+            assert!(since.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // A real program that takes a minute ends as well.
+        let dir = crate::stream::tests::Folder::new("mediaform-slow");
+        let slow = dir.write("ffmpeg.cmd", "@ping -n 60 127.0.0.1\r\n");
+        let stop = Arc::<Control>::default();
+        let (later, since) = (stop.clone(), Instant::now());
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            later.cancel();
+        });
+        assert_eq!(EncoderSupport::ask_with(&slow, &stop), None);
+        let took = since.elapsed();
+        assert!((Duration::from_millis(200)..Duration::from_secs(10)).contains(&took), "{took:?}");
+        closing.join().unwrap();
+        // It does not even begin after that.
+        assert_eq!(EncoderSupport::ask_with(&slow, &stop), None);
+    }
+
+    /// The window of the work gets it, and only once.
+    #[test]
+    fn whoever_wants_to_hear_of_the_work_does() {
+        let (heard, opened) = (Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<(usize, bool)>>>::default());
+        let (hears, opens) = (heard.clone(), opened.clone());
+        let notify: Notify = Box::new(move |_| hears.store(true, Ordering::Relaxed));
+        let start = starter(Some(notify), move |requests, notify| {
+            lock(&opens).push((requests.len(), notify.is_some()));
+            if let Some(notify) = notify {
+                let result = Err(dz_engine::error::Error::Cancelled);
+                notify(&crate::job::Report { purpose: requests[0].purpose(), archive: PathBuf::new(), result, left: Vec::new() });
+            }
+        });
+        let request = form(input(FormKind::Video)).request().unwrap();
+        // Nothing to do is no reason to let go of it.
+        start(MediaRequest { sources: Vec::new(), ..request.clone() });
+        assert!(lock(&opened).is_empty());
+        start(request.clone());
+        assert!(heard.load(Ordering::Relaxed));
+        start(request);
+        assert_eq!(*lock(&opened), [(1, true), (1, false)]);
+    }
+
     #[test]
     fn beginners_get_what_the_preset_says() {
         for kind in KINDS {
@@ -1438,7 +1654,7 @@ mod tests {
 
         // The real one, if there is one.
         if let Some(tool) = ffmpeg::find(None) {
-            assert!(EncoderSupport::ask(&tool).is_some_and(|found| found.aac && found.flac && found.gif));
+            assert!(EncoderSupport::ask_with(&tool, &Control::default()).is_some_and(|found| found.aac && found.flac && found.gif));
         }
     }
 
@@ -1460,7 +1676,8 @@ mod tests {
         };
         let find: Finder = Arc::new(move || find.load(Ordering::Relaxed).then(|| r"C:\tools\ffmpeg.exe".into()));
         let tools = Tools { find, bring: Arc::new(bring), ..tools(EncoderSupport::ALL) };
-        let form = MediaForm::with(input(FormKind::Video), config(false), tools);
+        let mut form = MediaForm::with(input(FormKind::Video), config(false), tools);
+        until(&mut form, |form| matches!(form.tool, Tool::Missing(None)));
         assert_eq!((form.problem(), form.request()), (Some(Problem::NoTool), None));
         let high = form.size().1;
 
@@ -1600,7 +1817,7 @@ mod tests {
         assert!(both(NOT_POSSIBLE).iter().all(|text| c.text_width(text, SMALL) <= tile));
         assert!(both(FAST).iter().all(|text| c.text_width(text, BODY) <= INNER - 27.0));
         use Problem::*;
-        for problem in [NoTool, Asking, NoEncoder, Start, End, Order, Beyond, Several, UnknownLength, TooLong] {
+        for problem in [NoTool, Asking, NoEncoder, Start, End, Order, Beyond, TooShort, Several, UnknownLength, TooLong] {
             for text in KINDS.into_iter().flat_map(|kind| both(problem.text(kind))) {
                 assert!(c.paragraph_height(INNER, text, SMALL, 17.0, 9) <= SAID, "{text}");
             }
@@ -1615,11 +1832,11 @@ mod tests {
 
     #[test]
     fn media_request_maps_cleanly_to_encode_options_and_runs_in_job() {
-        // Preset::Mp4Small defaults to Quality::Small in the UI, which maps to encode::Preset::Mp4Small + Quality::Normal (CRF 26).
+        // What somebody gets who only chooses the smaller one.
         let mut small = form(input(FormKind::Video));
         small.choose(Preset::Mp4Small);
         let opts = to_encode_options(&small.request().unwrap());
-        assert_eq!((opts.preset, opts.quality, opts.max_height), (encode::Preset::Mp4Small, encode::Quality::Normal, encode::MaxHeight::P1080));
+        assert_eq!((opts.preset, opts.quality, opts.max_height), (encode::Preset::Mp4Small, encode::Quality::Small, encode::MaxHeight::P1080));
 
         // End-to-end: MediaRequest -> build_requests -> job::Job -> encode::encode with real FFmpeg.
         let Some(tool) = ffmpeg::find(None) else { return };
