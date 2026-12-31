@@ -66,8 +66,16 @@ impl Code {
         let mut counts = [0; 16];
         lengths.iter().for_each(|length| counts[*length as usize] += 1);
         counts[0] = 0;
-        let mut signs: Vec<u16> = (0..lengths.len() as u16).filter(|sign| lengths[*sign as usize] > 0).collect();
-        signs.sort_by_key(|sign| lengths[*sign as usize]);
+        // Where those of each length begin.
+        let mut next = [0; 16];
+        for length in 1..16 {
+            next[length] = next[length - 1] + counts[length - 1] as usize;
+        }
+        let mut signs = vec![0; next[15] + counts[15] as usize];
+        for (sign, length) in (0..).zip(lengths).filter(|(_, length)| **length > 0) {
+            signs[next[*length as usize]] = sign;
+            next[*length as usize] += 1;
+        }
         Code { counts, signs }
     }
 

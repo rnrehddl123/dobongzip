@@ -13,6 +13,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 
 use crate::gfx::{self, wic, Pixels, Rect};
 use crate::loader::Detail;
+use crate::sorting;
 
 /// Pictures with more pixels are scaled down. Four times that is what the pixels need in memory.
 const LARGEST: u64 = 256 << 20;
@@ -585,7 +586,7 @@ fn without_margins(pixels: &Pixels) -> Option<Rect> {
     // `line` returns the brightness along the n-th line from the edge.
     let margin = |lines: usize, line: &dyn Fn(usize) -> Vec<i32>| -> f32 {
         let mut sample = line(lines / 80);
-        sample.sort_unstable();
+        sorting::sort_by_key(&mut sample, |light| *light);
         let paper = sample[sample.len() / 2];
         // How much of a line is printed on.
         let ink = |n: usize| {

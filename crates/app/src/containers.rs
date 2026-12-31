@@ -44,7 +44,13 @@ const MOST_PARTS: usize = 20_000;
 
 /// Looks at the boxes between two positions, one after the other: their kinds, and where their contents begin and end. Stops
 /// when `each` says so by returning false.
-pub fn boxes(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut([u8; 4], u64, u64) -> bool) {
+pub fn boxes(source: &dyn Source, at: u64, end: u64, mut each: impl FnMut([u8; 4], u64, u64) -> bool) {
+    walk_boxes(source, at, end, &mut each);
+}
+
+/// There are dozens of callers, and one copy of this is enough for all of them.
+#[inline(never)]
+fn walk_boxes(source: &dyn Source, mut at: u64, end: u64, each: &mut dyn FnMut([u8; 4], u64, u64) -> bool) {
     for _ in 0..MOST_PARTS {
         let Some(header) = bytes::<8>(source, at).filter(|_| at + 8 <= end) else { return };
         let kind = [header[4], header[5], header[6], header[7]];
@@ -493,7 +499,13 @@ fn variable(source: &dyn Source, at: u64, keep: bool) -> Option<(u64, u64)> {
 }
 
 /// The same for elements of these files: their kinds, and where their contents begin and end.
-pub fn elements(source: &dyn Source, mut at: u64, end: u64, mut each: impl FnMut(u64, u64, u64) -> bool) {
+pub fn elements(source: &dyn Source, at: u64, end: u64, mut each: impl FnMut(u64, u64, u64) -> bool) {
+    walk_elements(source, at, end, &mut each);
+}
+
+/// Like [`walk_boxes`].
+#[inline(never)]
+fn walk_elements(source: &dyn Source, mut at: u64, end: u64, each: &mut dyn FnMut(u64, u64, u64) -> bool) {
     for _ in 0..MOST_PARTS {
         if at >= end {
             return;

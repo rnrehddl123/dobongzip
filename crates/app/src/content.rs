@@ -325,7 +325,8 @@ impl Content {
                 if descending {
                     rows.reverse();
                 }
-                rows.sort_by_key(|id| !tree.get(*id).is_dir());
+                let (folders, files): (Vec<u32>, Vec<u32>) = rows.iter().partition(|id| tree.get(**id).is_dir());
+                rows = [folders, files].concat();
             }
             Column::Size => arrange(tree, &mut rows, descending, |id| tree.get(id).size),
             Column::Packed => arrange(tree, &mut rows, descending, |id| self.packed(id)),

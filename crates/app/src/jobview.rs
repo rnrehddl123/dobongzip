@@ -1053,7 +1053,7 @@ mod tests {
             let start = |requests| JobView::new(requests, Config::default(), Waker::none(), None);
 
             // Half of the first one, for as long as nobody lets it go on.
-            let (go_on, wait) = std::sync::mpsc::channel::<()>();
+            let (go_on, wait) = crate::chan::channel::<()>();
             let wait = std::sync::Mutex::new(wait);
             let half = converting(Path::new(r"Q:\a.mkv"), move |_, tell| {
                 tell(ConvertTick { ratio: 0.5, speed: Some(2.4), ..Default::default() });

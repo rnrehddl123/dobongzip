@@ -12,6 +12,7 @@ use dz_engine::streams::lock;
 use dz_engine::util;
 
 use crate::portable;
+use crate::task::spawn;
 
 fn base() -> PathBuf {
     portable::temp().join("DobongZip")
@@ -65,7 +66,7 @@ impl WindowSession {
 impl Drop for WindowSession {
     fn drop(&mut self) {
         let (session, alive) = (self.0.take(), StayAlive::new());
-        std::thread::spawn(move || {
+        spawn(move || {
             drop(session);
             drop(alive);
         });
@@ -107,7 +108,7 @@ fn is_free(lock: &Path) -> bool {
 
 /// Removes folders left behind by crashes or kept for programs that were still reading them.
 pub fn clean_up_old() {
-    std::thread::spawn(|| {
+    spawn(|| {
         clean_up_in(&base());
         tidy();
     });

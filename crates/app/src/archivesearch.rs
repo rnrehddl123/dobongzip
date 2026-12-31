@@ -6,7 +6,6 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use dz_engine::lang::{many, tr, Text};
@@ -18,11 +17,13 @@ use dz_engine::{Archive, Error, OpenOptions};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::app::Go;
+use crate::chan::{channel, Receiver, Sender};
 use crate::config::Config;
 use crate::gfx::{Align, Rect};
 use crate::icons::Icons;
 use crate::place::Place;
 use crate::shell;
+use crate::task::spawn;
 use crate::theme::{icon, BODY, SMALL};
 use crate::tree::{is_in_cloud, kind_of, Kind, Matcher, Tree};
 use crate::ui::{id, Cursor, Id, Look, Ui};
@@ -209,13 +210,13 @@ impl Errand {
 
     fn start(self) -> Running {
         let running = Running(self.stop.clone());
-        std::thread::spawn(move || {
+        spawn(move || {
             let errand = Arc::new(self);
             let (queue, archives) = channel::<(PathBuf, Arc<HashMap<String, bool>>)>();
             let archives = Arc::new(Mutex::new(archives));
             for _ in 0..workers(&errand.folder) {
                 let (errand, archives) = (errand.clone(), archives.clone());
-                std::thread::spawn(move || loop {
+                spawn(move || loop {
                     let next = lock(&archives).recv();
                     let Ok((archive, siblings)) = next else { return };
                     if errand.stop.is_set() {

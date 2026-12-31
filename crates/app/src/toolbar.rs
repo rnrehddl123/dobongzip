@@ -6,6 +6,7 @@ use dz_engine::lang::tr;
 
 use crate::command::{self, Facts, Where};
 use crate::gfx::{Align, Rect};
+use crate::sorting;
 use crate::theme::{icon, BODY};
 use crate::ui::{id, Cursor, Id, Ui};
 
@@ -73,7 +74,7 @@ fn fit(widths: &[(f32, f32, u8)], room: f32, more: f32) -> Vec<Shape> {
         shapes.iter().zip(widths).map(width).sum::<f32>() + if shapes.contains(&Shape::Gone) { more } else { 0.0 }
     };
     let mut order: Vec<usize> = (0..widths.len()).collect();
-    order.sort_by_key(|i| std::cmp::Reverse((widths[*i].2, *i)));
+    sorting::sort_by_key(&mut order, |i| std::cmp::Reverse((widths[*i].2, *i)));
     let may_go = order.iter().filter(|i| widths[**i].2 > 0);
     for (i, shape) in order.iter().map(|i| (*i, Shape::Small)).chain(may_go.map(|i| (*i, Shape::Gone))) {
         if needed(&shapes) <= room {

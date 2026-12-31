@@ -12,6 +12,7 @@ use dz_engine::names;
 use crate::gfx::{Align, Canvas, Color, Font, Rect};
 use crate::markup::{Event, Markup};
 use crate::novel;
+use crate::sorting;
 use crate::tree::{kind_of, Kind};
 
 /// In bytes. Larger files are something else.
@@ -164,7 +165,7 @@ fn arranged(mut lines: Vec<Line>) -> (Vec<String>, Vec<u32>, Vec<Moment>) {
     /// Nobody means it if two of them overlap for such a short time.
     const SLOPPY: u32 = 150;
     lines.retain(|l| l.to > l.from && !l.text.is_empty());
-    lines.sort_by_key(|l| l.from);
+    sorting::sort_by_key(&mut lines, |l| l.from);
     for i in 1..lines.len() {
         let next = lines[i].from;
         let line = &mut lines[i - 1];
@@ -499,7 +500,7 @@ fn in_smi(text: &str, declared: Option<&'static str>) -> Vec<Track> {
     let is_only = classes.iter().filter(|c| !c.points.is_empty()).count() == 1;
     let track = |mut class: Class| {
         // The languages may stand one after the other, or together at each moment.
-        class.points.sort_by_key(|(at, _)| *at);
+        sorting::sort_by_key(&mut class.points, |(at, _)| *at);
         let ends = class.points.iter().skip(1).map(|(at, _)| *at).chain(class.points.last().map(|(at, _)| at.saturating_add(5000)));
         let line = |((from, text), to): (&(u32, String), u32)| Line { from: *from, to, text: in_order(&plain(text, false)) };
         let lines = class.points.iter().zip(ends.collect::<Vec<_>>()).map(line).collect();
@@ -552,7 +553,7 @@ pub fn matching(film: &str, names: &[&str]) -> Vec<Match> {
         };
         found.push(((rank, names::sort_key(name)), Match { index, language }));
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
+    sorting::sort_by(&mut found, |a, b| a.0.cmp(&b.0));
     found.into_iter().map(|(_, found)| found).collect()
 }
 

@@ -13,6 +13,7 @@ use crate::drawing::Drawing;
 use crate::loader::step_back;
 use crate::stills;
 use crate::store::{Reach, Store};
+use crate::task::spawn;
 use crate::window::Waker;
 
 /// Pictures tell their size somewhere in here, unless there is a large preview or color profile in front of it.
@@ -42,7 +43,7 @@ impl Measure {
     pub fn start(store: Arc<Store>, pictures: Vec<u32>, urgent: usize, waker: Waker) -> Measure {
         let measure = Measure { found: Arc::default(), is_over: Arc::default(), stop: Arc::default() };
         let (found, stop, finish) = (measure.found.clone(), measure.stop.clone(), Finish(measure.is_over.clone(), waker));
-        std::thread::spawn(move || {
+        spawn(move || {
             let _finish = finish;
             let mut woken = Instant::now();
             for (number, picture) in pictures.into_iter().enumerate() {

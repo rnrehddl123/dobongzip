@@ -8,7 +8,6 @@ use std::ffi::c_void;
 use std::io;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +26,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD
 use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::System::Variant::VT_CLSID;
 
+use crate::chan::{channel, Sender};
 use crate::filminfo::{self, Kind, Track};
 use crate::gfx::{self, Canvas, Color, Image, Pixels, Rect};
 use crate::stream::{stopped, Source};
@@ -203,7 +203,7 @@ impl Bytes {
         let position = Arc::<AtomicU64>::default();
         let (from, place, done) = (source.clone(), position.clone(), counts.clone());
         // Ends together with the stream. Everybody hears of his wish once, whatever has become of it.
-        std::thread::spawn(move || {
+        crate::task::spawn(move || {
             for Wish { to, count, at, result, round } in inbox {
                 let read = round.read(&*from, to as *mut u8, count, at);
                 if let Some(n) = read.as_ref().ok().filter(|n| (**n as usize) < count) {

@@ -6,6 +6,7 @@
 mod app;
 mod archivesearch;
 mod captions;
+mod chan;
 mod chrome;
 mod codec;
 mod columns;
@@ -82,6 +83,7 @@ mod shell;
 #[cfg(debug_assertions)]
 mod shots;
 mod sidebar;
+mod sorting;
 mod start;
 mod stills;
 mod store;

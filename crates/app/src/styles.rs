@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::sorting;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
     /// As the reader likes it: straight on both sides or only on the left.
@@ -405,12 +407,14 @@ impl<T: Clone> Rules<T> {
         found.extend(own.classes.iter().filter_map(|c| self.by_class.get(c)).flatten());
         found.extend(self.by_id.get(&own.id).into_iter().flatten());
         found.retain(|rule| look_for(&self.rules[*rule].selector, own, around) == Found::Yes);
-        found.sort_unstable_by_key(|rule| (self.rules[*rule].weight, *rule));
+        // There are never more than fit, see [`MOST_RULES`].
+        let mut found: Vec<(u32, u32)> = found.into_iter().map(|rule| (self.rules[rule].weight, rule as u32)).collect();
+        found.sort_unstable();
         found.dedup();
         let written = written.map(|block| settings(block, self.meaning)).unwrap_or_default();
         // Together with whether it is the book that says so.
-        let of_rule = |rule: &usize| {
-            let rule = &self.rules[*rule];
+        let of_rule = |(_, rule): &(u32, u32)| {
+            let rule = &self.rules[*rule as usize];
             rule.settings.iter().map(move |s| (s, rule.weight >= OF_BOOKS))
         };
         let all = || found.iter().flat_map(of_rule).chain(written.iter().map(|s| (s, true)));
@@ -578,7 +582,7 @@ fn font_face(block: &str) -> Option<FontFace> {
         }
     }
     sources.retain(|source| ease(source).is_some());
-    sources.sort_by_key(|source| ease(source));
+    sorting::sort_by_key(&mut sources, |source| ease(source));
     family.filter(|_| !sources.is_empty()).map(|family| FontFace { family, bold, italic, sources })
 }
 

@@ -14,6 +14,7 @@ use crate::drawing::{self, Drawing};
 use crate::gfx::EmbeddedFont;
 use crate::loader::{Detail, Source};
 use crate::markup::{self, Element, Event, Markup, Tag};
+use crate::sorting;
 use crate::store::{Bytes, Reach};
 use crate::styles::{self, Align, Display, Extent, Extras, Marker, Sheet, Style, Traits};
 use crate::tree::{self, kind_of};
@@ -759,7 +760,7 @@ fn fonts_of(chapters: &mut [Chapter], files: &Files, sheets: Sheets) -> BookFont
     }
     // If there are too many, those with the least text can be done without. The order does not depend on the threads.
     let mut wanted: Vec<u16> = letters.keys().copied().collect();
-    wanted.sort_unstable_by_key(|font| (std::cmp::Reverse(letters[font].all), written[*font as usize]));
+    sorting::sort_by_key(&mut wanted, |font| (std::cmp::Reverse(letters[font].all), written[*font as usize]));
     let (mut embedded, mut numbers, mut room) = (Vec::new(), HashMap::new(), LARGEST_TOGETHER);
     for font in wanted.into_iter().take(MOST) {
         let read = files.read(written[font as usize]).and_then(|data| EmbeddedFont::read(&data, LARGEST.min(room)).ok());
@@ -1907,7 +1908,7 @@ impl<'a> Builder<'a> {
             r.to = r.to.min(length);
             r.from < r.to
         });
-        text.rubies.sort_by_key(|r| r.from);
+        sorting::sort_by_key(&mut text.rubies, |r| r.from);
         text.bonds = bonds(&text.letters, &wraps);
         text.size = usual_size(&text.runs).unwrap_or(style.size);
         text.runs.retain(|r| r.look != Look { size: text.size, ..Look::PLAIN });

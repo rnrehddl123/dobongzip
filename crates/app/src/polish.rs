@@ -11,6 +11,7 @@ use crate::config::{Amount, Sharpness};
 use crate::decode::Decoded;
 use crate::gfx::Pixels;
 use crate::loader::Detail;
+use crate::sorting;
 
 /// What somebody wants to be done.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,7 +111,7 @@ impl Tones {
     fn common(pages: &[Tones]) -> Tones {
         fn middle(values: impl Iterator<Item = f32>) -> Option<f32> {
             let mut values: Vec<f32> = values.collect();
-            values.sort_by(f32::total_cmp);
+            sorting::sort_by(&mut values, f32::total_cmp);
             values.get(values.len() / 2).copied()
         }
         let papers = || pages.iter().filter_map(|t| t.paper);

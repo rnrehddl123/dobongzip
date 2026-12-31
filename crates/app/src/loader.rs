@@ -16,8 +16,10 @@ use crate::decode::{decode, decode_still, Decoded, ImagingThread};
 use crate::drawing::Drawing;
 use crate::gfx::{self, Canvas, Color, Image, Rect};
 use crate::polish::{Look, Polisher};
+use crate::sorting;
 use crate::stills;
 use crate::store::{Bytes, Listener, Reach, Store};
+use crate::task::spawn;
 use crate::window::Waker;
 
 /// Handing pictures over to the graphics card holds up the window, so the rest waits for the next frame after that.
@@ -428,7 +430,7 @@ impl Loader {
         }));
         for _ in 0..threads.min(cpu_count()).max(1) {
             let shared = shared.clone();
-            std::thread::spawn(move || shared.work());
+            spawn(move || shared.work());
         }
         Loader {
             shared,
@@ -615,7 +617,7 @@ impl Loader {
     fn evict(&mut self) {
         let mut wish = self.wish.take();
         let wished: HashSet<Key> = wish.urgent.iter().chain(&wish.ahead).copied().collect();
-        self.evict_oldest(self.budget * 3 / 4, |key, used, frame| !wished.contains(key) && used + 2 <= frame);
+        self.evict_oldest(self.budget * 3 / 4, &|key, used, frame| !wished.contains(key) && used + 2 <= frame);
         for key in wish.ahead.iter().rev() {
             if self.bytes <= self.budget {
                 break;
@@ -629,10 +631,10 @@ impl Loader {
         self.wish.replace(wish);
     }
 
-    fn evict_oldest(&mut self, most: usize, may_go: impl Fn(&Key, u64, u64) -> bool) {
+    fn evict_oldest(&mut self, most: usize, may_go: &dyn Fn(&Key, u64, u64) -> bool) {
         let mut by_age: Vec<(u64, Key)> = self.pictures.iter().filter_map(|(k, p)| Some((p.as_ref()?.used, *k))).collect();
         by_age.retain(|(used, key)| may_go(key, *used, self.frame));
-        by_age.sort_unstable_by_key(|(used, _)| *used);
+        sorting::sort_by_key(&mut by_age, |(used, _)| *used);
         for (_, key) in by_age {
             if self.bytes <= most {
                 break;
@@ -643,7 +645,7 @@ impl Loader {
 
     /// Lets go of the oldest pictures until the others take up no more than this.
     pub fn trim(&mut self, budget: usize) {
-        self.evict_oldest(budget, |_, _, _| true);
+        self.evict_oldest(budget, &|_, _, _| true);
     }
 
     /// Nobody can see any of it for a while. Goes on with the next [`Loader::want`].

@@ -22,6 +22,7 @@ use crate::containers::{Mender, SILENCE};
 use crate::loopback::Server;
 use crate::portable;
 use crate::stream::{stopped, Source, HEARS_AFTER};
+use crate::task::spawn;
 use crate::window::Waker;
 
 const NAME: &str = "ffmpeg.exe";
@@ -704,7 +705,7 @@ impl Bridge {
             waker,
         });
         let (own, tool, input, about) = (shared.clone(), tool.to_path_buf(), input.clone(), about.clone());
-        std::thread::spawn(move || own.run(&tool, &input, &about, from, may_copy));
+        spawn(move || own.run(&tool, &input, &about, from, may_copy));
         Bridge(shared)
     }
 

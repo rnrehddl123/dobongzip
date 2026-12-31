@@ -69,9 +69,6 @@ const SUBMENUS: [(&str, &[Verb]); 5] = [
     ("DobongZip.Menu.File", &[COMPRESS, ZIP]),
 ];
 
-/// These used to be next to the submenu, in the menu of every archive.
-const FORMER: [&str; 3] = ["DobongZip.Extract", "DobongZip.ExtractDelete", "DobongZip.ExtractTo"];
-
 /// Extensions of archives and books that Windows is told about. Programs in Java are archives as well, but nobody wants
 /// to extract them.
 pub fn archive_extensions() -> impl Iterator<Item = (&'static str, &'static Family)> {
@@ -91,17 +88,12 @@ fn add_verb(lines: &mut Lines, shell: &str, verb: &Verb, exe: &str, com: bool) {
     }
 }
 
-/// Keys that only older versions have written. Explorer goes on showing these entries until somebody deletes them.
-pub fn former_keys() -> impl Iterator<Item = String> {
-    archive_extensions().flat_map(|(extension, _)| FORMER.map(|name| format!(r"{CLASSES}\SystemFileAssociations\.{extension}\shell\{name}")))
-}
-
-/// The keys of the menu that nobody else has anything in, those of older versions as well.
+/// The keys of the menu that nobody else has anything in.
 pub fn own_keys() -> impl Iterator<Item = String> {
     let places = ["*", "Directory", r"SystemFileAssociations\image"].map(str::to_string).into_iter();
     let places = places.chain(archive_extensions().map(|(extension, _)| format!(r"SystemFileAssociations\.{extension}")));
     let submenus = SUBMENUS.iter().map(|(name, _)| format!(r"{CLASSES}\{name}"));
-    [CLASS_KEY.to_string()].into_iter().chain(submenus).chain(places.map(|place| format!(r"{CLASSES}\{place}\shell\{SUBMENU}"))).chain(former_keys())
+    [CLASS_KEY.to_string()].into_iter().chain(submenus).chain(places.map(|place| format!(r"{CLASSES}\{place}\shell\{SUBMENU}")))
 }
 
 /// Everything in the registry that makes up the menu. Without COM, Explorer starts the program once for every file.
@@ -335,7 +327,7 @@ mod tests {
         }
         assert_eq!((submenu(r"SystemFileAssociations\.zip"), submenu(r"SystemFileAssociations\.epub")), ("DobongZip.Menu.Archive", "DobongZip.Menu.Book"));
         assert_eq!(hung.len(), 3 + archive_extensions().count());
-        // Nothing is next to it, in particular none of what used to be there.
+        // Nothing is next to it.
         let is_inside = |key: &str| SUBMENUS.iter().any(|(name, _)| key.starts_with(&format!(r"{CLASSES}\{name}\shell\")));
         for line in lines.0.iter().filter(|l| !l.key.starts_with(CLASS_KEY) && !is_inside(&l.key)) {
             assert!(hung.iter().any(|l| l.key == line.key), "{}", line.key);

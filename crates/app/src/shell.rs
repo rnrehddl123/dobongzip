@@ -32,6 +32,7 @@ use crate::session::{Session, StayAlive};
 use crate::setup::PICTURES;
 use crate::stills;
 use crate::subtitle;
+use crate::task::spawn;
 use crate::tree::{AUDIOS, PAPERS, VIDEOS};
 
 /// "*.zip;*.7z" and so on, for the file dialogs.
@@ -226,7 +227,7 @@ pub use tests::say_alone;
 pub fn show_in_explorer(path: &Path) {
     // The window that asks for this may close right away.
     let (path, alive) = (path.to_path_buf(), StayAlive::new());
-    std::thread::spawn(move || {
+    spawn(move || {
         let _alive = alive;
         let _com = ShellThread::new();
         let is_folder = path.is_dir();

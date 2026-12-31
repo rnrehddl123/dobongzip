@@ -8,6 +8,7 @@ use dz_engine::zipnames;
 
 use crate::epub::{Block, Book, Chapter, Entry, Kind, Look, Run, Spot, Text};
 use crate::markup;
+use crate::sorting;
 use crate::styles::Align;
 
 /// In bytes. A series of three thousand episodes has less.
@@ -462,11 +463,11 @@ fn headings_of(lines: &[Line]) -> BTreeMap<usize, Heading> {
     if found.len() < 3 && plain.len() >= 3 && are_far_apart(&plain, lines) {
         found.extend(plain);
     }
-    found.sort_by_key(|(at, _)| *at);
+    sorting::sort_by_key(&mut found, |(at, _)| *at);
 
     // The larger ones contain the smaller ones, whichever there are.
     let mut ranks: Vec<u8> = found.iter().map(|(_, sign)| sign.rank).collect();
-    ranks.sort_unstable();
+    sorting::sort_by_key(&mut ranks, |rank| *rank);
     ranks.dedup();
     let level = |sign: &Sign| ranks.binary_search(&sign.rank).unwrap_or(0);
     let mut all: Vec<(usize, &Sign, usize)> = found.iter().map(|(at, sign)| (*at, sign, level(sign))).collect();
@@ -480,7 +481,7 @@ fn headings_of(lines: &[Line]) -> BTreeMap<usize, Heading> {
         let beside = [next.checked_sub(1), Some(next)].into_iter().flatten().filter_map(|i| found.get(i));
         all.push((*at, sign, beside.map(|(_, sign)| level(sign)).max().unwrap_or(0)));
     }
-    all.sort_by_key(|(at, ..)| *at);
+    sorting::sort_by_key(&mut all, |(at, ..)| *at);
 
     let mut headings: BTreeMap<usize, Heading> = BTreeMap::new();
     let mut last: Option<(usize, &Sign)> = None;

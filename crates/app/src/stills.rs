@@ -11,7 +11,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,6 +19,7 @@ use dz_engine::{names, util, Control};
 use windows::core::Result;
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
 
+use crate::chan::{channel, RecvTimeoutError};
 use crate::config::Config;
 use crate::decode::{decode, decode_exactly, reserve, scale_for, size_of, Decoded};
 use crate::drawing::Drawing;
@@ -30,6 +30,7 @@ use crate::loader::Detail;
 use crate::loopback::Server;
 use crate::store::Bytes;
 use crate::stream::{Source, HEARS_AFTER};
+use crate::task::spawn;
 
 /// Names of the files that ffmpeg may be asked about.
 pub const ENDINGS: [&str; 13] = ["psd", "tga", "exr", "hdr", "qoi", "jp2", "ppm", "pgm", "pbm", "avif", "heic", "heif", "hif"];
@@ -251,20 +252,21 @@ fn convert(tool: &Path, data: &Bytes, still: &Still, target: Option<(u32, u32)>,
     if let Some(mut input) = worker.child.stdin.take() {
         let data = data.clone();
         // Ends as soon as nobody reads it any more.
-        std::thread::spawn(move || _ = input.write_all(&data));
+        spawn(move || _ = input.write_all(&data));
     }
-    let listener = std::thread::spawn(move || {
+    let (tell, heard) = channel();
+    spawn(move || {
         let (mut said, mut part, mut complaints) = (Vec::new(), [0; 4096], complaints);
         // It would stand still if nobody listened to all of it.
         while let Some(n) = complaints.read(&mut part).ok().filter(|n| *n > 0) {
             said.extend_from_slice(&part[..n.min(MOST_SAID.saturating_sub(said.len()))]);
         }
-        said
+        let _ = tell.send(said);
     });
     let (width, height) = target.unwrap_or(still.size);
     let most = width as u64 * height as u64 * 4 + MOST_NOTES;
     let (sender, receiver) = channel();
-    std::thread::spawn(move || {
+    spawn(move || {
         let mut all = Vec::new();
         let is_whole = all.try_reserve((most - MOST_NOTES) as usize).is_ok() && output.take(most).read_to_end(&mut all).is_ok();
         let _ = sender.send(is_whole.then_some(all));
@@ -282,7 +284,7 @@ fn convert(tool: &Path, data: &Bytes, still: &Still, target: Option<(u32, u32)>,
         }
     };
     drop(worker);
-    let said = listener.join().unwrap_or_default();
+    let said = heard.recv().unwrap_or_default();
     (still.form != Form::Boxes || has_seen_all(&String::from_utf8_lossy(&said), still.size)).then_some(all).filter(|all| !all.is_empty())
 }
 

@@ -1,12 +1,15 @@
 //! Background work whose result arrives with a later frame.
 //!
 //! Type-erased internally so every call site shares one thread wrapper and one completion slot instead of
-//! monomorphizing a full `std::sync::mpmc` channel and `std::thread::spawn` trampoline per return type.
+//! monomorphizing a full `std::sync::mpmc` channel and `std::thread::spawn` trampoline per return type. Threads that hand nothing over
+//! are started by [`spawn`] for the same reason, and those that go on telling something use the channels of `chan.rs`.
 
 use std::any::Any;
+use std::io;
 use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use crate::window::Waker;
 
@@ -26,10 +29,25 @@ pub struct Task<T>(Slot, PhantomData<fn() -> T>);
 #[derive(Debug, PartialEq, Eq)]
 pub struct Crashed;
 
+/// The same as `std::thread::spawn`, with one copy of it for everybody.
+pub fn spawn(work: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    try_spawn(work).expect("failed to spawn thread")
+}
+
+/// An error if Windows does not give this program another thread.
+pub fn try_spawn(work: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    spawn_erased(Box::new(work))
+}
+
+#[inline(never)]
+fn spawn_erased(work: Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().spawn(work)
+}
+
 fn start_erased(waker: Waker, work: Box<dyn FnOnce() -> Boxed + Send>) -> Slot {
     let slot: Slot = Arc::new((Mutex::new(State::Running), Condvar::new()));
     let own = slot.clone();
-    std::thread::spawn(move || {
+    spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(work)).ok();
         *own.0.lock().unwrap_or_else(PoisonError::into_inner) = State::Ready(result);
         own.1.notify_all();

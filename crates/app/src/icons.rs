@@ -2,7 +2,6 @@
 //! because the first ones can take a while.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver, Sender};
 
 use dz_engine::lang::Text;
 use dz_engine::names;
@@ -13,7 +12,9 @@ use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
+use crate::chan::{channel, Receiver, Sender};
 use crate::gfx::{icon_pixels, shape, Align, Canvas, Color, Font, Image, Pixels, Rect};
+use crate::task::spawn;
 use crate::theme::{icon, Theme};
 use crate::tree::{kind_of, Kind};
 use crate::ui::Ui;
@@ -242,7 +243,7 @@ impl Icons {
     pub fn new(waker: Waker) -> Icons {
         let (requests, incoming) = channel::<Key>();
         let (outgoing, results) = channel();
-        std::thread::spawn(move || {
+        spawn(move || {
             let _apartment = Apartment::new();
             for key in incoming {
                 let pixels = load(&key.0, key.1).ok();

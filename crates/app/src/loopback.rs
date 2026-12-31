@@ -15,6 +15,7 @@ use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_
 use windows::Win32::System::IO::CancelIoEx;
 
 use crate::stream::{stopped, Source};
+use crate::task::spawn;
 
 pub struct Server {
     shared: Arc<Shared>,
@@ -76,14 +77,14 @@ impl Server {
             failures: AtomicU64::new(0),
         });
         let own = shared.clone();
-        let listener = std::thread::spawn(move || {
+        let listener = spawn(move || {
             for guest in door.incoming() {
                 if own.stop.load(Ordering::Acquire) {
                     break;
                 }
                 let Some(guest) = guest.ok().and_then(|guest| own.let_in(guest)) else { continue };
                 let shared = own.clone();
-                std::thread::spawn(move || shared.welcome(&guest));
+                spawn(move || shared.welcome(&guest));
             }
         });
         Ok(Server { shared, port, listener: Some(listener) })

@@ -25,6 +25,7 @@ use crate::icons::{icon_number, APP_ICON};
 use crate::portable;
 use crate::registry::{self, Found, Saved};
 use crate::shell::{self, ShellThread};
+use crate::task::spawn;
 use crate::tree::PAPERS;
 use crate::update;
 
@@ -164,15 +165,12 @@ fn register(exe: &Path, version: &str, menu: bool) -> bool {
     good & write_menu(exe, menu)
 }
 
-/// Takes the menu away, and with it what only older versions have written.
 fn erase_menu(exe: &Path) {
-    // Comes first: the keys above these go below, if they are empty by then.
-    explorer::former_keys().for_each(|key| registry::delete_tree(&key));
     menu_lines(exe, true).erase();
 }
 
 fn write_menu(exe: &Path, on: bool) -> bool {
-    // Older entries may have to go in both cases.
+    // In both cases, because there is less to write without COM than there may be already.
     erase_menu(exe);
     !on || menu_lines(exe, explorer_sees_classes()).write()
 }
@@ -443,7 +441,7 @@ fn remove_link(at: &Path, exe: &Path) {
 
 /// Old versions that were still running when they were replaced, and new ones that have done their work.
 pub fn clean_up_old() {
-    std::thread::spawn(|| {
+    spawn(|| {
         update::clean_up();
         if portable::is_on() {
             return portable::clean_up();
@@ -945,80 +943,11 @@ pub(crate) mod tests {
         });
     }
 
-    /// Archives used to have entries of their own next to the submenu.
-    #[test]
-    fn former_entries_go_with_an_update() {
-        let folder = temp("former");
-        let exe = folder.join(EXE);
-        fs::write(&exe, "").unwrap();
-        with_own_registry(|all| {
-            let shell = |extension: &str| format!(r"Software\Classes\SystemFileAssociations\.{extension}\shell");
-            // What other programs have written. The upper two levels stay in any case.
-            registry::write_string(&format!(r"{}\Other.Extract", shell("zip")), "MUIVerb", "다른 것");
-            registry::write_string(REGISTERED, "Other", "x");
-            registry::write_string(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Other", "DisplayName", "Other");
-            let before = all();
-            assert!(register(&exe, VERSION, true));
-            let fresh = all();
-            let write_former = || {
-                for extension in ["zip", "7z", "rar", "001"] {
-                    for (name, command) in [("Extract", "x"), ("ExtractDelete", "x --delete"), ("ExtractTo", "xto")] {
-                        let key = format!(r"{}\DobongZip.{name}", shell(extension));
-                        for value in ["MUIVerb", "Icon", "MultiSelectModel"] {
-                            registry::write_string(&key, value, "x");
-                        }
-                        registry::write_string(&format!(r"{key}\command"), "", &format!("\"{}\" {command} \"%1\"", exe.display()));
-                        registry::write_string(&format!(r"{key}\command"), "DelegateExecute", "x");
-                    }
-                }
-            };
-
-            // An update that keeps the menu.
-            write_former();
-            assert_eq!(children(&shell("7z")), ["DobongZip.Extract", "DobongZip.ExtractDelete", "DobongZip.ExtractTo", "DobongZip.Menu"]);
-            assert!(register(&exe, VERSION, true));
-            assert_eq!(all(), fresh);
-            assert_eq!(children(&shell("7z")), ["DobongZip.Menu"]);
-            assert_eq!(children(&shell("epub")), ["DobongZip.Menu"]);
-            assert_eq!(children(&shell("zip")), ["DobongZip.Menu", "Other.Extract"]);
-            // Explorer shows them in this order.
-            assert_eq!(
-                children(r"Software\Classes\DobongZip.Menu.Archive\shell"),
-                ["0aExtract", "0bExtractTo", "0cExtractDelete", "1Open", "2Look", "3Compress", "4Zip", "5Test"].map(|name| format!("DobongZip.{name}"))
-            );
-
-            // An update without the menu.
-            write_former();
-            assert!(register(&exe, VERSION, false) && !has_menu());
-            assert_eq!(children(&shell("zip")), ["Other.Extract"]);
-            assert!(!registry::key_exists(&shell("7z")));
-
-            // The switch in the settings, and removing the program.
-            write_former();
-            assert!(write_menu(&exe, true));
-            assert_eq!(all(), fresh);
-            write_former();
-            unregister(&exe);
-            assert_eq!(all(), before);
-        });
-        fs::remove_dir_all(folder).unwrap();
-    }
-
-    /// What 1.9.0 has written, with two entries next to the submenu. The number is one that this program never has.
-    fn write_former(exe: &Path) {
+    /// What another version has written, with fewer entries in the submenu. The number is one that this program never has.
+    fn write_other(exe: &Path) {
         assert!(register(exe, "0.9", true));
         for name in ["0aExtract", "0bExtractTo", "0cExtractDelete"] {
             registry::delete_tree(&format!(r"Software\Classes\DobongZip.Menu.Archive\shell\DobongZip.{name}"));
-        }
-        for (extension, _) in explorer::archive_extensions().filter(|(_, family)| family.key != "book") {
-            for (name, command) in [("Extract", "x"), ("ExtractDelete", "x --delete")] {
-                let key = format!(r"Software\Classes\SystemFileAssociations\.{extension}\shell\DobongZip.{name}");
-                for value in ["MUIVerb", "Icon", "MultiSelectModel"] {
-                    registry::write_string(&key, value, "x");
-                }
-                registry::write_string(&format!(r"{key}\command"), "", &format!("\"{}\" {command} \"%1\"", exe.display()));
-                registry::write_string(&format!(r"{key}\command"), "DelegateExecute", "x");
-            }
         }
     }
 
@@ -1033,7 +962,7 @@ pub(crate) mod tests {
             registry::write_string(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Other", "DisplayName", "Other");
             registry::write_string(r"Software\Classes\Other", "", "x");
             let bare = all();
-            write_former(&exe);
+            write_other(&exe);
             let old = all();
             assert_eq!(children(r"Software\Classes\DobongZip.Menu.Archive\shell"), ["1Open", "2Look", "3Compress", "4Zip", "5Test"].map(|name| format!("DobongZip.{name}")));
             assert!(!installed().unwrap().is_alike());
@@ -1066,7 +995,11 @@ pub(crate) mod tests {
             // One that works, and then the menu is up to this program.
             put_in_place(&own, &folder, true, register, || panic!()).unwrap();
             let fresh = all();
-            assert!(!fresh.keys().any(|key| key.contains(r"\DobongZip.Extract")));
+            // Explorer shows them in this order.
+            assert_eq!(
+                children(r"Software\Classes\DobongZip.Menu.Archive\shell"),
+                ["0aExtract", "0bExtractTo", "0cExtractDelete", "1Open", "2Look", "3Compress", "4Zip", "5Test"].map(|name| format!("DobongZip.{name}"))
+            );
             set_menu_from(&own, false);
             assert!(!has_menu());
             set_menu_from(&own, true);
@@ -1075,7 +1008,7 @@ pub(crate) mod tests {
 
             // This one can also remove the older one without leaving anything behind.
             unregister(&exe);
-            write_former(&exe);
+            write_other(&exe);
             unregister(&exe);
             assert_eq!(all(), bare);
         });
@@ -1123,7 +1056,7 @@ pub(crate) mod tests {
             }
 
             // Another version has been installed while a window was open.
-            write_former(&exe);
+            write_other(&exe);
             let old = all();
             assert!(!installed().unwrap().is_like(&exe));
             set_menu_from(&exe, false);
@@ -1142,7 +1075,7 @@ pub(crate) mod tests {
         fs::write(&exe, "old").unwrap();
         fs::write(&own, "new").unwrap();
         with_own_registry(|all| {
-            write_former(&exe);
+            write_other(&exe);
             let old = all();
             let keys = [
                 UNINSTALL,
@@ -1151,7 +1084,7 @@ pub(crate) mod tests {
                 r"Software\Classes\DobongZip.Menu.Archive",
                 r"Software\Classes\DobongZip.Menu.Archive\shell",
                 r"Software\Classes\DobongZip.Menu.Archive\shell\DobongZip.1Open\command",
-                r"Software\Classes\SystemFileAssociations\.zip\shell\DobongZip.Extract",
+                r"Software\Classes\SystemFileAssociations\.zip\shell\DobongZip.Menu",
             ];
             for key in keys {
                 refuse(Deed::Read, key, 1);
@@ -1177,7 +1110,7 @@ pub(crate) mod tests {
         fs::write(&exe, "old").unwrap();
         fs::write(&own, "new").unwrap();
         with_own_registry(|all| {
-            write_former(&exe);
+            write_other(&exe);
             let old = all();
             let is_old_program = || fs::read(&exe).unwrap() == b"old" && fs::read_dir(&home).unwrap().count() == 1;
             // The menu is written even if something before it has failed.
@@ -1222,7 +1155,7 @@ pub(crate) mod tests {
             registry::write_string(REGISTERED, "Other", "x");
             for missing in ["DisplayVersion", "InstallLocation", "both", "all of the key", "everything"] {
                 fs::write(&exe, "old").unwrap();
-                write_former(&exe);
+                write_other(&exe);
                 match missing {
                     "both" => ["DisplayVersion", "InstallLocation"].iter().for_each(|name| registry::delete_value(UNINSTALL, name)),
                     "all of the key" => registry::delete_tree(UNINSTALL),
@@ -1260,7 +1193,7 @@ pub(crate) mod tests {
         fs::write(&exe, "old").unwrap();
         fs::write(&own, "new").unwrap();
         with_own_registry(|all| {
-            write_former(&exe);
+            write_other(&exe);
             for is_whole in [true, false] {
                 if !is_whole {
                     registry::delete_value(UNINSTALL, "DisplayVersion");

@@ -14,6 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_numerics::Matrix4x4;
 
 use crate::app::BAR as HEAD;
+use crate::chan::channel;
 use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watch, BAR, FOOT, PAUSE};
 use crate::codec::{self, Missing};
 use crate::comic::{self, Keys, Volumes};
@@ -41,7 +42,7 @@ use crate::tree::{is_in_cloud, kind_of, Kind};
 use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Ui};
 use crate::update::{self, Progress};
 use crate::window::Waker;
-use crate::{ffmpeg, keep, polish, prompts, shell, stills};
+use crate::{ffmpeg, keep, polish, prompts, shell, sorting, stills};
 
 const THUMB_GAP: f32 = 6.0;
 const WHOLE: Rect = Rect::new(0.0, 0.0, 1.0, 1.0);
@@ -90,7 +91,7 @@ fn arrange<T>(entries: &mut [T], order: Order, date: impl Fn(&T) -> u64) {
         Order::Newest => true,
         Order::Oldest => false,
     };
-    entries.sort_by_key(|e| {
+    sorting::sort_by_key(entries, |e| {
         let value = date(e);
         if newest { u64::MAX - value } else { value }
     });
@@ -900,7 +901,7 @@ impl Show {
         // With the wide pages, the others are paired right at once, before any of them has been read again. If there are too
         // many of them, those that somebody has moved come first, because nothing else would bring them back.
         let mut alone: Vec<usize> = (0..=last).filter(|p| self.alone.contains(p) || self.is_wide(*p)).collect();
-        alone.sort_by_key(|p| (self.is_wide(*p), self.size(*p).is_none()));
+        sorting::sort_by_key(&mut alone, |p| (self.is_wide(*p), self.size(*p).is_none()));
         alone.truncate(MOST_ALONE);
         alone.sort_unstable();
         let read = match self.at {
@@ -1624,7 +1625,7 @@ impl Show {
             wanted.extend(self.at.saturating_sub(reach)..(self.at + reach).min(count));
             // What takes a program of its own is not made before it can be seen.
             wanted.retain(|p| p.abs_diff(self.at) <= reach / 2 + 1 || !stills::is_costly(&self.album.entries[*p].name));
-            wanted.sort_by_key(|p| p.abs_diff(self.at));
+            sorting::sort_by_key(&mut wanted, |p| p.abs_diff(self.at));
         }
         if self.pairs && self.is_handy && self.measured {
             // Only what does not tell its size is left by now. What is about to be read comes first.
@@ -2737,7 +2738,7 @@ impl Show {
         let (store, id, waker) = (self.album.store.clone(), entry.id, self.waker);
         match command {
             command::SAVE => {
-                let (sender, receiver) = std::sync::mpsc::channel();
+                let (sender, receiver) = channel();
                 let alive = StayAlive::new();
                 let task = Task::start(waker, move || {
                     let _alive = alive;
@@ -2764,7 +2765,7 @@ impl Show {
                 self.task = Some(task);
             }
             command::KEEP => {
-                let (sender, receiver) = std::sync::mpsc::channel();
+                let (sender, receiver) = channel();
                 let (path, alive) = (self.path(self.at), StayAlive::new());
                 self.task = Some(Task::start(waker, move || {
                     let _alive = alive;
@@ -3297,7 +3298,7 @@ impl Show {
         // It may have been turned before, and [`Show::crop`] is empty as long as its frame is drawn.
         let pose = session.pose().after(self.turn(self.at));
         let (rect, format, tool, alive) = (session.rect(), session.format, crop.tool.clone(), StayAlive::new());
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = channel();
         if saves {
             if let Some(path) = self.path(self.at) {
                 // The listing does not know of the new one.

@@ -27,6 +27,7 @@ use crate::config::{Config, NewFolder, SameNames};
 use crate::opening::{open_with, Desk, Passwords};
 use crate::place;
 use crate::session::Unfinished;
+use crate::task::spawn;
 use crate::tree::{kind_of, Kind};
 use crate::window::Waker;
 
@@ -398,7 +399,7 @@ impl Job {
         });
         let (own, half_done) = (job.clone(), job.clone());
         let unfinished = Unfinished::new(move || half_done.cancel());
-        std::thread::spawn(move || {
+        spawn(move || {
             let _unfinished = unfinished;
             let _gentle = own.config.gentle.then(Gentle::new);
             let begun = Instant::now();

@@ -10,6 +10,8 @@ use dz_engine::streams::lock;
 use windows::core::HSTRING;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 
+use crate::task::try_spawn;
+
 /// Another computer in the same house answers much faster, and nobody takes this for a program that hangs.
 const PATIENCE: Duration = Duration::from_millis(400);
 
@@ -81,7 +83,7 @@ impl Asked {
             *lock(&own.answer) = Some(found);
             own.arrived.notify_all();
         };
-        std::thread::Builder::new().spawn(work).ok()?;
+        try_spawn(work).ok()?;
         open.push(question.clone());
         Some(question)
     }
@@ -92,9 +94,10 @@ mod tests {
     use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::channel;
 
     use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+
+    use crate::chan::channel;
 
     /// Longer than any test takes, but not forever if something is wrong.
     const LONG: Duration = Duration::from_secs(30);

@@ -1,7 +1,6 @@
 //! PDF files. Windows itself can draw their pages, so this program does not have to understand any of it.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -12,10 +11,12 @@ use windows::Storage::Streams::{FileOpenDisposition, FileRandomAccessStream};
 use windows::Storage::{FileAccessMode, StorageOpenOptions};
 use windows::Win32::Foundation::ERROR_WRONG_PASSWORD;
 
+use crate::chan::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use crate::decode::{drawn, Decoded, ImagingThread};
 use crate::gfx::{self, Pixels};
 use crate::loader::Detail;
 use crate::session::{Session, StayAlive};
+use crate::task::spawn;
 
 /// Why a file could not be opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +118,7 @@ impl Pdf {
         let (hand_over, taken) = channel::<Session>();
         // Whatever draws has to be gone before the program ends.
         let alive = StayAlive::new();
-        std::thread::spawn(move || {
+        spawn(move || {
             let _alive = alive;
             let _imaging = ImagingThread::new();
             let opened = load(&path, password.as_deref()).and_then(|document| Ok((sizes(&document)?, document)));

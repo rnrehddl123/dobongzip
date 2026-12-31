@@ -13,8 +13,10 @@ use std::time::Duration;
 use dz_engine::streams::lock;
 use dz_engine::{util, Archive, ArchiveInfo, Control};
 
+use crate::chan::sync_channel;
 use crate::pdf::Pdf;
 use crate::stills::Help;
+use crate::task::spawn;
 use crate::tree;
 
 /// Larger files are not treated as pictures.
@@ -287,7 +289,7 @@ impl Store {
             state.queue.push_back(*block);
             if !std::mem::replace(&mut state.reading, true) {
                 let inner = self.0.clone();
-                std::thread::spawn(move || {
+                spawn(move || {
                     if let Inner::Archive(shelf) = &*inner {
                         shelf.read_blocks();
                     }
@@ -427,7 +429,7 @@ impl Shelf {
             let pictures = &solid.blocks[&block];
             if let Some(archive) = &archive {
                 // The callback must not borrow from here, so collect through a channel.
-                let (sender, receiver) = std::sync::mpsc::sync_channel::<(u32, Option<Vec<u8>>)>(2);
+                let (sender, receiver) = sync_channel::<(u32, Option<Vec<u8>>)>(2);
                 std::thread::scope(|scope| {
                     scope.spawn(|| receiver.into_iter().for_each(|(picture, data)| solid.keep(picture, data)));
                     let _ = archive.read_each(pictures, LARGEST, self.control.clone(), move |picture, data| {

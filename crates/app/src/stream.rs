@@ -70,7 +70,7 @@ impl MediaStream {
         let expected = info.items.iter().find(|i| i.index == index).and_then(|i| i.size);
         let unpacking = Arc::new(Unpacking::new(expected, room(limit, util::memory().1), crate::portable::temp()));
         let (worker, info) = (unpacking.clone(), info.clone());
-        std::thread::spawn(move || worker.run(&info, index, password));
+        crate::task::spawn(move || worker.run(&info, index, password));
         MediaStream(Kind::Unpacking(unpacking))
     }
 

@@ -13,6 +13,7 @@ use crate::gfx::Rect;
 use crate::loader::Detail;
 use crate::styles::{Align, Extent, PIXELS};
 use crate::typeset::{Manner, Setting};
+use crate::task::spawn;
 use crate::window::Waker;
 
 /// How a book is to be set. Every change means dividing it anew.
@@ -435,7 +436,7 @@ impl Press {
         let shared = Arc::new(Shared { book, files, order, changed: Condvar::new(), finished, arrived: Condvar::new(), waker });
         for _ in 0..threads {
             let own = shared.clone();
-            std::thread::spawn(move || {
+            spawn(move || {
                 let _imaging = ImagingThread::new();
                 own.work();
             });
