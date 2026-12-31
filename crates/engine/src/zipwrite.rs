@@ -50,6 +50,11 @@ const FASTEST: u32 = 1;
 const SLOWEST: u32 = 9;
 /// Small files are handed out together, because most of them are done in no time.
 const BATCH: usize = 32;
+/// So many read small files at once from a disk that has to move its head. While one waits for the disk or for a virus scanner, which looks
+/// into every file as it is opened, the others get on. Large files are still read by one alone.
+const HEAD_READERS: usize = 4;
+/// So many read at once from another computer, however many processors there are here. This is a careful guess that has yet to be measured.
+const REMOTE_READERS: usize = 4;
 /// Every compressor needs a few megabytes for itself, besides the pieces that it works on.
 const WORKER_MEMORY: u64 = 32 << 20;
 
@@ -66,8 +71,15 @@ pub(crate) struct Settings {
     /// Encrypts all files. It has to be one without a [`crate::create::PasswordProblem`].
     pub password: Option<String>,
     pub threads: usize,
-    /// The files are on a disk that has to move its head for each of them.
+    /// The files are on a disk that has to move its head for each of them, so large ones are read one after the other.
     pub one_reader: bool,
+    /// How many may read at the same time, see [`readers_for`].
+    pub readers: usize,
+}
+
+/// How many may read at the same time from where the files are. If they are in several places, the slowest one decides.
+pub(crate) fn readers_for(has_head: bool, is_remote: bool) -> usize {
+    [(has_head, HEAD_READERS), (is_remote, REMOTE_READERS)].into_iter().filter(|(is_there, _)| *is_there).map(|(_, most)| most).min().unwrap_or(usize::MAX)
 }
 
 impl Settings {
@@ -112,6 +124,7 @@ pub(crate) fn write(sources: &[&Source], settings: &Settings, output: &mut dyn O
         state: Mutex::default(),
         changed: Condvar::new(),
         failure: Failure::default(),
+        seats: Seats::new(settings.readers),
     };
     let mut archive = Archive {
         output: Buffered { output, data: Vec::new(), start: 0 },
@@ -148,6 +161,51 @@ struct Job<'a> {
     state: Mutex<State>,
     changed: Condvar,
     failure: Failure,
+    seats: Seats,
+}
+
+/// Lets only so many read at the same time. Nobody waits for anything else while having a seat.
+struct Seats {
+    all: usize,
+    free: Mutex<usize>,
+    left: Condvar,
+}
+
+struct Seat<'a> {
+    seats: &'a Seats,
+    count: usize,
+}
+
+impl Seats {
+    fn new(all: usize) -> Seats {
+        let all = all.max(1);
+        Seats { all, free: Mutex::new(all), left: Condvar::new() }
+    }
+
+    fn one(&self) -> Seat<'_> {
+        self.take(1)
+    }
+
+    /// Nobody else reads until this one is given back.
+    fn every(&self) -> Seat<'_> {
+        self.take(self.all)
+    }
+
+    fn take(&self, count: usize) -> Seat<'_> {
+        let mut free = lock(&self.free);
+        while *free < count {
+            free = self.left.wait(free).unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= count;
+        Seat { seats: self, count }
+    }
+}
+
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        *lock(&self.seats.free) += self.count;
+        self.seats.left.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -225,9 +283,8 @@ fn part_of(pieces: &[Arc<Vec<u8>>], offset: u64, most: usize) -> Vec<u8> {
 
 enum Work<'a> {
     Batch(Range<usize>),
-    /// What was read already while it was this one's turn.
-    Loaded(Vec<Loaded<'a>>),
     Unreadable(Problem),
+    /// With the data if it was read already while it was this one's turn.
     Chunk(Arc<Large<'a>>, u64, Option<Arc<Vec<u8>>>),
 }
 
@@ -305,7 +362,7 @@ impl<'a> Job<'a> {
     }
 
     fn work(&self) -> Result<()> {
-        let mut packer = Packer::new(self.settings, &self.progress.control);
+        let mut packer = Packer { seats: Some(&self.seats), ..Packer::new(self.settings, &self.progress.control) };
         while let Some((number, work)) = self.next()? {
             self.run(work, &mut packer, &mut |parts, is_last| Ok(self.deliver(number, parts, is_last)))?;
         }
@@ -314,7 +371,7 @@ impl<'a> Job<'a> {
 
     /// For a single thread, or when Windows does not give any others.
     fn work_alone(&self, archive: &mut Archive) -> Result<()> {
-        let mut packer = Packer::new(self.settings, &self.progress.control);
+        let mut packer = Packer { seats: Some(&self.seats), ..Packer::new(self.settings, &self.progress.control) };
         while let Some((_, work)) = self.next()? {
             self.run(work, &mut packer, &mut |parts, _| archive.add(parts).map(|_| true))?;
             lock(&self.state).collected += 1;
@@ -380,20 +437,14 @@ impl<'a> Job<'a> {
         }
         drop(state);
         let mut work = self.take(&mut feed);
-        // As long as this one holds on to the feed, nobody else reads anything.
-        if self.settings.one_reader {
-            work = match work {
-                Work::Batch(range) => Work::Loaded(self.load(range)?),
-                Work::Chunk(large, number, _) => {
-                    let Opened { source, size, .. } = &large.opened;
-                    if number == 0 && *size <= AT_ONCE && self.settings.auto && self.settings.is_tried(&source.name, *size) {
-                        large.read_at_once()?;
-                    }
-                    let data = large.read(number)?;
-                    Work::Chunk(large, number, Some(data))
-                }
-                other => other,
-            };
+        // As long as this one holds on to the feed and to every seat, nobody else reads anything.
+        if let (true, Work::Chunk(large, number, data)) = (self.settings.one_reader, &mut work) {
+            let _seats = self.seats.every();
+            let Opened { source, size, .. } = &large.opened;
+            if *number == 0 && *size <= AT_ONCE && self.settings.auto && self.settings.is_tried(&source.name, *size) {
+                large.read_at_once()?;
+            }
+            *data = Some(large.read(*number)?);
         }
         let number = feed.handed_out;
         feed.handed_out += 1;
@@ -405,6 +456,7 @@ impl<'a> Job<'a> {
             Some(next) => next,
             None if self.sources[feed.at].size > CHUNK as u64 => {
                 feed.at += 1;
+                let _seat = self.seats.one();
                 match self.open(feed.at - 1) {
                     Ok(opened) => (Arc::new(Large { opened, choice: OnceLock::new(), ends: Mutex::default(), pieces: OnceLock::new() }), 0),
                     Err(problem) => return Work::Unreadable(problem),
@@ -439,7 +491,7 @@ impl<'a> Job<'a> {
             let meta = file.metadata()?;
             let Stamp { created, accessed, modified, .. } = Stamp::of(&meta);
             let times = Times { created, accessed, modified };
-            let opened = Opened { index, source, size: meta.len(), identity: Identity::of_file(&file).ok(), times, watch: Arc::new(Watch::new(&meta)), file };
+            let opened = Opened { index, source, size: meta.len(), identity: Identity::of_known(&file, &meta).ok(), times, watch: Arc::new(Watch::new(&meta)), file };
             identity::meanwhile(&source.path);
             Ok(opened)
         });
@@ -457,6 +509,7 @@ impl<'a> Job<'a> {
     }
 
     fn load(&self, range: Range<usize>) -> Result<Vec<Loaded<'a>>> {
+        let _seat = self.seats.one();
         let load = |index: usize| {
             if self.sources[index].is_dir {
                 return Ok(Loaded::Folder(index));
@@ -481,10 +534,15 @@ impl<'a> Job<'a> {
         let done = |bytes: usize| self.progress.done.fetch_add(bytes as u64, Ordering::Relaxed);
         let loaded = match work {
             Work::Batch(range) => self.load(range)?,
-            Work::Loaded(loaded) => loaded,
             Work::Unreadable(problem) => vec![Loaded::Unreadable(problem)],
             Work::Chunk(large, number, data) => {
-                let data = data.map_or_else(|| large.read(number), Ok)?;
+                let data = match data {
+                    Some(data) => data,
+                    None => {
+                        let _seat = self.seats.one();
+                        large.read(number)?
+                    }
+                };
                 if number == 0 {
                     let _ = large.choice.set(packer.is_worth_it(&large.opened, &data, large.pieces.get().map(Vec::as_slice))?);
                     self.tell();
@@ -594,6 +652,8 @@ struct Packer<'a> {
     scout: Option<ICompressCoder>,
     /// The same for the codec, with room for what comes out of it.
     deflater: Option<(Deflater, Vec<u8>)>,
+    /// For looking into the middle and the end of a file.
+    seats: Option<&'a Seats>,
 }
 
 /// The level of the codec for one of 7-Zip. Its first one is hardly faster than the second, and what comes out of it is much
@@ -609,7 +669,7 @@ fn codec_level(level: u32) -> i32 {
 
 impl<'a> Packer<'a> {
     fn new(settings: &'a Settings, control: &'a Arc<Control>) -> Self {
-        Packer { settings, control, encoder: None, scout: None, deflater: None }
+        Packer { settings, control, encoder: None, scout: None, deflater: None, seats: None }
     }
 
     /// How large the result may be for a file of this size.
@@ -652,7 +712,13 @@ impl<'a> Packer<'a> {
             let (data, range) = if offset == 0 || offset + PART as u64 <= first.len() as u64 {
                 (first.clone(), offset as usize..first.len().min(offset as usize + PART))
             } else {
-                let data = pieces.map_or_else(|| opened.read(offset, PART), |pieces| Ok(Arc::new(part_of(pieces, offset, PART))))?;
+                let data = match pieces {
+                    Some(pieces) => Arc::new(part_of(pieces, offset, PART)),
+                    None => {
+                        let _seat = self.seats.map(Seats::one);
+                        opened.read(offset, PART)?
+                    }
+                };
                 let len = data.len();
                 (data, 0..len)
             };
@@ -1346,7 +1412,7 @@ mod tests {
     }
 
     fn settings(level: u32, auto: bool, threads: usize) -> Settings {
-        Settings { level, codec: crate::codec::tests::get(), word_size: None, auto, all_times: false, password: None, threads, one_reader: false }
+        Settings { level, codec: crate::codec::tests::get(), word_size: None, auto, all_times: false, password: None, threads, one_reader: false, readers: 2 }
     }
 
     fn noise(len: usize, seed: u64) -> Vec<u8> {
@@ -1832,6 +1898,31 @@ mod tests {
                 assert!(is_with || locked.len() == open.len() + files.len() * (Cipher::OVERHEAD as usize + 2 * 11), "{level}");
                 check_with(&dir, &locked, Some(PASSWORD), &expected);
             }
+        }
+    }
+
+    #[test]
+    fn only_so_many_read_at_once() {
+        assert_eq!([(false, false), (true, false), (false, true)].map(|(has_head, is_remote)| readers_for(has_head, is_remote)), [usize::MAX, HEAD_READERS, REMOTE_READERS]);
+        assert_eq!(readers_for(true, true), HEAD_READERS.min(REMOTE_READERS));
+        for all in [0, 1, 3, usize::MAX] {
+            let (seats, reading) = (Seats::new(all), AtomicUsize::new(0));
+            std::thread::scope(|scope| {
+                for thread in 0..12 {
+                    let (seats, reading) = (&seats, &reading);
+                    scope.spawn(move || {
+                        for round in 0..200 {
+                            let is_alone = (thread + round) % 5 == 0;
+                            let _seat = if is_alone { seats.every() } else { seats.one() };
+                            let now = reading.fetch_add(1, Ordering::SeqCst) + 1;
+                            std::thread::yield_now();
+                            assert!(now <= if is_alone { 1 } else { all.max(1) });
+                            reading.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            assert_eq!(*lock(&seats.free), all.max(1));
         }
     }
 

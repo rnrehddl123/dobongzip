@@ -2,7 +2,7 @@
 //! moment to the next, and two paths can lead to the same one.
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,8 +40,12 @@ impl Identity {
     }
 
     pub fn of_file(file: &File) -> io::Result<Identity> {
-        let meta = file.metadata()?;
-        Ok(Identity { id: id_of(file)?, size: meta.len(), modified: Stamp::of(&meta).modified })
+        Identity::of_known(file, &file.metadata()?)
+    }
+
+    /// The same for whoever has just asked that file for its length and times. On a server, every question takes its time.
+    pub fn of_known(file: &File, meta: &Metadata) -> io::Result<Identity> {
+        Ok(Identity { id: id_of(file)?, size: meta.len(), modified: Stamp::of(meta).modified })
     }
 }
 

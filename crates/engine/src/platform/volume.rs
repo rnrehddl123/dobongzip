@@ -6,11 +6,12 @@ use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    BusType1394, BusTypeUsb, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, STORAGE_BUS_TYPE,
 };
 use windows::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+    PropertyStandardQuery, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_ID,
+    STORAGE_PROPERTY_QUERY,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows_core::PCWSTR;
@@ -78,7 +79,7 @@ fn file_system(path: &Path) -> Option<String> {
 pub struct DiskInfo {
     /// Physical disk number, when the volume lives on a single disk.
     pub number: Option<u32>,
-    /// True only for drives that report a seek penalty (spinning disks).
+    /// Whether it has to move its head, see [`has_head`].
     pub rotational: bool,
 }
 
@@ -108,19 +109,34 @@ pub fn disk_info(path: &Path) -> DiskInfo {
         ) else {
             return unknown;
         };
-        let info = DiskInfo { number: device_number(device), rotational: seek_penalty(device) };
+        let info = DiskInfo { number: device_number(device), rotational: has_head(seek_penalty(device), || bus_type(device)) };
         let _ = CloseHandle(device);
         info
     }
 }
 
-unsafe fn seek_penalty(device: HANDLE) -> bool {
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        ..Default::default()
-    };
-    let mut result = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+/// Whether a disk has to move its head. If it says so itself, that is how it is, also for an SSD in a USB case. Many of these cases do not
+/// pass the question on, though, and then there could be anything in them. To take an SSD for a hard disk costs a little time, and the other
+/// way round costs a lot of it. Disks inside of the computer that do not answer are something else: behind a RAID controller or in a virtual
+/// machine, that says nothing about them, and it would be a pity to slow down an SSD.
+fn has_head(penalty: Option<bool>, bus: impl FnOnce() -> Option<STORAGE_BUS_TYPE>) -> bool {
+    penalty.unwrap_or_else(|| bus().is_some_and(|bus| [BusTypeUsb, BusType1394].contains(&bus)))
+}
+
+/// `None` if the disk does not know the question.
+unsafe fn seek_penalty(device: HANDLE) -> Option<bool> {
+    property::<DEVICE_SEEK_PENALTY_DESCRIPTOR>(device, StorageDeviceSeekPenaltyProperty).map(|answer| answer.IncursSeekPenalty != 0)
+}
+
+unsafe fn bus_type(device: HANDLE) -> Option<STORAGE_BUS_TYPE> {
+    // The names of the disk would follow. Without room for them, there is still everything else.
+    property::<STORAGE_DEVICE_DESCRIPTOR>(device, StorageDeviceProperty).map(|answer| answer.BusType)
+}
+
+/// `T` has to be what belongs to this property, and nothing but numbers.
+unsafe fn property<T: Default>(device: HANDLE, id: STORAGE_PROPERTY_ID) -> Option<T> {
+    let query = STORAGE_PROPERTY_QUERY { PropertyId: id, QueryType: PropertyStandardQuery, ..Default::default() };
+    let mut result = T::default();
     let mut returned = 0;
     DeviceIoControl(
         device,
@@ -132,10 +148,9 @@ unsafe fn seek_penalty(device: HANDLE) -> bool {
         Some(&mut returned),
         None,
     )
-    .is_ok()
-        && result.IncursSeekPenalty != 0
+    .ok()?;
+    Some(result)
 }
-
 unsafe fn device_number(device: HANDLE) -> Option<u32> {
     let mut result = STORAGE_DEVICE_NUMBER::default();
     let mut returned = 0;
@@ -157,6 +172,10 @@ unsafe fn device_number(device: HANDLE) -> Option<u32> {
 pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
+    use windows::Win32::Storage::FileSystem::{
+        BusTypeAta, BusTypeAtapi, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeRAID, BusTypeSCM, BusTypeSas, BusTypeSata, BusTypeScsi,
+        BusTypeSd, BusTypeSpaces, BusTypeUfs, BusTypeUnknown, BusTypeVirtual, BusTypeiScsi,
+    };
 
     thread_local! {
         static LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
@@ -194,6 +213,20 @@ pub(crate) mod tests {
         assert!(!name.is_empty() && file_system(&dir.join("not").join("there.txt")) == Some(name.clone()));
         assert_eq!((max_file_size(&dir), max_file_size(Path::new(""))), (limit_of(&name), None));
         assert_eq!((with_file_limit(5, || max_file_size(&dir)), max_file_size(&dir)), (Some(5), limit_of(&name)));
+    }
+
+    #[test]
+    fn disks_are_what_they_say() {
+        // Whoever answers is not asked for anything else, whatever it is connected to.
+        for answer in [false, true] {
+            assert_eq!(has_head(Some(answer), || panic!("nobody has to ask for that")), answer);
+        }
+        assert!([BusTypeUsb, BusType1394].into_iter().all(|bus| has_head(None, || Some(bus))));
+        // An SSD in the computer is never taken for a hard disk, even if a driver keeps the answer to itself.
+        for bus in [BusTypeUnknown, BusTypeScsi, BusTypeAtapi, BusTypeAta, BusTypeRAID, BusTypeiScsi, BusTypeSas, BusTypeSata, BusTypeSd, BusTypeMmc, BusTypeVirtual, BusTypeFileBackedVirtual, BusTypeSpaces, BusTypeNvme, BusTypeSCM, BusTypeUfs] {
+            assert!(!has_head(None, || Some(bus)), "{bus:?}");
+        }
+        assert!(!has_head(None, || None));
     }
 
     /// Somebody may name a file without its folder.

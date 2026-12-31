@@ -75,26 +75,36 @@ fn nothing_is_written_twice() {
         }
         assert_eq!(dz_engine::codec::is_loaded(), with_codec);
         for (kind, password) in [(Kind::Zip, None), (Kind::Zip, Some("secret")), (Kind::SevenZip, None), (Kind::SevenZip, Some("secret"))] {
-            let what = |step: &str| format!("{step} {kind:?}, password {password:?}, codec {with_codec}");
-            let password = password.map(str::to_string);
-            // 7-Zip takes seconds for more than that, and writes in the same way.
-            let level = if kind == Kind::SevenZip { Level::Fast } else { Level::Auto };
-            let options = CreateOptions { level, password: password.clone(), ..CreateOptions::new(dir.path(&format!("a.{}", kind.extension())), kind) };
-            let (created, written) = count(|| create(&[dir.path("in")], &options, &Arc::default()).unwrap());
-            assert!(created.failures.is_empty());
-            assert_once(&what("compressing"), written, fs::metadata(&created.output).unwrap().len());
+            // How many processors there are also decides who writes a ZIP file, and everybody has to do it only once. A computer that tests
+            // this on its own may only have a few of them, and the one that it was written on has many.
+            let threads: &[Option<u32>] = if kind == Kind::Zip { &[None, Some(1), Some(2), Some(4)] } else { &[None] };
+            for threads in threads {
+                let what = |step: &str| format!("{step} {kind:?}, password {password:?}, codec {with_codec}, threads {threads:?}");
+                let password = password.map(str::to_string);
+                // 7-Zip takes seconds for more than that, and writes in the same way.
+                let level = if kind == Kind::SevenZip { Level::Fast } else { Level::Auto };
+                let options = CreateOptions { level, threads: *threads, password: password.clone(), ..CreateOptions::new(dir.path(&format!("a.{}", kind.extension())), kind) };
+                let (created, written) = count(|| create(&[dir.path("in")], &options, &Arc::default()).unwrap());
+                assert!(created.failures.is_empty());
+                assert_once(&what("compressing"), written, fs::metadata(&created.output).unwrap().len());
+                if threads.is_some() {
+                    // Reading it is the same for all of them.
+                    fs::remove_file(&created.output).unwrap();
+                    continue;
+                }
 
-            let (archive, written) = count(|| Archive::open(&created.output, &OpenOptions { password, ..Default::default() }).unwrap());
-            assert_nothing(&what("opening"), written);
-            let (problems, written) = count(|| test(&archive, &Arc::default()).unwrap());
-            assert!(problems.is_empty());
-            assert_nothing(&what("testing"), written);
+                let (archive, written) = count(|| Archive::open(&created.output, &OpenOptions { password, ..Default::default() }).unwrap());
+                assert_nothing(&what("opening"), written);
+                let (problems, written) = count(|| test(&archive, &Arc::default()).unwrap());
+                assert!(problems.is_empty());
+                assert_nothing(&what("testing"), written);
 
-            let (extracted, written) = extract(&archive);
-            assert_eq!(extracted, size);
-            assert_once(&what("extracting"), written, extracted);
-            drop(archive);
-            fs::remove_file(&created.output).unwrap();
+                let (extracted, written) = extract(&archive);
+                assert_eq!(extracted, size);
+                assert_once(&what("extracting"), written, extracted);
+                drop(archive);
+                fs::remove_file(&created.output).unwrap();
+            }
         }
     }
 
