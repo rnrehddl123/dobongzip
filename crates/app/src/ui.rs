@@ -858,6 +858,19 @@ impl<'a> Ui<'a> {
         self.s.focus_place = None;
         let max = (content - view.h).max(0.0);
         let wheel = if self.is_over(view) { std::mem::take(&mut self.s.input.wheel) } else { 0.0 };
+        self.advance(id, max, wheel)
+    }
+
+    /// The same from left to right, for a list of which a part this `wide` can be seen. The wheel does it together with Shift.
+    pub fn scroll_across(&mut self, key: impl Hash, view: Rect, wide: f32, content: f32) -> f32 {
+        let max = (content - wide).max(0.0);
+        let turns = max > 0.0 && self.s.input.shift && self.is_over(view);
+        let wheel = if turns { std::mem::take(&mut self.s.input.wheel) } else { 0.0 };
+        self.advance(id(key), max, wheel)
+    }
+
+    /// Brings the content closer to where the wheel wants it to be, which is between 0 and `max`.
+    fn advance(&mut self, id: Id, max: f32, wheel: f32) -> f32 {
         let (time, dt, is_static) = (self.s.time, self.s.dt, self.style.static_mode);
         let scroll = self.s.scrolls.entry(id).or_default();
         if wheel != 0.0 && max > 0.0 {
@@ -898,6 +911,13 @@ impl<'a> Ui<'a> {
         scroll.value = offset;
     }
 
+    /// Moves the content along without gliding. The next [`Ui::scroll`] keeps it within its bounds.
+    pub fn scroll_by(&mut self, key: impl Hash, by: f32) {
+        let scroll = self.s.scrolls.entry(id(key)).or_default();
+        scroll.target += by;
+        scroll.value += by;
+    }
+
     pub fn scroll_offset(&self, key: impl Hash) -> f32 {
         self.s.scrolls.get(&id(key)).map_or(0.0, |s| s.target)
     }
@@ -913,20 +933,37 @@ impl<'a> Ui<'a> {
         if content <= view.h + 0.5 || track.h < 1.0 {
             return;
         }
-        let (t, is_static) = (self.t, self.style.static_mode);
-        let max = content - view.h;
-        // However low the window is, the thumb needs some room to move in.
-        let length = (track.h * view.h / content).max(32.0_f32.min(track.h / 2.0));
-        let value = self.s.scrolls.get(&id).map_or(0.0, |s| s.value);
         if let Some(place) = self.s.focus_place.take() {
+            let value = self.s.scrolls.get(&id).map_or(0.0, |s| s.value);
             let place = place.moved(0.0, value - view.y);
             // Together with what is written above it.
             self.show_part(id, view.h, place.y - 48.0, place.bottom() + 16.0);
         }
-        let top = track.y + (track.h - length) * value / max;
+        let (top, length, width, color) = self.thumb(id, view, track, false, view.h, content);
+        self.c.fill(Rect::new(view.right() - 4.0 - width, top, width, length), width / 2.0, color);
+    }
+
+    /// The same at the lower edge of `view`, in a strip of its own there.
+    pub fn scroll_bar_across(&mut self, key: impl Hash, view: Rect, strip: Rect, content: f32) {
+        let track = strip.inset_xy(4.0, 0.0);
+        if content <= strip.w + 0.5 || track.w < 1.0 {
+            return;
+        }
+        let (left, length, width, color) = self.thumb(id(key), view, track, true, strip.w, content);
+        self.c.fill(Rect::new(left, strip.bottom() - 4.0 - width, length, width), width / 2.0, color);
+    }
+
+    /// Lets the mouse pull the thumb of a scroll bar. Returns where it begins, how long and how wide it is, and its color.
+    fn thumb(&mut self, id: Id, view: Rect, track: Rect, is_across: bool, seen: f32, content: f32) -> (f32, f32, f32, Color) {
+        let (t, is_static) = (self.t, self.style.static_mode);
+        let (mouse, time) = (self.s.input.mouse, self.s.time);
+        let (start, room, mouse) = if is_across { (track.x, track.w, mouse.0) } else { (track.y, track.h, mouse.1) };
+        let max = content - seen;
+        // However low the window is, the thumb needs some room to move in.
+        let length = (room * seen / content).max(32.0_f32.min(room / 2.0));
+        let value = self.s.scrolls.get(&id).map_or(0.0, |s| s.value);
+        let top = start + (room - length) * value / max;
         let touch = self.touch(id ^ 0x5C, track);
-        let mouse = self.s.input.mouse.1;
-        let time = self.s.time;
         let scroll = self.s.scrolls.entry(id).or_default();
         if touch.pressed {
             // Clicking beside the thumb brings it there and starts dragging.
@@ -937,9 +974,11 @@ impl<'a> Ui<'a> {
             scroll.grab = None;
         }
         if let Some(grab) = scroll.grab {
-            scroll.target = ((mouse - grab - track.y) / (track.h - length) * max).clamp(0.0, max);
+            scroll.target = ((mouse - grab - start) / (room - length) * max).clamp(0.0, max);
             scroll.value = scroll.target;
             scroll.moved = time;
+            // The content was drawn before.
+            self.s.animating |= scroll.value != value;
         }
         let grabbed = scroll.grab.is_some();
         let recent = !is_static && time - scroll.moved < 1.2 && scroll.moved > 0.0;
@@ -949,8 +988,7 @@ impl<'a> Ui<'a> {
         let wide = self.glide(id ^ 0x5D, (touch.hovered || grabbed) as u8 as f32, 0.2);
         let shown = self.glide(id ^ 0x5E, if is_static || self.is_over(view) || grabbed || recent { 1.0 } else { 0.55 }, 0.4);
         let width = if is_static { 6.0 } else { 3.0 + 4.0 * wide };
-        let thumb = Rect::new(view.right() - 4.0 - width, top, width, length);
-        self.c.fill(thumb, width / 2.0, t.text.fade((0.26 + 0.2 * wide) * shown));
+        (top, length, width, t.text.fade((0.26 + 0.2 * wide) * shown))
     }
 
     /// Rows that can be scrolled when there is not enough room for all of them. `draw` returns where they end. Their

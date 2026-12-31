@@ -13,9 +13,10 @@ use dz_engine::{ArchiveInfo, Item};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::app::{crumb_row, slim_title_bar, title_bar, Common, Go, Step, Then, BAR, SLIM};
+use crate::columns::{self, is_hidden, own_columns, Resizing};
 use crate::comic;
 use crate::command::{self, Facts, Where};
-use crate::config::{self, ColumnWidths, Config, Design, NewFolder, ViewMode};
+use crate::config::{self, Config, Design, NewFolder, ViewMode};
 use crate::content::{Column, Content, Totals};
 use crate::edit::Edit;
 use crate::epub::is_book_file;
@@ -26,6 +27,7 @@ use crate::icons::chip;
 use crate::infoform::InfoForm;
 use crate::job::{extract_options, ExtractRequest, Request};
 use crate::loader::{Detail, Loader, Preview};
+use crate::marquee::{self, Marquee, Patch};
 use crate::media;
 use crate::paper::opens_here;
 use crate::place::{Bundle, Place};
@@ -102,6 +104,21 @@ impl Grid {
         let last = ((offset + height - self.pad) / step).ceil().max(0.0) as usize * self.columns;
         first.min(count)..last.min(count)
     }
+
+    /// The cells that a box in the content touches. There may be nothing in the last ones.
+    fn touched(&self, area: Rect, count: usize) -> Patch {
+        let along = |low: f32, high: f32, size: f32, count: usize| {
+            let step = size + self.gap;
+            let first = ((low - self.pad) / step).floor();
+            // It may begin in the gap behind that one.
+            let first = if low - self.pad >= first * step + size { first + 1.0 } else { first };
+            let first = (first.max(0.0) as usize).min(count);
+            let end = ((high - self.pad) / step).floor() + 1.0;
+            first..(end.max(0.0) as usize).clamp(first, count)
+        };
+        let columns = self.columns.max(1);
+        Patch { rows: along(area.y, area.bottom(), self.h, count.div_ceil(columns)), columns: along(area.x, area.right(), self.w, columns) }
+    }
 }
 
 /// Holds on to a row while everything around it gets another size, because the design changes.
@@ -130,37 +147,6 @@ struct Forecast {
     /// Name of the folder that everything goes to, if there is one.
     place: Option<String>,
     free: Option<u64>,
-}
-
-/// A column of the classic design whose left edge follows the mouse. Whatever is on its right stays where it is, and the name takes what
-/// is left. That way the edge is always where the mouse is.
-struct Resizing {
-    column: Column,
-    /// Where the mouse was when it began, and the width of the column then.
-    from: f32,
-    width: f32,
-    /// How wide it may get, so that something is left for the name.
-    most: f32,
-    /// All others that could be seen then, as wide as they were. None of them comes or goes meanwhile.
-    shown: Vec<(Column, f32)>,
-    before: ColumnWidths,
-}
-
-impl Resizing {
-    fn widths(&self, mouse: f32) -> ColumnWidths {
-        let mut widths = self.before;
-        if mouse == self.from {
-            return widths;
-        }
-        // In a narrow window some of them have given way. What can be seen is what somebody means.
-        for (column, width) in &self.shown {
-            if *width != width_of(*column, &widths) {
-                set_width(&mut widths, *column, *width);
-            }
-        }
-        set_width(&mut widths, self.column, (self.width + self.from - mouse).clamp(LIMITS.0, self.most));
-        widths
-    }
 }
 
 /// What it takes to watch a film out of an archive.
@@ -281,6 +267,10 @@ pub struct Shelf {
     columns: Vec<(Column, Rect)>,
     /// The one that somebody is making wider or narrower.
     resizing: Option<Resizing>,
+    /// Where the content begins, which is outside of `view` once it is scrolled.
+    origin: (f32, f32),
+    /// The box that somebody draws to select what is in it.
+    marquee: Option<Marquee>,
     /// The design of the last frame of this folder, and what to hold on to when it changes.
     design: Option<Design>,
     anchor: Option<Anchor>,
@@ -361,6 +351,8 @@ impl Shelf {
             view: Rect::default(),
             columns: Vec::new(),
             resizing: None,
+            origin: (0.0, 0.0),
+            marquee: None,
             design: None,
             anchor: None,
             below: Rect::default(),
@@ -415,6 +407,7 @@ impl Shelf {
         self.design = None;
         self.anchor = None;
         self.pressed = None;
+        self.marquee = None;
         self.menu = None;
         self.cells.clear();
         self.crumbs = self.way();
@@ -450,6 +443,7 @@ impl Shelf {
         self.released = false;
         self.covers.clear();
         self.pressed = None;
+        self.marquee = None;
         self.menu = None;
         self.cells.clear();
         self.crumbs = self.way();
@@ -867,6 +861,7 @@ impl Shelf {
         let hint = if self.bundle().is_some() { tr("압축파일 안에서 찾기", "Find in archive") } else { tr("이 폴더에서 찾기", "Find in this folder") };
         let (changed, _) = ui.field("search", field, &mut self.search, Some(icon::SEARCH), hint, false);
         if changed {
+            self.marquee = None;
             self.content.search(&self.search.text());
             ui.scroll_to(self.key, 0.0);
         }
@@ -938,11 +933,13 @@ impl Shelf {
         let design = common.config.design;
         let is_classic = design == Design::Classic;
         let mut view = if is_classic { card } else { card.inset(1.0) };
+        // How wide the rows are, and how far they are scrolled to the side.
+        let (mut wide, mut across) = (view.w, 0.0);
         if !gallery && !self.content.rows.is_empty() {
             if is_classic {
                 self.resize(ui, &mut common.config);
-                self.columns = classic_columns(view.w - BAR_WIDTH, self.wanted_columns(&common.config));
-                self.classic_headings(ui, view.cut_top(LINE, 0.0), view.bottom(), &mut common.config);
+                (wide, across) = self.classic_columns(ui, &mut view, &common.config);
+                self.classic_headings(ui, view.cut_top(LINE, 0.0), view.bottom(), across, &mut common.config);
             } else {
                 self.headings(ui, view.cut_top(33.0, 0.0));
             }
@@ -955,8 +952,13 @@ impl Shelf {
         }
         // The empty part, below everything else: clicking it clears the selection.
         let empty = ui.touch(self.key ^ 2, view);
+        let (ctrl, shift, mouse) = (ui.s.input.ctrl, ui.s.input.shift, ui.s.input.mouse);
+        let before = empty.pressed.then(|| self.content.chosen.clone());
         if empty.pressed {
-            self.content.clear();
+            // With one of these keys, a box adds to what is selected.
+            if !ctrl && !shift {
+                self.content.clear();
+            }
             self.search.quiet = true;
             ui.s.focus = Some(search_id());
         }
@@ -969,13 +971,14 @@ impl Shelf {
         self.grid = match (gallery, design) {
             (true, _) => Grid::gallery(view.w, common.config.tile as f32),
             (false, Design::Default) => Grid::list(view.w),
-            (false, Design::Classic) => Grid::classic(view.w),
+            (false, Design::Classic) => Grid::classic(wide),
         };
         self.page = view.h as usize;
         self.view = view;
         self.cells.clear();
         if count == 0 {
             self.pressed = None;
+            self.marquee = None;
             if let Some(thumbs) = &mut self.thumbs {
                 thumbs.want(std::iter::empty());
                 thumbs.update(ui.c);
@@ -988,8 +991,14 @@ impl Shelf {
         }
         self.scroll_to_goal(ui);
         let height = self.grid.height(count);
+        self.pull_along(ui, self.key, mouse.1, (view.y, view.bottom()), height - view.h);
         let offset = ui.scroll(self.key, view, height);
         let visible = self.grid.visible(offset, view.h, count);
+        self.origin = (view.x - across, view.y - offset);
+        if let Some(before) = before {
+            self.marquee = Some(Marquee::new(mouse, self.in_content(mouse), before, ctrl, shift));
+        }
+        self.draw_marquee(ui);
         self.request_thumbs(ui, visible.clone(), gallery);
 
         // Slides in from the side it was entered from.
@@ -999,14 +1008,23 @@ impl Shelf {
         let mut draw = |ui: &mut Ui| {
             for i in visible.clone() {
                 let cell = self.grid.cell(i).moved(view.x, view.y - offset);
-                self.interact(ui, i, if gallery { cell } else { Rect { x: view.x, w: view.w - BAR_WIDTH, ..cell } }, go);
+                let row = Rect { x: view.x, w: wide.min(view.w - BAR_WIDTH), ..cell };
+                // Files are dragged by their names, and a box begins anywhere else.
                 if gallery {
+                    self.interact(ui, i, cell, cell.right(), go);
                     self.tile(ui, i, cell, common);
                 } else if is_classic {
-                    self.classic_row(ui, i, cell, common);
+                    self.interact(ui, i, row, view.x - across + self.columns[0].1.right(), go);
+                    self.classic_row(ui, i, Rect { w: wide.min(view.w), ..cell }, across, common);
                 } else {
+                    self.interact(ui, i, row, column_places(cell)[0].right(), go);
                     self.row(ui, i, cell, common);
                 }
+            }
+            if let Some(marquee) = self.marquee.as_ref().filter(|marquee| marquee.is_drawn()) {
+                let area = marquee.area().moved(self.origin.0, self.origin.1);
+                c.fill(area, 0.0, t.accent.fade(0.16));
+                c.border(area, 0.0, t.accent, 1.0 / c.scale);
             }
         };
         if shown < 1.0 {
@@ -1026,6 +1044,55 @@ impl Shelf {
             let shade = Rect::new(view.x, view.bottom() - 18.0, view.w - 14.0, 18.0);
             let back = if t.dark { Color::BLACK } else { Color::hex(0x7C9A90) };
             c.gradient(shade, ui.style.card - 1.0, (0.0, shade.y), (0.0, shade.bottom()), &[(0.0, back.alpha(0.0)), (1.0, back.alpha(0.10))]);
+        }
+    }
+
+    // ---- a box around several entries ----
+
+    /// A place in the window, by where it is in the content.
+    fn in_content(&self, at: (f32, f32)) -> (f32, f32) {
+        (at.0 - self.origin.0, at.1 - self.origin.1)
+    }
+
+    /// Something follows the mouse at the moment, so nothing else lights up.
+    fn is_busy(&self) -> bool {
+        self.resizing.is_some() || self.marquee.as_ref().is_some_and(Marquee::is_drawn)
+    }
+
+    /// Scrolls while a box is drawn and the mouse is at one of these edges, or beyond it. The mouse may lie still there, so this goes on
+    /// until there is nothing more to see.
+    fn pull_along(&self, ui: &mut Ui, key: Id, mouse: f32, (low, high): (f32, f32), most: f32) {
+        if self.marquee.as_ref().is_some_and(Marquee::is_drawn) && ui.s.input.down {
+            let from = ui.scroll_offset(key);
+            let to = (from + marquee::pull(mouse, low, high, ui.s.dt)).clamp(0.0, most.max(0.0));
+            if to != from {
+                ui.scroll_by(key, to - from);
+                ui.s.animating = true;
+            }
+        }
+    }
+
+    /// Selects what the box touches now that everything has its place in this frame.
+    fn draw_marquee(&mut self, ui: &Ui) {
+        let Some(mut marquee) = self.marquee.take() else { return };
+        let (view, input) = (self.view, &ui.s.input);
+        // Where the mouse is after something else has taken it away means nothing, so whatever is selected by then stays.
+        if input.cancelled || ui.is_blocked() || !(input.down || input.released) {
+            return;
+        }
+        let mouse = input.mouse;
+        if marquee.follow(mouse) {
+            self.pressed = None;
+            self.show_cursor = false;
+            // Not even a row that begins right below the lower edge can be seen.
+            marquee.reach(self.in_content((mouse.0.clamp(view.x, view.right()), mouse.1.min(view.bottom() - 1.0).max(view.y))));
+            let patch = self.grid.touched(marquee.area(), self.content.rows.len());
+            if let Some(nodes) = marquee.select(patch, self.grid.columns, &self.content.rows) {
+                self.content.select(&nodes);
+            }
+        }
+        if ui.s.input.down {
+            self.marquee = Some(marquee);
         }
     }
 
@@ -1068,15 +1135,41 @@ impl Shelf {
         ui.c.fill(Rect::new(area.x + 12.0, area.bottom() - 1.0, area.w - 24.0, 1.0 / ui.c.scale), 0.0, t.line);
     }
 
+    /// Gives the columns their places. If there is no room for all of them, the list gets a scroll bar at the lower edge of `area`.
+    /// Returns how wide its rows are, and how far they are scrolled to the side.
+    fn classic_columns(&mut self, ui: &mut Ui, area: &mut Rect, config: &Config) -> (f32, f32) {
+        let room = (area.w - BAR_WIDTH).max(0.0);
+        let shown: Vec<Column> = own_columns(self.bundle().is_some()).filter(|column| !is_hidden(*column, config)).collect();
+        self.columns = columns::lay_out(room, &shown, &config.column_widths);
+        let (total, key) = (columns::total(&self.columns), id((self.key, "across")));
+        // The edge of a column stays at the mouse, even if there is less to scroll now.
+        let wide = if self.resizing.is_some() { total.max(room + ui.scroll_offset(key)) } else { total };
+        self.pull_along(ui, key, ui.s.input.mouse.0, (area.x, area.x + room), wide - room);
+        let across = ui.scroll_across(key, *area, room, wide);
+        if wide > room + 0.5 {
+            let strip = area.cut_bottom(BAR_WIDTH, 0.0);
+            ui.scroll_bar_across(key, *area, Rect { w: room, ..strip }, wide);
+        }
+        // Rows go on below the other scroll bar, unless there is an empty place on the right of them.
+        (if total < room - 0.5 { total } else { total.max(area.w) }, across)
+    }
+
     /// The same for the classic design, where lines between the columns go on down to `bottom`.
-    fn classic_headings(&mut self, ui: &mut Ui, area: Rect, bottom: f32, config: &mut Config) {
+    fn classic_headings(&mut self, ui: &mut Ui, area: Rect, bottom: f32, across: f32, config: &mut Config) {
         let (c, t, edge) = (ui.c, ui.t, ui.style.edge(ui.c));
+        let end = area.right() - BAR_WIDTH;
         // Below all others, for what is left at the end of the row.
         let mut asks = ui.touch(id("headings"), area).right;
         c.fill(area, 0.0, t.text.fade(0.035));
         c.fill(Rect::new(area.x, c.snap(area.bottom()) - edge, area.w, edge), 0.0, t.text.fade(0.14));
+        ui.push_clip(Rect { h: bottom - area.y, ..area });
+        let line = |x: f32| {
+            if x <= end {
+                c.fill(Rect::new(c.snap(x), area.y, edge, bottom - area.y), 0.0, t.text.fade(0.08));
+            }
+        };
         for (column, place) in self.columns.clone() {
-            let rect = place.moved(area.x, area.y);
+            let rect = place.moved(area.x - across, area.y);
             let id = id(("column", column as u8));
             let touch = ui.touch(id, rect);
             asks |= touch.right;
@@ -1084,7 +1177,7 @@ impl Shelf {
                 c.fill(rect, 0.0, t.hover);
             }
             if column != Column::Name {
-                c.fill(Rect::new(c.snap(rect.x), area.y, edge, bottom - area.y), 0.0, t.text.fade(0.08));
+                line(rect.x);
             }
             let is_current = self.content.column == column;
             let font = if is_current { SMALL_STRONG } else { SMALL };
@@ -1106,22 +1199,28 @@ impl Shelf {
                 self.content.sort_by(column);
             }
         }
-        for (column, place) in self.columns.clone().into_iter().skip(1) {
-            asks |= self.divider(ui, column, place.moved(area.x, area.y), config);
+        // Where the window ends anyway, nobody needs a line.
+        let last = area.x - across + columns::total(&self.columns);
+        if (last - end).abs() > 0.5 {
+            line(last);
         }
+        for (column, place) in self.columns.clone() {
+            asks |= self.divider(ui, column, place.moved(area.x - across, area.y), config);
+        }
+        ui.pop_clip();
         if asks && self.menu.is_none() {
             self.menu = Some(Menu::at(ui.s.input.mouse, self.column_menu(config)));
         }
     }
 
-    /// The left edge of a heading, which can be pulled. A double click makes its column as wide as usual again. True if somebody wants to
+    /// The right edge of a heading, which can be pulled. A double click makes its column as wide as usual again. True if somebody wants to
     /// have the menu there.
     fn divider(&mut self, ui: &mut Ui, column: Column, rect: Rect, config: &mut Config) -> bool {
         const REACH: f32 = 4.0;
-        let touch = ui.touch(id(("divider", column as u8)), Rect::new(rect.x - REACH, rect.y, 2.0 * REACH, rect.h));
+        let touch = ui.touch(id(("divider", column as u8)), Rect::new(rect.right() - REACH, rect.y, 2.0 * REACH, rect.h));
         if touch.hovered || touch.held {
             ui.s.cursor = Cursor::SizeWE;
-            ui.c.fill(Rect::new(ui.c.snap(rect.x) - 1.0, rect.y, 2.0, rect.h), 0.0, ui.t.accent);
+            ui.c.fill(Rect::new(ui.c.snap(rect.right()) - 1.0, rect.y, 2.0, rect.h), 0.0, ui.t.accent);
         }
         if touch.double {
             if config.column_widths.0[column as usize] != 0 {
@@ -1129,15 +1228,7 @@ impl Shelf {
                 config::save_column_widths(&[(column as usize, 0)]);
             }
         } else if touch.pressed && ui.s.input.down {
-            let name = self.columns[0].1.w;
-            self.resizing = Some(Resizing {
-                column,
-                from: ui.s.input.mouse.0,
-                width: rect.w,
-                most: (rect.w + (name - LEAST_NAME).max(0.0)).min(LIMITS.1).max(LIMITS.0),
-                shown: self.columns.iter().skip(1).map(|(column, place)| (*column, place.w)).collect(),
-                before: config.column_widths,
-            });
+            self.resizing = Some(Resizing { column, from: ui.s.input.mouse.0, width: rect.w, name: self.columns[0].1.w, before: config.column_widths });
         }
         touch.right
     }
@@ -1166,15 +1257,6 @@ impl Shelf {
         }
     }
 
-    /// All but the name, as wide as somebody wants them to be.
-    fn wanted_columns(&self, config: &Config) -> Vec<(Column, f32)> {
-        let is_there = |column: &Column| match &self.resizing {
-            Some(resizing) => resizing.shown.iter().any(|(shown, _)| shown == column),
-            None => !is_hidden(*column, config),
-        };
-        own_columns(self.bundle().is_some()).skip(1).filter(is_there).map(|column| (column, width_of(column, &config.column_widths))).collect()
-    }
-
     /// Which columns there are, for the right mouse button on their headings.
     fn column_menu(&self, config: &Config) -> Vec<MenuItem> {
         let columns = || own_columns(self.bundle().is_some());
@@ -1190,7 +1272,7 @@ impl Shelf {
     fn change_columns(&mut self, command: u32, config: &mut Config) {
         if command == command::RESET_COLUMNS {
             let mut reset = Vec::new();
-            for column in own_columns(self.bundle().is_some()).skip(1) {
+            for column in own_columns(self.bundle().is_some()) {
                 config.hidden_columns &= !(1 << column as u32);
                 config.column_widths.0[column as usize] = 0;
                 reset.push(column as usize);
@@ -1212,12 +1294,21 @@ impl Shelf {
         }
     }
 
-    fn classic_row(&mut self, ui: &mut Ui, i: usize, rect: Rect, common: &mut Common) {
+    fn classic_row(&mut self, ui: &mut Ui, i: usize, rect: Rect, across: f32, common: &mut Common) {
         let (c, t) = (ui.c, ui.t);
         let node_id = self.content.rows[i];
         self.highlight(ui, i, rect, 0.0);
+        let seen = Rect { w: self.view.w - BAR_WIDTH, ..rect };
+        let is_cut = columns::total(&self.columns) > seen.w + 0.5;
+        if is_cut {
+            ui.push_clip(seen);
+        }
         for (column, place) in self.columns.clone() {
-            let cell = place.moved(rect.x, rect.y).inset_xy(CELL, 0.0);
+            let place = place.moved(rect.x - across, rect.y);
+            if place.right() <= seen.x || place.x >= seen.right() {
+                continue;
+            }
+            let cell = place.inset_xy(CELL, 0.0);
             let node = self.content.tree.get(node_id);
             let text = match column {
                 Column::Name => {
@@ -1229,6 +1320,9 @@ impl Shelf {
                 _ => self.content.detail(node_id, column),
             };
             c.text(cell, &text, SMALL.tabular(), if is_right(column) { Align::Right } else { Align::Left }, t.dim);
+        }
+        if is_cut {
+            ui.pop_clip();
         }
     }
 
@@ -1277,7 +1371,7 @@ impl Shelf {
         }
         let width = c.text(name, &node.name, BODY, Align::Left, t.text);
         if c.text_width(&node.name, BODY) > name.w + 0.5 {
-            let over = ui.is_over(rect) && self.pressed.is_none();
+            let over = ui.is_over(rect) && self.pressed.is_none() && !self.is_busy();
             ui.tip(self.key ^ id(("tip", node_id)), name, over, &node.name);
         }
         let mut rest = Rect { x: name.x + width + 9.0, w: (name.w - width - 9.0).max(0.0), ..name };
@@ -1294,7 +1388,7 @@ impl Shelf {
     fn highlight(&mut self, ui: &mut Ui, i: usize, rect: Rect, radius: f32) {
         let node = self.content.rows[i];
         let t = ui.t;
-        let over = ui.is_over(rect) && self.resizing.is_none() && self.pressed.is_none_or(|(row, _)| row == i);
+        let over = ui.is_over(rect) && !self.is_busy() && self.pressed.is_none_or(|(row, _)| row == i);
         let hover = ui.glide(self.key ^ id(("over", node)), over as u8 as f32, 0.12);
         if self.content.is_selected(node) {
             // Neighbouring selected rows form one block.
@@ -1326,7 +1420,7 @@ impl Shelf {
         let node = tree.get(node_id);
         let selected = self.content.is_selected(node_id);
         let face = Rect { h: rect.w, ..rect };
-        let over = ui.is_over(rect) && self.pressed.is_none_or(|(row, _)| row == i);
+        let over = ui.is_over(rect) && !self.is_busy() && self.pressed.is_none_or(|(row, _)| row == i);
         let hover = ui.glide(self.key ^ id(("over", node_id)), over as u8 as f32, 0.16);
         let lit = ui.glide(self.key ^ id(("lit", node_id)), selected as u8 as f32, 0.14);
         if lit > 0.0 {
@@ -1445,7 +1539,8 @@ impl Shelf {
 
     // ---- mouse ----
 
-    fn interact(&mut self, ui: &mut Ui, i: usize, rect: Rect, go: &mut Option<Go>) {
+    /// Pulling an entry drags its files if that begins on the left of `grip`, and draws a box otherwise.
+    fn interact(&mut self, ui: &mut Ui, i: usize, rect: Rect, grip: f32, go: &mut Option<Go>) {
         let node = self.content.rows[i];
         let touch = ui.touch(self.key ^ id(("row", node)), rect);
         let (ctrl, shift, mouse) = (ui.s.input.ctrl, ui.s.input.shift, ui.s.input.mouse);
@@ -1453,14 +1548,15 @@ impl Shelf {
             ui.s.focus = Some(search_id());
             self.search.quiet = true;
             self.show_cursor = false;
+            self.marquee = (mouse.0 >= grip).then(|| Marquee::new(mouse, self.in_content(mouse), self.content.chosen.clone(), ctrl, shift));
             self.content.press(i, ctrl, shift);
             self.pressed = Some((i, mouse));
             if touch.double && !ctrl && !shift {
-                self.pressed = None;
+                (self.pressed, self.marquee) = (None, None);
                 *go = self.activate(node);
             }
         }
-        if let Some((_, from)) = self.pressed.filter(|(row, _)| *row == i && touch.held) {
+        if let Some((_, from)) = self.pressed.filter(|(row, _)| *row == i && touch.held && self.marquee.is_none()) {
             if (mouse.0 - from.0).abs() + (mouse.1 - from.1).abs() > 7.0 && self.content.is_selected(node) {
                 self.pressed = None;
                 *go = Some(Go::Drag(self.content.chosen.clone()));
@@ -1610,6 +1706,11 @@ impl Shelf {
         if !ui.s.input.composing.is_empty() {
             // Until a syllable is finished, all keys belong to it.
             return;
+        }
+        if self.marquee.as_ref().is_some_and(Marquee::is_drawn) && ui.key_once(VK_ESCAPE) {
+            // As if nobody had begun with it.
+            let before = self.marquee.take().map_or(Vec::new(), |marquee| marquee.before);
+            self.content.select(&before);
         }
         let searching = !self.search.is_empty();
         let is_classic = config.design == Design::Classic;
@@ -2452,66 +2553,6 @@ struct NameSizes {
     symbol: f32,
 }
 
-/// So much of a row belongs to the name as long as anything else can give way.
-const LEAST_NAME: f32 = 180.0;
-/// How narrow and how wide any other column can be made.
-const LIMITS: (f32, f32) = (48.0, 400.0);
-
-/// The ones that a folder or an archive has, the name first.
-fn own_columns(is_archive: bool) -> impl Iterator<Item = Column> {
-    Column::ALL.into_iter().filter(move |column| is_archive || !column.is_extra())
-}
-
-/// The name is always there.
-fn is_hidden(column: Column, config: &Config) -> bool {
-    column != Column::Name && config.hidden_columns & 1 << column as u32 != 0
-}
-
-/// Until somebody has made it wider or narrower. The name takes what is left.
-fn usual_width(column: Column) -> f32 {
-    match column {
-        Column::Name => 0.0,
-        Column::Size | Column::Packed => 84.0,
-        Column::Ratio => 64.0,
-        Column::Modified => 126.0,
-        Column::Method => 104.0,
-        Column::Crc => 82.0,
-    }
-}
-
-fn width_of(column: Column, widths: &ColumnWidths) -> f32 {
-    match widths.0[column as usize] {
-        0 => usual_width(column),
-        own => (own as f32).clamp(LIMITS.0, LIMITS.1),
-    }
-}
-
-/// One that is as wide as usual is not worth writing down.
-fn set_width(widths: &mut ColumnWidths, column: Column, width: f32) {
-    let width = width.round();
-    widths.0[column as usize] = if width == usual_width(column) { 0 } else { width as u16 };
-}
-
-/// The columns that have room in a row this wide, `others` being all but the name. The name keeps enough of it. Whatever is wider than
-/// usual gives that back first, and then what matters least goes away.
-fn classic_columns(width: f32, mut others: Vec<(Column, f32)>) -> Vec<(Column, Rect)> {
-    let name = |others: &[(Column, f32)]| width - others.iter().map(|(_, w)| w).sum::<f32>();
-    let mut missing = LEAST_NAME - name(&others);
-    for (column, w) in others.iter_mut().rev() {
-        let back = missing.clamp(0.0, (*w - usual_width(*column)).max(0.0));
-        *w -= back;
-        missing -= back;
-    }
-    for column in [Column::Crc, Column::Method, Column::Ratio, Column::Packed, Column::Modified] {
-        if name(&others) >= LEAST_NAME {
-            break;
-        }
-        others.retain(|(own, _)| *own != column);
-    }
-    let mut row = Rect::new(0.0, 0.0, width, LINE);
-    let first = (Column::Name, row.cut_left(name(&others).max(0.0), 0.0));
-    std::iter::once(first).chain(others.into_iter().map(|(column, w)| (column, row.cut_left(w, 0.0)))).collect()
-}
 fn heading(column: Column) -> &'static str {
     match column {
         Column::Name => tr("이름", "Name"),
@@ -2583,6 +2624,9 @@ pub fn is_ours(path: &Path, config: &Config) -> bool {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    use crate::columns::{usual_width, LEAST_NAME};
+    use crate::config::ColumnWidths;
 
     use dz_engine::create::{Kind as Format, Level};
     use dz_engine::{Archive, OpenOptions};
@@ -2998,31 +3042,6 @@ mod tests {
         assert_eq!([Design::Default, Design::Classic].map(|design| (orders(&shelf, design), orders(&archive(&zip), design))), [(3, 3), (3, 7)]);
     }
 
-    #[test]
-    fn columns_give_way_to_the_name() {
-        use Column::*;
-        let usual = |is_archive| own_columns(is_archive).skip(1).map(|column| (column, usual_width(column))).collect::<Vec<_>>();
-        let names = |width: f32, is_archive| classic_columns(width - BAR_WIDTH, usual(is_archive)).into_iter().map(|(column, _)| column).collect::<Vec<_>>();
-        assert_eq!(names(640.0, true), [Name, Size, Packed, Ratio, Modified]);
-        assert_eq!(names(1040.0, true), [Name, Size, Packed, Ratio, Modified, Method, Crc]);
-        assert_eq!([640.0, 1040.0].map(|width| names(width, false)), [[Name, Size, Modified]; 2]);
-        assert_eq!(names(300.0, true), [Name, Size]);
-        for width in 200..1400 {
-            // Also with columns that somebody has made as wide or as narrow as they get.
-            let changed = |to: f32| own_columns(true).skip(1).map(|column| (column, to)).collect::<Vec<_>>();
-            for others in [usual(true), changed(LIMITS.0), changed(LIMITS.1)] {
-                let columns = classic_columns(width as f32, others);
-                assert!(columns.windows(2).all(|pair| (pair[0].1.right() - pair[1].1.x).abs() < 0.01), "{width}");
-                assert!((columns.last().unwrap().1.right() - width as f32).abs() < 0.01 && (columns[0].1.w >= 179.99 || columns.len() == 2), "{width}");
-            }
-        }
-        // A wide one gives back what it has got before another one goes away, and no more than that.
-        let mut others = usual(true);
-        others[0].1 = 300.0;
-        let columns = classic_columns(784.0, others);
-        assert_eq!((columns.len(), columns[0].1.w, columns[1].1.w), (7, 180.0, 144.0));
-    }
-
     /// A window with the classic list in it.
     struct Desk {
         canvas: Canvas,
@@ -3063,6 +3082,48 @@ mod tests {
             self.frame();
         }
 
+        fn double_click(&mut self) {
+            self.button(true, true);
+            assert!(self.shelf.resizing.is_none());
+            self.button(false, false);
+            self.frame();
+        }
+
+        fn mouse(&mut self, at: (f32, f32)) {
+            self.state.input.mouse = at;
+            self.frame();
+            self.frame();
+        }
+
+        /// Presses the button at one place and goes to another one with it. Returns what comes of that.
+        fn pull(&mut self, from: (f32, f32), to: (f32, f32)) -> Option<Go> {
+            self.mouse(from);
+            self.button(true, false);
+            self.state.input.mouse = to;
+            let go = self.frame();
+            self.frame();
+            go
+        }
+
+        /// How far the list is scrolled to the side, and down.
+        fn across(&self) -> f32 {
+            self.shelf.view.x - self.shelf.origin.0
+        }
+
+        fn down(&self) -> f32 {
+            self.shelf.view.y - self.shelf.origin.1
+        }
+
+        /// The middle of a row in the window.
+        fn row(&self, i: usize) -> f32 {
+            self.shelf.grid.cell(i).cy() + self.shelf.origin.1
+        }
+
+        /// The numbers of the rows that are selected.
+        fn chosen(&self) -> Vec<usize> {
+            self.shelf.content.chosen.iter().map(|node| self.shelf.content.position(*node).unwrap()).collect()
+        }
+
         fn drag(&mut self, from: f32, to: f32) {
             self.at(from);
             self.button(true, false);
@@ -3087,60 +3148,325 @@ mod tests {
 
     #[test]
     fn columns_follow_the_mouse() {
+        use Column::*;
         let dir = Folder::new("column-widths");
         let zip = dir.pack(&[dir.write("a.txt", "x"), dir.write("b.txt", "xx")], "a.zip", Format::Zip, |_| {});
         let mut desk = Desk::new(archive(&zip), 1040.0);
-        let (method, ratio) = (desk.place(Column::Method), desk.place(Column::Ratio));
-        desk.at(method.x + 3.0);
-        assert_eq!(desk.state.cursor, Cursor::SizeWE);
-        desk.at(method.x + 30.0);
-        assert_ne!(desk.state.cursor, Cursor::SizeWE);
+        let [name, ratio, method, crc] = [Name, Ratio, Method, Crc].map(|column| desk.place(column));
+        // The last one has an edge as well.
+        for (x, cursor) in [(name.right(), Cursor::SizeWE), (method.right() + 3.0, Cursor::SizeWE), (method.right() - 30.0, Cursor::Arrow), (crc.right(), Cursor::SizeWE)] {
+            desk.at(x);
+            assert_eq!(desk.state.cursor, cursor, "{x}");
+        }
 
-        // The edge is as far from the mouse as it was, and nothing on its right moves.
-        desk.drag(method.x + 3.0, method.x - 37.0);
-        let wide = desk.place(Column::Method);
-        assert_eq!((wide.x, wide.right(), desk.place(Column::Ratio).w), (method.x - 40.0, method.right(), ratio.w));
-        assert_eq!(desk.common.config.column_widths.0, [0, 0, 0, 0, 0, 144, 0]);
-        assert_eq!((desk.shelf.content.column, desk.shelf.resizing.is_none()), (Column::Name, true));
+        // The edge is as far from the mouse as it was. Whatever is on its right moves along, and nothing else changes.
+        desk.drag(method.right() + 3.0, method.right() + 43.0);
+        assert_eq!((desk.place(Method), desk.place(Ratio)), (Rect { w: 144.0, ..method }, ratio));
+        assert_eq!(desk.place(Crc), crc.moved(40.0, 0.0));
+        assert_eq!(desk.common.config.column_widths.0, [name.w as u16, 0, 0, 0, 0, 144, 0]);
+        assert_eq!((desk.shelf.content.column, desk.shelf.resizing.is_none()), (Name, true));
         // Moving the mouse does nothing any more. As wide as usual is not written down.
         desk.at(300.0);
-        assert_eq!(desk.place(Column::Method), wide);
-        desk.drag(wide.x, method.x);
-        assert_eq!(desk.common.config.column_widths, ColumnWidths::default());
+        assert_eq!(desk.place(Method).w, 144.0);
+        desk.drag(method.right() + 40.0, method.right());
+        assert_eq!(desk.common.config.column_widths.0, [name.w as u16, 0, 0, 0, 0, 0, 0]);
 
-        // However far it is pulled, something is left of it and of the name.
-        desk.drag(method.x, 1030.0);
-        assert_eq!(desk.place(Column::Method).w, LIMITS.0);
-        desk.drag(desk.place(Column::Method).x, 5.0);
-        assert!((desk.place(Column::Name).w - LEAST_NAME).abs() <= 1.0 || desk.place(Column::Method).w == LIMITS.1);
-        assert_eq!(desk.names().len(), 7);
+        // However far it is pulled, something is left of it.
+        desk.drag(method.right(), 5.0);
+        assert_eq!((desk.place(Method).w, desk.place(Crc).x), (48.0, method.x + 48.0));
+        desk.drag(method.x + 48.0, 3000.0);
+        assert_eq!((desk.place(Method).w, desk.place(Name), desk.names().len()), (600.0, name, 7));
 
-        // A double click undoes it, and does not take hold of anything.
-        let edge = desk.place(Column::Method).x;
-        desk.at(edge);
-        desk.button(true, true);
-        assert!(desk.shelf.resizing.is_none());
-        desk.button(false, false);
+        // A double click undoes it, and does not take hold of anything. The name fills the window again.
+        desk.at(name.right());
+        desk.double_click();
+        assert_eq!((desk.common.config.column_widths.0, desk.place(Name).w), ([0, 0, 0, 0, 0, 600, 0], LEAST_NAME));
+        desk.shelf.key ^= 1 << 40;
+        desk.common.config.column_widths = ColumnWidths([200, 0, 0, 0, 0, 144, 0]);
         desk.frame();
-        assert_eq!((desk.place(Column::Method), desk.common.config.column_widths), (method, ColumnWidths::default()));
+        desk.at(desk.place(Method).right());
+        desk.double_click();
+        assert_eq!(desk.common.config.column_widths.0, [200, 0, 0, 0, 0, 0, 0]);
+        desk.at(200.0);
+        desk.double_click();
+        assert_eq!((desk.place(Name), desk.common.config.column_widths), (name, ColumnWidths::default()));
+
+        // The name is like all others.
+        desk.drag(name.right(), 300.0);
+        assert_eq!((desk.place(Name).w, desk.place(Size).x, desk.common.config.column_widths.0), (300.0, 300.0, [300, 0, 0, 0, 0, 0, 0]));
+        desk.drag(300.0, 2.0);
+        assert_eq!(desk.place(Name).w, 110.0);
+        desk.common.config.column_widths = ColumnWidths::default();
+        desk.frame();
 
         // Something else has taken the mouse away. It stays where it was last, and a click alone changes nothing.
-        desk.at(method.x);
+        desk.at(method.right());
         desk.button(true, false);
-        desk.at(method.x - 20.0);
+        desk.at(method.right() + 20.0);
         (desk.state.input.mouse.0, desk.state.input.cancelled) = (0.0, true);
         desk.button(false, false);
-        assert_eq!((desk.place(Column::Method).w, desk.shelf.resizing.is_none()), (124.0, true));
+        assert_eq!((desk.place(Method).w, desk.shelf.resizing.is_none()), (124.0, true));
         let before = desk.common.config.column_widths;
-        desk.drag(method.x - 18.0, method.x - 18.0);
+        desk.drag(method.right() + 18.0, method.right() + 18.0);
         assert_eq!(desk.common.config.column_widths, before);
         // The heading itself still sorts.
         desk.drag(method.x + 40.0, method.x + 40.0);
-        assert_eq!(desk.shelf.content.column, Column::Method);
+        assert_eq!(desk.shelf.content.column, Method);
         drop(desk);
         gfx::shutdown();
     }
 
+    #[test]
+    fn a_wide_list_scrolls_to_the_side() {
+        use Column::*;
+        let dir = Folder::new("column-scroll");
+        let files: Vec<PathBuf> = (0..40).map(|i| dir.write(&format!("in/{i:02}.txt"), "x")).collect();
+        let mut desk = Desk::new(archive(&dir.pack(&files, "a.zip", Format::Zip, |_| {})), 640.0);
+        // Nothing goes away in a narrow window, and the bar takes nothing from the last row.
+        const ROOM: f32 = 640.0 - BAR_WIDTH;
+        let most = columns::total(&desk.shelf.columns) - ROOM;
+        assert_eq!((desk.names().len(), most), (7, 98.0));
+        let high = 500.0 - SLIM - TOOLS - ADDRESS - 2.0 * LINE;
+        assert_eq!((desk.shelf.view.h, desk.across()), (high - BAR_WIDTH, 0.0));
+
+        // The wheel does it with Shift, over the headings as well, and not at the same time as it scrolls down.
+        let turn = |desk: &mut Desk, notches: f32, shift: bool| {
+            (desk.state.input.wheel, desk.state.input.shift) = (notches, shift);
+            desk.frame();
+            desk.state.input.shift = false;
+            (desk.across(), desk.down())
+        };
+        desk.at(300.0);
+        assert_eq!([turn(&mut desk, 1.0, true), turn(&mut desk, 1.0, true)], [(92.0, 0.0), (98.0, 0.0)]);
+        desk.mouse((300.0, 300.0));
+        assert_eq!([turn(&mut desk, 1.0, false), turn(&mut desk, -9.0, true)], [(98.0, 92.0), (0.0, 92.0)]);
+
+        // Pulling the thumb brings it to the other end. Edges are where they can be seen.
+        let bar = desk.shelf.view.bottom() + BAR_WIDTH / 2.0;
+        desk.mouse((300.0, bar));
+        desk.button(true, false);
+        desk.mouse((900.0, bar));
+        desk.button(false, false);
+        assert_eq!(desk.across(), most);
+        let method = desk.place(Method).right() - most;
+        desk.at(method);
+        assert_eq!(desk.state.cursor, Cursor::SizeWE);
+        // While the last column gets narrower, its edge stays at the mouse. After that there is less to scroll.
+        desk.at(ROOM);
+        desk.button(true, false);
+        desk.at(ROOM - 20.0);
+        assert_eq!((desk.place(Crc).right() - desk.across(), desk.across()), (ROOM - 20.0, most));
+        desk.button(false, false);
+        assert_eq!((desk.place(Crc).w, desk.across()), (62.0, most - 20.0));
+
+        // As soon as everything fits, there is neither a bar nor anything to scroll.
+        desk.canvas = Canvas::offscreen(1040.0, 500.0, 1.0).unwrap();
+        desk.frame();
+        assert_eq!((desk.across(), desk.shelf.view.h), (0.0, high));
+        // What is on the right of all columns is no part of a row.
+        let end = columns::total(&desk.shelf.columns);
+        for (x, chosen) in [(end - 5.0, 1), (end + 5.0, 0)] {
+            desk.mouse((x, 300.0));
+            desk.button(true, false);
+            desk.button(false, false);
+            assert_eq!(desk.shelf.content.chosen.len(), chosen);
+        }
+        drop(desk);
+        gfx::shutdown();
+    }
+
+    // ---- a box around several entries ----
+
+    #[test]
+    fn a_box_touches_cells_but_no_gaps() {
+        let list = Grid::classic(600.0);
+        let touched = |grid: &Grid, (ax, ay): (f32, f32), (bx, by): (f32, f32), count| {
+            let patch = grid.touched(Rect::new(ax, ay, bx - ax, by - ay), count);
+            (patch.rows, patch.columns)
+        };
+        assert_eq!(touched(&list, (300.0, 30.0), (300.0, 30.0), 9), (1..2, 0..1));
+        assert_eq!(touched(&list, (300.0, 25.9), (310.0, 52.0), 9), (0..3, 0..1));
+        assert_eq!(touched(&list, (300.0, -50.0), (310.0, 9000.0), 9), (0..9, 0..1));
+        assert!(touched(&list, (300.0, 9.0 * LINE), (310.0, 900.0), 9).0.is_empty());
+        assert!(touched(&list, (600.0, 0.0), (700.0, 900.0), 9).1.is_empty());
+        let tiles = Grid::gallery(640.0, 140.0);
+        assert_eq!(tiles.columns, 4);
+        // By the cells themselves, because this must not depend on how they are found.
+        for (i, from) in [(5.0, 5.0), (170.0, 40.0), (163.0, 190.0), (320.0, 181.0), (900.0, 900.0)].into_iter().enumerate() {
+            for to in [(0.0, 0.0), (1.0, 170.0), (150.0, 7.0), (460.0, 400.0)] {
+                let to = (from.0 + to.0, from.1 + to.1);
+                let area = Rect::new(from.0, from.1, to.0 - from.0, to.1 - from.1);
+                let is_touched = |cell: Rect| area.x < cell.right() && area.right() >= cell.x && area.y < cell.bottom() && area.bottom() >= cell.y;
+                let expected: Vec<usize> = (0..10).filter(|i| is_touched(tiles.cell(*i))).collect();
+                let (rows, columns) = touched(&tiles, from, to, 10);
+                let found: Vec<usize> = rows.flat_map(|row| columns.clone().map(move |column| row * 4 + column)).filter(|i| *i < 10).collect();
+                assert_eq!(found, expected, "{i} {to:?}");
+            }
+        }
+        assert!(Grid::default().touched(Rect::default(), 0).rows.is_empty());
+    }
+
+    /// A list of 40 files in one of the designs, and where names and dates are in it.
+    fn listed(name: &str, design: Design) -> (Folder, Desk, f32, f32) {
+        let dir = Folder::new(name);
+        (0..40).for_each(|i| drop(dir.write(&format!("{i:02}.txt"), "x")));
+        let mut desk = Desk::new(folder(&dir), 640.0);
+        desk.canvas = Canvas::offscreen(640.0, 800.0, 1.0).unwrap();
+        desk.common.config.design = design;
+        desk.state.style = if design == Design::Classic { &UiStyle::CLASSIC } else { &UiStyle::STILL };
+        (desk.state.dt, desk.state.time) = (0.05, 1.0);
+        desk.frame();
+        let date = if design == Design::Classic { desk.place(Column::Modified).cx() } else { column_places(desk.shelf.grid.cell(0).moved(desk.shelf.view.x, 0.0))[1].cx() };
+        (dir, desk, 100.0, date)
+    }
+
+    #[test]
+    fn a_box_selects_rows() {
+        for design in [Design::Default, Design::Classic] {
+            let (_dir, mut desk, name, date) = listed("marquee-rows", design);
+            // Names are what files are dragged by.
+            assert!(matches!(desk.pull((name, desk.row(2)), (name + 30.0, desk.row(5))), Some(Go::Drag(nodes)) if nodes.len() == 1), "{design:?}");
+            desk.button(false, false);
+            assert!(desk.pull((date, desk.row(2)), (date - 90.0, desk.row(5))).is_none());
+            assert_eq!(desk.chosen(), [2, 3, 4, 5], "{design:?}");
+            // It gets smaller again as well.
+            desk.mouse((date, desk.row(3)));
+            assert_eq!(desk.chosen(), [2, 3]);
+            desk.mouse((date, desk.row(5)));
+            desk.button(false, false);
+            assert!(desk.shelf.marquee.is_none() && desk.chosen() == [2, 3, 4, 5]);
+            desk.mouse((date, desk.row(8)));
+            assert_eq!(desk.chosen(), [2, 3, 4, 5]);
+
+            // What was selected before the button went down counts, and not what the click itself does.
+            for (ctrl, shift, expected) in [(true, false, vec![2, 3, 6, 7]), (false, true, vec![2, 3, 6, 7, 8, 9]), (false, false, vec![8, 9])] {
+                (desk.state.input.ctrl, desk.state.input.shift) = (ctrl, shift);
+                let from = if ctrl { 4 } else { 8 };
+                assert!(desk.pull((date, desk.row(from)), (date, desk.row(if ctrl { 7 } else { 9 }))).is_none());
+                desk.button(false, false);
+                assert_eq!(desk.chosen(), expected, "{design:?} {ctrl} {shift}");
+            }
+            (desk.state.input.ctrl, desk.state.input.shift) = (false, false);
+
+            // A click is still one, and a double click opens the file.
+            desk.pull((date, desk.row(3)), (date + 2.0, desk.row(3) + 2.0));
+            desk.button(false, false);
+            assert_eq!(desk.chosen(), [3]);
+
+            // Escape brings back what was there, and the button means nothing until it goes down again.
+            desk.pull((date, desk.row(5)), (date, desk.row(7)));
+            assert_eq!(desk.chosen(), [5, 6, 7]);
+            desk.state.input.keys = vec![Key { code: VK_ESCAPE.0, ctrl: false, shift: false, alt: false, again: false }];
+            assert!(desk.frame().is_none() && desk.shelf.marquee.is_none());
+            assert_eq!(desk.chosen(), [3]);
+            desk.mouse((date, desk.row(9)));
+            desk.button(false, false);
+            assert_eq!(desk.chosen(), [3]);
+
+            // Something else has taken the mouse away.
+            desk.pull((date, desk.row(5)), (date, desk.row(7)));
+            (desk.state.input.mouse, desk.state.input.cancelled) = ((-1e4, -1e4), true);
+            desk.button(false, false);
+            assert!(desk.shelf.marquee.is_none() && desk.chosen() == [5, 6, 7]);
+            drop(desk);
+        }
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn a_box_grows_while_the_list_scrolls() {
+        for design in [Design::Default, Design::Classic] {
+            let (_dir, mut desk, _, date) = listed("marquee-scroll", design);
+            let first = desk.row(2);
+            desk.pull((date, first), (date, 5000.0));
+            let mut frames = 0;
+            while desk.state.animating && frames < 1000 {
+                desk.frame();
+                frames += 1;
+            }
+            // It stops by itself at the end, although the mouse is still there.
+            let most = desk.shelf.grid.height(40) - desk.shelf.view.h;
+            assert!((3..1000).contains(&frames) && (desk.down() - most).abs() < 0.5, "{frames}");
+            assert_eq!(desk.chosen(), (2..40).collect::<Vec<_>>(), "{design:?}");
+            // The first row is out of sight, but the box still begins there.
+            assert!(desk.row(2) < 0.0);
+            desk.mouse((date, desk.row(35)));
+            assert_eq!(desk.chosen(), (2..=35).collect::<Vec<_>>());
+            // The wheel scrolls it as well.
+            (desk.state.input.mouse, desk.state.input.wheel) = ((date, 250.0), -100.0);
+            desk.frame();
+            desk.frame();
+            assert_eq!(desk.down(), 0.0);
+            let below = (0..40).rfind(|i| desk.shelf.grid.cell(*i).y + desk.shelf.origin.1 <= 250.0).unwrap();
+            assert_eq!(desk.chosen(), (2..=below).collect::<Vec<_>>(), "{design:?}");
+            desk.button(false, false);
+            drop(desk);
+        }
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn a_box_begins_in_empty_places() {
+        for (design, view) in [(Design::Default, ViewMode::List), (Design::Classic, ViewMode::List), (Design::Default, ViewMode::Gallery), (Design::Classic, ViewMode::Gallery)] {
+            let dir = Folder::new("marquee-empty");
+            (0..3).for_each(|i| drop(dir.write(&format!("{i}.txt"), "x")));
+            let mut desk = Desk::new(folder(&dir), 640.0);
+            (desk.common.config.design, desk.common.config.view) = (design, view);
+            desk.state.style = if design == Design::Classic { &UiStyle::CLASSIC } else { &UiStyle::STILL };
+            desk.frame();
+            let place = |desk: &Desk, i: usize| desk.shelf.grid.cell(i).moved(desk.shelf.origin.0, desk.shelf.origin.1);
+            let (first, last) = (place(&desk, 0), place(&desk, 2));
+            let below = (last.cx(), last.bottom() + 30.0);
+            desk.pull(below, (last.cx() - 20.0, last.cy()));
+            assert_eq!(desk.chosen(), [2], "{design:?} {view:?}");
+            desk.mouse((first.x + 5.0, first.cy()));
+            assert_eq!(desk.chosen(), [0, 1, 2], "{design:?} {view:?}");
+            desk.button(false, false);
+            assert_eq!(desk.chosen(), [0, 1, 2]);
+
+            // With Ctrl, a click there leaves everything as it is. Without, nothing is selected after that.
+            for (ctrl, expected) in [(true, vec![0, 1, 2]), (false, vec![])] {
+                desk.state.input.ctrl = ctrl;
+                desk.pull(below, (below.0 + 1.0, below.1));
+                desk.button(false, false);
+                assert_eq!(desk.chosen(), expected, "{design:?} {view:?}");
+            }
+            if view == ViewMode::Gallery {
+                // Between two tiles, and on one of them.
+                desk.pull((first.right() + 6.0, first.cy()), (first.right() + 30.0, first.cy()));
+                assert_eq!(desk.chosen(), [1]);
+                desk.button(false, false);
+                assert!(matches!(desk.pull((first.cx(), first.cy()), (first.cx() + 30.0, first.cy())), Some(Go::Drag(_))));
+                desk.button(false, false);
+            }
+            drop(desk);
+        }
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn a_box_goes_along_to_the_side() {
+        let dir = Folder::new("marquee-across");
+        let files: Vec<PathBuf> = (0..5).map(|i| dir.write(&format!("in/{i}.txt"), "x")).collect();
+        let mut desk = Desk::new(archive(&dir.pack(&files, "a.zip", Format::Zip, |_| {})), 400.0);
+        desk.state.dt = 0.05;
+        desk.frame();
+        let most = columns::total(&desk.shelf.columns) - (400.0 - BAR_WIDTH);
+        let from = desk.place(Column::Size).cx();
+        desk.pull((from, desk.row(1)), (900.0, desk.row(3)));
+        for _ in 0..200 {
+            desk.frame();
+        }
+        let area = desk.shelf.marquee.as_ref().unwrap().area();
+        assert_eq!((desk.across(), area.x, area.right()), (most, from, 400.0 + most));
+        assert!(!desk.state.animating && desk.chosen() == [1, 2, 3]);
+        desk.button(false, false);
+        // The name is somewhere else now, so there a box begins as well.
+        assert!(desk.pull((100.0, desk.row(0)), (100.0, desk.row(1))).is_none());
+        assert_eq!(desk.chosen(), [0, 1]);
+        drop(desk);
+        gfx::shutdown();
+    }
     #[test]
     fn columns_can_be_hidden() {
         use Column::*;
@@ -3172,19 +3498,22 @@ mod tests {
         assert_eq!(desk.names()[0], Name);
         desk.change(of(Method));
         assert_eq!(desk.names(), [Name, Size, Packed, Ratio, Modified, Method]);
-        desk.common.config.column_widths = ColumnWidths([0, 100, 70, 0, 0, 0, 0]);
+        desk.common.config.column_widths = ColumnWidths([300, 100, 70, 0, 0, 0, 0]);
         desk.change(of(Modified));
 
         // A folder has its own part of all that, and leaves the rest alone.
         desk.shelf = folder(&dir);
         desk.frame();
-        assert_eq!((desk.names(), desk.place(Size).w), (vec![Name, Size], 100.0));
+        assert_eq!((desk.names(), desk.place(Size).w, desk.place(Name).w), (vec![Name, Size], 100.0, 300.0));
         assert_eq!(entries(&desk), [(of(Name), true, false), (of(Size), true, true), (of(Modified), false, true), line, (command::RESET_COLUMNS, false, true)]);
         desk.change(of(Crc));
         desk.change(command::RESET_COLUMNS);
         assert_eq!((desk.names(), desk.place(Size).w), (vec![Name, Size, Modified], usual_width(Size)));
         assert!(!entries(&desk).last().unwrap().2);
         assert_eq!((desk.common.config.column_widths.0, desk.common.config.hidden_columns), ([0, 0, 70, 0, 0, 0, 0], 1 << Crc as u32));
+        // The name alone is worth it.
+        desk.common.config.column_widths = ColumnWidths([300, 0, 70, 0, 0, 0, 0]);
+        assert!(entries(&desk).last().unwrap().2);
         desk.shelf = archive(&zip);
         desk.change(command::RESET_COLUMNS);
         assert_eq!((desk.common.config.column_widths, desk.common.config.hidden_columns, desk.names().len()), (ColumnWidths::default(), 0, 7));
