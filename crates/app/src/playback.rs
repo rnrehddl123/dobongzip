@@ -131,6 +131,8 @@ struct Reel {
     /// Where in the whole film somebody wants to be, and where this one begins.
     from: f64,
     begins: f64,
+    /// A place in the sound-only intro before `begins` that Windows cannot seek to directly.
+    before: Option<f64>,
     opened: Instant,
     /// Since when it is known what there is in it.
     loaded: Option<Instant>,
@@ -144,7 +146,7 @@ struct Reel {
 impl Reel {
     fn new(film: Option<Film>, bridge: Option<Bridge>, from: f64) -> Reel {
         let is_dead = film.is_none() && bridge.is_none();
-        Reel { film, bridge, from, begins: 0.0, opened: Instant::now(), loaded: None, is_shown: false, is_dead, sought: None }
+        Reel { film, bridge, from, begins: 0.0, before: None, opened: Instant::now(), loaded: None, is_shown: false, is_dead, sought: None }
     }
 
     fn listen(&mut self) -> Vec<Event> {
@@ -163,6 +165,9 @@ impl Reel {
     }
 
     fn time(&self) -> f64 {
+        if let Some(before) = self.before {
+            return before;
+        }
         self.film.as_ref().map_or(self.from, |film| (self.begins + film.time()).max(0.0))
     }
 
@@ -584,6 +589,9 @@ impl Playback {
     /// From the beginning again, if it is over.
     pub fn play(&mut self) {
         (self.is_paused, self.aimed) = (false, None);
+        if let Some(now) = &mut self.now {
+            now.before = None;
+        }
         if self.is_over {
             self.seek(0.0);
         } else if self.now.as_ref().is_some_and(|now| now.is_dead) && self.next.is_none() {
@@ -606,7 +614,17 @@ impl Playback {
     }
 
     pub fn seek(&mut self, time: f64) {
-        self.set_out(time.max(0.0).min(self.last_place()));
+        let time = time.max(0.0).min(self.last_place());
+        self.set_out(time);
+        if self.is_paused && !self.is_held {
+            let at_picture = self.pictures().and_then(|pictures| pictures.at(time));
+            if self.pictures().is_none() || at_picture.is_some() {
+                let frame = at_picture.map_or(1.0 / 30.0, |(_, stays)| stays);
+                if let Some(film) = self.now.as_ref().filter(|_| self.wanted.is_none() && self.next.is_none()).and_then(|now| now.film.as_ref()) {
+                    film.expect_picture(frame);
+                }
+            }
+        }
     }
 
     fn set_out(&mut self, time: f64) {
@@ -619,8 +637,8 @@ impl Playback {
     /// about that. False if it stays where it is, because ffmpeg cannot begin so close to the end.
     pub fn seek_exactly(&mut self, time: f64, frame: f64) -> bool {
         let last = match (self.pictures(), self.duration()) {
-            // If sound continues past the last picture, the whole duration stays reachable.
-            (Some(pictures), Some(whole)) if self.count_sounds() > 0 && whole > pictures.end() + 0.05 => Some((whole - frame).max(pictures.last())),
+            // If sound continues past the last picture (beyond AAC end padding), the whole duration stays reachable.
+            (Some(pictures), Some(whole)) if self.count_sounds() > 0 && whole > pictures.end() + 0.15 => Some((whole - frame).max(pictures.last())),
             (Some(pictures), _) => Some(pictures.last()),
             (None, Some(whole)) => Some(whole - frame),
             (None, None) => None,
@@ -937,8 +955,9 @@ impl Playback {
     /// As Windows plays it by itself.
     fn direct(&self, from: f64) -> Reel {
         let name = format!("film.{}", names::extension(&self.origin.name()));
-        let film = self.straight.clone().and_then(|source| self.film(source, &name, from.max(0.0)));
-        Reel::new(film, None, from)
+        let late = self.straight.as_ref().map_or(0.0, |straight| straight.late());
+        let film = self.straight.clone().and_then(|source| self.film(source, &name, (from - late).max(0.0)));
+        Reel { begins: late, before: (self.is_paused && from < late).then_some(from), ..Reel::new(film, None, from) }
     }
 
     /// With the help of ffmpeg.
@@ -1144,6 +1163,10 @@ impl Playback {
                 // Every new one begins with the track that Windows would take.
                 Event::Loaded if next.bridge.is_none() => {
                     let Some(film) = &next.film else { continue };
+                    // Its header has been read by now.
+                    let late = self.straight.as_ref().map_or(0.0, |straight| straight.late());
+                    next.begins = late;
+                    next.before = (self.is_paused && next.from < late).then_some(next.from);
                     if self.by_windows.is_empty() {
                         self.by_windows = film.sounds();
                     }
@@ -1238,13 +1261,16 @@ impl Playback {
     }
 
     fn look_at_now(&mut self, news: &mut Vec<News>) {
-        let (duration, end) = (self.duration(), self.end());
+        let (duration, end, running) = (self.duration(), self.end(), self.should_run());
         let Some(now) = &mut self.now else { return };
         let (mut is_over, mut has_failed, mut is_lost) = (false, false, false);
         for event in now.listen() {
             is_over |= event == Event::Ended;
             is_lost |= event == Event::Lost;
             has_failed |= matches!(event, Event::Failed(_) | Event::Lost);
+        }
+        if running && now.before.is_some() && now.film.as_ref().is_some_and(|film| film.time() > 0.05) {
+            now.before = None;
         }
         // It stands still already, and only stays until there is something else to be seen.
         if self.next.is_some() || self.wanted.is_some() || now.is_dead || self.is_over {
@@ -1293,8 +1319,14 @@ impl Playback {
         let has_settled = since.elapsed() >= SETTLES;
         match self.stage {
             Stage::Direct => {
-                let now = self.now.as_mut().filter(|now| self.next.is_none() && now.is_free());
-                if now.is_some_and(|now| now.go((time - now.begins).max(0.0))) {
+                let went = self.now.as_mut().filter(|now| self.next.is_none() && now.is_free()).is_some_and(|now| {
+                    let ok = now.go((time - now.begins).max(0.0));
+                    if ok {
+                        now.before = (time < now.begins).then_some(time);
+                    }
+                    ok
+                });
+                if went {
                     self.wanted = None;
                     self.run();
                 } else if has_settled {
@@ -2354,10 +2386,12 @@ pub mod tests {
         };
         let late = ["-itsoffset", "0.5", "-i", &text, "-map", "1:v"];
         let films = [
-            // Input-seek stream-copy cut (as DobongZip's own fast copy creates), with and without B-frames.
-            (cut_from(&turned, "cut.mp4"), true),
-            (cut_from(&plain, "plain-cut.mp4"), true),
-            // Without earlier sound, an empty edit at the beginning is removed by ffmpeg too.
+            // Begins between two pictures that can be drawn alone, with and without others that are drawn from later ones.
+            (from(&turned, "cut.mp4", &["-ss", "1.5"]), true),
+            (from(&plain, "plain-cut.mp4", &["-ss", "1.5"]), true),
+            (cut_from(&turned, "input-cut.mp4"), true),
+            // There is nothing to be seen for a while, with and without sound until then.
+            (from(&turned, "late.mp4", &[&late[..], &["-map", "0:a"]].concat()), true),
             (from(&turned, "late-mute.mp4", &late), true),
             // Without such a list, and with a delay that is less than zero.
             (from(&turned, "no-list.mp4", &["-use_editlist", "0"]), true),
@@ -2369,12 +2403,11 @@ pub mod tests {
             // Another kind of file.
             (from(&turned, "other.mkv", &[]), false),
         ];
-        // A file with a genuine sound-only intro stays untouched so the intro remains reachable.
-        let late_sound = from(&turned, "late.mp4", &[&late[..], &["-map", "0:a"]].concat());
-        let mut show = Show::new(Origin::File(late_sound), None, false);
+        // The sound-only intro of late.mp4 remains reachable when seeking before its first picture.
+        let mut show = Show::new(Origin::File(films[3].0.clone()), None, false);
         show.until(is_playing);
         show.playback.pause();
-        assert!(!show.playback.knows_pictures());
+        assert!(show.playback.knows_pictures());
         assert!(show.playback.seek_exactly(0.2, 1.0 / 30.0));
         assert!((show.playback.time() - 0.2).abs() < 0.05, "{}", show.playback.time());
         drop(show);

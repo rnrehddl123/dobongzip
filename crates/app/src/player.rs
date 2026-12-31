@@ -3347,6 +3347,7 @@ mod tests {
             let mut stage = Stage::new(Films::around(&late_video).unwrap().0, 0, &quiet(), no_tools());
             stage.until(is_playing);
             stage.press(VK_SPACE);
+            let seen = |stage: &mut Stage| number_of(&stage.player.playback.picture().unwrap().data, 4);
             jump(&mut stage, "0.2");
             stage.press(VK_OEM_4);
             let start = stage.player.trim_start.unwrap();
@@ -3360,6 +3361,60 @@ mod tests {
             stage.press(VK_OEM_4);
             let sought = stage.player.trim_start.unwrap();
             assert!((sought - 0.2).abs() < 0.15, "bf={bf} late video seek start was {sought}");
+
+            // Once pictures begin (1.5..5.5s), both displayed frame and exact cut match at 2.5s (30), +1 (31), +2 (32), 3.5s (60), and normal seek(2.5).
+            jump(&mut stage, "2.5");
+            stage.press(VK_OEM_4);
+            let at_25 = stage.player.trim_start.unwrap();
+            assert_eq!((seen(&mut stage), first_of_cut(&tool, &late_video, at_25)), (30, 30), "bf={bf} late 2.5");
+            for expected in [31, 32] {
+                stage.press_ctrl(VK_RIGHT);
+                stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+                (0..10).for_each(|_| stage.frame());
+                stage.press(VK_OEM_4);
+                let mark = stage.player.trim_start.unwrap();
+                assert_eq!((seen(&mut stage), first_of_cut(&tool, &late_video, mark)), (expected, expected), "bf={bf} late step {expected}");
+            }
+            jump(&mut stage, "3.5");
+            stage.press(VK_OEM_4);
+            let at_35 = stage.player.trim_start.unwrap();
+            assert_eq!((seen(&mut stage), first_of_cut(&tool, &late_video, at_35)), (60, 60), "bf={bf} late 3.5");
+
+            stage.player.playback.seek(2.5);
+            stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+            (0..10).for_each(|_| stage.frame());
+            stage.press(VK_OEM_4);
+            let sought_25 = stage.player.trim_start.unwrap();
+            assert_eq!((seen(&mut stage), first_of_cut(&tool, &late_video, sought_25)), (30, 30), "bf={bf} late seek 2.5");
+            drop(stage);
+
+            // One-frame delayed video (-itsoffset 0.033333): displayed frame and exact cut both match 74, 75, 76.
+            let Some(one_frame_late) = make(
+                &format!("tiny-late-{bf}/1.mp4"),
+                &[
+                    "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6",
+                    "-itsoffset", "0.033333", "-f", "lavfi", "-i", &numbers,
+                    "-map", "1:v", "-map", "0:a", "-fps_mode", "passthrough",
+                    "-c:v", "libx264", "-bf", bf, "-c:a", "aac",
+                ],
+            ) else {
+                return;
+            };
+            let mut stage = Stage::new(Films::around(&one_frame_late).unwrap().0, 0, &quiet(), no_tools());
+            stage.until(is_playing);
+            stage.press(VK_SPACE);
+            jump(&mut stage, "2.5");
+            stage.press(VK_OEM_4);
+            let at_25 = stage.player.trim_start.unwrap();
+            assert_eq!((seen(&mut stage), first_of_cut(&tool, &one_frame_late, at_25)), (74, 74), "bf={bf} 1-frame-late 2.5");
+            for expected in [75, 76] {
+                stage.press_ctrl(VK_RIGHT);
+                stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+                (0..10).for_each(|_| stage.frame());
+                stage.press(VK_OEM_4);
+                let mark = stage.player.trim_start.unwrap();
+                assert_eq!((seen(&mut stage), first_of_cut(&tool, &one_frame_late, mark)), (expected, expected), "bf={bf} 1-frame-late {expected}");
+            }
             drop(stage);
 
             // Trailing audio-only tail: Ctrl+G 6 and normal seek(6.0) -> [ stays at 6.0s, M4A is ~1.0s.
