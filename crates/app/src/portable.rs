@@ -1542,7 +1542,6 @@ pub(crate) mod tests {
             assert_eq!(setup::uninstall(true), Err(UNAVAILABLE.get().to_string()));
             setup::set_menu(true);
             setup::translate();
-            setup::sweep(0, own.root());
             assert!(!update::is_due(&Config::load()) && update::Next::left_over().is_none());
             assert_eq!(names(own.root()), [FILE]);
         });

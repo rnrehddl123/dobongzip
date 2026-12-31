@@ -57,7 +57,7 @@ pub fn write_down(line: &str) -> std::io::Result<()> {
 /// nobody sees would keep them waiting forever.
 fn is_silent(arguments: &[String]) -> bool {
     let Some(first) = arguments.first().map(|a| a.to_lowercase()) else { return false };
-    first == "--sweep" || first == "--uninstall" && arguments.iter().any(|a| a == "--quiet")
+    first == "--uninstall" && arguments.iter().any(|a| a == "--quiet")
 }
 
 fn runs_silently() -> bool {
@@ -108,9 +108,9 @@ mod tests {
     #[test]
     fn messages_are_for_people() {
         let silent = |line: &[&str]| is_silent(&line.iter().map(|a| a.to_string()).collect::<Vec<_>>());
-        assert!(silent(&["--sweep", "12", r"C:\x"]) && silent(&["--uninstall", "--quiet"]) && silent(&["--Uninstall", "--quiet"]));
+        assert!(silent(&["--uninstall", "--quiet"]) && silent(&["--Uninstall", "--quiet"]));
         assert!(!silent(&[]) && !silent(&["--uninstall"]) && !silent(&["--install"]));
         // Files can have any name.
-        assert!(!silent(&["open", "--quiet"]) && !silent(&["a", "--sweep"]));
+        assert!(!silent(&["open", "--quiet"]) && !silent(&["a", "--uninstall", "--quiet"]));
     }
 }

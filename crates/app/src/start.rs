@@ -36,8 +36,6 @@ pub enum Order {
     /// The new version is in place.
     Updated,
     Uninstall { quiet: bool },
-    /// The last step of removing the program: a copy of it waits for the original to end and deletes it.
-    Sweep { process: u32, folder: PathBuf },
     /// Explorer has started the program and is going to say what to do.
     Listen,
 }
@@ -69,10 +67,6 @@ impl Order {
             "--update" => Order::Update,
             "--updated" => Order::Updated,
             "--uninstall" => Order::Uninstall { quiet: has("--quiet") },
-            "--sweep" => match (rest.first().and_then(|p| p.to_string_lossy().parse().ok()), rest.get(1)) {
-                (Some(process), Some(folder)) => Order::Sweep { process, folder: PathBuf::from(folder) },
-                _ => Order::Home,
-            },
             PRIVATE => Order::Private(rest.iter().map(|a| path(a)).collect()),
             "-embedding" | "/embedding" => Order::Listen,
             // A file may have the same name as a command, but then nothing follows.
@@ -131,7 +125,6 @@ impl Order {
                     std::process::exit(1);
                 }
             }
-            Order::Sweep { process, folder } => setup::sweep(process, &folder),
             Order::Listen => {
                 if let Some(order) = explorer::listen() {
                     order.run();
@@ -180,7 +173,6 @@ mod tests {
         assert_eq!(parse(&["-Embedding"]), Order::Listen);
         assert_eq!((parse(&["--update"]), parse(&["--updated"])), (Order::Update, Order::Updated));
         assert_eq!(parse(&["--uninstall", "--quiet"]), Order::Uninstall { quiet: true });
-        assert_eq!(parse(&["--sweep", "12", r"C:\x"]), Order::Sweep { process: 12, folder: PathBuf::from(r"C:\x") });
         // Several files without a command, and a file that is called like one.
         assert_eq!(parse(&[r"C:\가 나\a.zip", r"D:\b.7z"]), Order::Open(vec![zip, other]));
         assert_eq!(parse(&["zip"]), Order::Open(vec![std::env::current_dir().unwrap().join("zip")]));

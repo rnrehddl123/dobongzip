@@ -13,7 +13,7 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 ```
 
 - 동영상 테스트의 일부는 FFmpeg로 견본을 만듭니다. 없으면 그 부분은 건너뛰고 통과합니다. `-Films`를 주면 건너뛰지 않고 실패합니다.
-- `setup::tests::the_copy_that_sweeps_takes_itself_away`는 제 exe를 임시 폴더에 복사해 실행하고 지웁니다. 백신이 막으면 `-Skip the_copy_that_sweeps_takes_itself_away`로 뺍니다.
+- 제거할 때 실행 중이라 지울 수 없는 exe는 `%LOCALAPPDATA%\Temp`로 옮기고, 다음에 로그인할 때 지우도록 `HKCU`의 `RunOnce`에 적습니다. 제 exe를 임시 폴더에 복사해 실행하거나 숨긴 `cmd.exe`로 지우는 코드는 백신이 악성코드로 보므로, 테스트에도 넣지 않습니다.
 - 디버그 빌드는 설정을 `HKCU\Software\DobongZip-Trial`에, 배포 빌드는 `HKCU\Software\DobongZip`에 둡니다.
 - `main`에 푸시하거나 풀 리퀘스트를 열면 GitHub Actions(`.github\workflows\ci.yml`)가 `boundary.ps1`, clippy, 코덱·엔진·공용·번역 테스트를 돌립니다. 앱 테스트는 돌리지 않으므로 `check.ps1`로 직접 돌립니다.
 - 실제 창은 `scripts\dev\hidden.ps1`로 보이지 않는 데스크톱에서 시험합니다. 쓰는 방법은 `scripts\dev`의 각 파일 맨 위에 있습니다.

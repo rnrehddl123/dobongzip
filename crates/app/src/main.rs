@@ -112,15 +112,13 @@ fn main() {
     if let Some(folder) = shell::known_folder(&windows::Win32::UI::Shell::FOLDERID_System) {
         let _ = std::env::set_current_dir(folder);
     }
-    if !matches!(order, start::Order::Sweep { .. }) {
-        session::clean_up_old();
-        setup::clean_up_old();
-    }
+    session::clean_up_old();
+    setup::clean_up_old();
     if let Some(library) = registry::read_string(config::KEY, "Engine").filter(|l| !l.is_empty()) {
         dz_engine::use_library(portable::to_path(&library));
     }
-    // A library that is loaded cannot be deleted, and these two are about to remove the program.
-    if !matches!(order, start::Order::Sweep { .. } | start::Order::Uninstall { .. }) {
+    // A library that is loaded cannot be deleted, and this one is about to remove the program.
+    if !matches!(order, start::Order::Uninstall { .. }) {
         update::load_bundled_codec();
     }
     let config = config::Config::load();
