@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use crate::compress::{draw_ground, TOP};
 use crate::config::{Config, WindowSize};
 use crate::edit::Edit;
-use crate::encode::{self, ProbeInfo, VideoCodec};
+use crate::encode::{self, MediaSource, ProbeInfo, VideoCodec};
 use crate::ffmpeg::{self, Worker};
 use crate::gfx::{Align, Rect};
 use crate::job::{ConvertDone, ConvertRequest, ConvertTick, Notify, Request};
@@ -52,7 +52,7 @@ pub type Trim = (Option<f64>, Option<f64>);
 
 #[derive(Clone, Debug)]
 pub struct MediaInput {
-    pub sources: Vec<PathBuf>,
+    pub sources: Vec<MediaSource>,
     pub kind: FormKind,
     /// In seconds, for a single file.
     pub duration: Option<f64>,
@@ -263,7 +263,7 @@ impl Details {
 /// Everything that is to be known for the work itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaRequest {
-    pub sources: Vec<PathBuf>,
+    pub sources: Vec<MediaSource>,
     pub kind: FormKind,
     /// Of the whole file, for a single one.
     pub duration: Option<f64>,
@@ -288,7 +288,7 @@ pub struct MediaRequest {
     pub fps: u32,
     pub max_width: Option<u32>,
     pub loop_once: bool,
-    /// `None` puts every new file next to its original.
+    /// `None` puts every new file next to its original, or next to the archive that this is in.
     pub folder: Option<PathBuf>,
     pub ffmpeg: PathBuf,
 }
@@ -493,7 +493,7 @@ impl MediaForm {
 
     fn with(input: MediaInput, config: Config, tools: Tools) -> MediaForm {
         let input = MediaInput { duration: input.duration.filter(|d| d.is_finite() && *d > 0.0), ..input };
-        let own_ending = || input.sources.first().and_then(|s| s.extension()).map(|e| e.to_string_lossy().into_owned());
+        let own_ending = || input.sources.first().map(|source| names::extension(&source.name()));
         let preset = match input.kind {
             // A part of a song is most likely wanted as what the song is.
             FormKind::Audio if input.initial_trim.is_some() => Preset::like(&input.original_audio_ext.clone().or_else(own_ending).unwrap_or_default()),
@@ -528,7 +528,7 @@ impl MediaForm {
                 if stop.is_cancelled() {
                     return ProbeInfo::default();
                 }
-                encode::probe_media_with(&source, &stop)
+                encode::probe_source_with(&source, &stop)
             };
             self.probe = Some(Task::start(waker, look));
         }
@@ -814,7 +814,7 @@ impl MediaForm {
             FormKind::AnimatedGif => tr("움직이는 GIF 변환", "Convert animated GIF"),
         };
         c.text(head.cut_top(24.0, 2.0), title, HEADING, Align::Left, t.text);
-        let first = self.input.sources.first().map(|s| s.file_name().unwrap_or(s.as_os_str()).to_string_lossy().into_owned()).unwrap_or_default();
+        let first = self.input.sources.first().map(MediaSource::name).unwrap_or_default();
         let count = self.input.sources.len();
         let what = if count > 1 { trf!("{first} 외 {}개", "{first} and {} more", count - 1) } else { first };
         c.text(head.cut_top(18.0, 0.0), &what, SMALL, Align::Left, t.dim);
@@ -1079,19 +1079,26 @@ impl MediaForm {
         }
 
     }
+    /// The folder that is written there. The original of a file in an archive lies in no folder that anybody could mean, so that of the archive
+    /// is told by its name. `None` for the folder of the original.
+    fn shown_folder(&self) -> Option<&Path> {
+        let beside = || self.input.sources.first().filter(|source| matches!(source, MediaSource::Archive(_))).and_then(MediaSource::folder);
+        self.folder.as_deref().or_else(beside)
+    }
+
     /// Where the new files go.
     fn place(&mut self, ui: &mut Ui, row: Rect) {
         let mut row = labelled(ui, row, tr("저장할 곳", "Save in"));
         let label = tr("바꾸기…", "Change…");
         if ui.button("media-folder", row.cut_right(ui.button_width(label, false), 8.0), None, label, Look::Normal) {
-            let beside = self.input.sources.first().and_then(|s| s.parent()).map(Path::to_path_buf);
+            let beside = self.input.sources.first().and_then(MediaSource::folder).map(Path::to_path_buf);
             let (picked, folder) = (self.picked.clone(), self.folder.clone().or(beside));
             ui.later(move |hwnd| *picked.borrow_mut() = shell::pick_folder(hwnd, tr("변환한 파일을 저장할 폴더", "Folder for the converted files"), folder.as_deref()));
         }
         if self.folder.is_some() && ui.icon_button("media-folder-reset", row.cut_right(34.0, 8.0), icon::CANCEL, tr("원본과 같은 폴더로", "Same folder as the original"), true) {
             self.folder = None;
         }
-        let path = self.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned());
+        let path = self.shown_folder().map(|folder| folder.to_string_lossy().into_owned());
         ui.c.text(row, path.as_deref().unwrap_or(tr("원본과 같은 폴더", "Same folder as the original")), BODY, Align::Left, ui.t.text);
         if let Some(path) = path.filter(|path| ui.c.text_width(path, BODY) > row.w) {
             ui.tip(id("media-folder-path"), row, ui.is_over(row), &path);
@@ -1201,12 +1208,13 @@ impl ConvertWindow {
 
 /// Opens the convert window for these files and starts a progress window as soon as the user confirms.
 /// Probes single-file metadata in the background so calling this never blocks the UI thread. `notify` hears of every file that is done.
-pub fn launch(sources: Vec<PathBuf>, kind: FormKind, initial_trim: Option<Trim>, duration: Option<f64>, over: Option<isize>, notify: Option<Notify>, config: &Config) {
+pub fn launch<S: Into<MediaSource>>(sources: Vec<S>, kind: FormKind, initial_trim: Option<Trim>, duration: Option<f64>, over: Option<isize>, notify: Option<Notify>, config: &Config) {
+    let sources: Vec<MediaSource> = sources.into_iter().map(Into::into).collect();
     if sources.is_empty() {
         return;
     }
     let original_audio_ext = (kind == FormKind::Audio && sources.len() == 1)
-        .then(|| names::extension(&sources[0].to_string_lossy()))
+        .then(|| names::extension(&sources[0].name()))
         .filter(|ext| !ext.is_empty());
     let input = MediaInput { sources, kind, duration, can_fast_copy: false, initial_trim, original_audio_ext };
     let on_start = starter(notify, move |requests, notify| jobview::open(requests, over, notify));
@@ -1225,7 +1233,7 @@ fn starter(notify: Option<Notify>, open: impl Fn(Vec<Request>, Option<Notify>) +
     })
 }
 
-/// Turns what the user chose in the window into options for [`encode::encode`].
+/// Turns what the user chose in the window into options for [`encode::encode_source`].
 pub fn to_encode_options(request: &MediaRequest) -> encode::EncodeOptions {
     let preset = match request.preset {
         Preset::Mp4 => encode::Preset::Mp4Compat,
@@ -1294,10 +1302,11 @@ fn build_requests(request: MediaRequest) -> Vec<Request> {
         .sources
         .into_iter()
         .map(|source| {
-            let display_name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| source.to_string_lossy().into_owned());
-            let (own_source, own_ffmpeg, own_options) = (source.clone(), ffmpeg.clone(), options.clone());
+            let (display_name, path) = (source.name(), source.path());
+            let size = if let MediaSource::Archive(packed) = &source { packed.size } else { None };
+            let (own_ffmpeg, own_options) = (ffmpeg.clone(), options.clone());
             let runner = Arc::new(move |control: &Control, tick: &mut dyn FnMut(ConvertTick)| {
-                let output = encode::encode(&own_ffmpeg, &own_source, &own_options, control, &mut |progress| {
+                let output = encode::encode_source(&own_ffmpeg, &source, &own_options, control, &mut |progress| {
                     let done = (progress.done.max(0.0) * 1000.0) as u64;
                     let total = progress.fraction.filter(|f| *f > 0.0).map(|f| ((progress.done / f) * 1000.0) as u64).unwrap_or(0);
                     tick(ConvertTick { ratio: progress.fraction.unwrap_or(0.0) as f32, done, total, speed: progress.speed });
@@ -1315,7 +1324,7 @@ fn build_requests(request: MediaRequest) -> Vec<Request> {
                 };
                 Ok(ConvertDone { output: output.path, source_bytes: output.source_bytes, output_bytes: output.bytes, note })
             });
-            Request::Convert(ConvertRequest { source, display_name, runner })
+            Request::Convert(ConvertRequest { source: path, size, display_name, runner })
         })
         .collect()
 }
@@ -1383,7 +1392,7 @@ mod tests {
             FormKind::Audio => "노래.flac",
             FormKind::AnimatedGif => "고양이.gif",
         };
-        MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name)], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, original_audio_ext: None }
+        MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name).into()], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, original_audio_ext: None }
     }
 
     /// Nothing reaches out of these tests.
@@ -1487,7 +1496,7 @@ mod tests {
 
         // A part of a song stays what the song is.
         let part_of = |ending: Option<&str>, name: &str| {
-            let sources = vec![PathBuf::from(name)];
+            let sources = vec![name.into()];
             form(MediaInput { sources, initial_trim: Some((Some(1.0), None)), original_audio_ext: ending.map(str::to_string), ..input(FormKind::Audio) }).preset
         };
         for (ending, expected) in [("mp3", Mp3), ("M4A", M4a), (".aac", M4a), ("flac", Flac), ("WAV", Wav), ("wma", Mp3), ("ape", Mp3)] {
@@ -1617,7 +1626,7 @@ mod tests {
                     // The player counts in billionths, and Windows in ten millionths.
                     let exact = [first, end].map(|number| number as f64 / rate);
                     for [start, stop] in [exact, exact.map(|time| (time * 1e9).floor() / 1e9), exact.map(|time| (time * 1e7).round() / 1e7)] {
-                        let input = MediaInput { sources: vec![film.clone()], duration: Some(4.0), initial_trim: Some((Some(start), Some(stop))), ..input(FormKind::Video) };
+                        let input = MediaInput { sources: vec![film.clone().into()], duration: Some(4.0), initial_trim: Some((Some(start), Some(stop))), ..input(FormKind::Video) };
                         let options = to_encode_options(&form(input).request().unwrap());
                         let done = encode::encode(&tool, &film, &options, &Control::default(), &mut |_| {}).unwrap();
                         assert_eq!(numbers(&tool, &done.path), (first..end).collect::<Vec<u32>>(), "{words} -bf {between} {start}~{stop}");
@@ -2219,7 +2228,7 @@ mod tests {
         assert!(status.success());
 
         let request = MediaRequest {
-            sources: vec![clip.clone()],
+            sources: vec![clip.clone().into()],
             kind: FormKind::Video,
             duration: Some(2.0),
             preset: Preset::SoundMp3,
@@ -2252,5 +2261,65 @@ mod tests {
         let converted = done.converted.as_ref().unwrap();
         assert!(converted.output.is_file() && converted.output.extension().and_then(|e| e.to_str()) == Some("mp3"));
         assert!(converted.source_bytes > 0 && converted.output_bytes > 0 && converted.note.is_none());
+    }
+
+    /// The whole way of a film in an archive with a password: from the window to the new file.
+    #[test]
+    fn a_film_in_an_archive_goes_next_to_that() {
+        use crate::encode::{tests::packed, ArchiveSource};
+        use dz_engine::create::{Kind as Format, Level};
+        let folder = crate::stream::tests::Folder::new("mediaform-packed");
+        let clip = folder.write("속/여행.mp4", "x");
+        let tool = ffmpeg::find(None);
+        if let Some(tool) = &tool {
+            let how = ["-f", "lavfi", "-i", "testsrc2=s=160x120:r=10:d=2", "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y"];
+            assert!(ffmpeg::quiet(tool).args(how).arg(&clip).status().unwrap().success());
+        }
+        let path = folder.pack(&[clip.parent().unwrap().to_path_buf()], "묶음.zip", Format::Zip, |o| (o.level, o.password) = (Level::Fast, Some("key1".into())));
+        let packed = packed(&path, "여행.mp4", Some("key1"));
+        let source = MediaSource::Archive(packed.clone());
+        let input = || MediaInput { sources: vec![source.clone()], duration: None, ..input(FormKind::Video) };
+
+        // It says where the new file goes, and never that this is the folder of the original.
+        let mut form = form(input());
+        assert_eq!(form.shown_folder(), Some(folder.0.as_path()));
+        assert_eq!(super::tests::form(super::tests::input(FormKind::Video)).shown_folder(), None);
+        // Nested ones lie in a temporary folder, and what counts then is the one around them.
+        let nested = MediaSource::Archive(ArchiveSource { folder: r"D:\영상".into(), ..packed.clone() });
+        assert_eq!(super::tests::form(MediaInput { sources: vec![nested], ..input() }).shown_folder(), Some(Path::new(r"D:\영상")));
+        form.folder = Some(r"E:\새 폴더".into());
+        assert_eq!(form.shown_folder(), Some(Path::new(r"E:\새 폴더")));
+        form.folder = None;
+        // Music keeps its format here as well.
+        let song = MediaSource::Archive(ArchiveSource { name: "노래.FLAC".into(), ..packed.clone() });
+        assert_eq!(super::tests::form(MediaInput { sources: vec![song], initial_trim: Some((Some(1.0), None)), ..super::tests::input(FormKind::Audio) }).preset, Preset::Flac);
+        let mut desk = Desk::new(MediaForm::with(input(), config(false), tools(EncoderSupport::ALL)), Design::Default, LIGHT, 1.0);
+        (0..3).for_each(|_| desk.frame());
+        desk.check_height();
+        drop(desk);
+        crate::gfx::shutdown();
+
+        let Some(tool) = tool else { return };
+        form.probe_in_background(Waker::none());
+        until(&mut form, |form| form.probe.is_none());
+        assert!(form.input.duration.is_some_and(|d| (d - 2.0).abs() < 0.1) && form.input.can_fast_copy);
+        part(&mut form, "0.5", "1.5");
+        let request = MediaRequest { ffmpeg: tool, ..form.request().unwrap() };
+        assert_eq!((request.folder.as_ref(), &request.sources), (None, &vec![source]));
+        let before = std::fs::read(&path).unwrap();
+        let requests = build_requests(request);
+        let [Request::Convert(convert)] = requests.as_slice() else { panic!() };
+        assert_eq!((convert.display_name.as_str(), convert.size, &convert.source), ("여행.mp4", packed.size, &path.join("여행.mp4")));
+        let job = crate::job::Job::start(requests, Config::default(), Waker::none(), None);
+        let since = Instant::now();
+        while !job.state().finished {
+            assert!(since.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state = job.state();
+        let done = state.reports[0].result.as_ref().unwrap().converted.clone().unwrap();
+        assert_eq!((state.name.as_str(), state.reports[0].name().as_str()), ("여행.mp4", "여행.mp4"));
+        assert_eq!((done.output.parent(), Some(done.source_bytes)), (Some(folder.0.as_path()), packed.size));
+        assert!((encode::probe_source_with(&done.output.into(), &Control::default()).duration.unwrap() - 1.0).abs() < 0.11 && std::fs::read(&path).unwrap() == before);
     }
 }

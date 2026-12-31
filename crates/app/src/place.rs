@@ -11,6 +11,7 @@ use dz_engine::identity::Identity;
 use dz_engine::lang::Text;
 use dz_engine::{names, util, ArchiveInfo, Item};
 
+use crate::encode::{ArchiveSource, MediaSource};
 use crate::epub::Fault;
 use crate::opening::Opened;
 use crate::reader::Volume;
@@ -100,6 +101,12 @@ impl Bundle {
             Some(inside) => inside.outer.home(),
             None => self.info.path.parent().unwrap_or(Path::new(".")).to_path_buf(),
         }
+    }
+
+    /// Something in there that is to have another format. `memory_limit` is how much of it may stay in memory.
+    pub fn media(&self, index: u32, memory_limit: u64) -> Option<MediaSource> {
+        let packed = ArchiveSource::new(self.info.clone(), index, self.password.clone(), memory_limit)?;
+        Some(MediaSource::Archive(ArchiveSource { folder: self.home(), ..packed }))
     }
 
     /// The list is readable, but the contents need a password that is not known yet.

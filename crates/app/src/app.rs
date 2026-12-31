@@ -14,7 +14,7 @@ use dz_engine::extract::{extract, ExtractOptions, Layout, Problem, Progress, Sel
 use dz_engine::lang::{many, tr, Text};
 use dz_engine::trf;
 use dz_engine::streams::lock;
-use dz_engine::{recycle, Archive, ArchiveInfo};
+use dz_engine::{recycle, Archive, ArchiveInfo, Control};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_W};
 
@@ -28,14 +28,17 @@ use crate::convert;
 use crate::convert::ConvertInput;
 use crate::convertform::{self, ConvertForm};
 use crate::dragdrop::{Dropped, Outgoing, Prepare};
+use crate::encode::MediaSource;
 use crate::epub::{is_book_file, Fault};
 use crate::forms::Dialog;
 use crate::gfx::{Align, Color, Rect};
 use crate::home::Home;
 use crate::icons::Icons;
+use crate::imageinfo;
 use crate::job::{Notify, Original, Purpose, Report, Request};
 use crate::jobview;
 use crate::media;
+use crate::mediaform::{self, FormKind};
 use crate::mountain::emblem;
 use crate::opening::Opening;
 use crate::paper::{self, Paper, Reading};
@@ -46,7 +49,7 @@ use crate::portable;
 use crate::reach;
 use crate::reader::{self, Reader, Volume};
 use crate::session::{self, Session, StayAlive, Unfinished, WindowSession};
-use crate::store::Bytes;
+use crate::store::{Bytes, Reach, Store};
 use crate::settings::Tab;
 use crate::setup::{self, Offer};
 use crate::setupform::SetupForm;
@@ -179,6 +182,8 @@ pub enum Go {
     ConvertMedia(Vec<PathBuf>, ConvertKind),
     /// The same for GIF files, which are only pictures unless they move. Nobody has looked into them yet.
     ConvertCheckGif(Vec<PathBuf>),
+    /// The same for files of the archive that is being shown, whatever kind they are of. They do not have to be extracted for that.
+    ConvertEntries(Vec<u32>, ConvertKind),
     CopyFiles(Vec<PathBuf>),
     Recycle(Vec<PathBuf>),
     Launch(PathBuf),
@@ -204,7 +209,7 @@ impl Go {
     fn is_about_the_list(&self) -> bool {
         match self {
             Go::Look { nodes, .. } => !nodes.is_empty(),
-            Go::Watch { .. } | Go::Fetch(..) | Go::Drag(_) | Go::Remove(_) | Go::Rename(..) | Go::Add(_) | Go::AddPicture(..) => true,
+            Go::Watch { .. } | Go::ConvertEntries(..) | Go::Fetch(..) | Go::Drag(_) | Go::Remove(_) | Go::Rename(..) | Go::Add(_) | Go::AddPicture(..) => true,
             Go::Unlock(then) => then.as_ref().is_some_and(|go| go.is_about_the_list()),
             _ => false,
         }
@@ -319,7 +324,14 @@ enum Doing {
     Recycle(Task<Result<()>>, usize),
     Drag(Arc<Ending>),
     /// Whether any of these GIF files moves.
-    CheckGif(Task<bool>, Vec<PathBuf>),
+    CheckGif(Task<bool>, Gifs),
+}
+
+/// Files that are either pictures or something like films.
+enum Gifs {
+    Files(Vec<PathBuf>),
+    /// Those of an archive, as both of them.
+    Packed(Vec<ConvertInput>, Vec<MediaSource>),
 }
 
 /// Work that belongs to this window and is shown at its lower edge.
@@ -1399,6 +1411,7 @@ impl App {
     fn convert_shown(&mut self, ui: &mut Ui) {
         let Some(Front::Show(show)) = &mut self.front else { return };
         let Some(mut input) = show.to_convert() else { return };
+        let mut moving = None;
         match &mut input {
             ConvertInput::File(path) if dz_engine::names::extension(&path.to_string_lossy()) == "gif" => {
                 if self.work.is_some() {
@@ -1409,13 +1422,21 @@ impl App {
                 return self.perform(ui, Go::ConvertCheckGif(paths));
             }
             ConvertInput::File(_) => {}
-            ConvertInput::Stored { folder, .. } => {
+            ConvertInput::Stored { folder, id, name, .. } => {
                 // An archive that was found in another one lies in a temporary folder, which is gone soon.
                 let shown = self.shelf.as_ref().and_then(|shelf| if let Place::Archive(bundle) = &shelf.place { Some(bundle) } else { None });
                 if let Some(bundle) = shown.filter(|bundle| bundle.info.path == show.album.origin.path()) {
                     *folder = bundle.home();
+                    let is_gif = dz_engine::names::extension(name) == "gif";
+                    moving = bundle.media(*id, self.common.config.video_room()).filter(|_| is_gif);
                 }
             }
+        }
+        if let Some(source) = moving {
+            if self.work.is_some() {
+                return show.say(ui, tr("하던 작업이 끝나면 다시 해 주세요", "Please try again when the current task is done"));
+            }
+            return self.check_packed(ui, vec![input], vec![source]);
         }
         self.dialog = Some(Dialog::Convert(Box::new(ConvertForm::of(vec![input]))));
     }
@@ -1587,7 +1608,34 @@ impl App {
                 }
                 let own = paths.clone();
                 let task = Task::start(waker, move || convert::are_animated_gifs(&own));
-                self.work(ui, tr("파일을 확인하는 중", "Checking files"), Arc::default(), Doing::CheckGif(task, paths));
+                self.work(ui, tr("파일을 확인하는 중", "Checking files"), Arc::default(), Doing::CheckGif(task, Gifs::Files(paths)));
+            }
+            Go::ConvertEntries(nodes, kind) => {
+                let Some(place @ Place::Archive(bundle)) = &place else { return };
+                if bundle.is_locked() {
+                    return self.perform(ui, Go::Unlock(Some(Box::new(Go::ConvertEntries(nodes, kind)))));
+                }
+                let limit = self.common.config.video_room();
+                let sources: Vec<MediaSource> = nodes.iter().filter_map(|node| bundle.media(place.picture_id(*node)?, limit)).collect();
+                if sources.is_empty() {
+                    return;
+                }
+                if kind != ConvertKind::Photo {
+                    return self.convert_media(ui, sources, kind);
+                }
+                let folder = bundle.home();
+                let picture = |node: &u32| {
+                    let (id, name) = (place.picture_id(*node)?, place.tree().get(*node).name.clone());
+                    Some(ConvertInput::Stored { store: bundle.store.clone(), id, name, folder: folder.clone() })
+                };
+                let pictures: Vec<ConvertInput> = nodes.iter().filter_map(picture).collect();
+                if sources.iter().all(|source| dz_engine::names::extension(&source.name()) == "gif") {
+                    if !self.is_busy(ui) {
+                        self.check_packed(ui, pictures, sources);
+                    }
+                } else {
+                    self.dialog = Some(Dialog::Convert(Box::new(ConvertForm::of(pictures))));
+                }
             }
             Go::CopyFiles(paths) => {
                 let count = paths.len();
@@ -1635,6 +1683,31 @@ impl App {
                 (!sources.is_empty()).then_some(Go::Compress(sources))
             }),
         }
+    }
+
+    /// Asks what films, music or animated pictures out of an archive are to become. That gets a window of its own, which is only opened after the
+    /// frame.
+    fn convert_media(&mut self, ui: &mut Ui, sources: Vec<MediaSource>, kind: ConvertKind) {
+        let kind = match kind {
+            ConvertKind::Audio => FormKind::Audio,
+            ConvertKind::AnimatedGif => FormKind::AnimatedGif,
+            ConvertKind::Video | ConvertKind::Photo => FormKind::Video,
+        };
+        let (config, notify) = (self.common.config.clone(), self.listen());
+        self.common.ask_outside(ui, move |hwnd| {
+            mediaform::launch(sources, kind, None, None, (!hwnd.0.is_null()).then_some(hwnd.0 as isize), Some(notify), &config);
+            None
+        });
+    }
+
+    /// Finds out whether any of these GIF files in an archive moves.
+    fn check_packed(&mut self, ui: &Ui, pictures: Vec<ConvertInput>, sources: Vec<MediaSource>) {
+        /// Whoever has chosen thousands of them does not want to wait for an answer.
+        const FEW: usize = 32;
+        let progress = Arc::<Progress>::default();
+        let (own, first) = (progress.clone(), pictures.iter().take(FEW).filter_map(stored).collect::<Vec<_>>());
+        let task = Task::start(self.common.waker, move || first.iter().any(|(store, id)| is_moving(store, *id, &own.control)));
+        self.work(ui, tr("파일을 확인하는 중", "Checking files"), progress, Doing::CheckGif(task, Gifs::Packed(pictures, sources)));
     }
 
     /// What a job in another window tells this one with, see [`App::reported`]. Only what comes out of that job is selected from now on.
@@ -1877,13 +1950,16 @@ impl App {
             Doing::CheckGif(..) if work.progress.control.is_cancelled() => self.work = None,
             // The question does not take the place of another one.
             Doing::CheckGif(..) if self.dialog.is_some() => {}
-            Doing::CheckGif(task, paths) => {
+            Doing::CheckGif(task, _) => {
                 let Some(result) = task.poll() else { return };
-                let paths = paths.clone();
-                self.work = None;
+                let Some(Work { doing: Doing::CheckGif(_, gifs), .. }) = self.work.take() else { return };
                 // If nobody could find out, they are pictures like all others.
-                let go = if result.unwrap_or(false) { Go::ConvertMedia(paths, ConvertKind::AnimatedGif) } else { Go::Ask(Dialog::Convert(Box::new(ConvertForm::new(paths)))) };
-                self.perform(ui, go);
+                match (gifs, result.unwrap_or(false)) {
+                    (Gifs::Files(paths), true) => self.perform(ui, Go::ConvertMedia(paths, ConvertKind::AnimatedGif)),
+                    (Gifs::Files(paths), false) => self.dialog = Some(Dialog::Convert(Box::new(ConvertForm::new(paths)))),
+                    (Gifs::Packed(_, sources), true) => self.convert_media(ui, sources, ConvertKind::AnimatedGif),
+                    (Gifs::Packed(pictures, _), false) => self.dialog = Some(Dialog::Convert(Box::new(ConvertForm::of(pictures)))),
+                }
                 ui.s.animating = true;
             }
         }
@@ -2299,6 +2375,26 @@ fn tell_later(unread: Vec<(String, String)>, change: Option<Change>) {
     });
 }
 
+fn stored(picture: &ConvertInput) -> Option<(Arc<Store>, u32)> {
+    if let ConvertInput::Stored { store, id, .. } = picture { Some((store.clone(), *id)) } else { None }
+}
+
+/// The same as [`convert::is_animated_gif`] for something that is no file of its own.
+fn is_moving(store: &Store, id: u32, stop: &Control) -> bool {
+    const MOST: usize = 16 << 20;
+    let mut wanted = 256 << 10;
+    loop {
+        let Some(data) = store.read_start(id, wanted, Reach::Anywhere, stop).filter(|data| data.starts_with(b"GIF8")) else { return false };
+        if imageinfo::Found::read(&data).frames.is_some() {
+            return true;
+        }
+        if data.len() < wanted || wanted >= MOST {
+            return false;
+        }
+        wanted *= 4;
+    }
+}
+
 /// Opens a file from a temporary folder, which goes away with the program that shows the file.
 fn launch(session: Session, file: &Path, protect: bool) -> Result<()> {
     if protect {
@@ -2643,6 +2739,7 @@ mod tests {
                 Go::Remove(vec![1]),
                 Go::Rename(Entry::File(1), "c".into()),
                 Go::Fetch(vec![1], Then::Document),
+                Go::ConvertEntries(vec![1], ConvertKind::Video),
                 Go::Look { nodes: vec![1], begin: Begin::At(0) },
                 film(),
                 Go::Add(vec![PathBuf::from("c")]),
@@ -3588,6 +3685,84 @@ mod tests {
         assert!(app.work.is_some() && matches!(app.dialog.take(), Some(Dialog::Notice { .. })));
         settle(&mut app, &mut state, &c);
         assert!(matches!(app.dialog, Some(Dialog::Convert(_))));
+        drop(app);
+        drop(c);
+        gfx::shutdown();
+    }
+
+    /// Nothing has to be extracted for it. Only GIF files are looked into, because nobody else can say whether they move.
+    #[test]
+    fn files_in_an_archive_are_converted_out_of_it() {
+        use crate::convert::tests::gif;
+        let _com = shell::ShellThread::new();
+        let dir = Temp::new("app-convert-packed");
+        let files = [("a.png", vec![1]), ("b.jpg", vec![2]), ("c.mp4", vec![3]), ("d.mp3", vec![4]), ("still.gif", gif(1)), ("moving.gif", gif(2)), ("wrong.gif", vec![5])].map(|(name, data)| dir.write(name, data));
+        let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
+        let secret = dir.pack(&files, "b.zip", Format::Zip, |o| o.password = Some("abc".into()));
+        let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+        let mut app = App::new(Start::Home, Config::default(), Waker::none());
+        (app.start, app.has_looked) = (None, true);
+        app.ask_no_more();
+        let mut state = State::default();
+        settle(&mut app, &mut state, &c);
+        let show = |app: &mut App, path: &Path, password: Option<&str>| {
+            let password = password.map(String::from);
+            let info = Archive::open(path, &OpenOptions { password: password.clone(), ..Default::default() }).unwrap().info.clone();
+            let all: Vec<u32> = info.items.iter().map(|item| item.index).collect();
+            let store = Arc::new(Store::archive(info.clone(), password.clone(), &all));
+            let bundle = Bundle { tree: Arc::new(Tree::build(&info)), info, store, password, code_page: None, way: Vec::new(), inside: None, book: None };
+            app.shelf = Some(Box::new(Shelf::new(Place::Archive(Rc::new(bundle)), 0, Waker::none())));
+        };
+        let ask = |app: &mut App, state: &mut State, names: &[&str], kind: ConvertKind| {
+            state.later.clear();
+            let tree = app.shelf.as_ref().unwrap().content.tree.clone();
+            let nodes = names.iter().map(|name| *tree.get(0).children.iter().find(|node| tree.get(**node).name == *name).unwrap()).collect();
+            app.perform(&mut Ui::begin(&c, DARK, state), Go::ConvertEntries(nodes, kind));
+        };
+        let photos = |app: &mut App| -> Vec<String> {
+            let Some(Dialog::Convert(form)) = app.dialog.take() else { return Vec::new() };
+            assert!(form.sources().is_empty() && form.inputs().iter().all(|input| input.folder() == dir.0));
+            form.inputs().iter().map(|input| input.name().to_string()).collect()
+        };
+        for (path, password) in [(&zip, None), (&secret, Some("abc"))] {
+            show(&mut app, path, password);
+            // The title of the window follows after the frame as well.
+            settle(&mut app, &mut state, &c);
+            ask(&mut app, &mut state, &["a.png", "b.jpg", "still.gif"], ConvertKind::Photo);
+            assert_eq!((photos(&mut app), app.work.is_none(), state.later.len()), (vec!["a.png".into(), "b.jpg".into(), "still.gif".into()], true, 0));
+            // The window for these is opened by an action after the frame, which does not run in here.
+            for (names, kind) in [(&["c.mp4"], ConvertKind::Video), (&["d.mp3"], ConvertKind::Audio)] {
+                ask(&mut app, &mut state, names, kind);
+                assert_eq!((app.dialog.is_none(), app.work.is_none(), state.later.len()), (true, true, 1));
+            }
+            ask(&mut app, &mut state, &["still.gif", "wrong.gif"], ConvertKind::Photo);
+            assert!(app.work.is_some() && app.dialog.is_none() && state.later.is_empty());
+            settle(&mut app, &mut state, &c);
+            assert_eq!((photos(&mut app).len(), state.later.len()), (2, 0));
+            ask(&mut app, &mut state, &["still.gif", "moving.gif"], ConvertKind::Photo);
+            settle(&mut app, &mut state, &c);
+            assert_eq!((app.dialog.is_none(), state.later.len()), (true, 1));
+        }
+        // The viewer has the same one in front of it, and stays there.
+        let Place::Archive(bundle) = app.shelf.as_ref().unwrap().place.clone() else { panic!() };
+        for (name, moves) in [("moving.gif", true), ("still.gif", false)] {
+            let id = bundle.info.items.iter().find(|item| item.path == name).unwrap().index;
+            let entries = vec![viewer::Entry { id, name: name.into(), size: 0 }];
+            let album = Album { store: bundle.store.clone(), entries, origin: Origin::Archive(secret.clone()), whole: true, is_book: false, right_to_left: false };
+            (app.front, app.flight) = (Some(Front::Show(Box::new(Show::new(album, Begin::First, None, &Config::default(), Waker::none())))), None);
+            settle(&mut app, &mut state, &c);
+            state.later.clear();
+            app.leave_viewer(&mut Ui::begin(&c, DARK, &mut state), Leave::Convert);
+            settle(&mut app, &mut state, &c);
+            assert_eq!((app.front.is_some(), state.later.len(), photos(&mut app).len()), (true, moves as usize, !moves as usize), "{name}");
+        }
+        app.front = None;
+        // Nobody has said the password yet, so that comes first.
+        show(&mut app, &secret, None);
+        for (name, kind) in [("a.png", ConvertKind::Photo), ("c.mp4", ConvertKind::Video)] {
+            ask(&mut app, &mut state, &[name], kind);
+            assert!(app.loading.take().is_some() && app.dialog.is_none() && app.work.is_none() && state.later.is_empty(), "{name}");
+        }
         drop(app);
         drop(c);
         gfx::shutdown();

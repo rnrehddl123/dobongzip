@@ -85,7 +85,7 @@ pub struct Facts {
     pub chosen: usize,
     /// At least one archive is chosen, and nothing else.
     pub archives_only: bool,
-    /// At least one file is chosen that can become another format, and nothing of another kind. Those in archives do not count.
+    /// At least one file is chosen that can become another format, and nothing of another kind.
     pub convert_kind: Option<ConvertKind>,
     /// The archive lies in another one.
     pub nested: bool,
@@ -146,7 +146,6 @@ impl Facts {
             EXTRACT_DELETE if in_archive => unless(!self.book, Text("전자책에는 쓸 수 없습니다", "Not available for e-books")),
             EXTRACT_DELETE => unless(self.archives_only, Text("압축파일을 선택하세요", "Select archives")),
             COMPRESS => unless(!in_archive, Text("폴더에서만 쓸 수 있습니다", "Only available in folders")),
-            CONVERT if in_archive => Some(tr("압축을 푼 뒤 폴더에서 쓸 수 있습니다", "Extract the files first, then use it in the folder")),
             CONVERT => unless(self.convert_kind.is_some(), Text("같은 종류의 사진·동영상·음악 파일만 선택하세요", "Select files of one kind: pictures, videos, or music")),
             ADD if in_archive => self.fixed.map(Text::get),
             ADD => Some(tr("압축파일에만 추가할 수 있습니다", "Files can only be added to archives")),
@@ -322,23 +321,23 @@ mod tests {
         }
     }
 
-    /// A new file goes next to the old one, so there has to be a folder for it.
+    /// Nobody has to extract them for that.
     #[test]
-    fn only_files_of_one_kind_in_folders_become_other_formats() {
+    fn only_files_of_one_kind_become_other_formats() {
         for kind in [ConvertKind::Photo, ConvertKind::Video, ConvertKind::Audio, ConvertKind::AnimatedGif] {
-            let files = Facts { chosen: 2, convert_kind: Some(kind), ..Facts::FOLDER };
-            assert_eq!((files.why_not(CONVERT), files.label(CONVERT)), (None, "다른 형식으로 변환…".into()), "{kind:?}");
-            assert_eq!(Facts { at: Where::Home, ..files }.why_not(CONVERT), Some("먼저 폴더나 압축파일을 여세요"));
-            assert_eq!(Facts { at: Where::Archive, ..files }.why_not(CONVERT), Some("압축을 푼 뒤 폴더에서 쓸 수 있습니다"));
+            // Not even a password that is not known yet, or an archive that cannot be changed, is in the way of a new file.
+            for place in [Facts::FOLDER, ARCHIVE, Facts { locked: true, nested: true, fixed: Some(FIXED), ..ARCHIVE }] {
+                let files = Facts { chosen: 2, convert_kind: Some(kind), ..place };
+                assert_eq!((files.why_not(CONVERT), files.label(CONVERT)), (None, "다른 형식으로 변환…".into()), "{files:?}");
+                assert_eq!(Facts { at: Where::Home, ..files }.why_not(CONVERT), Some("먼저 폴더나 압축파일을 여세요"));
+            }
         }
         // Nothing at all, a folder, or files of several kinds. Whatever else is known about them does not matter.
         let mixed = Facts { chosen: 2, pictures: true, films: Ok(NO_FILM), ..Facts::FOLDER };
-        for facts in [Facts::FOLDER, Facts { chosen: 1, ..Facts::FOLDER }, mixed, Facts { chosen: 1, archives_only: true, ..Facts::FOLDER }] {
+        for facts in [Facts::FOLDER, Facts { chosen: 1, ..Facts::FOLDER }, mixed, Facts { chosen: 1, archives_only: true, ..Facts::FOLDER }, ARCHIVE, Facts { at: Where::Archive, ..mixed }] {
             assert_eq!(facts.why_not(CONVERT), Some("같은 종류의 사진·동영상·음악 파일만 선택하세요"), "{facts:?}");
         }
-        for (at, why) in [(Where::Home, "먼저 폴더나 압축파일을 여세요"), (Where::Archive, "압축을 푼 뒤 폴더에서 쓸 수 있습니다")] {
-            assert_eq!(Facts { at, ..Facts::FOLDER }.why_not(CONVERT), Some(why));
-        }
+        assert_eq!(Facts::HOME.why_not(CONVERT), Some("먼저 폴더나 압축파일을 여세요"));
         assert!(!(COLUMN..=RESET_COLUMNS).contains(&CONVERT) && CONVERT < ENCODING);
     }
 

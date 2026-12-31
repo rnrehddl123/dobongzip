@@ -2008,11 +2008,10 @@ impl Shelf {
         let one = if let [node] = self.content.chosen.as_slice() { Some(self.content.tree.get(*node)) } else { None };
         let is_film = one.is_some_and(|node| is_played(node.kind) && plays_here(config));
         let is_paper = one.is_some_and(|node| node.kind == Kind::Paper && opens_here(&node.name, config));
-        let facts = Facts { chosen: self.content.chosen.len(), elsewhere: is_film || is_paper, ..Facts::FOLDER };
+        let facts = Facts { chosen: self.content.chosen.len(), convert_kind: convertible_kind(picked), elsewhere: is_film || is_paper, ..Facts::FOLDER };
         match &self.place {
             Place::Folder(_) => Facts {
                 archives_only: picked.archives > 0 && picked.archives == picked.entries,
-                convert_kind: convertible_kind(picked),
                 pictures: if some { picked.pictures } else { self.content.all.pictures } > 0,
                 films: films(has_media(if some { picked } else { &self.content.all })),
                 reads: self.has_chosen_book(config),
@@ -2151,6 +2150,7 @@ impl Shelf {
             (command::COPY, Place::Folder(folder)) => Some(Go::CopyFiles(folder.paths(&chosen))),
             (command::REMOVE, Place::Folder(folder)) => Some(Go::Recycle(folder.paths(&chosen))),
             (command::CONVERT, Place::Folder(folder)) => convertible_kind(&self.content.picked).map(|kind| convert(folder.paths(&chosen), kind)),
+            (command::CONVERT, Place::Archive(_)) => convertible_kind(&self.content.picked).map(|kind| Go::ConvertEntries(chosen, kind)),
             (command::RENAME, Place::Archive(bundle)) => Some(Go::Ask(Dialog::Rename(Box::new(RenameForm::new(bundle, chosen[0]))))),
             (command::REMOVE, Place::Archive(bundle)) if bundle.can_change() => {
                 let name = &self.content.tree.get(chosen[0]).name;
@@ -2199,10 +2199,19 @@ impl Shelf {
             };
             items.push(MenuItem::new(command::WATCH, Some(icon::PLAY), label));
         }
+        let convert = convertible_kind(picked).map(|kind| {
+            let glyph = match kind {
+                ConvertKind::Photo => icon::PICTURE,
+                ConvertKind::Video | ConvertKind::AnimatedGif => icon::FILM,
+                ConvertKind::Audio => icon::MUSIC,
+            };
+            MenuItem::new(command::CONVERT, Some(glyph), tr("다른 형식으로 변환…", "Convert to another format…"))
+        });
         match &self.place {
             Place::Archive(bundle) => {
                 items.push(MenuItem::new(command::EXTRACT, Some(icon::ZIP), tr("선택한 것만 풀기", "Extract selected")));
                 items.push(MenuItem::new(command::EXTRACT_TO, Some(icon::EXPORT), tr("다른 곳에 풀기…", "Extract to…")));
+                items.extend(convert);
                 items.push(MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint("Ctrl+C"));
                 if bundle.can_change() {
                     items.push(MenuItem::separator());
@@ -2220,14 +2229,7 @@ impl Shelf {
                     items.push(MenuItem::separator());
                 }
                 items.push(MenuItem::new(command::COMPRESS, Some(icon::ADD), tr("압축하기…", "Compress…")));
-                if let Some(kind) = convertible_kind(picked) {
-                    let glyph = match kind {
-                        ConvertKind::Photo => icon::PICTURE,
-                        ConvertKind::Video | ConvertKind::AnimatedGif => icon::FILM,
-                        ConvertKind::Audio => icon::MUSIC,
-                    };
-                    items.push(MenuItem::new(command::CONVERT, Some(glyph), tr("다른 형식으로 변환…", "Convert to another format…")));
-                }
+                items.extend(convert);
                 items.push(MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint("Ctrl+C"));
                 items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER), tr("탐색기에서 보기", "Show in Explorer")));
                 items.push(MenuItem::separator());
@@ -3021,7 +3023,44 @@ pub mod tests {
         }
     }
 
-    /// Only where the new files would have a folder to go to.
+    /// Nobody has to extract them for that. Only the window looks into the archive, because it may take a while.
+    #[test]
+    fn files_of_one_kind_in_an_archive_can_become_another_format() {
+        let dir = Folder::new("shelf-convert-packed");
+        let files = ["a.jpg", "b.heic", "c.txt", "d.mp4", "e.mkv", "f.mp3", "g.flac", "속/e.png", "h.gif", "안.zip"].map(|name| dir.write(name, "x"));
+        let files: Vec<PathBuf> = files.into_iter().map(|file| if file.parent() == Some(&dir.0) { file } else { file.parent().unwrap().into() }).collect();
+        let secret = |o: &mut dz_engine::create::CreateOptions| o.password = Some("abc".into());
+        let config = Config::default();
+        for zip in [dir.pack(&files, "a.zip", Format::Zip, |_| {}), dir.pack(&files, "a.7z", Format::SevenZip, |_| {}), dir.pack(&files, "b.zip", Format::Zip, secret)] {
+            let mut shelf = archive(&zip);
+            for (names, kind, glyph) in [
+                (&["a.jpg"][..], Some(ConvertKind::Photo), icon::PICTURE),
+                (&["a.jpg", "b.heic"], Some(ConvertKind::Photo), icon::PICTURE),
+                // Nobody knows by the name whether it moves.
+                (&["h.gif"], Some(ConvertKind::Photo), icon::PICTURE),
+                (&["d.mp4", "e.mkv"], Some(ConvertKind::Video), icon::FILM),
+                (&["f.mp3"], Some(ConvertKind::Audio), icon::MUSIC),
+                (&["f.mp3", "g.flac"], Some(ConvertKind::Audio), icon::MUSIC),
+                (&[], None, icon::FILM),
+                (&["c.txt"], None, icon::FILM),
+                (&["속"], None, icon::FILM),
+                (&["안.zip"], None, icon::FILM),
+                (&["a.jpg", "d.mp4"], None, icon::FILM),
+                (&["d.mp4", "f.mp3"], None, icon::FILM),
+                (&["d.mp4", "속"], None, icon::FILM),
+            ] {
+                choose(&mut shelf, names);
+                let offered = if names.is_empty() { None } else { shelf.entry_menu().into_iter().find(|item| item.id == command::CONVERT) };
+                assert_eq!(offered.map(|item| item.glyph), kind.map(|_| Some(glyph)), "{names:?}");
+                assert_eq!(shelf.facts(&config).why_not(command::CONVERT).is_none(), kind.is_some(), "{names:?}");
+                match shelf.command(command::CONVERT, &config) {
+                    Some(Go::ConvertEntries(nodes, found)) => assert_eq!((nodes, Some(found)), (shelf.content.chosen.clone(), kind), "{names:?}"),
+                    other => assert!(other.is_none() && kind.is_none(), "{names:?}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn files_of_one_kind_in_a_folder_can_become_another_format() {
         let dir = Folder::new("shelf-convert");
@@ -3030,7 +3069,7 @@ pub mod tests {
         dir.write("moving.GIF", gif(2));
         // Only its name says so.
         dir.write("wrong.gif", "x");
-        let zip = dir.pack(&files, "a.zip", Format::Zip, |_| {});
+        dir.pack(&files, "a.zip", Format::Zip, |_| {});
         let config = Config::default();
         /// What opens. GIF files are only looked into after that.
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3080,9 +3119,6 @@ pub mod tests {
             &["d.mp4", "속"], &["f.mp3", "c.txt"],
         ] {
             assert_eq!(look(&mut shelf, others), None, "{others:?}");
-        }
-        for names in [&["a.jpg"][..], &["a.jpg", "b.heic"], &["d.mp4"], &["f.mp3", "g.flac"]] {
-            assert_eq!(look(&mut archive(&zip), names), None, "{names:?}");
         }
     }
 
