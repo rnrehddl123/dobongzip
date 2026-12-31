@@ -2,9 +2,10 @@
 //! whether there should be any. And what comes from ffmpeg has to be told when it begins.
 
 use std::io;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use crate::stream::{Source, PATIENT};
+use crate::stream::{stopped, Source, PATIENT};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Tracks {
@@ -22,11 +23,13 @@ pub fn tracks(source: &dyn Source) -> Option<Tracks> {
     match &start {
         [0x1A, 0x45, 0xDF, 0xA3, ..] => in_matroska(source),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'V', b'I', b' '] => in_avi(source),
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] | [_, _, _, _, b'm', b'o', b'o', b'v', ..] => in_mp4(source),
-        [_, _, _, _, b'm', b'd', b'a', b't', ..] | [_, _, _, _, b'w', b'i', b'd', b'e', ..] => in_mp4(source),
-        [_, _, _, _, b'f', b'r', b'e', b'e', ..] | [_, _, _, _, b's', b'k', b'i', b'p', ..] => in_mp4(source),
+        start if is_mp4(start) => in_mp4(source),
         _ => None,
     }
+}
+
+fn is_mp4(start: &[u8; 12]) -> bool {
+    matches!(&start[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
 }
 
 pub fn bytes<const N: usize>(source: &dyn Source, at: u64) -> Option<[u8; N]> {
@@ -96,6 +99,363 @@ fn in_mp4(source: &dyn Source) -> Option<Tracks> {
         false
     });
     found
+}
+
+// ---- when the pictures of an MP4 file are shown ----
+
+/// Begin and end of what is in a box.
+type Place = (u64, u64);
+
+/// Times are rounded, and nobody means the picture before that.
+const SLIGHTLY: f64 = 0.0001;
+
+/// When each picture of a film is shown, in seconds, as ffmpeg counts them from the beginning of the film. There is at least one.
+#[derive(Debug, PartialEq)]
+pub struct Pictures {
+    times: Vec<f64>,
+    /// How long the last one stays.
+    rest: f64,
+}
+
+impl Pictures {
+    /// Four hours with 60 of them per second still fit. They take eight bytes each.
+    const MOST: usize = 1 << 20;
+
+    fn number_at(&self, time: f64) -> Option<usize> {
+        self.times.partition_point(|own| *own <= time + SLIGHTLY).checked_sub(1)
+    }
+
+    /// When the picture begins that is there at `time`, and how long it stays. `None` before the first one.
+    pub fn at(&self, time: f64) -> Option<(f64, f64)> {
+        let number = self.number_at(time)?;
+        let begin = self.times[number];
+        Some((begin, self.times.get(number + 1).map_or(self.rest, |next| next - begin)))
+    }
+
+    /// When the one after that begins, or the one before it.
+    pub fn beside(&self, time: f64, forward: bool) -> Option<f64> {
+        let number = self.number_at(time);
+        let other = if forward { number.map_or(0, |number| number + 1) } else { number?.checked_sub(1)? };
+        self.times.get(other).copied()
+    }
+
+    /// When the last one of all begins.
+    pub fn last(&self) -> f64 {
+        self.times[self.times.len() - 1]
+    }
+}
+
+/// A film as Windows has to read it to show every picture at its time.
+///
+/// Where pictures are drawn from later ones, the first of them cannot be shown at once, and MP4 files say in an edit list how much
+/// later their own clock begins. Windows only follows such a list if its part has no length, as in files that come in pieces. Otherwise
+/// it takes the clock of the file as it is: with two pictures of delay, everything comes two pictures too late, and the last two lie
+/// behind the end, where nobody gets. So the list is read as one that Windows follows. Not a single byte moves for that, and whatever
+/// is no such file stays as it is.
+pub struct Straight {
+    source: Arc<dyn Source>,
+    found: OnceLock<Found>,
+}
+
+/// What there is to know about a film before it is played.
+#[derive(Default)]
+struct Found {
+    pictures: Option<Pictures>,
+    /// For how many seconds there is nothing to be seen before that.
+    late: f64,
+    /// What has to be read instead of what is there, and where.
+    changes: Vec<(u64, Vec<u8>)>,
+}
+
+impl Straight {
+    pub fn new(source: Arc<dyn Source>) -> Straight {
+        Straight { source, found: OnceLock::new() }
+    }
+
+    /// `None` as long as nobody has read anything, and if the file does not tell.
+    pub fn pictures(&self) -> Option<&Pictures> {
+        self.found.get()?.pictures.as_ref()
+    }
+
+    /// The film is so many seconds further than Windows says, as far as that is known. Where there is only something to be heard at first,
+    /// Windows begins with the first picture nevertheless. If it was told to wait, it would go to the wrong pictures: it looks for the
+    /// ones that can be drawn alone as if there was no such delay.
+    pub fn late(&self) -> f64 {
+        self.found.get().map_or(0.0, |found| found.late)
+    }
+
+    /// Whoever reads first has to wait for the header, which he needs anyway.
+    fn found(&self, stop: &AtomicBool) -> io::Result<&Found> {
+        if let Some(found) = self.found.get() {
+            return Ok(found);
+        }
+        let found = look_for_pictures(&Until { source: &*self.source, stop }).unwrap_or_default();
+        // The next one looks again.
+        if stop.load(Ordering::Acquire) { Err(stopped()) } else { Ok(self.found.get_or_init(|| found)) }
+    }
+}
+
+impl Source for Straight {
+    fn size(&self) -> Option<u64> {
+        self.source.size()
+    }
+
+    fn read_at(&self, buffer: &mut [u8], at: u64, stop: &AtomicBool) -> io::Result<usize> {
+        let count = self.source.read_at(buffer, at, stop)?;
+        let end = at + count as u64;
+        for (place, new) in &self.found(stop)?.changes {
+            let (from, to) = (at.max(*place), end.min(place + new.len() as u64));
+            if from < to {
+                buffer[(from - at) as usize..(to - at) as usize].copy_from_slice(&new[(from - place) as usize..(to - place) as usize]);
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Nobody waits for it any longer than `stop` says.
+struct Until<'a> {
+    source: &'a dyn Source,
+    stop: &'a AtomicBool,
+}
+
+impl Source for Until<'_> {
+    fn size(&self) -> Option<u64> {
+        self.source.size()
+    }
+
+    fn read_at(&self, buffer: &mut [u8], at: u64, _: &AtomicBool) -> io::Result<usize> {
+        self.source.read_at(buffer, at, self.stop)
+    }
+}
+
+/// All of a table, unless it is larger than that of any film.
+fn table(source: &dyn Source, (from, to): Place) -> Option<Vec<u8>> {
+    const LARGEST: u64 = 16 << 20;
+    let length = to.checked_sub(from).filter(|length| *length <= LARGEST)? as usize;
+    let mut data = Vec::new();
+    data.try_reserve_exact(length).ok()?;
+    data.resize(length, 0);
+    (source.read_at(&mut data, from, &PATIENT).ok()? == length).then_some(data)
+}
+
+fn number_in(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(*data.get(at..)?.first_chunk()?))
+}
+
+/// The pairs of numbers in a table, as many as it says that there are.
+fn pairs(table: &[u8]) -> impl Iterator<Item = (u32, i32)> + '_ {
+    let count = number_in(table, 4).unwrap_or(0) as usize;
+    let pair = |pair: &[u8; 8]| {
+        let [a, b, c, d, e, f, g, h] = *pair;
+        (u32::from_be_bytes([a, b, c, d]), i32::from_be_bytes([e, f, g, h]))
+    };
+    table.get(8..).unwrap_or_default().as_chunks::<8>().0.iter().take(count).map(pair)
+}
+
+/// One track of the film.
+#[derive(Default)]
+struct Timed {
+    is_sound: bool,
+    /// Ticks per second.
+    scale: f64,
+    /// Where the edit list stands.
+    list: Option<Place>,
+    /// Which tick of the track is shown first, and after how many ticks of the film.
+    first: i64,
+    delay: i64,
+    /// Nothing of the track is shown from this tick on.
+    end: i64,
+    /// The tick of each sample, in the order in which they are shown.
+    ticks: Vec<i64>,
+    /// How many of them the last one takes.
+    rest: i64,
+    /// There are more than [`Pictures::MOST`].
+    is_cut: bool,
+    /// How much later than it is unpacked each sample is shown, as the file has it.
+    offsets: Option<(u64, Vec<u8>)>,
+}
+
+impl Timed {
+    /// `clock` is how many ticks the film itself has per second. `None` for what is neither seen nor heard, and for whatever is made up
+    /// of several parts or comes in pieces.
+    fn read(source: &dyn Source, place: Place, clock: u32) -> Option<Timed> {
+        let find = |place: Place, name: &[u8; 4]| {
+            let mut found = None;
+            boxes(source, place.0, place.1, |kind, from, to| {
+                found = (kind == *name).then_some((from, to));
+                found.is_none()
+            });
+            found
+        };
+        let media = find(place, b"mdia")?;
+        let is_sound = match &bytes::<4>(source, find(media, b"hdlr")?.0 + 8)? {
+            b"vide" => false,
+            b"soun" => true,
+            _ => return None,
+        };
+        let scale = scale_in(source, find(media, b"mdhd")?.0)?;
+        let list = find(place, b"edts").and_then(|edits| find(edits, b"elst"));
+        let mut own = Timed { is_sound, scale: scale as f64, list, end: i64::MAX, ..Default::default() };
+        if let Some(list) = list {
+            let (delay, first, length) = simple_edit(&table(source, list)?)?;
+            let ticks = |of_film: u64| i64::try_from(of_film as u128 * scale as u128 / clock.max(1) as u128).ok();
+            (own.first, own.delay) = (first, ticks(delay)?);
+            if length > 0 {
+                // The clock of the film is coarser than that of the track, and may have been rounded up.
+                own.end = first.saturating_add(ticks(length)?).saturating_sub(ticks(1)?);
+            }
+        }
+        if !is_sound {
+            own.read_ticks(source, find(find(media, b"minf")?, b"stbl")?, find)?;
+        }
+        Some(own)
+    }
+
+    fn read_ticks(&mut self, source: &dyn Source, tables: Place, find: impl Fn(Place, &[u8; 4]) -> Option<Place>) -> Option<()> {
+        let lengths = table(source, find(tables, b"stts")?)?;
+        if let Some(place) = find(tables, b"ctts") {
+            self.offsets = Some((place.0, table(source, place)?));
+        }
+        let offsets = self.offsets.as_ref().map_or(&[][..], |(_, data)| data);
+        let mut offsets = pairs(offsets).flat_map(|(count, offset)| std::iter::repeat_n(offset as i64, count as usize));
+        let mut now = 0i64;
+        'all: for (count, each) in pairs(&lengths) {
+            self.rest = each as u32 as i64;
+            for _ in 0..count {
+                if self.ticks.len() == Pictures::MOST {
+                    self.is_cut = true;
+                    break 'all;
+                }
+                self.ticks.push(now.saturating_add(offsets.next().unwrap_or(0)));
+                now = now.saturating_add(self.rest);
+            }
+        }
+        // What lies in front of the part is only there to draw the others from.
+        self.ticks.retain(|tick| (self.first..self.end).contains(tick));
+        self.ticks.sort_unstable();
+        self.ticks.dedup();
+        (!self.ticks.is_empty()).then_some(())
+    }
+
+    /// In seconds of the film.
+    fn begins(&self) -> f64 {
+        match self.ticks.first() {
+            Some(tick) => (tick - self.first + self.delay) as f64 / self.scale,
+            // The first moment of packed sound is left out, unless there is some room in front of it.
+            None if self.delay > 0 => ((self.delay - self.first) as f64 / self.scale).max(0.0),
+            None => 0.0,
+        }
+    }
+
+    /// Windows takes a track like that by itself if it is to begin with the tick `zero`.
+    fn is_straight(&self, zero: i64) -> bool {
+        zero == 0 && self.delay == 0
+    }
+
+    /// What Windows has to read otherwise.
+    fn change(&self, zero: i64) -> Option<(u64, Vec<u8>)> {
+        if let Some((at, _)) = self.list {
+            // One part without a length.
+            let zero = i32::try_from(zero).ok()?;
+            return Some((at, [[0; 4], 1u32.to_be_bytes(), [0; 4], zero.to_be_bytes(), [0, 1, 0, 0]].concat()));
+        }
+        let (at, mut data) = self.offsets.clone()?;
+        // In this version, there are also offsets below zero.
+        *data.first_mut()? = 1;
+        for pair in data.get_mut(8..)?.as_chunks_mut::<8>().0 {
+            let offset = i32::from_be_bytes([pair[4], pair[5], pair[6], pair[7]]);
+            pair[4..].copy_from_slice(&i32::try_from(offset as i64 - zero).ok()?.to_be_bytes());
+        }
+        Some((at, data))
+    }
+}
+
+/// How many ticks a second has. The newer version has longer dates in front of that.
+fn scale_in(source: &dyn Source, from: u64) -> Option<u32> {
+    let [version] = bytes::<1>(source, from)?;
+    bytes::<4>(source, from + if version == 1 { 20 } else { 12 }).map(u32::from_be_bytes).filter(|scale| *scale > 0)
+}
+
+/// For how many ticks of the film there is nothing at first, with which tick of the track it begins then, and for how many ticks of the
+/// film it goes on. That is zero if it goes on until the end. `None` if there is more to it than that.
+fn simple_edit(list: &[u8]) -> Option<(u64, i64, u64)> {
+    let (is_long, count) = (*list.first()? == 1, number_in(list, 4)? as usize);
+    let part = |number: usize| {
+        let long = |at: usize| Some((number_in(list, at)? as u64) << 32 | number_in(list, at + 4)? as u64);
+        let (length, begin, speed) = if is_long {
+            let at = 8 + 20 * number;
+            (long(at)?, long(at + 8)? as i64, number_in(list, at + 16)?)
+        } else {
+            let at = 8 + 12 * number;
+            (number_in(list, at)? as u64, number_in(list, at + 4)? as i32 as i64, number_in(list, at + 8)?)
+        };
+        Some((length, begin, speed))
+    };
+    let delay = match (count, part(0)?) {
+        (1, _) => 0,
+        (2, (length, -1, _)) => length,
+        _ => return None,
+    };
+    let (length, begin, speed) = part(count - 1)?;
+    (begin >= 0 && speed == 1 << 16).then_some((delay, begin, length))
+}
+
+fn look_for_pictures(source: &dyn Source) -> Option<Found> {
+    if !is_mp4(&bytes(source, 0)?) {
+        return None;
+    }
+    let (mut clock, mut header, mut places) = (0, None, Vec::new());
+    boxes(source, 0, source.size()?, |kind, from, to| {
+        if &kind == b"moov" {
+            boxes(source, from, to, |kind, from, to| {
+                match &kind {
+                    b"mvhd" => (clock, header) = (scale_in(source, from).unwrap_or(0), Some(from)),
+                    b"trak" => places.push((from, to)),
+                    _ => {}
+                }
+                true
+            });
+        }
+        &kind != b"moov"
+    });
+    let tracks: Vec<Timed> = places.into_iter().filter_map(|place| Timed::read(source, place, clock)).collect();
+    // ffmpeg counts from whatever comes first.
+    let start = tracks.iter().map(Timed::begins).min_by(f64::total_cmp)?;
+    let mut found = Found::default();
+    for track in tracks.iter().filter(|track| !track.is_sound) {
+        // The film is at zero when the track is there, which may be before it begins.
+        let zero = track.first - track.delay + (start * track.scale).round() as i64;
+        let late = (track.first - zero).clamp(0, track.delay);
+        let change = if track.is_straight(zero + late) { None } else { track.change(zero + late) };
+        // Otherwise, Windows would show them at other times than these.
+        let is_right = change.is_some() || track.is_straight(zero + late);
+        found.changes.extend(change);
+        if found.pictures.is_none() && !track.is_cut && is_right {
+            found.late = late as f64 / track.scale;
+            let times: Vec<f64> = track.ticks.iter().map(|tick| (tick - zero) as f64 / track.scale).collect();
+            let rest = if track.rest > 0 { track.rest as f64 / track.scale } else { 1.0 / 30.0 };
+            let pictures = Pictures { times, rest };
+            if track.list.is_none() {
+                let end = ((pictures.last() + rest) * clock as f64).ceil() as u64;
+                found.changes.extend(header.and_then(|header| longer(source, header, end)));
+            }
+            found.pictures = Some(pictures);
+        }
+    }
+    Some(found)
+}
+
+/// Without an edit list, nobody may have thought of the delay, and the last pictures lie behind the end that the film has according to
+/// its header. Windows does not go there then. This is what it has to read instead.
+fn longer(source: &dyn Source, header: u64, end: u64) -> Option<(u64, Vec<u8>)> {
+    if bytes::<1>(source, header)? == [1] {
+        let at = header + 24;
+        (u64::from_be_bytes(bytes(source, at)?) < end).then(|| (at, end.to_be_bytes().to_vec()))
+    } else {
+        let (at, end) = (header + 16, u32::try_from(end).ok()?);
+        (u32::from_be_bytes(bytes(source, at)?) < end).then(|| (at, end.to_be_bytes().to_vec()))
+    }
 }
 
 // ---- Matroska and WebM ----
@@ -721,6 +1081,141 @@ pub mod tests {
         let turned = [element(&[0x86], b"A_VORBIS"), element(&[0x83], &[2])].concat();
         assert!(is_unsupported(&[turned]) && !is_unsupported(&[]) && !is_unsupported(&[element(&[0x83], &[2])]));
         assert!(!tracks(&matroska_with(&[[element(&[0x83], &[1]), element(&[0x86], b"A_VORBIS")].concat()])).unwrap().unsupported_audio);
+    }
+
+    /// A list or a table: its version, how many there are, and their numbers.
+    fn listed(kind: &[u8; 4], version: u8, count: u32, numbers: &[i32]) -> Vec<u8> {
+        let numbers: Vec<u8> = numbers.iter().flat_map(|number| number.to_be_bytes()).collect();
+        atom(kind, &[&[version, 0, 0, 0], &count.to_be_bytes(), &numbers])
+    }
+
+    /// The film has 1000 ticks per second and lasts for two of them, and its track has 100. Of its pictures, some need those after them.
+    fn timed(kind: &[u8; 4], list: Option<Vec<u8>>, lengths: &[i32], offsets: &[i32]) -> Vec<u8> {
+        let mdhd = atom(b"mdhd", &[&[0; 12], &100u32.to_be_bytes(), &[0; 8]]);
+        let hdlr = atom(b"hdlr", &[&[0; 8], kind, &[0; 13]]);
+        let mut tables = listed(b"stts", 0, lengths.len() as u32 / 2, lengths);
+        if !offsets.is_empty() {
+            tables.extend(listed(b"ctts", 0, offsets.len() as u32 / 2, offsets));
+        }
+        let edits = list.map(|list| atom(b"edts", &[&list])).unwrap_or_default();
+        atom(b"trak", &[&edits, &atom(b"mdia", &[&mdhd, &hdlr, &atom(b"minf", &[&atom(b"stbl", &[&tables])])])])
+    }
+
+    fn film_of(tracks: &[Vec<u8>]) -> Vec<u8> {
+        let mvhd = atom(b"mvhd", &[&[0; 12], &1000u32.to_be_bytes(), &2000u32.to_be_bytes(), &[0; 80]]);
+        [atom(b"ftyp", &[b"isom0000"]), atom(b"mdat", &[&[7; 50]]), atom(b"moov", &[&mvhd, &tracks.concat()])].concat()
+    }
+
+    /// What Windows gets to read, in pieces of an odd size, and what is known after that.
+    fn straightened(film: &[u8]) -> (Vec<u8>, Straight) {
+        let straight = Straight::new(Arc::new(film.to_vec()));
+        assert!(straight.pictures().is_none());
+        let mut all = Vec::new();
+        while all.len() < film.len() {
+            let mut piece = [0; 7];
+            let count = straight.read_at(&mut piece, all.len() as u64, &PATIENT).unwrap();
+            all.extend(&piece[..count]);
+        }
+        assert_eq!((straight.size(), all.len()), (Some(film.len() as u64), film.len()));
+        (all, straight)
+    }
+
+    const ONE: i32 = 1 << 16;
+    /// Four pictures at 20, 60, 30 and 40, which are 10 ticks each if they are put into order. The last one stays for ten.
+    const LENGTHS: [i32; 2] = [4, 10];
+    const OFFSETS: [i32; 6] = [1, 20, 1, 50, 2, 10];
+
+    #[test]
+    fn pictures_have_the_times_that_ffmpeg_gives_them() {
+        let edit = |parts: &[i32]| Some(listed(b"elst", 0, parts.len() as u32 / 3, parts));
+        let sound = timed(b"soun", None, &[4, 10], &[]);
+        let times = |straight: &Straight| straight.pictures().map(|pictures| pictures.times.iter().map(|time| (time * 100.0).round() as i32).collect::<Vec<_>>());
+        let video = |list: Option<Vec<u8>>| timed(b"vide", list, &LENGTHS, &OFFSETS);
+
+        // The usual one: the same with a list that Windows follows, and nothing else is different.
+        let film = film_of(&[video(edit(&[500, 20, ONE])), sound.clone()]);
+        let (read, straight) = straightened(&film);
+        assert_eq!((times(&straight), straight.late()), (Some(vec![0, 10, 20, 40]), 0.0));
+        assert_eq!(read, film_of(&[video(edit(&[0, 20, ONE])), sound.clone()]));
+        // What is not shown any more is no picture. One tick of the film may have been rounded.
+        for (length, expected) in [(400, vec![0, 10, 20]), (401, vec![0, 10, 20]), (410, vec![0, 10, 20, 40]), (200, vec![0, 10])] {
+            assert_eq!(times(&straightened(&film_of(&[video(edit(&[length, 20, ONE]))])).1), Some(expected), "{length}");
+        }
+        // Neither is what lies before the beginning.
+        assert_eq!(times(&straightened(&film_of(&[video(edit(&[900, 30, ONE]))])).1), Some(vec![0, 10, 30]));
+        // With a longer kind of list.
+        let long = |length: i32| Some(listed(b"elst", 1, 1, &[0, length, 0, 20, ONE]));
+        let (read, straight) = straightened(&film_of(&[video(long(900))]));
+        assert_eq!(times(&straight), Some(vec![0, 10, 20, 40]));
+        assert_eq!(simple_edit(&read[read.windows(4).position(|name| name == b"elst").unwrap() + 4..]), Some((0, 20, 0)));
+
+        // There is only something to be heard at first. Windows is not told about that, but whoever asks.
+        let film = film_of(&[video(edit(&[500, -1, ONE, 900, 20, ONE])), sound.clone()]);
+        let (read, straight) = straightened(&film);
+        assert_eq!((times(&straight), straight.late()), (Some(vec![50, 60, 70, 90]), 0.5));
+        assert_eq!(simple_edit(&read[read.windows(4).position(|name| name == b"elst").unwrap() + 4..]), Some((0, 20, 0)));
+        // Without that sound, the film begins with the pictures.
+        let (_, straight) = straightened(&film_of(&[video(edit(&[500, -1, ONE, 900, 20, ONE]))]));
+        assert_eq!((times(&straight), straight.late()), (Some(vec![0, 10, 20, 40]), 0.0));
+
+        // Without a list, they really begin later than the sound. Alone, they are the beginning, and only the offsets can say so.
+        let film = film_of(&[video(None), sound.clone()]);
+        let (read, straight) = straightened(&film);
+        assert_eq!((times(&straight), read), (Some(vec![20, 30, 40, 60]), film));
+        let (read, straight) = straightened(&film_of(&[video(None)]));
+        assert_eq!(times(&straight), Some(vec![0, 10, 20, 40]));
+        assert_eq!(&read[read.len() - 24..], [1, 20 - 20, 1, 50 - 20, 2, 10 - 20].iter().flat_map(|n: &i32| n.to_be_bytes()).collect::<Vec<_>>());
+        // The last one lies behind the end, which has to be after it.
+        let (read, straight) = straightened(&film_of(&[timed(b"vide", None, &[1, 10, 2, 100], &[3, 20]), sound]));
+        assert_eq!(times(&straight), Some(vec![20, 30, 130]));
+        let header = read.windows(4).position(|name| name == b"mvhd").unwrap() + 4;
+        assert_eq!(number_in(&read, header + 16), Some(2300));
+    }
+
+    #[test]
+    fn whatever_is_not_understood_stays_as_it_is() {
+        let edit = |parts: &[i32]| Some(listed(b"elst", 0, parts.len() as u32 / 3, parts));
+        let video = |list: Option<Vec<u8>>| film_of(&[timed(b"vide", list, &LENGTHS, &OFFSETS)]);
+        let films = [
+            // Two parts, a slower one, one that stands still, and a list that ends too early.
+            video(edit(&[100, 20, ONE, 100, 40, ONE])),
+            video(edit(&[400, 20, ONE / 2])),
+            video(edit(&[400, -1, ONE])),
+            video(Some(listed(b"elst", 0, 1, &[400]))),
+            video(Some(listed(b"elst", 0, 0, &[]))),
+            // It comes in pieces, or there is nothing to be seen in it.
+            film_of(&[timed(b"vide", None, &[], &[])]),
+            film_of(&[timed(b"soun", None, &LENGTHS, &[])]),
+            film_of(&[]),
+            matroska(&[1, 2]),
+            avi(&[b"vids"]),
+            b"no film at all".to_vec(),
+        ];
+        for (number, film) in films.iter().enumerate() {
+            let (read, straight) = straightened(film);
+            assert!(read == *film && straight.pictures().is_none() && straight.late() == 0.0, "{number}");
+        }
+        // Without any delay there is nothing to change, but everything is known.
+        let plain = film_of(&[timed(b"vide", edit(&[400, 0, ONE]), &LENGTHS, &[])]);
+        let (read, straight) = straightened(&plain);
+        assert!(read == plain && straight.pictures().unwrap().times == [0.0, 0.1, 0.2, 0.3]);
+        // Numbers that nobody can believe do not take all of the memory.
+        let endless = film_of(&[timed(b"vide", None, &[-1, 1], &[-1, 5])]);
+        let (read, straight) = straightened(&endless);
+        assert!(read.len() == endless.len() && straight.pictures().is_none());
+        // Whoever does not want to wait any more has not found out anything, and the next one does.
+        let straight = Straight::new(Arc::new(plain.clone()));
+        assert!(straight.read_at(&mut [0; 8], 0, &AtomicBool::new(true)).is_err() && straight.pictures().is_none());
+        assert!(straight.read_at(&mut [0; 8], 0, &PATIENT).is_ok() && straight.pictures().is_some());
+    }
+
+    #[test]
+    fn the_picture_beside_another_one_is_found() {
+        let pictures = Pictures { times: vec![0.5, 0.6, 0.65, 1.0], rest: 0.2 };
+        assert_eq!([0.4, 0.5, 0.59, 0.6, 0.99995, 9.0].map(|time| pictures.at(time).map(|(begin, _)| begin)), [None, Some(0.5), Some(0.5), Some(0.6), Some(1.0), Some(1.0)]);
+        assert_eq!([0.4, 0.5, 0.62, 1.0].map(|time| pictures.beside(time, true)), [Some(0.5), Some(0.6), Some(0.65), None]);
+        assert_eq!([0.4, 0.55, 0.62, 1.1].map(|time| pictures.beside(time, false)), [None, None, Some(0.5), Some(0.65)]);
+        assert!((pictures.at(0.6).unwrap().1 - 0.05).abs() < 1e-9 && pictures.at(1.0) == Some((1.0, 0.2)) && pictures.last() == 1.0);
     }
 
     #[test]

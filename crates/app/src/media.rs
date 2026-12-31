@@ -496,6 +496,8 @@ struct Expected {
     /// Since when it is there.
     since: Option<Instant>,
     is_reminded: bool,
+    /// The reminder has led to a picture that belongs there.
+    has_come: bool,
     /// How often it may still be sent there again.
     tries: u8,
 }
@@ -669,7 +671,7 @@ impl Film {
     /// ten, Windows arrives and leaves the old one where it is. `frame` is how long a picture stays, in seconds.
     pub fn expect_picture(&self, frame: f64) {
         if self.is_paused() && self.has_pictures() {
-            self.expected.set(Some(Expected { place: self.time(), frame, since: None, is_reminded: false, tries: 2 }));
+            self.expected.set(Some(Expected { place: self.time(), frame, since: None, is_reminded: false, has_come: false, tries: 2 }));
             self.is_looked_at.set(true);
         }
     }
@@ -683,9 +685,13 @@ impl Film {
         }
         if expected.is_reminded {
             self.expected.set(None);
+            // Nothing comes after the last picture. The clock goes on to the end of the film then, but it can still be seen.
+            if expected.has_come && self.duration().is_some_and(|end| expected.place + expected.frame * 1.25 > end) {
+                return;
+            }
             // The picture may have come at the same moment, or the old one was the right one. Then the step has led too far.
             if (self.time() - expected.place).abs() > expected.frame / 4.0 && self.send(expected.place).is_ok() && expected.tries > 0 {
-                self.expected.set(Some(Expected { since: None, is_reminded: false, tries: expected.tries - 1, ..expected }));
+                self.expected.set(Some(Expected { since: None, is_reminded: false, has_come: false, tries: expected.tries - 1, ..expected }));
             }
             return;
         }
@@ -705,13 +711,15 @@ impl Film {
     /// Hears of every answer to the question for a new picture. The old one may still be told on the way.
     fn notice_picture(&self, time: Option<i64>) {
         let Some(time) = time.filter(|time| *time >= 0) else { return };
-        if self.step.take().is_some() {
-            return;
+        let is_step = self.step.take().is_some();
+        let Some(expected) = self.expected.get() else { return };
+        let belongs_there = (time as f64 / 1e7 - expected.place).abs() < expected.frame / 2.0;
+        if is_step || expected.is_reminded {
+            return self.expected.set(Some(Expected { has_come: expected.has_come || is_step && belongs_there, ..expected }));
         }
-        let Some(expected) = self.expected.get().filter(|expected| !expected.is_reminded) else { return };
         // It is told together with the place that somebody was sent to. Only the first picture of all may come later than that.
         let is_first = expected.place < expected.frame && !self.is_seeking() && self.course.next().is_none();
-        if is_first || (time as f64 / 1e7 - expected.place).abs() < expected.frame / 2.0 {
+        if is_first || belongs_there {
             self.expected.set(None);
         }
     }

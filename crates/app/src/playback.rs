@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use dz_engine::lang::{tr, Text};
 use dz_engine::{names, ArchiveInfo, Result};
 
-use crate::containers::{self, Tracks};
+use crate::containers::{self, Pictures, Straight, Tracks};
 use crate::ffmpeg::{self, About, Bridge, Input, Inquiry};
 use crate::filminfo::{self, Kind, Movie, Track};
 use crate::gfx::{Canvas, Pixels, Rect};
@@ -250,6 +250,8 @@ pub struct Playback {
     find: Finder,
     stage: Stage,
     stream: Option<Arc<MediaStream>>,
+    /// The same as Windows gets it.
+    straight: Option<Arc<Straight>>,
     tracks: Option<Task<Option<Tracks>>>,
     /// What there is in the file, as it says itself. That may not tell anything.
     declared: Option<Option<Tracks>>,
@@ -301,6 +303,7 @@ impl Playback {
             waker,
             find,
             stream: None,
+            straight: None,
             tracks: None,
             declared: None,
             is_judged: false,
@@ -536,6 +539,26 @@ impl Playback {
         own.or_else(told).or_else(|| rate(&self.now.as_ref()?.film.as_ref()?.tracks()))
     }
 
+    /// When each of its pictures is shown, if the file says so. Otherwise, nobody can tell where the next one begins.
+    fn pictures(&self) -> Option<&Pictures> {
+        self.straight.as_ref()?.pictures().filter(|_| self.has_pictures())
+    }
+
+    /// Whether [`Playback::picture_beside`] leads from one picture to the next, and not only a little further.
+    pub fn knows_pictures(&self) -> bool {
+        self.pictures().is_some()
+    }
+
+    /// When the next picture begins, or the one before. `None` if there is none, or if nobody knows.
+    pub fn picture_beside(&self, forward: bool) -> Option<f64> {
+        self.pictures()?.beside(self.time(), forward)
+    }
+
+    /// When the picture has begun that can be seen, as far as that is known.
+    pub fn picture_begins(&self) -> Option<f64> {
+        Some(self.pictures()?.at(self.time())?.0)
+    }
+
     /// Nothing more is to be found out about it.
     pub fn is_studied(&self) -> bool {
         self.study.own.as_ref().is_some_and(|(_, was_there)| *was_there) || matches!(self.stage, Stage::Failed(_)) && self.stream.is_none()
@@ -592,10 +615,16 @@ impl Playback {
         self.go_where_wanted();
     }
 
-    /// Goes exactly there, also to the last moments of it. `frame` is how long a picture stays, in seconds. False if it stays where it is,
-    /// because ffmpeg cannot begin so close to the end.
+    /// Goes exactly there, also to the last moments of it. `frame` is how long a picture stays, in seconds, unless the file says more
+    /// about that. False if it stays where it is, because ffmpeg cannot begin so close to the end.
     pub fn seek_exactly(&mut self, time: f64, frame: f64) -> bool {
-        let time = time.min(self.duration().map_or(f64::MAX, |duration| duration - frame)).max(0.0);
+        let last = self.pictures().map(Pictures::last).or_else(|| Some(self.duration()? - frame));
+        let time = time.min(last.unwrap_or(f64::MAX)).max(0.0);
+        let frame = self.pictures().and_then(|pictures| pictures.at(time)).map_or(frame, |(_, stays)| stays);
+        if self.is_paused && !self.is_over && self.aimed == Some(time) && self.now.as_ref().is_some_and(|now| !now.is_dead) {
+            // It is there, or on its way. Close to the end, Windows would show another picture if it was sent there once more.
+            return true;
+        }
         // The times of pictures are rounded, and nobody wants to end up right before one.
         let place = time + 0.0001;
         if self.is_helped() && place > self.last_place() {
@@ -865,7 +894,9 @@ impl Playback {
             match task.poll() {
                 None => return,
                 Some(Ok(Ok(stream))) => {
-                    self.stream = Some(Arc::new(stream));
+                    let stream = Arc::new(stream);
+                    self.straight = Some(Arc::new(Straight::new(stream.clone())));
+                    self.stream = Some(stream);
                     self.stage = Stage::Measuring;
                 }
                 Some(Ok(Err(e))) => return self.fail(&e.to_string()),
@@ -894,8 +925,9 @@ impl Playback {
     /// As Windows plays it by itself.
     fn direct(&self, from: f64) -> Reel {
         let name = format!("film.{}", names::extension(&self.origin.name()));
-        let film = self.stream.clone().and_then(|stream| self.film(stream, &name, from));
-        Reel::new(film, None, from)
+        let late = self.straight.as_ref().map_or(0.0, |straight| straight.late());
+        let film = self.straight.clone().and_then(|source| self.film(source, &name, (from - late).max(0.0)));
+        Reel { begins: late, ..Reel::new(film, None, from) }
     }
 
     /// With the help of ffmpeg.
@@ -1101,6 +1133,8 @@ impl Playback {
                 // Every new one begins with the track that Windows would take.
                 Event::Loaded if next.bridge.is_none() => {
                     let Some(film) = &next.film else { continue };
+                    // Its header has been read by now.
+                    next.begins = self.straight.as_ref().map_or(0.0, |straight| straight.late());
                     if self.by_windows.is_empty() {
                         self.by_windows = film.sounds();
                     }
@@ -1251,7 +1285,7 @@ impl Playback {
         match self.stage {
             Stage::Direct => {
                 let now = self.now.as_mut().filter(|now| self.next.is_none() && now.is_free());
-                if now.is_some_and(|now| now.go(time)) {
+                if now.is_some_and(|now| now.go((time - now.begins).max(0.0))) {
                     self.wanted = None;
                     self.run();
                 } else if has_settled {
@@ -1303,7 +1337,7 @@ impl Drop for Playback {
 }
 
 #[cfg(all(test, debug_assertions))]
-mod tests {
+pub mod tests {
     use super::*;
 
     use std::path::Path;
@@ -2247,20 +2281,163 @@ mod tests {
         end();
     }
 
+    /// What ffmpeg needs for pictures that say which one they are, 128 × 64.
+    pub fn numbers(rate: &str, seconds: u32) -> String {
+        format!("color=black:s=128x64:r={rate}:d={seconds},format=yuv420p,geq=lum='if(bitand(N,pow(2,floor(X/16))),235,16)':cb=128:cr=128")
+    }
+
+    /// Which one of them this is. `step` bytes belong to each point.
+    pub fn number_of(data: &[u8], step: usize) -> i32 {
+        (0..8).filter(|bit| data[(32 * 128 + bit * 16 + 8) * step] > 128).map(|bit| 1 << bit).sum()
+    }
+
+    /// The first picture that ffmpeg has for whoever cuts the film exactly at this time.
+    pub fn first_of_cut(tool: &Path, film: &Path, from: f64) -> i32 {
+        let mut command = std::process::Command::new(tool);
+        command.args(["-loglevel", "error", "-ss", &format!("{from:.6}"), "-i"]).arg(film);
+        let made = command.args(["-map", "0:v:0", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"]).output().unwrap();
+        assert_eq!(made.stdout.len(), 128 * 64, "{}", String::from_utf8_lossy(&made.stderr));
+        number_of(&made.stdout, 1)
+    }
+
+    impl Show {
+        /// What can be seen, once there is nothing on its way any more.
+        #[track_caller]
+        fn number(&mut self) -> i32 {
+            self.until(|p| !p.is_waiting() && !p.films().any(Film::needs_frames));
+            number_of(&self.playback.picture().unwrap().data, 4)
+        }
+
+        /// Goes to the picture beside this one.
+        #[track_caller]
+        fn turn(&mut self, forward: bool) -> i32 {
+            let time = self.playback.picture_beside(forward).expect("there should be another one");
+            assert!(self.playback.seek_exactly(time, 0.04));
+            self.number()
+        }
+    }
+
+    /// Only with ffmpeg on this computer. Files say in many ways when their first picture is shown, and Windows does not follow all of them.
+    #[test]
+    fn pictures_are_shown_when_ffmpeg_shows_them() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("clocks");
+        let tiny = dir.write("tiny.mp4", TINY);
+        let numbers = numbers("30", 4);
+        let own = |bf: &str| {
+            let how = ["-f", "lavfi", "-i", &numbers, "-map", "1:v", "-map", "0:a", "-c:v", "libx264", "-g", "30", "-bf", bf, "-c:a", "aac"];
+            made_with(&tool, &tiny, &how, &dir.0.join(format!("own{bf}.mp4")))
+        };
+        let (Some(plain), Some(turned)) = (own("0"), own("3")) else { return };
+        let text = turned.to_string_lossy().into_owned();
+        let from = |film: &Path, name: &str, how: &[&str]| made_with(&tool, film, &[how, &["-c", "copy"]].concat(), &dir.0.join(name)).unwrap();
+        let late = ["-itsoffset", "0.5", "-i", &text, "-map", "1:v"];
+        let films = [
+            // Begins between two pictures that can be drawn alone, with and without others that are drawn from later ones.
+            (from(&turned, "cut.mp4", &["-ss", "1.5"]), true),
+            (from(&plain, "plain-cut.mp4", &["-ss", "1.5"]), true),
+            // There is nothing to be seen for a while, with and without sound until then.
+            (from(&turned, "late.mp4", &[&late[..], &["-map", "0:a"]].concat()), true),
+            (from(&turned, "late-mute.mp4", &late), true),
+            // Without such a list, and with a delay that is less than zero.
+            (from(&turned, "no-list.mp4", &["-use_editlist", "0"]), true),
+            (from(&turned, "no-list-mute.mp4", &["-an", "-use_editlist", "0"]), true),
+            (from(&turned, "below-zero.mp4", &["-movflags", "negative_cts_offsets"]), true),
+            // These come in pieces, and nobody says where the pictures are. Their clock is right nevertheless.
+            (from(&turned, "pieces.mp4", &["-movflags", "frag_keyframe+delay_moov"]), false),
+            (from(&turned, "pieces-no-list.mp4", &["-movflags", "frag_keyframe+empty_moov"]), false),
+            // Another kind of file.
+            (from(&turned, "other.mkv", &[]), false),
+        ];
+        for (path, is_known) in films {
+            let mut show = Show::new(Origin::File(path.clone()), None, false);
+            show.until(is_playing);
+            show.playback.pause();
+            assert_eq!(show.playback.knows_pictures(), is_known, "{path:?}");
+            // Never at the edge of a picture, where files with rounded times may go either way. And not right behind one that can be drawn
+            // alone, every second: without a list, ffmpeg itself goes to a wrong one there.
+            for time in [1.51, 2.21] {
+                assert!(show.playback.seek_exactly(time, 1.0 / 30.0));
+                let begin = show.playback.picture_begins().unwrap_or(time - 0.02);
+                assert_eq!(show.number(), first_of_cut(&tool, &path, begin), "{path:?} at {time}");
+            }
+            if is_known {
+                let number = show.number();
+                assert_eq!([show.turn(true), show.turn(true), show.turn(false), show.turn(false)], [1, 2, 1, 0].map(|more| number + more), "{path:?}");
+                show.playback.seek_exactly(99.0, 1.0 / 30.0);
+                assert_eq!((show.number(), show.playback.picture_beside(true)), (119, None), "{path:?}");
+            }
+        }
+        end();
+    }
+
+    /// Only with ffmpeg on this computer. One second is fast, and the others are slow.
+    #[test]
+    fn pictures_that_stay_for_different_times_come_one_by_one() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("uneven");
+        let tiny = dir.write("tiny.mp4", TINY);
+        for bf in ["0", "3"] {
+            let numbers = format!("{},select='lt(n,60)+not(mod(n,6))'", numbers("60", 5));
+            let how = ["-f", "lavfi", "-i", &numbers, "-map", "1:v", "-fps_mode", "vfr", "-c:v", "libx264", "-bf", bf];
+            let Some(path) = made_with(&tool, &tiny, &how, &dir.0.join(format!("{bf}.mp4"))) else { return };
+            let mut show = Show::new(Origin::File(path.clone()), None, bf == "3");
+            show.until(is_playing);
+            show.playback.pause();
+            // The numbers of the slow ones do not fit into eight bits after 255.
+            for (time, there, back) in [
+                (0.2, vec![12, 13, 14, 15, 16], vec![15, 14, 13, 12, 11]),
+                (2.0, vec![120, 126, 132, 138], vec![132, 126, 120, 114]),
+                (0.95, vec![57, 58, 59, 60, 66, 72], vec![66, 60, 59, 58]),
+            ] {
+                assert!(show.playback.seek_exactly(time, 0.05));
+                let mut seen = vec![show.number()];
+                seen.extend((1..there.len()).map(|_| show.turn(true)));
+                assert_eq!(seen, there, "{bf}");
+                assert_eq!(back.iter().map(|_| show.turn(false)).collect::<Vec<_>>(), back, "{bf}");
+                assert_eq!(first_of_cut(&tool, &path, show.playback.time()), back[back.len() - 1], "{bf}");
+            }
+            show.playback.seek_exactly(99.0, 0.05);
+            assert_eq!((show.number(), show.playback.picture_beside(true)), (294 % 256, None), "{bf}");
+            assert!((show.playback.time() - 4.9).abs() < 0.001, "{}", show.playback.time());
+        }
+        end();
+    }
+
+    /// Only with ffmpeg on this computer. What it makes out of a film has the same clock.
+    #[test]
+    fn pictures_stay_where_they_are_when_ffmpeg_helps() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("helped-clocks");
+        let tiny = dir.write("tiny.mp4", TINY);
+        for bf in ["0", "3"] {
+            let how = ["-f", "lavfi", "-i", &numbers("30", 4), "-map", "1:v", "-map", "0:a", "-c:v", "libx264", "-g", "30", "-bf", bf, "-c:a", "aac"];
+            let Some(path) = made_with(&tool, &tiny, &how, &dir.0.join(format!("{bf}.mp4"))) else { return };
+            let mut show = Show::new(Origin::File(path), Some(tool.clone()), false);
+            show.until(is_playing);
+            show.playback.pause();
+            show.playback.seek_exactly(1.0, 0.04);
+            assert_eq!(show.number(), 30);
+            show.playback.let_help(true);
+            show.until(|p| p.now.as_ref().is_some_and(|now| now.bridge.as_ref().is_some_and(Bridge::is_whole)) && !p.is_waiting());
+            for time in [2.0, 1.5] {
+                assert!(show.playback.seek_exactly(time, 0.04));
+                let number = (time * 30.0) as i32;
+                assert_eq!([show.number(), show.turn(true), show.turn(true), show.turn(false)], [0, 1, 2, 1].map(|more| number + more), "{bf} at {time}");
+            }
+        }
+        end();
+    }
+
     /// Only with ffmpeg on this computer, which makes a film whose pictures say which one they are.
     #[test]
     fn every_little_step_leads_to_the_next_picture() {
         let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
         let dir = Folder::new("steps");
         let tiny = dir.write("tiny.mp4", TINY);
-        // What can be seen, once there is nothing on its way any more.
-        let number = |show: &mut Show| {
-            show.until(|p| !p.is_waiting() && !p.films().any(Film::needs_frames));
-            let picture = show.playback.picture().unwrap();
-            (0..8).filter(|bit| picture.data[((32 * picture.width + bit * 16 + 8) * 4) as usize] > 128).map(|bit| 1 << bit).sum::<i32>()
-        };
+        let number = |show: &mut Show| show.number();
         for (rate, fps, is_drawn) in [("30", 30.0, false), ("30000/1001", 30000.0 / 1001.0, true), ("24000/1001", 24000.0 / 1001.0, false)] {
-            let numbers = format!("color=black:s=128x64:r={rate}:d=3,format=yuv420p,geq=lum='if(bitand(N,pow(2,floor(X/16))),235,16)':cb=128:cr=128");
+            let numbers = numbers(rate, 3);
             let how = ["-f", "lavfi", "-i", &numbers, "-map", "1:v", "-c:v", "libx264", "-g", "30", "-bf", "0"];
             let Some(path) = made_with(&tool, &tiny, &how, &dir.0.join(format!("{}.mp4", fps as u32))) else { continue };
             let mut show = Show::new(Origin::File(path), None, is_drawn);
