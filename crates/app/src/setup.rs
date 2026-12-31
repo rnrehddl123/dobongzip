@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -10,16 +9,14 @@ use std::time::Duration;
 use dz_engine::error::os_message;
 use dz_engine::lang::{tr, Text};
 use dz_engine::trf;
-use dz_engine::util::{self, unique_id};
+use dz_engine::util::{self, is_unique_id, unique_id};
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, HANDLE};
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeDefault, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
 };
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
-};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Programs, FOLDERID_System, IShellLinkW, ShellLink};
 
 use crate::config::KEY;
@@ -39,8 +36,12 @@ const APP_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths\Dob
 const APPLICATION: &str = r"Software\Classes\Applications\DobongZip.exe";
 const CAPABILITIES: &str = r"Software\DobongZip\Capabilities";
 const REGISTERED: &str = r"Software\RegisteredApplications";
+/// What Windows does once when the user signs in the next time.
+const RUN_ONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
 
 const EXE: &str = "DobongZip.exe";
+/// How the names of files begin that [`set_aside`] has moved to the temporary folder.
+const ASIDE: &str = "~dz-uninstall-";
 /// The shortcut keeps the name that it had at first when the language is changed.
 const LINKS: Text = Text("도봉집.lnk", "DobongZip.lnk");
 const DESCRIPTION: Text = Text("압축파일을 풀고, 사진과 동영상, 책을 바로 봅니다", "Extracts archives and opens pictures, videos and books right away");
@@ -207,6 +208,8 @@ fn unregister(exe: &Path) {
 /// Where things go.
 struct Places {
     program: PathBuf,
+    /// Is on the same drive as the program, wherever `%TEMP%` may be.
+    temp: PathBuf,
     start_menu: Option<PathBuf>,
     desktop: Option<PathBuf>,
 }
@@ -214,12 +217,18 @@ struct Places {
 impl Places {
     fn find() -> Option<Places> {
         let local = shell::known_folder(&FOLDERID_LocalAppData)?;
-        Some(Places { program: local.join("Programs").join("DobongZip"), start_menu: shell::known_folder(&FOLDERID_Programs), desktop: shell::desktop() })
+        let program = local.join("Programs").join("DobongZip");
+        Some(Places { program, temp: local.join("Temp"), start_menu: shell::known_folder(&FOLDERID_Programs), desktop: shell::desktop() })
     }
 }
 
 fn is_leftover(name: &str) -> bool {
     name.starts_with("DobongZip.") && (name.ends_with(".old") || name.ends_with(".new"))
+}
+
+/// Whether the file belongs to the program and goes with it. Everything else in its folder is somebody's own.
+fn is_part(name: &str) -> bool {
+    name == EXE || is_leftover(name)
 }
 
 fn is_same_file(a: &Path, b: &Path) -> bool {
@@ -354,7 +363,7 @@ fn install_program(own: &Path, folder: &Path, menu: bool, register: impl Fn(&Pat
     look(&folder.join(EXE))?;
     let has_folder = look(folder)?;
     let before = registered()?;
-    // Comes first, because `sweep` may still be clearing the folder after the program was removed.
+    // Comes first, because a version before 2.0 that was just removed may still be clearing the folder. It stops when it sees this.
     registry::write_string(UNINSTALL, "InstallLocation", &folder.to_string_lossy());
     // All of them, even if one does not work.
     let restore = || before.iter().filter(|saved| !saved.put_back()).count() == 0;
@@ -435,12 +444,26 @@ pub fn clean_up_old() {
         if !Places::find().is_some_and(|p| is_same_file(&p.program, &folder)) {
             return;
         }
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().ends_with(".old") && is_leftover(&entry.file_name().to_string_lossy()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        clear_aside(&folder);
     });
+}
+
+/// The number of a file that was moved out of the way while it was running, by an update or by [`set_aside`].
+fn number_of(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(ASIDE).or_else(|| name.strip_prefix("DobongZip."))?;
+    rest.strip_suffix(".old").filter(|number| is_unique_id(number))
+}
+
+/// Deletes such files if nobody uses them any more, and what Windows was asked to do about them.
+fn clear_aside(folder: &Path) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(number) = number_of(&name) else { continue };
+        if fs::remove_file(entry.path()).is_ok() {
+            registry::delete_value(RUN_ONCE, &cleanup_name(number));
+        }
+    }
 }
 
 // ---- for the dialogs ----
@@ -588,6 +611,9 @@ pub fn install(wishes: Wishes) -> Result<PathBuf, String> {
     let places = Places::find().ok_or(tr("설치할 폴더를 찾지 못했습니다.", "The folder to install to was not found."))?;
     let own = std::env::current_exe().map_err(|e| os_message(&e))?;
     let exe = install_program(&own, &places.program, wishes.menu, register)?;
+    // It may have been removed a moment ago. What is still in use there goes away as Windows was asked to.
+    clear_aside(&places.temp);
+    clear_aside(&places.program);
     // The installed program has no other files next to it.
     update::install_bundled_components();
     // Whoever removes it again one day may be asked again, too.
@@ -626,8 +652,8 @@ pub fn uninstall(everything: bool) -> Result<(), String> {
     }
     let places = Places::find().ok_or(tr("설치한 폴더를 찾지 못했습니다.", "The installation folder was not found."))?;
     let exe = places.program.join(EXE);
-    let own = std::env::current_exe().map_err(|e| os_message(&e))?;
-    let is_running = is_same_file(&own, &exe);
+    // It is still set if this has failed before.
+    registry::FROZEN.store(false, Ordering::Relaxed);
     unregister(&exe);
     let com = ShellThread::new();
     for folder in [&places.start_menu, &places.desktop].into_iter().flatten() {
@@ -636,64 +662,77 @@ pub fn uninstall(everything: bool) -> Result<(), String> {
     }
     drop(com);
     explorer::refresh();
+    // Writes to the registry, which nobody can do any more further below.
+    let removed = remove_program(&places.program, &places.temp);
     if everything {
         registry::delete_tree(KEY);
     }
     clear_data(&util::app_data_dir(), everything);
     // The window still remembers its position when it is closed. That must not leave traces any more.
     registry::FROZEN.store(true, Ordering::Relaxed);
-    // More windows of the program may be open, and nobody should have to wait here until they are closed.
-    if !is_running && delete_program(&places.program) {
+    removed
+}
+
+/// Deletes the program. What is still running cannot be deleted, not even by itself, but it can be moved. So it goes out of the way,
+/// the folder is free at once, and Windows deletes the file when the user signs in the next time. Nothing of this program has to
+/// run for that any more: a copy that waits and deletes is what virus scanners take for malware.
+fn remove_program(folder: &Path, temp: &Path) -> Result<(), String> {
+    if delete_program(folder) {
         return Ok(());
     }
-    let started = start_sweeper(&own, &places.program);
-    started.map(drop).map_err(|e| {
-        trf!("프로그램 파일은 지우지 못했습니다. 이 폴더를 직접 지워 주세요.\n{}\n{}", "The program files could not be deleted. Please delete this folder yourself.\n{}\n{}", places.program.display(), os_message(&e))
-    })
-}
-
-/// A running program cannot delete itself. A copy in the temporary folder does it once this one has ended, and the
-/// command prompt that runs the copy takes that away as well. Returns where the copy is.
-fn start_sweeper(own: &Path, folder: &Path) -> io::Result<PathBuf> {
-    let copy = std::env::temp_dir().join(format!("DobongZip-{}.exe", unique_id()));
-    let started = fs::read(own).and_then(|program| fs::write(&copy, program)).and_then(|()| {
-        run_and_delete(&copy, &format!(r#"--sweep {} "!DOBONG_FOLDER!""#, std::process::id()), folder)
-    });
-    if started.is_err() {
-        let _ = fs::remove_file(&copy);
+    let failure = |e: io::Error| {
+        trf!("프로그램 파일은 지우지 못했습니다. 이 폴더를 직접 지워 주세요.\n{}\n{}", "The program files could not be deleted. Please delete this folder yourself.\n{}\n{}", folder.display(), os_message(&e))
+    };
+    // More than one if a window is still open from before an update. All of them first, because they may get another name in here.
+    let entries: Vec<_> = fs::read_dir(folder).map_err(failure)?.flatten().filter(|e| is_part(&e.file_name().to_string_lossy())).collect();
+    let moved: Vec<_> = entries.iter().map(|entry| set_aside(&entry.path(), folder, temp)).collect();
+    let rest = (!delete_program(folder)).then_some(folder);
+    // Those that were moved are taken care of, no matter what happened to the others.
+    let forgotten: Vec<_> = moved.iter().flatten().filter(|file| !clean_up_later(file, rest)).cloned().collect();
+    let has_moved = !moved.is_empty();
+    if let Some(e) = moved.into_iter().find_map(Result::err) {
+        return Err(failure(e));
     }
-    started.map(|()| copy)
+    if let Some(file) = forgotten.first() {
+        return Err(trf!("제거했지만, 아직 쓰고 있는 파일 하나가 남았습니다. 도봉집 창을 모두 닫은 뒤 직접 지워 주세요.\n{}", "Uninstalled, but one file is still in use. Close all windows of DobongZip and delete it yourself.\n{}", file.display()));
+    }
+    // Everything is gone, and only the empty folder is held by somebody.
+    if rest.is_none() || has_moved { Ok(()) } else { patiently(|| fs::remove_dir(folder)).map_err(failure) }
 }
 
-/// What the command prompt is given to run the copy and to delete it afterwards.
-fn sweeper_command(arguments: &str) -> String {
-    // The paths come from variables that are filled in last, so that no character in them has a meaning. Virus scanners
-    // may hold on to the copy for a moment, both before it is started and before it is deleted. If it could not be started,
-    // the command prompt has the number of the error: 32 for a file that somebody else uses, and 5 for one that is not to
-    // be touched. The two calls of `ping` are a second apart.
-    let run = format!(
-        r#"for /l %i in (1,1,30) do @if not defined DOBONG_DONE ("!DOBONG_COPY!" {arguments} & if !errorlevel! neq 32 (if !errorlevel! neq 5 set DOBONG_DONE=1) & if not defined DOBONG_DONE "!DOBONG_PING!" -n 2 127.0.0.1)"#
-    );
-    let delete = r#"for /l %i in (1,1,30) do @if exist "!DOBONG_COPY!" (del /f /q "!DOBONG_COPY!" & "!DOBONG_PING!" -n 2 127.0.0.1)"#;
-    format!(r#"/d /v:on /s /c "({run} & {delete}) >nul 2>nul""#)
+/// Moves a file that is in use out of the folder of the program, or at least gives it another name there. Returns where it is.
+/// It is never copied, and no other file will ever have this name, so that it can be deleted later without looking.
+fn set_aside(file: &Path, folder: &Path, temp: &Path) -> io::Result<PathBuf> {
+    let number = unique_id();
+    let move_to = |target: PathBuf| patiently_if(is_blocked, || fs::rename(file, &target)).map(|()| target);
+    // Does not work if somebody has put one of the two folders on another drive.
+    move_to(temp.join(format!("{ASIDE}{number}.old"))).or_else(|_| move_to(folder.join(format!("DobongZip.{number}.old"))))
 }
 
-/// Has the command prompt run the copy and delete it afterwards, without waiting for that.
-fn run_and_delete(copy: &Path, arguments: &str, folder: &Path) -> io::Result<()> {
-    let system = shell::known_folder(&FOLDERID_System).ok_or(io::ErrorKind::NotFound)?;
-    std::process::Command::new(system.join("cmd.exe"))
-        .raw_arg(sweeper_command(arguments))
-        .env("DOBONG_COPY", copy)
-        .env("DOBONG_FOLDER", folder)
-        .env("DOBONG_PING", system.join("ping.exe"))
-        .env_remove("DOBONG_DONE")
-        // A folder that somebody works in cannot be deleted.
-        .current_dir(std::env::temp_dir())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()
-        .map(drop)
+/// What the entry for a file is called.
+fn cleanup_name(number: &str) -> String {
+    format!("DobongZipCleanup-{number}")
 }
 
+/// Has Windows delete a file that was set aside when the user signs in the next time, and the folder with it if that is empty then.
+fn clean_up_later(file: &Path, folder: Option<&Path>) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let command = shell::known_folder(&FOLDERID_System).and_then(|system| cleanup_command(&system, file, folder));
+    number_of(&name).zip(command).is_some_and(|(number, command)| registry::write_string(RUN_ONCE, &cleanup_name(number), &command))
+}
+
+/// Deletes this very file and nothing else. `rmdir` without a switch leaves a folder alone that has anything in it, such as the
+/// program that was installed again. None if the command prompt could take the path for something else, or if it is too long.
+fn cleanup_command(system: &Path, file: &Path, folder: Option<&Path>) -> Option<String> {
+    /// Windows does not run longer ones.
+    const LONGEST: usize = 260;
+    let mut command = format!(r#"{}\cmd.exe /d /c del /q "{}""#, system.to_str()?, file.to_str()?);
+    if let Some(folder) = folder {
+        command += &format!(r#" & rmdir "{}""#, folder.to_str()?);
+    }
+    // Everything else that may be in a path means nothing between quotation marks.
+    (!command.contains('%') && command.encode_utf16().count() <= LONGEST).then_some(command)
+}
 /// Deletes the program and the folder it was in. Files that do not belong to it stay there. True if there is nothing
 /// left to do.
 fn delete_program(folder: &Path) -> bool {
@@ -701,37 +740,13 @@ fn delete_program(folder: &Path) -> bool {
     let (mut is_gone, mut has_others) = (true, false);
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == EXE || is_leftover(&name) {
+        if is_part(&name) {
             is_gone &= fs::remove_file(entry.path()).is_ok();
         } else {
             has_others = true;
         }
     }
     fs::remove_dir(folder).is_ok() || is_gone && has_others
-}
-
-/// Waits for a program to end and deletes it.
-pub fn sweep(process: u32, folder: &Path) {
-    if portable::is_on() {
-        return;
-    }
-    if process != 0 {
-        unsafe {
-            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, process) {
-                WaitForSingleObject(handle, INFINITE);
-                let _ = CloseHandle(handle);
-            }
-        }
-    }
-    // More windows of the program may be open, so this goes on for about an hour.
-    for i in 0..80 {
-        std::thread::sleep(Duration::from_millis(if i == 0 { 0 } else { 100 << i.min(9) }));
-        // The user may have changed their mind and installed it again.
-        let is_back = registry::read_string(UNINSTALL, "InstallLocation").is_some_and(|l| is_same_file(Path::new(&l), folder));
-        if is_back || delete_program(folder) {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -742,8 +757,10 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use std::sync::Mutex;
     use windows::core::PWSTR;
+    use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY, SEC_IMAGE};
     use windows::Win32::System::Registry::*;
 
     thread_local! {
@@ -884,13 +901,11 @@ pub(crate) mod tests {
             assert!(write_menu(&exe, true));
             assert_eq!(all(), with_menu);
 
-            // Whoever comes to delete the program leaves it alone now that it is installed again.
-            sweep(0, &folder);
-            assert!(exe.exists());
             unregister(&exe);
             assert_eq!(all(), before);
-            sweep(0, &folder);
-            assert!(!folder.exists());
+            // Nothing is running, so nothing is left to do later either.
+            remove_program(&folder, Path::new(r"C:\없는 폴더")).unwrap();
+            assert!(!folder.exists() && all() == before);
             decline();
             assert_eq!(offer(), None);
         });
@@ -1276,49 +1291,192 @@ pub(crate) mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
 
+    /// Like a program that is running: it can be moved, but not deleted. Nothing is started for that, because virus scanners do not
+    /// like programs that come and go in the temporary folder.
+    struct Running(MEMORY_MAPPED_VIEW_ADDRESS);
+
+    impl Running {
+        /// Writes the file as well. It is a library of Windows, because only something that could run is held like that.
+        fn new(file: &Path) -> Running {
+            fs::write(file, fs::read(shell::known_folder(&FOLDERID_System).unwrap().join("version.dll")).unwrap()).unwrap();
+            let file = OpenOptions::new().read(true).share_mode(5).open(file).unwrap();
+            unsafe {
+                let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY | SEC_IMAGE, 0, 0, None).unwrap();
+                let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+                let _ = CloseHandle(mapping);
+                assert!(!view.Value.is_null());
+                Running(view)
+            }
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = unsafe { UnmapViewOfFile(self.0) };
+        }
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
+    /// The folders of the program and for temporary files, both in one of its own.
+    fn homes(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let folder = temp(name);
+        let (home, aside) = (folder.join("Programs").join("DobongZip"), folder.join("Temp"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&aside).unwrap();
+        (folder, home, aside)
+    }
+
+    /// What Windows was asked to do, by the name of the entry.
+    fn asked(all: BTreeMap<String, Vec<u8>>) -> Vec<(String, String)> {
+        let start = format!(r"\{RUN_ONCE}\@");
+        all.into_iter().filter_map(|(path, data)| Some((path.strip_prefix(&start)?.to_string(), registry::text(&data)))).collect()
+    }
+
+    fn cmd() -> String {
+        shell::known_folder(&FOLDERID_System).unwrap().join("cmd.exe").display().to_string()
+    }
+
     #[test]
-    fn the_copy_that_sweeps_takes_itself_away() {
-        let folder = temp("sweep & %TEMP% !x!");
-        // This program does not know what "--sweep" is and ends at once.
-        let copy = start_sweeper(&std::env::current_exe().unwrap(), &folder).unwrap();
-        // Somebody still looks at the copy when it is to be deleted.
-        let looking = OpenOptions::new().read(true).share_mode(1).open(&copy).unwrap();
-        std::thread::sleep(Duration::from_millis(2500));
-        assert!(copy.exists());
-        drop(looking);
-        let gone = (0..100).any(|_| {
-            std::thread::sleep(Duration::from_millis(100));
-            !copy.exists()
+    fn a_running_program_makes_way_at_once() {
+        let (folder, home, aside) = homes("running");
+        let exe = home.join(EXE);
+        fs::write(home.join("DobongZip.1.new"), "").unwrap();
+        with_own_registry(|all| {
+            // Of another program.
+            registry::write_string(RUN_ONCE, "Other", "x");
+            let before = all();
+            let running = Running::new(&exe);
+            assert!(fs::remove_file(&exe).is_err(), "that is not like a running program");
+            remove_program(&home, &aside).unwrap();
+            assert!(!home.exists() && home.parent().unwrap().exists());
+            let [name] = &names(&aside)[..] else { panic!() };
+            let number = name.strip_prefix("~dz-uninstall-").unwrap().strip_suffix(".old").unwrap();
+            assert!(is_unique_id(number));
+            let command = format!(r#"{} /d /c del /q "{}""#, cmd(), aside.join(name).display());
+            assert_eq!(asked(all()), [(format!("DobongZipCleanup-{number}"), command), ("Other".into(), "x".into())]);
+
+            // Installed again before the user has signed in again, first with the window still open.
+            let own = folder.join("new.exe");
+            fs::write(&own, "new").unwrap();
+            assert_eq!(install_program(&own, &home, true, |_, _, _| true).unwrap(), exe);
+            registry::delete_tree(UNINSTALL);
+            clear_aside(&aside);
+            assert_eq!((names(&aside).len(), asked(all()).len()), (1, 2));
+            drop(running);
+            // What others have there stays.
+            let theirs = ["~dz-uninstall-1.old", "~dz-uninstall-mine.old", "notes.old"];
+            theirs.iter().for_each(|name| fs::write(aside.join(name), "").unwrap());
+            clear_aside(&aside);
+            clear_aside(&home);
+            assert_eq!(names(&aside), ["notes.old", "~dz-uninstall-1.old", "~dz-uninstall-mine.old"]);
+            assert_eq!(asked(all()), asked(before));
+            assert_eq!((fs::read(&exe).unwrap(), names(&home)), (b"new".to_vec(), vec![EXE.to_string()]));
         });
-        assert!(gone);
-        fs::remove_dir(folder).unwrap();
-
-        // Without the program there is nothing to start, and nothing is left behind.
-        let is_copy = |name: &str| name.starts_with("DobongZip-") && name.ends_with(".exe");
-        let copies = || fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| is_copy(&e.file_name().to_string_lossy())).count();
-        let before = copies();
-        assert!(start_sweeper(Path::new(r"C:\없는 폴더\DobongZip.exe"), Path::new(r"C:\없는 폴더")).is_err());
-        assert_eq!(copies(), before);
+        fs::remove_dir_all(folder).unwrap();
     }
 
-    /// Looks at the command only. Copies of programs that are started and deleted again alarm virus scanners.
+    /// One window is from before an update, and somebody has put something of their own next to the program.
     #[test]
-    fn the_copy_waits_until_it_may_run() {
-        let command = sweeper_command(r#"--sweep 7 "!DOBONG_FOLDER!""#);
-        assert!(command.starts_with(r#"/d /v:on /s /c "("#) && command.ends_with(r#") >nul 2>nul""#), "{command}");
-        let (run, delete) = command.split_once(" & for /l ").unwrap();
-        // Started again only as long as it is blocked.
-        assert!(run.contains("for /l %i in (1,1,30) do @if not defined DOBONG_DONE ("), "{run}");
-        assert!(run.contains(r#"("!DOBONG_COPY!" --sweep 7 "!DOBONG_FOLDER!" & "#), "{run}");
-        assert!(run.contains("if !errorlevel! neq 32 (if !errorlevel! neq 5 set DOBONG_DONE=1)"), "{run}");
-        assert!(run.ends_with(r#"if not defined DOBONG_DONE "!DOBONG_PING!" -n 2 127.0.0.1)"#), "{run}");
-        // Deleted in any case, and only after that.
-        assert!(!run.contains("del /f"), "{run}");
-        assert!(delete.starts_with(r#"%i in (1,1,30) do @if exist "!DOBONG_COPY!" (del /f /q "!DOBONG_COPY!" & "!DOBONG_PING!""#), "{delete}");
-        let count = |c: char| command.matches(c).count();
-        assert!(count('(') == count(')') && count('"') % 2 == 0, "{command}");
+    fn files_of_others_stay_when_running_programs_make_way() {
+        let (folder, home, aside) = homes("others");
+        let files = [EXE.to_string(), format!("DobongZip.{}.old", unique_id())].map(|name| home.join(name));
+        fs::create_dir(home.join("내 폴더")).unwrap();
+        for name in ["내 파일.txt", "DobongZip.txt", r"내 폴더\DobongZip.exe"] {
+            fs::write(home.join(name), name).unwrap();
+        }
+        with_own_registry(|all| {
+            let running = files.each_ref().map(|file| Running::new(file));
+            remove_program(&home, &aside).unwrap();
+            assert_eq!(names(&home), ["DobongZip.txt", "내 파일.txt", "내 폴더"]);
+            assert!(home.join(r"내 폴더\DobongZip.exe").exists());
+            let asked = asked(all());
+            assert_eq!((asked.len(), names(&aside).len()), (2, 2));
+            // Each of them has an entry, and none of them says anything about the folder.
+            for name in names(&aside) {
+                let end = format!(r#" del /q "{}""#, aside.join(name).display());
+                assert_eq!(asked.iter().filter(|(_, command)| command.ends_with(&end)).count(), 1, "{asked:?}");
+            }
+            drop(running);
+        });
+        fs::remove_dir_all(folder).unwrap();
     }
 
+    #[test]
+    fn a_program_that_cannot_leave_its_folder_gets_another_name() {
+        // The command has both paths in it, and those of a test are longer than the real ones.
+        let home = std::env::temp_dir().join(format!("dz-{}", unique_id()));
+        fs::create_dir(&home).unwrap();
+        let exe = home.join(EXE);
+        with_own_registry(|all| {
+            let running = Running::new(&exe);
+            // Moving to another drive fails right away as well.
+            remove_program(&home, &home.join("none")).unwrap();
+            let [name] = &names(&home)[..] else { panic!() };
+            let number = number_of(name).unwrap().to_string();
+            assert!(is_leftover(name) && name != EXE);
+            let command = format!(r#"{} /d /c del /q "{}" & rmdir "{}""#, cmd(), home.join(name).display(), home.display());
+            assert_eq!(asked(all()), [(cleanup_name(&number), command)]);
+
+            // The one that is installed again is another file.
+            drop(running);
+            fs::write(&exe, "new").unwrap();
+            clear_aside(&home);
+            assert_eq!((names(&home), asked(all())), (vec![EXE.to_string()], Vec::new()));
+        });
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn whoever_cannot_remove_the_program_says_so() {
+        let (folder, home, aside) = homes("stuck");
+        let exe = home.join(EXE);
+        fs::write(&exe, "running").unwrap();
+        with_own_registry(|all| {
+            // Somebody does not even let it be moved. Then nothing may be planned, because the name is that of the next installation.
+            let held = OpenOptions::new().read(true).share_mode(1).open(&exe).unwrap();
+            let error = remove_program(&home, &aside).unwrap_err();
+            assert!(error.contains(&home.display().to_string()), "{error}");
+            assert!(exe.exists() && names(&aside).is_empty() && asked(all()).is_empty());
+            drop(held);
+
+            // The program is gone, but Windows does not want to know about the rest.
+            let running = Running::new(&exe);
+            refuse(Deed::Write, RUN_ONCE, 1);
+            let error = remove_program(&home, &aside).unwrap_err();
+            assert!(refuse_nothing() && !home.exists());
+            assert!(error.ends_with(&aside.join(&names(&aside)[0]).display().to_string()), "{error}");
+            drop(running);
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Looks at the command only.
+    #[test]
+    fn only_one_file_is_deleted_later() {
+        let system = Path::new(r"C:\Windows\System32");
+        let command = |file: &str, folder: Option<&str>| cleanup_command(system, Path::new(file), folder.map(Path::new));
+        assert_eq!(command(r"C:\가 & 나\a.old", None).unwrap(), r#"C:\Windows\System32\cmd.exe /d /c del /q "C:\가 & 나\a.old""#);
+        assert_eq!(command(r"C:\b\a.old", Some(r"C:\b")).unwrap(), r#"C:\Windows\System32\cmd.exe /d /c del /q "C:\b\a.old" & rmdir "C:\b""#);
+        // The command prompt would put something else there.
+        assert_eq!((command(r"C:\%TEMP%\a.old", None), command(r"C:\a.old", Some(r"C:\%TEMP%"))), (None, None));
+        // Longer ones are not run.
+        let longest = 260 - command("", None).unwrap().len();
+        assert!(command(&"가".repeat(longest), None).is_some() && command(&"가".repeat(longest + 1), None).is_none());
+        // The longest name that an account can have.
+        let local = format!(r"C:\Users\{}\AppData\Local", "a".repeat(20));
+        let (number, home) = (format!("ffffffff-{}-ff", "f".repeat(16)), format!(r"{local}\Programs\DobongZip"));
+        assert!(command(&format!(r"{local}\Temp\{ASIDE}{number}.old"), Some(&home)).is_some());
+        assert!(command(&format!(r"{home}\DobongZip.{number}.old"), Some(&home)).is_some());
+
+        assert_eq!(number_of(&format!("{ASIDE}{number}.old")), Some(number.as_str()));
+        assert_eq!(number_of(&format!("DobongZip.{number}.old")), Some(number.as_str()));
+        for name in [EXE, "DobongZip.old", "DobongZip.1.old", "~dz-uninstall-.old", "~dz-uninstall-1.old", &format!("{ASIDE}{number}.exe"), &format!("{number}.old")] {
+            assert_eq!(number_of(name), None, "{name}");
+        }
+    }
     #[test]
     fn new_programs_may_be_blocked_for_a_moment() {
         let error = |e: windows::Win32::Foundation::WIN32_ERROR| io::Error::from_raw_os_error(e.0 as i32);
@@ -1515,12 +1673,12 @@ pub(crate) mod tests {
         // Nothing but the program is deleted.
         fs::write(home.join("DobongZip.1.old"), "").unwrap();
         fs::write(home.join("내 파일.txt"), "").unwrap();
-        sweep(0, &home);
+        assert!(delete_program(&home));
         let left: Vec<_> = fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["내 파일.txt"]);
         fs::remove_file(home.join("내 파일.txt")).unwrap();
         fs::write(&target, "").unwrap();
-        sweep(0, &home);
+        assert!(delete_program(&home));
         assert!(!home.exists());
         fs::remove_dir_all(folder).unwrap();
     }

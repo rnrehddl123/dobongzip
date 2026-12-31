@@ -124,7 +124,7 @@ impl SetupForm {
                 Windows 설정이 열리면 .zip, .jpg처럼 원하는 종류를 누르고 도봉집을 고르면 됩니다.", "To open archives and pictures in DobongZip with a double-click, make it the default app. When Windows Settings opens, click the types you want, such as .zip or .jpg, and choose DobongZip.")
                 .to_string(),
             Step::Remove => tr("탐색기 메뉴와 파일 연결도 함께 사라집니다.\n풀어 둔 파일이나 압축파일은 건드리지 않습니다.", "The Explorer menu and the file types go away as well.\nExtracted files and archives are not touched.").to_string(),
-            Step::Removed => tr("이 창을 닫으면 프로그램 파일도 지워집니다.", "The program files are deleted when you close this window.").to_string(),
+            Step::Removed => tr("아직 쓰고 있는 프로그램 파일은 다음에 Windows에 로그인할 때 지워집니다.", "Program files that are still in use are deleted the next time you sign in to Windows.").to_string(),
         };
         let (title, yes, no) = match self.step {
             Step::Install => (tr("도봉집을 설치할까요?", "Install DobongZip?"), tr("설치", "Install"), tr("그냥 쓰기", "Just use it")),

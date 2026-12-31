@@ -3,7 +3,7 @@
 # Without the GitHub CLI (gh), it stops with the files in dist\release. Upload them by hand, then: scripts\publish.ps1 -Check
 # The key is in %USERPROFILE%\.dobongzip\update-key.pem. Without it nobody can ever send an update again, so keep a copy.
 # Programs may know a second key as well (see backup-key.ps1). If the first one is lost, -KeyPath says where that one is.
-# -Skip leaves out a single test, see CONTRIBUTING.md for the one that virus scanners do not like.
+# -Skip leaves out a single test, in case something on this computer is in its way.
 # -Full also releases the full package (see release.ps1), which is the case as well if dist already has one of this version.
 # -Portable does the same for the portable package.
 # Installed programs do not care about them: latest.txt only knows the program itself, which is the same in all of them.
