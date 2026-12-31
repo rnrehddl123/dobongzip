@@ -1,9 +1,6 @@
 //! Asks what films, music and moving pictures are to become: a small window of its own, because the one with the music has no room for it.
 //! What is chosen goes to whoever has opened it as a [`MediaRequest`]. Nothing of that is written down anywhere.
 
-// Nobody opens it yet. This line goes away together with that.
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dz_engine::lang::{tr, Text};
+use dz_engine::names;
 use dz_engine::trf;
 use dz_engine::util::format_size;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
@@ -20,8 +18,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use crate::compress::{draw_ground, TOP};
 use crate::config::{Config, WindowSize};
 use crate::edit::Edit;
+use crate::encode::{self, ProbeInfo};
 use crate::ffmpeg::{self, Worker};
 use crate::gfx::{Align, Rect};
+use crate::job::{ConvertDone, ConvertRequest, ConvertTick, Request};
+use crate::jobview;
 use crate::options;
 use crate::playback::Finder;
 use crate::prompts::HEADING;
@@ -384,6 +385,8 @@ pub struct MediaForm {
     picked: Rc<RefCell<Option<PathBuf>>>,
     tools: Tools,
     tool: Tool,
+    /// Looks into a single file in the background so opening this window never waits for disk or ffmpeg.
+    probe: Option<Task<ProbeInfo>>,
     /// Height of everything between the heading and the buttons.
     content: f32,
 }
@@ -410,7 +413,7 @@ const SAID: f32 = 36.0;
 const GAP: f32 = 8.0;
 const WIDE_GAP: f32 = 14.0;
 
-/// How wide it is in the middle of a window that is as wide as [`WIDTH`].
+#[cfg(test)]
 const INNER: f32 = WIDTH - 48.0;
 
 const FAST: Text = Text("화질 그대로 빠르게 (앞에 몇 초가 더 들어갈 수 있습니다)", "Fast, same quality (may add a few seconds at the start)");
@@ -444,7 +447,15 @@ impl MediaForm {
             picked: Rc::default(),
             tool: Tool::look(&tools),
             tools,
+            probe: None,
             content: 0.0,
+        }
+    }
+
+    fn probe_in_background(&mut self, waker: Waker) {
+        if self.input.sources.len() == 1 {
+            let source = self.input.sources[0].clone();
+            self.probe = Some(Task::start(waker, move || encode::probe_media(&source)));
         }
     }
 
@@ -465,39 +476,55 @@ impl MediaForm {
 
     /// Goes on with what has come. True if something is different now.
     fn update(&mut self, waker: Waker) -> bool {
+        let mut changed = false;
+        if let Some(info) = self.probe.as_ref().and_then(Task::poll) {
+            self.probe = None;
+            if let Ok(info) = info {
+                if self.input.duration.is_none() {
+                    self.input.duration = info.duration.filter(|d| d.is_finite() && *d > 0.0);
+                }
+                self.input.can_fast_copy = info.can_fast_copy;
+                changed = true;
+            }
+        }
         match &self.tool {
             Tool::Found(path) => {
                 let (ask, own) = (self.tools.ask.clone(), path.clone());
                 self.tool = Tool::Asking(path.clone(), Task::start(waker, move || ask(&own)));
+                changed = true;
             }
             Tool::Asking(path, task) => {
-                let Some(answer) = task.poll() else { return false };
-                // If it does not answer, the work itself can tell more about it than this form.
-                let support = answer.ok().flatten().unwrap_or(EncoderSupport::ALL);
-                self.tool = Tool::Ready(path.clone(), support);
-                let kind = self.input.kind;
-                let is_possible = |preset: &Preset| support.lacks(*preset, kind).is_none();
-                if !is_possible(&self.preset) {
-                    if let Some(other) = Preset::all(kind).iter().find(|preset| is_possible(preset)) {
-                        self.choose(*other);
+                if let Some(answer) = task.poll() {
+                    // If it does not answer, the work itself can tell more about it than this form.
+                    let support = answer.ok().flatten().unwrap_or(EncoderSupport::ALL);
+                    self.tool = Tool::Ready(path.clone(), support);
+                    let kind = self.input.kind;
+                    let is_possible = |preset: &Preset| support.lacks(*preset, kind).is_none();
+                    if !is_possible(&self.preset) {
+                        if let Some(other) = Preset::all(kind).iter().find(|preset| is_possible(preset)) {
+                            self.choose(*other);
+                        }
                     }
+                    changed = true;
                 }
             }
             Tool::Bringing(task, _) => {
-                let Some(result) = task.poll() else { return false };
-                match result.unwrap_or_else(|_| Err(tr("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.").into())) {
-                    Ok(()) => {
-                        self.tool = Tool::look(&self.tools);
-                        if matches!(self.tool, Tool::Missing(_)) {
-                            self.tool = Tool::Missing(Some(tr("받은 FFmpeg를 찾지 못했습니다.", "The downloaded FFmpeg could not be found.").into()));
+                if let Some(result) = task.poll() {
+                    match result.unwrap_or_else(|_| Err(tr("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.").into())) {
+                        Ok(()) => {
+                            self.tool = Tool::look(&self.tools);
+                            if matches!(self.tool, Tool::Missing(_)) {
+                                self.tool = Tool::Missing(Some(tr("받은 FFmpeg를 찾지 못했습니다.", "The downloaded FFmpeg could not be found.").into()));
+                            }
                         }
+                        Err(reason) => self.tool = Tool::Missing(Some(reason)),
                     }
-                    Err(reason) => self.tool = Tool::Missing(Some(reason)),
+                    changed = true;
                 }
             }
-            _ => return false,
+            _ => {}
         }
-        true
+        changed
     }
 
     fn choose(&mut self, preset: Preset) {
@@ -955,14 +982,104 @@ impl ConvertWindow {
     }
 }
 
-/// Asks what these files are to become, in the middle of the screen.
-pub fn open(input: MediaInput, on_start: OnStart) {
-    open_with(input, Config::load(), None, on_start);
+/// Opens the convert window for these files and starts a progress window as soon as the user confirms.
+/// Probes single-file metadata in the background so calling this never blocks the UI thread.
+pub fn launch(sources: Vec<PathBuf>, kind: FormKind, initial_trim: Option<Trim>, duration: Option<f64>, over: Option<isize>, config: &Config) {
+    if sources.is_empty() {
+        return;
+    }
+    let original_audio_ext = (kind == FormKind::Audio && sources.len() == 1)
+        .then(|| names::extension(&sources[0].to_string_lossy()))
+        .filter(|ext| !ext.is_empty());
+    let input = MediaInput { sources, kind, duration, can_fast_copy: false, initial_trim, original_audio_ext };
+    let on_start: OnStart = Arc::new(move |request| {
+        let requests = build_requests(request);
+        if !requests.is_empty() {
+            jobview::open(requests, over, None);
+        }
+    });
+    open_with_probe(input, config.clone(), over, true, on_start);
 }
 
-/// The same with these settings, and in front of the window `over`, even if that one stays above all others.
-pub fn open_with(input: MediaInput, config: Config, over: Option<isize>, on_start: OnStart) {
-    let form = MediaForm::new(input, config);
+/// Turns what the user chose in the window into options for [`encode::encode`].
+pub fn to_encode_options(request: &MediaRequest) -> encode::EncodeOptions {
+    let (preset, quality) = match (request.preset, request.quality) {
+        (Preset::Mp4, Quality::Good) => (encode::Preset::Mp4Compat, encode::Quality::High),
+        (Preset::Mp4, Quality::Usual) => (encode::Preset::Mp4Compat, encode::Quality::Normal),
+        (Preset::Mp4, Quality::Small) => (encode::Preset::Mp4Compat, encode::Quality::Small),
+        // `MP4 · 작게` defaults to `Quality::Small` in the form, which means CRF 26 (`Mp4Small` + `Normal`).
+        (Preset::Mp4Small, Quality::Good) => (encode::Preset::Mp4Compat, encode::Quality::Normal),
+        (Preset::Mp4Small, Quality::Usual) => (encode::Preset::Mp4Small, encode::Quality::High),
+        (Preset::Mp4Small, Quality::Small) => (encode::Preset::Mp4Small, encode::Quality::Normal),
+        (Preset::SoundMp3 | Preset::Mp3, _) => (encode::Preset::AudioMp3, encode::Quality::Normal),
+        (Preset::SoundM4a | Preset::M4a, _) => (encode::Preset::AudioM4a, encode::Quality::Normal),
+        (Preset::Flac, _) => (encode::Preset::AudioFlac, encode::Quality::Normal),
+        (Preset::Wav, _) => (encode::Preset::AudioWav, encode::Quality::Normal),
+        (Preset::Gif, Quality::Good) => (encode::Preset::Gif, encode::Quality::High),
+        (Preset::Gif, Quality::Usual) => (encode::Preset::Gif, encode::Quality::Normal),
+        (Preset::Gif, Quality::Small) => (encode::Preset::Gif, encode::Quality::Small),
+        (Preset::WebP, Quality::Good) => (encode::Preset::AnimWebp, encode::Quality::High),
+        (Preset::WebP, Quality::Usual) => (encode::Preset::AnimWebp, encode::Quality::Normal),
+        (Preset::WebP, Quality::Small) => (encode::Preset::AnimWebp, encode::Quality::Small),
+    };
+    let max_height = match request.max_height {
+        Some(1080) => encode::MaxHeight::P1080,
+        Some(720) => encode::MaxHeight::P720,
+        _ => encode::MaxHeight::Original,
+    };
+    let audio_bitrate = match request.audio_kbps {
+        128 => encode::AudioBitrate::K128,
+        320 => encode::AudioBitrate::K320,
+        _ => encode::AudioBitrate::K192,
+    };
+    encode::EncodeOptions {
+        preset,
+        quality,
+        max_height,
+        audio_bitrate,
+        trim: request.trim.map(|(start, end)| encode::Trim { start, end }),
+        fast_copy: request.fast_copy,
+        gif_fps: request.fps,
+        gif_width: request.max_width.unwrap_or(0),
+        output_dir: request.folder.clone(),
+    }
+}
+
+fn build_requests(request: MediaRequest) -> Vec<Request> {
+    let options = Arc::new(to_encode_options(&request));
+    let ffmpeg = Arc::new(request.ffmpeg);
+    request
+        .sources
+        .into_iter()
+        .map(|source| {
+            let display_name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| source.to_string_lossy().into_owned());
+            let (own_source, own_ffmpeg, own_options) = (source.clone(), ffmpeg.clone(), options.clone());
+            let runner = Arc::new(move |control: &dz_engine::Control, tick: &mut dyn FnMut(ConvertTick)| {
+                let output = encode::encode(&own_ffmpeg, &own_source, &own_options, control, &mut |progress| {
+                    let done = (progress.done.max(0.0) * 1000.0) as u64;
+                    let total = progress.fraction.filter(|f| *f > 0.0).map(|f| ((progress.done / f) * 1000.0) as u64).unwrap_or(0);
+                    tick(ConvertTick { ratio: progress.fraction.unwrap_or(0.0) as f32, done, total, speed: progress.speed });
+                })
+                .map_err(|e| e.to_string())?;
+                let note = match (output.keyframe_note, output.is_short) {
+                    (true, true) => Some(format!(
+                        "{} {}",
+                        tr("화질 그대로 빠르게 잘라 앞쪽 키프레임부터 몇 초가 더 들어갈 수 있습니다.", "Copied without re-encoding, so a few extra seconds from an earlier keyframe may be included."),
+                        tr("원본이 손상되었을 수 있어 끝부분이 짧아졌습니다.", "The output is shorter than expected; the original file may be damaged."),
+                    )),
+                    (true, false) => Some(tr("화질 그대로 빠르게 잘라 앞쪽 키프레임부터 몇 초가 더 들어갈 수 있습니다.", "Copied without re-encoding, so a few extra seconds from an earlier keyframe may be included.").into()),
+                    (false, true) => Some(tr("원본이 손상되었을 수 있어 끝부분이 짧아졌습니다.", "The output is shorter than expected; the original file may be damaged.").into()),
+                    (false, false) => None,
+                };
+                Ok(ConvertDone { output: output.path, source_bytes: output.source_bytes, output_bytes: output.bytes, note })
+            });
+            Request::Convert(ConvertRequest { source, display_name, runner })
+        })
+        .collect()
+}
+
+fn open_with_probe(input: MediaInput, config: Config, over: Option<isize>, probe: bool, on_start: OnStart) {
+    let mut form = MediaForm::new(input, config);
     let (width, height) = ConvertWindow::size(&form);
     let options = window::Options {
         title: tr("변환하기 - 도봉집", "Convert - DobongZip").into(),
@@ -976,7 +1093,12 @@ pub fn open_with(input: MediaInput, config: Config, over: Option<isize>, on_star
         over,
         small: None,
     };
-    let _ = window::open(options, |waker| Box::new(ConvertWindow::new(form, waker, on_start)));
+    let _ = window::open(options, move |waker| {
+        if probe {
+            form.probe_in_background(waker);
+        }
+        Box::new(ConvertWindow::new(form, waker, on_start))
+    });
 }
 
 impl View for ConvertWindow {
@@ -1489,5 +1611,54 @@ mod tests {
         }
         drop(c);
         crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn media_request_maps_cleanly_to_encode_options_and_runs_in_job() {
+        // Preset::Mp4Small defaults to Quality::Small in the UI, which maps to encode::Preset::Mp4Small + Quality::Normal (CRF 26).
+        let mut small = form(input(FormKind::Video));
+        small.choose(Preset::Mp4Small);
+        let opts = to_encode_options(&small.request().unwrap());
+        assert_eq!((opts.preset, opts.quality, opts.max_height), (encode::Preset::Mp4Small, encode::Quality::Normal, encode::MaxHeight::P1080));
+
+        // End-to-end: MediaRequest -> build_requests -> job::Job -> encode::encode with real FFmpeg.
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = crate::stream::tests::Folder::new("mediaform-e2e");
+        let clip = folder.0.join("sample.mp4");
+        let status = ffmpeg::quiet(&tool)
+            .args(["-f", "lavfi", "-i", "testsrc2=s=160x120:r=10:d=2", "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let request = MediaRequest {
+            sources: vec![clip.clone()],
+            kind: FormKind::Video,
+            duration: Some(2.0),
+            preset: Preset::SoundMp3,
+            quality: Quality::Usual,
+            max_height: None,
+            audio_kbps: 128,
+            trim: Some((Some(0.2), Some(1.4))),
+            fast_copy: false,
+            fps: 15,
+            max_width: Some(480),
+            folder: Some(folder.0.clone()),
+            ffmpeg: tool,
+        };
+        let requests = build_requests(request);
+        let job = crate::job::Job::start(requests, Config::default(), Waker::none(), None);
+        let since = Instant::now();
+        while !job.state().finished {
+            assert!(since.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let state = job.state();
+        assert_eq!(state.reports.len(), 1);
+        let done = state.reports[0].result.as_ref().unwrap();
+        let converted = done.converted.as_ref().unwrap();
+        assert!(converted.output.is_file() && converted.output.extension().and_then(|e| e.to_str()) == Some("mp3"));
+        assert!(converted.source_bytes > 0 && converted.output_bytes > 0 && converted.note.is_none());
     }
 }

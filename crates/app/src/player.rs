@@ -174,8 +174,6 @@ type Outcome = Task<Result<(), String>>;
 
 /// What the window that converts something has to know. The part goes from `start` to `end` in seconds. Where one of them is missing,
 /// it begins with the file or ends with it.
-// Nothing reads it before that window is there.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvertLaunch {
     pub path: PathBuf,
@@ -196,8 +194,8 @@ struct Tools {
     /// Where somebody has stopped watching the film with this number, and what writes that down.
     recall: Arc<dyn Fn(u64) -> Option<u32>>,
     keep: Arc<dyn Fn(u64, Option<u32>)>,
-    /// Opens another window. It is called in the middle of a frame, so it must not wait for that one.
-    convert: Arc<dyn Fn(ConvertLaunch) + Send + Sync>,
+    /// Opens another window, outside of any frame.
+    convert: Arc<dyn Fn(ConvertLaunch, Option<isize>) + Send + Sync>,
 }
 
 impl Tools {
@@ -214,8 +212,11 @@ impl Tools {
             open: Arc::new(open),
             recall: Arc::new(config::film_place),
             keep: Arc::new(config::remember_film),
-            // `mediaform::ConvertWindow::open` belongs here as soon as it exists.
-            convert: Arc::new(|_| {}),
+            convert: Arc::new(|launch, over| {
+                let kind = if launch.is_music { crate::mediaform::FormKind::Audio } else { crate::mediaform::FormKind::Video };
+                let trim = (launch.start.is_some() || launch.end.is_some()).then_some((launch.start, launch.end));
+                crate::mediaform::launch(vec![launch.path], kind, trim, launch.duration, over, &Config::load());
+            }),
         }
     }
 }
@@ -882,7 +883,8 @@ impl Player {
         };
         self.playback.pause();
         let launch = ConvertLaunch { path, is_music: self.is_song(), duration: self.playback.duration(), start: self.trim_start, end: self.trim_end };
-        (self.tools.convert)(launch);
+        let open = self.tools.convert.clone();
+        ui.later(move |hwnd| open(launch, (!hwnd.0.is_null()).then_some(hwnd.0 as isize)));
     }
 
     /// Lies on the line that shows where the film is, and is higher than that, so that it can be told from what has been played.
@@ -2243,7 +2245,7 @@ mod tests {
             open: Arc::new(|_| Ok(())),
             recall: Arc::new(|_| None),
             keep: Arc::new(|_, _| {}),
-            convert: Arc::new(|_| {}),
+            convert: Arc::new(|_, _| {}),
         }
     }
 
@@ -2797,8 +2799,13 @@ mod tests {
         let film = dir.write("모음/1.mp4", TINY);
         let launched = Arc::<Mutex<Vec<ConvertLaunch>>>::default();
         let own = launched.clone();
-        let tools = Tools { convert: Arc::new(move |launch| own.lock().unwrap().push(launch)), ..no_tools() };
-        let take = || std::mem::take(&mut *launched.lock().unwrap());
+        let tools = Tools { convert: Arc::new(move |launch, _| own.lock().unwrap().push(launch)), ..no_tools() };
+        let take = |stage: &mut Stage| {
+            for action in std::mem::take(&mut stage.state.later) {
+                action(Default::default());
+            }
+            std::mem::take(&mut *launched.lock().unwrap())
+        };
 
         let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), tools.clone());
         stage.until(is_playing);
@@ -2808,14 +2815,14 @@ mod tests {
         assert!(stage.player.playback.is_paused());
         let duration = stage.player.playback.duration();
         let all = ConvertLaunch { path: film, is_music: false, duration, start: None, end: None };
-        assert_eq!((duration.is_some(), take()), (true, vec![all.clone()]));
+        assert_eq!((duration.is_some(), take(&mut stage)), (true, vec![all.clone()]));
         mark_at(&mut stage, 0.5, VK_OEM_4);
         mark_at(&mut stage, 1.5, VK_OEM_6);
         assert!(menu_of(&mut stage).has(command::CLEAR_TRIM));
         // It does not go on because of that if it stands still already.
         send(&mut stage, command::CONVERT);
         assert!(stage.player.playback.is_paused());
-        assert_eq!(take(), [ConvertLaunch { start: Some(0.5), end: Some(1.5), ..all }]);
+        assert_eq!(take(&mut stage), [ConvertLaunch { start: Some(0.5), end: Some(1.5), ..all }]);
         send(&mut stage, command::CLEAR_TRIM);
         assert_eq!(marked(&stage), (Some("구간 표시를 지웠습니다"), None, None));
 
@@ -2824,7 +2831,8 @@ mod tests {
         stage.until(is_playing);
         assert!(menu_of(&mut stage).has(command::CONVERT) && !stage.player.can_convert());
         send(&mut stage, command::CONVERT);
-        assert_eq!((marked(&stage).0, take()), (Some("압축을 푼 뒤 폴더에서 쓸 수 있습니다"), Vec::new()));
+        let note = marked(&stage).0.map(str::to_owned);
+        assert_eq!((note.as_deref(), take(&mut stage)), (Some("압축을 푼 뒤 폴더에서 쓸 수 있습니다"), Vec::new()));
         assert!(!stage.player.playback.is_paused());
         drop(stage);
         end();

@@ -289,7 +289,10 @@ impl CropSession {
     pub fn cursor(&self, point: (f32, f32), picture: Rect) -> Cursor {
         match self.held.as_ref().map_or_else(|| self.grip_at(point, picture), |held| held.grip) {
             Grip::Edge(_, 0) => Cursor::SizeWE,
-            Grip::Edge(..) | Grip::Inside => Cursor::Grab,
+            Grip::Edge(0, _) => Cursor::SizeNS,
+            Grip::Edge(dx, dy) if dx == dy => Cursor::SizeNWSE,
+            Grip::Edge(..) => Cursor::SizeNESW,
+            Grip::Inside => Cursor::Grab,
             Grip::New => Cursor::Arrow,
         }
     }
@@ -579,10 +582,10 @@ mod tests {
     fn the_mouse_says_what_it_would_hold() {
         let mut session = session();
         for (point, grip, cursor) in [
-            ((150.0, 75.0), Grip::Edge(-1, -1), Cursor::Grab),
+            ((150.0, 75.0), Grip::Edge(-1, -1), Cursor::SizeNWSE),
             ((155.0, 200.0), Grip::Edge(-1, 0), Cursor::SizeWE),
             ((545.0, 200.0), Grip::Edge(1, 0), Cursor::SizeWE),
-            ((350.0, 70.0), Grip::Edge(0, -1), Cursor::Grab),
+            ((350.0, 70.0), Grip::Edge(0, -1), Cursor::SizeNS),
             ((350.0, 170.0), Grip::Inside, Cursor::Grab),
             ((110.0, 170.0), Grip::New, Cursor::Arrow),
         ] {

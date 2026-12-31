@@ -1527,8 +1527,9 @@ impl App {
             Go::ConvertMedia(paths, kind) => {
                 // It gets a window of its own, and those are only opened after the frame.
                 let config = self.common.config.clone();
-                self.common.ask_outside(ui, move |_| {
-                    let failed = convertform::open_media_convert(paths, kind, &config).err()?;
+                self.common.ask_outside(ui, move |hwnd| {
+                    let over = (!hwnd.0.is_null()).then_some(hwnd.0 as isize);
+                    let failed = convertform::open_media_convert(paths, kind, over, &config).err()?;
                     Some(Go::Ask(Dialog::notice(tr("변환하지 못했습니다", "Could not convert"), &failed)))
                 });
             }
@@ -1854,8 +1855,11 @@ impl App {
                 self.open_path(ui, folder.path.clone(), Arrival { how: How::Update, memory, ..Default::default() });
             }
             _ => {
-                let created = report.purpose == Purpose::Create;
-                let text = if created { trf!("‘{name}’ 파일을 만들었습니다", "Created ‘{name}’") } else { trf!("‘{name}’에 풀었습니다", "Extracted to ‘{name}’") };
+                let text = match report.purpose {
+                    Purpose::Create => trf!("‘{name}’ 파일을 만들었습니다", "Created ‘{name}’"),
+                    Purpose::Convert => trf!("‘{name}’ 파일을 변환했습니다", "Converted ‘{name}’"),
+                    _ => trf!("‘{name}’에 풀었습니다", "Extracted to ‘{name}’"),
+                };
                 self.say(ui, text, Some((tr("열어 보기", "Open").into(), Go::Path(output))));
             }
         }

@@ -146,8 +146,6 @@ pub enum Request {
     Extract(ExtractRequest),
     Create(CreateRequest),
     Test(PathBuf),
-    // Until there is a form that asks for it.
-    #[allow(dead_code)]
     Convert(ConvertRequest),
 }
 

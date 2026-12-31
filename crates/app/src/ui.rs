@@ -152,6 +152,9 @@ pub enum Cursor {
     Grab,
     /// Something can be made wider or narrower here.
     SizeWE,
+    SizeNS,
+    SizeNESW,
+    SizeNWSE,
     Hidden,
 }
 

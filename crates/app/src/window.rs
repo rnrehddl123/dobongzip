@@ -1238,6 +1238,9 @@ impl Window {
             Cursor::Text => IDC_IBEAM,
             Cursor::Grab => IDC_SIZEALL,
             Cursor::SizeWE => IDC_SIZEWE,
+            Cursor::SizeNS => IDC_SIZENS,
+            Cursor::SizeNESW => IDC_SIZENESW,
+            Cursor::SizeNWSE => IDC_SIZENWSE,
             Cursor::Hidden => {
                 unsafe { SetCursor(None) };
                 return;

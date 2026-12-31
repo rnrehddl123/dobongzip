@@ -4,9 +4,6 @@
 //! The original is only ever read, and ffmpeg gets it from [`Server`] without hearing its name. A new file has a name that means nothing until it
 //! is complete. Nothing that is there already is replaced, and nothing in here is written down anywhere.
 
-// Whoever asks for this lies in other files, and not everything in here has to be asked for.
-#![allow(dead_code)]
-
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -26,10 +23,12 @@ use crate::config::Config;
 use crate::containers::bytes;
 use crate::ffmpeg::{self, Input, Inquiry, Worker, FILMS};
 use crate::filminfo::{self, Kind, Movie, Track};
+#[cfg(test)]
 use crate::gfx::Pixels;
 use crate::imageinfo::Found;
 use crate::loopback::Server;
 use crate::stream::{stopped, Source, HEARS_AFTER, PATIENT};
+#[cfg(test)]
 use crate::tree;
 
 // ---- what somebody can choose ----
@@ -41,6 +40,7 @@ pub enum MediaKind {
     AnimatedGif,
 }
 
+#[cfg(test)]
 impl MediaKind {
     /// What a file with this name is taken for as long as nobody has looked into it. Not every GIF moves.
     pub fn of_name(name: &str) -> Option<MediaKind> {
@@ -74,23 +74,6 @@ pub enum Preset {
 }
 
 impl Preset {
-    /// Out of music, sound is all that can come.
-    pub fn label(self, from: MediaKind) -> &'static str {
-        let is_music = from == MediaKind::Audio;
-        match self {
-            Preset::Mp4Compat => tr("MP4 · 어디서나 재생", "MP4 · plays everywhere"),
-            Preset::Mp4Small => tr("MP4 · 작게", "MP4 · small"),
-            Preset::AudioMp3 if is_music => "MP3",
-            Preset::AudioM4a if is_music => "M4A",
-            Preset::AudioMp3 => tr("소리만 꺼내기 · MP3", "Only the sound · MP3"),
-            Preset::AudioM4a => tr("소리만 꺼내기 · M4A", "Only the sound · M4A"),
-            Preset::AudioFlac => "FLAC",
-            Preset::AudioWav => "WAV",
-            Preset::Gif => tr("움짤 · GIF", "Moving picture · GIF"),
-            Preset::AnimWebp => tr("움짤 · WebP", "Moving picture · WebP"),
-        }
-    }
-
     pub fn extension(self) -> &'static str {
         match self {
             Preset::Mp4Compat | Preset::Mp4Small => "mp4",
@@ -125,18 +108,6 @@ pub enum Quality {
     Small,
 }
 
-impl Quality {
-    pub const ALL: [Quality; 3] = [Quality::High, Quality::Normal, Quality::Small];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Quality::High => tr("좋게", "Better"),
-            Quality::Normal => tr("보통", "Normal"),
-            Quality::Small => tr("작게", "Smaller"),
-        }
-    }
-}
-
 /// Of films that stand upright, the width counts instead. Nothing ever gets larger.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaxHeight {
@@ -147,16 +118,6 @@ pub enum MaxHeight {
 }
 
 impl MaxHeight {
-    pub const ALL: [MaxHeight; 3] = [MaxHeight::Original, MaxHeight::P1080, MaxHeight::P720];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            MaxHeight::Original => tr("원본 그대로", "As it is"),
-            MaxHeight::P1080 => "1080p",
-            MaxHeight::P720 => "720p",
-        }
-    }
-
     fn pixels(self) -> Option<u32> {
         match self {
             MaxHeight::Original => None,
@@ -175,16 +136,6 @@ pub enum AudioBitrate {
 }
 
 impl AudioBitrate {
-    pub const ALL: [AudioBitrate; 3] = [AudioBitrate::K128, AudioBitrate::K192, AudioBitrate::K320];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            AudioBitrate::K128 => "128 kbps",
-            AudioBitrate::K192 => "192 kbps",
-            AudioBitrate::K320 => "320 kbps",
-        }
-    }
-
     fn kilobits(self) -> u32 {
         match self {
             AudioBitrate::K128 => 128,
@@ -221,6 +172,7 @@ pub struct EncodeOptions {
 
 impl EncodeOptions {
     /// What somebody gets who does not change anything.
+    #[cfg(test)]
     pub fn new(preset: Preset) -> EncodeOptions {
         let is_small = preset == Preset::Mp4Small;
         EncodeOptions {
@@ -245,6 +197,7 @@ impl EncodeOptions {
 // ---- times ----
 
 /// "83", "1:23.5" or "1:02:03", in seconds.
+#[cfg(test)]
 pub fn parse_time(text: &str) -> std::result::Result<f64, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -342,6 +295,7 @@ impl Span {
 // ---- what this ffmpeg can make ----
 
 /// Not everybody has one that knows everything.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Encoders {
     pub h264: bool,
@@ -353,6 +307,7 @@ pub struct Encoders {
     pub gif: bool,
 }
 
+#[cfg(test)]
 impl Encoders {
     pub fn supports(&self, preset: Preset) -> bool {
         match preset {
@@ -374,6 +329,7 @@ impl Encoders {
 }
 
 /// Starts ffmpeg once, which takes less than a tenth of a second. If it does not answer, it cannot make anything.
+#[cfg(test)]
 pub fn probe_encoders(tool: &Path) -> Encoders {
     let (mut command, mut said) = (ffmpeg::quiet(tool), Vec::new());
     command.arg("-encoders");
@@ -606,6 +562,7 @@ pub const LONGEST_MOVING: f64 = 60.0;
 const COARSE: f64 = 4.0;
 
 /// Why this cannot be made out of the file, for whoever wants to know that before it is begun.
+#[cfg(test)]
 pub fn why_not(options: &EncodeOptions, info: &ProbeInfo) -> Option<String> {
     Plan::new(options, info).err()
 }
@@ -1148,6 +1105,7 @@ impl Drop for Partial {
 // ---- photos ----
 
 /// A WebP file with these pixels, which stay as transparent as they are. `quality` goes from 0 to 100.
+#[cfg(test)]
 pub fn encode_pixels_webp(tool: &Path, pixels: &Pixels, quality: u8, control: &Control) -> std::result::Result<Vec<u8>, String> {
     /// The format has no room for more.
     const LONGEST: u32 = 16_383;
@@ -1182,6 +1140,7 @@ pub fn encode_pixels_webp(tool: &Path, pixels: &Pixels, quality: u8, control: &C
 }
 
 /// The colors are as dark as they are transparent, and no file has them like that.
+#[cfg(test)]
 fn straighten(pixels: &mut [u8]) {
     for p in pixels.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;

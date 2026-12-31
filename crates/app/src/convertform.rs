@@ -25,12 +25,16 @@ use crate::ui::{Look, Ui};
 use crate::window::Waker;
 use crate::{shell, stills, update};
 
-/// Opens the window that converts films, music and animated pictures.
-///
-/// It is not there yet, so for now this only says why nothing happens. The window of `mediaform` takes the place of what is in here.
-pub fn open_media_convert(sources: Vec<PathBuf>, kind: ConvertKind, config: &Config) -> Result<(), String> {
-    let _ = (sources, kind, config);
-    Err(tr("이 종류의 파일은 아직 변환할 수 없습니다.", "Files of this kind cannot be converted yet.").into())
+/// Opens the window that converts films, music and animated pictures. Runs outside of any frame.
+pub fn open_media_convert(sources: Vec<PathBuf>, kind: ConvertKind, over: Option<isize>, config: &Config) -> Result<(), String> {
+    let form_kind = match kind {
+        ConvertKind::Video => crate::mediaform::FormKind::Video,
+        ConvertKind::Audio => crate::mediaform::FormKind::Audio,
+        ConvertKind::AnimatedGif => crate::mediaform::FormKind::AnimatedGif,
+        ConvertKind::Photo => return Err(tr("이 종류의 파일은 여기에서 변환할 수 없습니다.", "Files of this kind cannot be converted here.").into()),
+    };
+    crate::mediaform::launch(sources, form_kind, None, None, over, config);
+    Ok(())
 }
 
 type Bring = dyn Fn(&update::Progress) -> Result<(), String> + Send + Sync;
