@@ -189,8 +189,11 @@ impl Reel {
                 }
             }
             // When audio and video have separate clocks, playback ends only once both have finished.
+            // Use the video player's own clock (not `sound.time()`, which jumps to container duration on audio EOF)
+            // so video outlasting audio plays through its last frame, while audio outlasting video does not wait extra.
             events.retain(|e| *e != Event::Ended);
-            let video_done = self.film_ended || self.film.is_none() || self.sound_ended && sound.time() >= self.video_end - 0.1;
+            let video_done = self.film_ended
+                || self.film.as_ref().is_none_or(|film| self.video_end.is_finite() && self.begins + film.time() >= self.video_end - 0.005);
             if self.sound_ended && video_done {
                 events.push(Event::Ended);
             }
@@ -937,6 +940,8 @@ impl Playback {
             if let (Some(sound), Some(film)) = (&now.sound, &now.film) {
                 if !now.film_ended && film.is_paused() && sound.time() < now.begins {
                     wake(((now.begins - sound.time()) / self.speed).clamp(0.005, 1.0 / 60.0) as f32);
+                } else if now.sound_ended && !now.film_ended && now.video_end.is_finite() {
+                    wake(((now.video_end - (now.begins + film.time())) / self.speed).clamp(0.005, 1.0 / 30.0) as f32);
                 }
             }
         }

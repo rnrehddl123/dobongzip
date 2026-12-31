@@ -3438,6 +3438,32 @@ mod tests {
                 assert!(full.player.playback.is_over() && (5.6..6.7).contains(&elapsed), "6s delayed-video playback took {elapsed:.3}s");
                 drop(full);
             }
+            // When delayed video outlasts shorter audio (4s audio + 0.5..4.5s video), continuous playback plays through frame 119 (~4.5s).
+            if bf == "3" {
+                let Some(video_longer) = make(
+                    "longer-video/1.mp4",
+                    &[
+                        "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4",
+                        "-itsoffset", "0.5", "-f", "lavfi", "-i", &numbers,
+                        "-map", "1:v", "-map", "0:a", "-fps_mode", "passthrough",
+                        "-c:v", "libx264", "-bf", "3", "-c:a", "aac",
+                    ],
+                ) else {
+                    return;
+                };
+                let mut full = Stage::new(Films::around(&video_longer).unwrap().0, 0, &quiet(), no_tools());
+                full.until(is_playing);
+                let started = Instant::now();
+                let start_t = full.time();
+                while !full.player.playback.is_over() && started.elapsed() < Duration::from_secs(8) {
+                    full.frame();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let elapsed = started.elapsed().as_secs_f64() + start_t;
+                let last_frame = number_of(&full.player.playback.picture().unwrap().data, 4);
+                assert!(full.player.playback.is_over() && (4.2..5.2).contains(&elapsed) && last_frame == 119, "video-longer ended at {elapsed:.3}s frame {last_frame}");
+                drop(full);
+            }
 
             // Once pictures begin (1.5..5.5s), both displayed frame and exact cut match at 2.5s (30), +1 (31), +2 (32), 3.5s (60), and normal seek(2.5).
             jump(&mut stage, "2.5");
