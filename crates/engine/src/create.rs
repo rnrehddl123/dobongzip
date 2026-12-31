@@ -583,6 +583,7 @@ fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite
     }
     // A file that is named without its folder has an empty one.
     let folders: HashSet<&Path> = sources.iter().map(|source| source.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(source)).collect();
+    let one_reader = folders.iter().any(|folder| util::disk_info(folder).rotational);
     Some(zipwrite::Settings {
         // Every file is judged on its own, so it does not matter what the others are.
         level: compression_level(options.level, Kind::Zip, &[]),
@@ -592,7 +593,8 @@ fn own_settings(sources: &[PathBuf], options: &CreateOptions) -> Option<zipwrite
         all_times: options.all_times,
         password: options.password.clone(),
         threads: zipwrite::Settings::threads_for(options.threads),
-        one_reader: folders.iter().any(|folder| util::disk_info(folder).rotational),
+        one_reader,
+        readers: zipwrite::readers_for(one_reader, folders.iter().any(|folder| util::is_remote(folder))),
     })
 }
 
@@ -606,15 +608,31 @@ const ENCRYPT_MIN_LARGEST: u64 = 4 << 20;
 ///
 /// With the codec active (`settings.codec`), Deflate itself is much faster (roughly 1.5× at Auto and 4× at Normal+), so our parallel writer
 /// also beats 7-Zip on multi-file compressible sets (e.g. 8 × 8.4 MB logs, 59 programs) as long as per-file key overhead does not dominate.
+///
+/// 7-Zip has one level for the whole archive. As soon as that is not "store", it also compresses films and photos, writes what comes of a
+/// large one to the disk, sees that nothing was gained, and writes the same file once more as it is. That takes time with any number of
+/// processors, and up to twice the writing. Here, everything is written once.
 fn is_encrypted_here(found: &[Source], settings: &zipwrite::Settings) -> bool {
     /// Making the keys of another file takes about as long as compressing so much. With two processors, that is about even.
     const KEYS: u64 = 128 << 10;
     /// More of them than this hardly gain anything, because of what is done one after the other.
     const MOST: usize = 8;
+    /// So much compressed for nothing outweighs the keys of one file. Measured with 1, 2, 4 and 24 threads: time alone would be even at
+    /// about twice as much, but this also spares the disk.
+    const WASTED: u64 = KEYS / 4;
+    if settings.auto && compression_level(Level::Auto, Kind::Zip, found) == 0 {
+        // If nearly everything is compressed already, 7-Zip only stores it, and nobody is faster at encrypting that.
+        return false;
+    }
+    let files = found.iter().filter(|s| !s.is_dir);
+    let wasted = files.clone().filter(|s| is_compressed(&s.name, s.size)).fold(0u64, |acc, s| acc.saturating_add(s.size));
+    if wasted > files.clone().count() as u64 * WASTED {
+        return true;
+    }
     if settings.threads <= 1 {
         return false;
     }
-    let all = found.iter().filter(|s| !s.is_dir).fold(0u64, |acc, s| acc.saturating_add(s.size.saturating_add(KEYS)));
+    let all = files.fold(0u64, |acc, s| acc.saturating_add(s.size.saturating_add(KEYS)));
     if settings.codec.is_some() {
         let (mut slow, mut slow_count, mut largest_slow) = (0u64, 0usize, 0u64);
         for s in found.iter().filter(|s| !s.is_dir && s.size > 0 && !is_compressed(&s.name, s.size)) {
@@ -655,8 +673,7 @@ fn create_with(sources: &[PathBuf], options: &CreateOptions, own: Option<zipwrit
         return Err(Error::Other(failures.first().map_or(tr("압축할 파일이 없습니다.", "There are no files to compress.").into(), |f| f.reason.clone())));
     }
     let level = compression_level(options.level, options.kind, &found);
-    // If nearly everything is compressed already, 7-Zip only stores it, and nobody is faster at encrypting that.
-    let writer = match own.filter(|settings| is_own || level > 0 && is_encrypted_here(&found, settings)) {
+    let writer = match own.filter(|settings| is_own || is_encrypted_here(&found, settings)) {
         Some(settings) => Writer::Own(settings),
         None => {
             let library = Library::get().map_err(Error::Other)?;
@@ -2060,15 +2077,23 @@ mod tests {
                     // With codec active: 8 logs and 59 programs (with a 5 MB binary) use our parallel writer on 2, 8, 24 threads.
                     assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.log", 8_388_651, 8)])), [true; 3], "{level:?} logs");
                     assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.dll", 600 * KB, 58), ("big.dll", 5 * MB, 1)])), [true; 3], "{level:?} programs");
-                    // 4,000 small/backup files and already-compressed files stay with 7-Zip.
+                    // 4,000 small/backup files stay with 7-Zip.
                     for (size, count) in [(3 * KB, 4000), (13 * KB / 2, 4000)] {
                         assert_eq!([2, 8, 24].map(|threads| is_here(level, threads, &[("a.txt", size, count)])), [false; 3], "{level:?} {size}");
                     }
-                    assert!(!is_here(level, 24, &[("a.jpg", MB, 110)]));
                 }
             }
-            // Already-compressed files never gain from our codec at Auto or Normal; without codec, Normal still compresses them.
-            assert_eq!([Level::Auto, Level::Normal].map(|level| is_here(level, 24, &[("a.mp4", 256 * MB, 1)])), [false, !is_with]);
+            // 7-Zip only stores these at Auto. With a level of its own, it would compress them for nothing and write large ones twice, and it
+            // does the same at Auto if there is enough else.
+            for threads in [1, 2, 4, 24] {
+                for files in [("a.mp4", 256 * MB, 1), ("a.jpg", MB, 110)] {
+                    assert_eq!([Level::Auto, Level::Normal, Level::Best].map(|level| is_here(level, threads, &[files])), [false, true, true], "{threads} {files:?}");
+                }
+                // This is what is in tests\writes.rs, and photos between many small files, which only take their time for the keys.
+                let mixed = [("film.mp4", 12 * MB, 1), ("log.txt", 9 * MB, 1), ("a.txt", 3 * KB, 200)];
+                assert!(is_here(Level::Auto, threads, &mixed) && is_here(Level::Normal, threads, &mixed), "{threads}");
+                assert!(!is_here(Level::Auto, threads, &[("a.jpg", 100 * KB, 300), ("a.txt", 13 * KB, 1000)]), "{threads}");
+            }
         });
     }
 
