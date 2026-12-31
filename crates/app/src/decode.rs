@@ -117,8 +117,20 @@ pub fn decode(data: &[u8], detail: Detail) -> Result<Decoded> {
 
 /// As many pixels as asked for, up to [`LARGEST`], for somebody who takes them somewhere else, where nobody would know that there
 /// should have been more of them. If there is not enough memory, that is an error.
-pub fn decode_exactly(data: &[u8], detail: Detail) -> Result<Pixels> {
-    Ok(decode_mode(data, detail, true, &ANY)?.frames.swap_remove(0).0)
+pub fn decode_exactly(data: &[u8], detail: Detail) -> Result<Decoded> {
+    decode_mode(data, detail, true, &ANY)
+}
+
+/// How many pages a TIFF file has, or `None` if Windows does not take it for one. Nothing is decoded for that.
+pub fn tiff_pages(data: &[u8]) -> Option<u32> {
+    unsafe {
+        let wic = wic().ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(data).ok()?;
+        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let is_tiff = decoder.GetContainerFormat().is_ok_and(|format| format == GUID_ContainerFormatTiff);
+        decoder.GetFrameCount().ok().filter(|_| is_tiff)
+    }
 }
 
 /// Only the first picture of an animation, in no more detail than asked for. For those that nobody is looking at yet: all
@@ -859,7 +871,7 @@ pub(crate) mod tests {
         assert_eq!(size(&large, Detail::Fit(900, 900), || 0), (900, 400, false));
         assert_eq!(size(&small, Detail::Full, || 0), (90, 40, false));
         // Whoever takes it somewhere else gets all of it, or nothing.
-        let widths = with_free(0, || (decode(&large, Detail::Full).unwrap().frames[0].0.width, decode_exactly(&large, Detail::Full).unwrap().width));
+        let widths = with_free(0, || (decode(&large, Detail::Full).unwrap().frames[0].0.width, decode_exactly(&large, Detail::Full).unwrap().frames[0].0.width));
         assert!(widths.0 < 9000 && widths.1 == 9000, "{widths:?}");
     }
 

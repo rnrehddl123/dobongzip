@@ -8,7 +8,7 @@ use std::{fs, io};
 use dz_engine::error::os_message;
 use dz_engine::lang::tr;
 use dz_engine::trf;
-use dz_engine::{names, util};
+use dz_engine::{names, util, Error};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
@@ -61,10 +61,10 @@ fn lock_name(folder: &Path) -> String {
 }
 
 /// A file without its real name. It goes away unless it has got that one.
-struct Unfinished(PathBuf);
+pub struct Unfinished(PathBuf);
 
 impl Unfinished {
-    fn write(folder: &Path, date: Option<SystemTime>, data: &[u8]) -> io::Result<Unfinished> {
+    pub fn write(folder: &Path, date: Option<SystemTime>, data: &[u8]) -> io::Result<Unfinished> {
         let unfinished = Unfinished(folder.join(format!("~dz-{}.tmp", util::unique_id())));
         let mut file = fs::File::create_new(&unfinished.0)?;
         file.write_all(data)?;
@@ -73,6 +73,20 @@ impl Unfinished {
             let _ = file.set_modified(date);
         }
         Ok(unfinished)
+    }
+
+    /// Gives it this name, or one with a number if there is such a file already. That one stays as it is, also if it has only just come.
+    pub fn finish(self, folder: &Path, name: &str) -> dz_engine::Result<PathBuf> {
+        let since = Instant::now();
+        loop {
+            let target = names::unique_path(folder, name, true)?;
+            match util::rename_new(&self.0, &target) {
+                Ok(()) => return Ok(target),
+                // Something else was faster. The next name is a different one.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && since.elapsed() < Duration::from_secs(30) => {}
+                Err(e) => return Err(Error::Other(os_message(&e))),
+            }
+        }
     }
 
     fn is_one(name: &str) -> bool {

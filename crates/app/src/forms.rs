@@ -13,6 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::app::{Common, Go};
 use crate::compress::{draw_ground, CompressForm, TOP};
 use crate::config::{self, Config, NewFolder, WindowSize};
+use crate::convertform::ConvertForm;
 use crate::gfx::{Align, Rect};
 use crate::infoform::InfoForm;
 use crate::job::{extract_options, ExtractRequest, Request};
@@ -47,6 +48,8 @@ pub enum Dialog {
     Info(Box<InfoForm>),
     /// Another name for something in an archive.
     Rename(Box<RenameForm>),
+    /// Another format for some files in a folder.
+    Convert(Box<ConvertForm>),
     /// Comes once, as long as nobody has chosen one.
     Design,
 }
@@ -92,6 +95,7 @@ impl Dialog {
             Dialog::Licenses(licenses) => licenses.frame(ui).then_some(None),
             Dialog::Info(form) => form.frame(ui).then_some(None),
             Dialog::Rename(form) => form.frame(ui),
+            Dialog::Convert(form) => form.frame(ui, common.waker),
             Dialog::Design => {
                 let (chosen, done) = designs(ui, common.config.design);
                 if chosen != common.config.design {

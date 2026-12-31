@@ -1180,6 +1180,8 @@ fn shelf(archive: &Path, films: &Path, dark: bool, file: &dyn Fn(&str) -> PathBu
 fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     use crate::app::Go;
     use crate::compress::CompressForm;
+    use crate::convert::ConvertOutcome;
+    use crate::convertform::ConvertForm;
     use crate::forms::{Dialog, ExtractForm};
     use crate::licenses::Licenses;
     use crate::partsform::PartsForm;
@@ -1242,6 +1244,21 @@ fn dialogs(archive: &Path, dark: bool, file: &dyn Fn(&str) -> PathBuf) {
     stage.save(file("dialog-rename-refused"));
     stage.key(VK_ESCAPE);
     stage.run(0.1);
+    let photos = || ["IMG_2301.heic", "IMG_2308.heic", "도봉산 정상.png", "단풍.jpg"].map(PathBuf::from).to_vec();
+    let outcome = ConvertOutcome {
+        converted: photos()[1..3].to_vec(),
+        skipped: 1,
+        failed: vec![("IMG_2301.heic".into(), "이 컴퓨터의 Windows가 읽지 못하는 형식입니다. FFmpeg가 있어야 변환할 수 있습니다.".into())],
+        was_stopped: false,
+    };
+    for (name, form) in [("dialog-convert", ConvertForm::new(photos())), ("dialog-convert-done", ConvertForm::new(photos()).done(outcome))] {
+        stage.app.ask(Dialog::Convert(Box::new(form)));
+        stage.run(0.8);
+        stage.save(file(name));
+        stage.key(VK_ESCAPE);
+        stage.run(0.1);
+    }
+    stage.settle();
     // Only with the new design, because it looks the same in both of them but for the shapes.
     if window::design() == Design::Classic {
         stage.app.ask(Dialog::Design);

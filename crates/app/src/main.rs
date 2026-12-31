@@ -15,6 +15,8 @@ mod compress;
 mod config;
 mod containers;
 mod content;
+mod convert;
+mod convertform;
 mod crash;
 mod deck;
 mod decode;
