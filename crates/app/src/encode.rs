@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use dz_engine::error::os_message;
 use dz_engine::lang::tr;
-use dz_engine::streams::{open_shared, Files, ReadAt};
+use dz_engine::streams::{lock, open_shared, Files, ReadAt};
 use dz_engine::{names, trf, util, Control, Error, Result};
 
 use crate::config::Config;
@@ -27,6 +27,7 @@ use crate::filminfo::{self, Kind, Movie, Track};
 use crate::gfx::Pixels;
 use crate::imageinfo::Found;
 use crate::loopback::Server;
+use crate::session::Session;
 use crate::stream::{stopped, Source, HEARS_AFTER, PATIENT};
 #[cfg(test)]
 use crate::tree;
@@ -54,8 +55,8 @@ impl MediaKind {
     /// What can become of it. The first one is the usual choice.
     pub fn presets(self) -> &'static [Preset] {
         match self {
-            MediaKind::Video => &[Preset::Mp4Compat, Preset::Mp4Small, Preset::AudioMp3, Preset::AudioM4a, Preset::Gif, Preset::AnimWebp],
-            MediaKind::Audio => &[Preset::AudioMp3, Preset::AudioM4a, Preset::AudioFlac, Preset::AudioWav],
+            MediaKind::Video => &[Preset::Mp4Compat, Preset::Mp4Small, Preset::AudioMp3, Preset::AudioM4a, Preset::AudioOpus, Preset::Gif, Preset::AnimWebp],
+            MediaKind::Audio => &[Preset::AudioMp3, Preset::AudioM4a, Preset::AudioOpus, Preset::AudioFlac, Preset::AudioWav],
             MediaKind::AnimatedGif => &[Preset::Mp4Compat, Preset::Mp4Small, Preset::AnimWebp],
         }
     }
@@ -71,6 +72,7 @@ pub enum Preset {
     AudioWav,
     Gif,
     AnimWebp,
+    AudioOpus,
 }
 
 impl Preset {
@@ -83,6 +85,7 @@ impl Preset {
             Preset::AudioWav => "wav",
             Preset::Gif => "gif",
             Preset::AnimWebp => "webp",
+            Preset::AudioOpus => "opus",
         }
     }
 
@@ -91,7 +94,7 @@ impl Preset {
     }
 
     pub fn is_sound(self) -> bool {
-        matches!(self, Preset::AudioMp3 | Preset::AudioM4a | Preset::AudioFlac | Preset::AudioWav)
+        matches!(self, Preset::AudioMp3 | Preset::AudioM4a | Preset::AudioFlac | Preset::AudioWav | Preset::AudioOpus)
     }
 
     /// Whether a short piece without sound comes out, which must not be longer than [`LONGEST_MOVING`].
@@ -228,6 +231,7 @@ pub struct EncodeOptions {
     pub audio_bitrate: AudioBitrate,
     /// What is asked for here and in the next one is never copied unless it is like that already.
     pub channels: AudioChannels,
+    /// Opus knows nothing but 48000, whatever stands here.
     pub sample_rate: SampleRate,
     pub trim: Option<Trim>,
     /// Cuts without making the pictures anew, so that a few seconds more may stand at the beginning. Only counts for
@@ -238,6 +242,11 @@ pub struct EncodeOptions {
     pub gif_width: u32,
     /// A moving picture stands still after the first time.
     pub loop_once: bool,
+    /// Lets the graphics card pack the pictures of an MP4 file, if there is one that can. Nobody has to know whether it does: the processor does
+    /// it otherwise.
+    pub hw_encode: bool,
+    /// An MP4 file gets no larger than so many megabytes. Only the processor hits that well enough, and it goes through the film twice.
+    pub target_mb: Option<u32>,
     /// `None` is the folder of the original.
     pub output_dir: Option<PathBuf>,
 }
@@ -254,7 +263,7 @@ impl EncodeOptions {
             max_height: if is_small { MaxHeight::P1080 } else { MaxHeight::Original },
             max_fps: MaxFps::Original,
             mute: false,
-            audio_bitrate: if is_small { AudioBitrate::K128 } else { AudioBitrate::K192 },
+            audio_bitrate: if is_small || preset == Preset::AudioOpus { AudioBitrate::K128 } else { AudioBitrate::K192 },
             channels: AudioChannels::Original,
             sample_rate: SampleRate::Original,
             trim: None,
@@ -262,6 +271,9 @@ impl EncodeOptions {
             gif_fps: 15,
             gif_width: 480,
             loop_once: false,
+            // What is made on a graphics card is different on every computer.
+            hw_encode: false,
+            target_mb: None,
             output_dir: None,
         }
     }
@@ -383,6 +395,11 @@ pub struct Encoders {
     pub wav: bool,
     pub webp: bool,
     pub gif: bool,
+    pub hevc: bool,
+    pub opus: bool,
+    /// Those of graphics cards, in the order of [`gpu_encoders`]. They are in this ffmpeg, but there may be no such card in this computer.
+    pub h264_gpu: [bool; 3],
+    pub hevc_gpu: [bool; 3],
 }
 
 #[cfg(test)]
@@ -396,13 +413,26 @@ impl Encoders {
             Preset::AudioWav => self.wav,
             Preset::Gif => self.gif,
             Preset::AnimWebp => self.webp,
+            Preset::AudioOpus => self.opus,
         }
     }
 
     /// Lines such as " V....D libx264              libx264 H.264 / AVC".
     fn read(said: &str) -> Encoders {
         let has = |name: &str| said.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
-        Encoders { h264: has("libx264"), aac: has("aac"), mp3: has("libmp3lame"), flac: has("flac"), wav: has("pcm_s16le"), webp: has("libwebp"), gif: has("gif") }
+        Encoders {
+            h264: has("libx264"),
+            aac: has("aac"),
+            mp3: has("libmp3lame"),
+            flac: has("flac"),
+            wav: has("pcm_s16le"),
+            webp: has("libwebp"),
+            gif: has("gif"),
+            hevc: has("libx265"),
+            opus: has("libopus"),
+            h264_gpu: gpu_encoders(VideoCodec::H264).map(has),
+            hevc_gpu: gpu_encoders(VideoCodec::Hevc).map(has),
+        }
     }
 }
 
@@ -415,6 +445,50 @@ pub fn probe_encoders(tool: &Path) -> Encoders {
         Ok(ended) if ended.is_good => Encoders::read(&String::from_utf8_lossy(&said)),
         _ => Encoders::default(),
     }
+}
+
+/// The encoders of graphics cards, those of NVIDIA, Intel and AMD, in the order in which they are tried.
+pub fn gpu_encoders(codec: VideoCodec) -> [&'static str; 3] {
+    match codec {
+        VideoCodec::H264 => ["h264_nvenc", "h264_qsv", "h264_amf"],
+        VideoCodec::Hevc => ["hevc_nvenc", "hevc_qsv", "hevc_amf"],
+    }
+}
+
+/// The first of them that really works on this computer. Most ffmpegs know all of them whatever is in the computer, so each has to pack a few
+/// small pictures. That takes about a tenth of a second for each, and only the first time.
+pub fn working_gpu(tool: &Path, codec: VideoCodec, stop: &Control) -> Option<&'static str> {
+    type Known = (PathBuf, VideoCodec, Option<&'static str>);
+    static KNOWN: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+    if let Some((.., found)) = lock(&KNOWN).iter().find(|(path, of, _)| path == tool && *of == codec) {
+        return *found;
+    }
+    let found = gpu_encoders(codec).into_iter().find(|encoder| can_pack(tool, encoder, stop));
+    // Whoever was interrupted does not know.
+    if !stop.is_cancelled() {
+        lock(&KNOWN).push((tool.to_path_buf(), codec, found));
+    }
+    found
+}
+
+fn can_pack(tool: &Path, encoder: &str, stop: &Control) -> bool {
+    /// A driver that does not answer by then is of no use.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    let mut command = ffmpeg::quiet(tool);
+    command.args(["-loglevel", "quiet", "-f", "lavfi", "-i", "color=s=256x256:r=25", "-frames:v", "3", "-c:v", encoder, "-pix_fmt", gpu_pixels(encoder), "-f", "null", "NUL"]);
+    let (Ok(mut worker), since) = (Worker::start(command), Instant::now()) else { return false };
+    while !stop.is_cancelled() && since.elapsed() < PATIENCE {
+        match worker.child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            ended => return ended.is_ok_and(|status| status.is_some_and(|status| status.success())),
+        }
+    }
+    false
+}
+
+/// The same colors in another order, because those of Intel take nothing else.
+fn gpu_pixels(encoder: &str) -> &'static str {
+    if encoder.ends_with("_qsv") { "nv12" } else { "yuv420p" }
 }
 
 // ---- what there is in the original ----
@@ -524,6 +598,10 @@ impl ProbeInfo {
 
     fn is_aac(&self) -> bool {
         self.audio_codec.as_deref().is_some_and(|codec| ["AAC", "HE-AAC", "HE-AAC v2"].contains(&codec))
+    }
+
+    fn is_opus(&self) -> bool {
+        self.audio_codec.as_deref() == Some("Opus")
     }
 }
 
@@ -688,6 +766,10 @@ impl Original {
         if let Some(wave) = Wave::read(source) {
             (info.audio_bits, info.is_float) = (Some(wave.bits), wave.is_float);
         }
+        // Nothing in an Opus file says it, but there is hardly anything else in there.
+        if info.kind == Some(MediaKind::Audio) && info.is_opus() && info.audio_bitrate.is_none() {
+            info.audio_bitrate = info.duration.filter(|duration| *duration > 0.0).map(|duration| (info.bytes as f64 * 8.0 / duration) as u64);
+        }
         info
     }
 
@@ -748,6 +830,17 @@ fn tells_enough(movie: &Movie) -> bool {
 pub const LONGEST_MOVING: f64 = 60.0;
 /// So much earlier one begins to look in files without a list of places.
 const COARSE: f64 = 4.0;
+/// With a limit for the size, so much of it goes to pictures and sound. The rest is for what stands around them, and for not hitting it exactly.
+const PACKED_PART: f64 = 0.93;
+/// In kilobits per second. With less than that, nobody would recognize anything.
+const LEAST_PICTURES: u32 = 100;
+/// Graphics cards do not take pictures whose sides are shorter.
+const LEAST_FOR_GPU: u32 = 128;
+
+/// "10 MB" as Windows counts them.
+fn megabytes(count: u32) -> u64 {
+    (count as u64) << 20
+}
 
 /// Why this cannot be made out of the file, for whoever wants to know that before it is begun.
 #[cfg(test)]
@@ -770,6 +863,17 @@ struct Way {
     from_beginning: bool,
     /// The film has a track for sound, but there is nothing on it in this piece.
     is_silent: bool,
+    /// The encoder of the graphics card that packs the pictures.
+    gpu: Option<&'static str>,
+    /// Which time it goes through the film, or 0 if once is enough. The third one is the second once more, and stricter.
+    pass: u8,
+}
+
+/// In kilobits per second, so that a film does not get larger than somebody wants it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rates {
+    pictures: u32,
+    sound: u32,
 }
 
 /// What ffmpeg is told, in front of the original and behind it.
@@ -821,7 +925,54 @@ impl<'a> Plan<'a> {
                 None => return Err(tr("길이를 알 수 없는 파일입니다. 움짤로 만들 구간의 끝을 60초 안으로 정하세요.", "Nobody knows how long this file is. Choose where the moving picture ends, within 60 seconds.").into()),
             }
         }
-        Ok(Plan { options, info, span })
+        let plan = Plan { options, info, span };
+        if let Some(most) = options.target_mb.filter(|_| preset.is_mp4() && !plan.may_copy()) {
+            let Some(rates) = plan.rates(Way::default()) else {
+                return Err(tr("길이를 알 수 없는 파일은 용량을 정해서 만들 수 없습니다. 구간의 끝을 정하거나 용량 제한을 없애 주세요.", "Nobody knows how long this file is, so its size cannot be limited. Choose where the piece ends, or choose no limit.").into());
+            };
+            if rates.pictures < LEAST_PICTURES {
+                let length = format_time(plan.span.length().unwrap_or_default().round());
+                return Err(trf!("{most} MB는 {length} 길이의 동영상에 너무 작습니다. 더 큰 용량을 고르거나 구간을 더 짧게 고르세요.", "{most} MB is too small for a film of {length}. Choose a larger size or a shorter piece."));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// How the room is shared out if there is a limit for it. `None` if there is none, or if nobody knows how long the film is.
+    fn rates(&self, way: Way) -> Option<Rates> {
+        let bits = megabytes(self.options.target_mb.filter(|_| self.options.preset.is_mp4())?) as f64 * 8.0 * PACKED_PART;
+        let all = (bits / 1000.0 / self.span.length().filter(|length| *length > 0.0)?) as u32;
+        let wanted = if self.has_sound(way) { self.options.audio_bitrate.kilobits() } else { 0 };
+        // Pictures need most of it. Sound takes no more than a quarter as long as it can do with less.
+        let sound = [wanted, 128, 96, 64].into_iter().filter(|rate| *rate <= wanted).find(|rate| rate * 4 <= all).unwrap_or(wanted.min(64));
+        Some(Rates { pictures: all.saturating_sub(sound).min(self.enough()), sound })
+    }
+
+    /// More kilobits than that would only fill up the room, and nobody could see them.
+    fn enough(&self) -> u32 {
+        /// For every pixel that is shown.
+        const BITS: f64 = 0.25;
+        const LEAST: f64 = 1000.0;
+        let rate = self.info.rate.filter(|rate| *rate > 0.0).unwrap_or(30.0);
+        let rate = self.options.max_fps.pictures().map_or(rate, |most| rate.min(most as f64));
+        let by_size = self.made_size().map_or(50_000.0, |(width, height)| width as f64 * height as f64 * rate * BITS / 1000.0);
+        // Even an old way to pack it does not need much more than the best one.
+        let by_original = self.info.duration.filter(|duration| *duration > 0.0).map_or(f64::MAX, |duration| self.info.bytes as f64 * 8.0 / 1000.0 / duration * 2.0);
+        by_size.min(if self.info.bytes > 0 { by_original } else { f64::MAX }).max(LEAST) as u32
+    }
+
+    /// About how large the pictures of a film become.
+    fn made_size(&self) -> Option<(u32, u32)> {
+        let (width, height) = self.info.size?;
+        let most = self.options.most_lines().unwrap_or(u32::MAX).min(width.min(height));
+        let scaled = |side: u32| (side as u64 * most as u64 / width.min(height).max(1) as u64) as u32;
+        Some((scaled(width), scaled(height)))
+    }
+
+    /// Whether the graphics card may try it. It cannot hit a size exactly enough, and does not take tiny pictures.
+    fn may_use_gpu(&self) -> bool {
+        let options = self.options;
+        options.hw_encode && options.preset.is_mp4() && options.target_mb.is_none() && self.made_size().is_none_or(|(width, height)| width.min(height) >= LEAST_FOR_GPU)
     }
 
     /// Whether what is packed already can stay as it is.
@@ -829,6 +980,8 @@ impl<'a> Plan<'a> {
         let (options, info, is_cut) = (self.options, self.info, self.span.is_cut());
         match options.preset {
             Preset::Mp4Compat if options.codec == VideoCodec::Hevc => false,
+            // What is small enough already does not get any better. Nobody knows how large a piece of it would be.
+            Preset::Mp4Compat if options.target_mb.is_some_and(|most| is_cut || info.bytes as f64 > megabytes(most) as f64 * PACKED_PART) => false,
             // Whoever wants it to be fast gets the pictures as they are, however large they are.
             Preset::Mp4Compat if is_cut => {
                 let can_copy = if options.mute { info.has_plain_pictures && !info.needs_coarse_seek } else { info.can_fast_copy };
@@ -843,6 +996,8 @@ impl<'a> Plan<'a> {
             Preset::AudioM4a => info.is_aac() && self.is_sound_small_enough() && self.keeps_samples(),
             // Copying goes by packets of thousands of samples, and a piece has to begin and end at the right one.
             Preset::AudioWav => !is_cut && info.is_wav && info.audio_codec.as_deref() == Some("PCM") && self.keeps_samples(),
+            // The first packets behind a cut would sound wrong, because each needs those in front of it.
+            Preset::AudioOpus => !is_cut && info.is_opus() && self.is_sound_small_enough() && self.keeps_samples(),
             // A piece of a FLAC file would still say how long the whole was.
             Preset::AudioFlac | Preset::Mp4Small | Preset::Gif | Preset::AnimWebp => false,
         }
@@ -856,13 +1011,22 @@ impl<'a> Plan<'a> {
     }
 
     fn wants_less_sound(&self) -> bool {
-        self.options.audio_bitrate.kilobits() < AudioBitrate::default().kilobits()
+        // Opus needs less for the same.
+        let usual = if self.options.preset == Preset::AudioOpus { AudioBitrate::K128 } else { AudioBitrate::default() };
+        self.options.audio_bitrate.kilobits() < usual.kilobits()
+    }
+
+    /// The samples per second that it has to have.
+    fn hertz(&self) -> Option<u32> {
+        if self.options.preset == Preset::AudioOpus { Some(48_000) } else { self.options.sample_rate.hertz() }
     }
 
     /// Whether the sound already has the channels and the samples that somebody has asked for.
     fn keeps_samples(&self) -> bool {
         let (options, info) = (self.options, self.info);
-        (options.channels == AudioChannels::Original || info.channels == Some(1)) && options.sample_rate.hertz().is_none_or(|wanted| info.samples == Some(wanted))
+        // Whatever an Opus file says about its samples, it always plays with the same number of them.
+        let has_samples = options.preset == Preset::AudioOpus || self.hertz().is_none_or(|wanted| info.samples == Some(wanted));
+        (options.channels == AudioChannels::Original || info.channels == Some(1)) && has_samples
     }
 
     fn has_sound(&self, way: Way) -> bool {
@@ -952,14 +1116,17 @@ impl<'a> Plan<'a> {
     fn film(&self, way: Way, words: &mut Vec<String>) {
         // A large V leaves out the covers of albums.
         add(words, &["-map", "0:V:0"]);
-        let has_sound = self.has_sound(way);
+        // The first of two times is only for looking at the pictures.
+        let has_sound = self.has_sound(way) && way.pass != 1;
+        let rates = self.rates(way);
+        let kilobits = rates.map_or(self.options.audio_bitrate.kilobits(), |rates| rates.sound);
         if has_sound {
             add(words, &["-map", &self.track()]);
         }
         if way.copies {
             if self.packs_only_sound(way) {
                 add(words, &["-c:v", "copy"]);
-                self.packed("aac", words);
+                self.packed("aac", self.options.audio_bitrate.kilobits(), words);
             } else {
                 add(words, &["-c", "copy"]);
             }
@@ -970,27 +1137,56 @@ impl<'a> Plan<'a> {
             let is_hevc = self.options.codec == VideoCodec::Hevc;
             // From the best one to the smallest one. With HEVC, a higher number looks the same.
             let all = match (is_hevc, self.options.preset == Preset::Mp4Small) {
-                (false, false) => ["16", "18", "20", "23"],
-                (false, true) => ["18", "20", "23", "26"],
-                (true, false) => ["20", "22", "24", "28"],
-                (true, true) => ["22", "24", "26", "30"],
+                (false, false) => [16, 18, 20, 23],
+                (false, true) => [18, 20, 23, 26],
+                (true, false) => [20, 22, 24, 28],
+                (true, true) => [22, 24, 26, 30],
             };
-            add(words, &["-c:v", if is_hevc { "libx265" } else { "libx264" }, "-preset", "fast", "-crf", all[self.options.quality as usize]]);
-            if is_hevc {
-                // Apple and Windows do not play it under any other name. Some versions of the encoder talk even if nothing is wrong.
-                add(words, &["-tag:v", "hvc1", "-x265-params", "log-level=error"]);
+            let crf: u32 = all[self.options.quality as usize];
+            if let Some(encoder) = way.gpu {
+                on_gpu(encoder, crf, words);
+            } else {
+                add(words, &["-c:v", if is_hevc { "libx265" } else { "libx264" }, "-preset", "fast"]);
+                match rates {
+                    Some(Rates { pictures, .. }) => {
+                        // It may be less if a small file was to be copied, and could not be.
+                        let rate = format!("{}k", pictures.max(LEAST_PICTURES));
+                        add(words, &["-b:v", &rate]);
+                        if way.pass == 3 {
+                            // No second gets more than its share, which looks a little worse.
+                            add(words, &["-maxrate", &rate, "-bufsize", &rate]);
+                        }
+                    }
+                    None => add(words, &["-crf", &crf.to_string()]),
+                }
             }
-            add(words, &["-pix_fmt", "yuv420p", "-vf", &self.film_filter()]);
+            if is_hevc {
+                // Apple and Windows do not play it under any other name.
+                add(words, &["-tag:v", "hvc1"]);
+            }
+            // Some versions of the encoder for HEVC talk even if nothing is wrong. What is remembered of the first time lies in the folder in which
+            // ffmpeg is started, so that no name of a folder has to be written in a way that both encoders understand.
+            match way.pass {
+                _ if way.gpu.is_some() => {}
+                0 if is_hevc => add(words, &["-x265-params", "log-level=error"]),
+                0 => {}
+                pass if is_hevc => add(words, &["-x265-params", &format!("pass={pass}:stats=pass.log:log-level=error")]),
+                pass => add(words, &["-pass", &pass.min(2).to_string(), "-passlogfile", "pass"]),
+            }
+            add(words, &["-pix_fmt", way.gpu.map_or("yuv420p", gpu_pixels), "-vf", &self.film_filter()]);
             if !self.info.is_steady && self.options.max_fps != MaxFps::Original {
                 // Otherwise every picture is moved to where it would be if they were all there for the same time.
                 add(words, &["-fps_mode", "vfr", "-enc_time_base", "1/90000"]);
             }
             if has_sound {
-                self.packed("aac", words);
+                self.packed("aac", kilobits, words);
             }
         }
         if !has_sound {
             add(words, &["-an"]);
+        }
+        if way.pass == 1 {
+            return add(words, &["-f", "null"]);
         }
         add(words, &["-movflags", "+faststart", "-f", "mp4"]);
     }
@@ -1016,14 +1212,14 @@ impl<'a> Plan<'a> {
     }
 
     /// Sound that loses something.
-    fn packed(&self, encoder: &str, words: &mut Vec<String>) {
-        add(words, &["-c:a", encoder, "-b:a", &format!("{}k", self.options.audio_bitrate.kilobits())]);
+    fn packed(&self, encoder: &str, kilobits: u32, words: &mut Vec<String>) {
+        add(words, &["-c:a", encoder, "-b:a", &format!("{kilobits}k")]);
         self.resampled(words);
         // So many bits are meant for two channels.
         if self.options.channels == AudioChannels::Original && self.info.channels.is_some_and(|channels| channels > 2) {
             add(words, &["-ac", "2"]);
         }
-        if self.options.sample_rate == SampleRate::Original && self.info.samples.is_some_and(|samples| samples > 48_000) {
+        if self.hertz().is_none() && self.info.samples.is_some_and(|samples| samples > 48_000) {
             add(words, &["-ar", "48000"]);
         }
     }
@@ -1033,18 +1229,23 @@ impl<'a> Plan<'a> {
         if self.options.channels == AudioChannels::Mono {
             add(words, &["-ac", "1"]);
         }
-        if let Some(hertz) = self.options.sample_rate.hertz() {
+        if let Some(hertz) = self.hertz() {
             add(words, &["-ar", &hertz.to_string()]);
         }
     }
 
     fn sound(&self, copies: bool, words: &mut Vec<String>) {
         add(words, &["-map", &self.track(), "-vn"]);
-        let bits = self.info.audio_bits.unwrap_or(16);
+        let (bits, kilobits) = (self.info.audio_bits.unwrap_or(16), self.options.audio_bitrate.kilobits());
         match self.options.preset {
             _ if copies => add(words, &["-c:a", "copy"]),
-            Preset::AudioMp3 => self.packed("libmp3lame", words),
-            Preset::AudioM4a => self.packed("aac", words),
+            Preset::AudioMp3 => self.packed("libmp3lame", kilobits, words),
+            Preset::AudioM4a => self.packed("aac", kilobits, words),
+            Preset::AudioOpus => {
+                // A single channel cannot have more, and ffmpeg would refuse to do anything at all.
+                let is_wide = self.options.channels == AudioChannels::Original && self.info.channels.is_some_and(|channels| channels > 1);
+                self.packed("libopus", if is_wide { kilobits } else { kilobits.min(256) }, words);
+            }
             // Unless it is told all of this, it makes 24 out of 32 bits and only warns about it.
             Preset::AudioFlac if bits > 24 => add(words, &["-c:a", "flac", "-strict", "-2", "-sample_fmt", "s32", "-bits_per_raw_sample", "32"]),
             Preset::AudioFlac => add(words, &["-c:a", "flac", "-sample_fmt", if bits > 16 { "s32" } else { "s16" }]),
@@ -1058,6 +1259,7 @@ impl<'a> Plan<'a> {
             Preset::AudioMp3 => add(words, &["-id3v2_version", "3", "-f", "mp3"]),
             Preset::AudioM4a => add(words, &["-movflags", "+faststart", "-f", "ipod"]),
             Preset::AudioFlac => add(words, &["-f", "flac"]),
+            Preset::AudioOpus => add(words, &["-f", "opus"]),
             // A longer file than 4 GB needs another header.
             _ => add(words, &["-rf64", "auto", "-f", "wav"]),
         }
@@ -1122,6 +1324,24 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// Files are about as large as with `crf` on the processor, and look nearly as good. Measured with NVIDIA, and close to that for the others.
+fn on_gpu(encoder: &str, crf: u32, words: &mut Vec<String>) {
+    let number = |more: u32| (crf + more).to_string();
+    add(words, &["-c:v", encoder]);
+    match encoder.rsplit('_').next() {
+        Some("nvenc") => add(words, &["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", &number(if encoder.starts_with("h264") { 4 } else { 3 }), "-b:v", "0"]),
+        Some("qsv") => add(words, &["-preset", "medium", "-global_quality", &number(3)]),
+        Some("amf") => {
+            add(words, &["-quality", "balanced", "-rc", "cqp", "-qp_i", &number(1), "-qp_p", &number(3)]);
+            // The one for HEVC has no such pictures.
+            if encoder.starts_with("h264") {
+                add(words, &["-qp_b", &number(5)]);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What ffmpeg calls samples that are not packed.
 fn plain_samples(is_float: bool, bits: u32) -> &'static str {
     match (is_float, bits) {
@@ -1168,6 +1388,7 @@ impl Made {
             Preset::Gif | Preset::AnimWebp => Made { pictures: only(webp_seconds(&source)?), sound: None },
             Preset::AudioMp3 => Made { sound: only(mp3_seconds(&source)?), pictures: None },
             Preset::AudioFlac => Made { sound: only(flac_seconds(&source)?), pictures: None },
+            Preset::AudioOpus => Made { sound: only(opus_seconds(&source)?), pictures: None },
             Preset::AudioWav => Made { sound: only(Wave::read(&source)?.seconds).filter(|part| part.seconds > 0.0), pictures: None },
         })
     }
@@ -1308,6 +1529,26 @@ fn flac_seconds(source: &dyn Source) -> Option<f64> {
     (start.starts_with(b"fLaC") && rate > 0 && count > 0).then_some(count as f64 / rate as f64)
 }
 
+/// Every page of an Ogg file says how many samples there are until its end.
+fn opus_seconds(source: &dyn Source) -> Option<f64> {
+    /// No page is longer than half of that.
+    const END: u64 = 128 << 10;
+    let start: [u8; 27] = bytes(source, 0)?;
+    let head: [u8; 12] = bytes(source, 27 + start[26] as u64)?;
+    if !start.starts_with(b"OggS") || !head.starts_with(b"OpusHead") {
+        return None;
+    }
+    let size = source.size()?;
+    let mut end = util::try_vec(size.min(END) as usize)?;
+    let count = source.read_at(&mut end, size - size.min(END), &PATIENT).ok()?;
+    // One on which nothing ends has the largest number there is.
+    let pages = end[..count].windows(14).filter(|page| page.starts_with(b"OggS\0"));
+    let last = pages.filter_map(|page| page[6..].try_into().ok().map(u64::from_le_bytes)).rfind(|samples| *samples != u64::MAX)?;
+    // What the decoder needs to begin is not heard.
+    let samples = last.saturating_sub(u16::from_le_bytes([head[10], head[11]]) as u64);
+    (samples > 0).then_some(samples as f64 / 48_000.0)
+}
+
 /// `None` if there is not a single picture in it.
 fn gif_seconds(file: &mut BufReader<File>) -> io::Result<Option<f64>> {
     fn take<const N: usize>(file: &mut BufReader<File>) -> io::Result<[u8; N]> {
@@ -1401,10 +1642,17 @@ pub struct EncodeOutput {
     pub keyframe_note: bool,
     /// A good deal is missing at the end, although ffmpeg did not complain. The original may be damaged.
     pub is_short: bool,
+    /// What else there is to be said about it: it is a little larger than somebody wanted it to be.
+    pub note: Option<String>,
 }
 
 /// Makes the new file. Whoever stops it with `control` gets [`Error::Cancelled`], and nothing is left of it then.
 pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
+    encode_with(tool, source, options, &|| working_gpu(tool, options.codec, control), control, on_progress)
+}
+
+/// `gpu` says which encoder of the graphics card there is, and is only asked if one is wanted.
+fn encode_with(tool: &Path, source: &Path, options: &EncodeOptions, gpu: &dyn Fn() -> Option<&'static str>, control: &Control, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<EncodeOutput> {
     if control.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -1417,11 +1665,11 @@ pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Con
     let folder = options.output_dir.as_deref().or(source.parent()).unwrap_or(Path::new("."));
     let work = Work { tool, original: &original, server: original.serve()?, plan: &plan, partial: Partial::new(folder)?, control };
     let may_copy = plan.may_copy();
-    let (made, was_copied) = match may_copy.then(|| work.make(true, on_progress)) {
+    let (made, was_copied) = match may_copy.then(|| work.make(Way { copies: true, ..Default::default() }, on_progress)) {
         Some(Ok(made)) => (made, !plan.packs_only_sound(Way { copies: true, ..Default::default() })),
         Some(Err(e)) if work.is_hopeless(&e) => return Err(e),
         // Some old files cannot be copied into a new one, because their pictures have no times.
-        _ => (work.make(false, on_progress)?, false),
+        _ => (work.anew(if plan.may_use_gpu() { gpu() } else { None }, on_progress)?, false),
     };
     let Work { partial, server, .. } = work;
     drop(server);
@@ -1437,7 +1685,14 @@ pub fn encode(tool: &Path, source: &Path, options: &EncodeOptions, control: &Con
         was_copied,
         keyframe_note: was_copied && options.preset.is_mp4() && plan.span.is_cut(),
         is_short: plan.span.length().is_some_and(|length| made.seconds() < length * 0.98 - 1.0),
+        note: too_large(options, bytes),
     })
+}
+
+/// It hardly ever happens, and whoever has waited for the file gets it nevertheless.
+fn too_large(options: &EncodeOptions, bytes: u64) -> Option<String> {
+    let most = options.target_mb.filter(|most| options.preset.is_mp4() && bytes > megabytes(*most))?;
+    Some(trf!("{most} MB에 맞추려고 했지만 조금 넘었습니다. 꼭 맞춰야 하면 더 작은 용량으로 다시 변환해 주세요.", "It was meant to have {most} MB at most, but is a little larger. If that matters, convert it again with a smaller size."))
 }
 
 struct Work<'a> {
@@ -1471,9 +1726,19 @@ impl Work<'_> {
         *e == Error::Cancelled || self.server.failures() > 0
     }
 
+    /// Packs everything anew. Whatever the graphics card has against it, the processor does it then.
+    fn anew(&self, gpu: Option<&'static str>, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
+        if gpu.is_some() {
+            match self.make(Way { gpu, ..Default::default() }, on_progress) {
+                Err(e) if !self.is_hopeless(&e) => self.partial.clear(),
+                result => return result,
+            }
+        }
+        self.make(Way::default(), on_progress)
+    }
+
     /// What has come out of it.
-    fn make(&self, copies: bool, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
-        let way = Way { copies, ..Default::default() };
+    fn make(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
         match self.with_or_without_sound(way, on_progress) {
             // It has begun behind the picture that the first ones are drawn from. That takes longer, but then nothing is missing.
             Err(e) if self.plan.is_guess(way) && !self.is_hopeless(&e) => self.with_or_without_sound(Way { from_beginning: true, ..way }, on_progress),
@@ -1505,7 +1770,7 @@ impl Work<'_> {
         result?;
         // An empty film has a header as well.
         let made = Made::read(&self.partial.path, plan.options.preset).filter(|made| made.has_what_it_needs(plan.options.preset)).ok_or(Trouble::Nothing)?;
-        if plan.is_guess(way) && plan.lacks_pictures(&made) {
+        if (plan.is_guess(way) || way.gpu.is_some()) && plan.lacks_pictures(&made) {
             return Err(Trouble::Nothing);
         }
         // The last bit of sound in front of a silent piece is copied with it, and then there would be nothing to be seen until the pictures begin.
@@ -1517,6 +1782,9 @@ impl Work<'_> {
     }
 
     fn attempt(&self, way: Way, clock: &mut Clock, on_progress: &mut dyn FnMut(EncodeProgress)) -> std::result::Result<(), Trouble> {
+        if self.plan.rates(way).is_some() && !way.copies {
+            return self.twice(way, clock, on_progress);
+        }
         let mut follow = |data: &[u8]| clock.feed(data, on_progress);
         match self.plan.options.preset {
             Preset::Gif => {
@@ -1543,6 +1811,38 @@ impl Work<'_> {
                 self.run(command, None, &mut follow)
             }
         }
+    }
+
+    /// Looks at all pictures first, and shares out the room between them when it goes through them again.
+    ///
+    /// With H.264, a few seconds may still get twice as large as they should, while long films hardly ever do. So what is too large is made
+    /// once more without letting any second have more than its share. The encoder for HEVC is exact by itself, and would only get worse by that.
+    fn twice(&self, way: Way, clock: &mut Clock, on_progress: &mut dyn FnMut(EncodeProgress)) -> std::result::Result<(), Trouble> {
+        // What it remembers of them goes away with this, whichever way it ends.
+        let session = Session::new().map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &crate::portable::temp(), &e))?;
+        #[cfg(test)]
+        tests::REMEMBERED.set(Some(session.root.clone()));
+        let most = megabytes(self.plan.options.target_mb.unwrap_or_default());
+        // Whoever looks on never sees it go back.
+        let mut last = EncodeProgress::default();
+        let mut forward = |progress: EncodeProgress| {
+            let is_further = progress.fraction >= last.fraction;
+            last = if is_further { progress } else { EncodeProgress { speed: progress.speed, remaining: progress.remaining, ..last } };
+            on_progress(last);
+        };
+        for pass in [1, 2, 3] {
+            let is_small = || self.partial.path.metadata().is_ok_and(|about| about.len() <= most);
+            if pass == 3 && (self.plan.options.codec == VideoCodec::Hevc || is_small()) {
+                break;
+            }
+            clock.begin(pass.min(2));
+            let words = self.plan.words(Way { pass, ..way });
+            let mut command = self.command(&words.before);
+            command.current_dir(&session.root).args(["-progress", "pipe:1"]).args(words.after);
+            command.arg(if pass == 1 { "NUL".into() } else { self.partial.argument() });
+            self.run(command, None, |data| clock.feed(data, &mut forward))?;
+        }
+        Ok(())
     }
 
     /// Everything until the original.
@@ -1604,15 +1904,28 @@ struct Clock {
     pending: Vec<u8>,
     done: f64,
     speed: Option<f64>,
+    /// How often it goes through the film, and how often it has done so already.
+    rounds: (f64, f64),
 }
 
 impl Clock {
     fn new(length: Option<f64>, skipped: f64) -> Clock {
-        Clock { length, skipped, pending: Vec::new(), done: 0.0, speed: None }
+        Clock { length, skipped, pending: Vec::new(), done: 0.0, speed: None, rounds: (1.0, 0.0) }
+    }
+
+    /// The first or the second of two times, each of which is half of the work.
+    fn begin(&mut self, pass: u8) {
+        *self = Clock { rounds: (2.0, pass as f64 - 1.0), ..Clock::new(self.length, self.skipped) };
     }
 
     fn now(&self, done: f64, speed: Option<f64>) -> EncodeProgress {
         let length = self.length.filter(|length| *length > 0.0);
+        let (all, over) = self.rounds;
+        // As if everything took half as long, so that it still ends where the film does.
+        let (done, speed) = match length {
+            Some(length) if all > 1.0 => ((over * length + done.min(length)) / all, speed.map(|speed| speed / all)),
+            _ => (done, speed),
+        };
         let remaining = length.zip(speed).map(|(length, speed)| (length - done).max(0.0) / speed);
         // The end is only there when the file has got its name.
         EncodeProgress { fraction: length.map(|length| (done / length).clamp(0.0, 0.999)), done, speed, remaining }
@@ -1716,9 +2029,15 @@ impl Partial {
         Ok(Partial { path })
     }
 
-    /// Otherwise a part of the name could be mistaken for the kind of an address.
+    /// Otherwise a part of the name could be mistaken for the kind of an address. ffmpeg may be started in another folder.
     fn argument(&self) -> std::ffi::OsString {
-        [std::ffi::OsStr::new("file:"), self.path.as_os_str()].into_iter().collect()
+        let path = std::path::absolute(&self.path).unwrap_or_else(|_| self.path.clone());
+        [std::ffi::OsStr::new("file:"), path.as_os_str()].into_iter().collect()
+    }
+
+    /// Nothing is left of what did not go well.
+    fn clear(&self) {
+        let _ = File::create(&self.path);
     }
 
     /// Gives it this name, or one with a number if there is such a file already.
@@ -1810,6 +2129,11 @@ pub mod tests {
 
     use crate::stream::tests::Folder;
 
+    thread_local! {
+        /// Where the last film with a limit for its size has kept what it remembers of its pictures.
+        pub static REMEMBERED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
     #[test]
     fn times_are_read_as_people_write_them() {
         let good = [("83", 83.0), ("1:23", 83.0), ("1:23.5", 83.5), ("1:02:03", 3723.0), ("01:02:03.25", 3723.25), (" 0 ", 0.0), ("90:00", 5400.0), ("0.5", 0.5), ("1:5", 65.0)];
@@ -1874,12 +2198,17 @@ pub mod tests {
     fn encoders_are_found_by_their_whole_name() {
         let said = "Encoders:\n ------\n V....D libx264rgb           libx264 H.264\n A....D aac_mf               AAC via MediaFoundation (codec aac)\n V....D libwebp_anim         libwebp\n A....D flac                 FLAC\r\n";
         assert_eq!(Encoders::read(said), Encoders { flac: true, ..Default::default() });
-        let all = Encoders::read(&["libx264", "aac", "libmp3lame", "flac", "pcm_s16le", "libwebp", "gif"].map(|name| format!(" V....D {name} x\n")).concat());
+        let all = Encoders::read(&["libx264", "aac", "libmp3lame", "flac", "pcm_s16le", "libwebp", "gif", "libopus"].map(|name| format!(" V....D {name} x\n")).concat());
         for kind in [MediaKind::Video, MediaKind::Audio, MediaKind::AnimatedGif] {
             assert!(kind.presets().iter().all(|preset| all.supports(*preset) && !Encoders::default().supports(*preset)));
         }
         assert!(!Encoders { aac: false, ..all }.supports(Preset::Mp4Compat) && !Encoders { h264: false, ..all }.supports(Preset::Mp4Small));
         assert_eq!(probe_encoders(Path::new(r"Q:\ffmpeg.exe")), Encoders::default());
+        // One of ffmpeg itself, which is not finished, has nearly the same name.
+        assert!(!Encoders::read(" A..X.D opus                 Opus\n").opus);
+        let cards = Encoders::read(" V....D h264_nvenc           NVIDIA\n V....D h264_amf             AMD\n V..... hevc_qsv             HEVC (Intel)\n V....D av1_nvenc            x\n V....D libx265              x\n");
+        assert_eq!(cards, Encoders { hevc: true, h264_gpu: [true, false, true], hevc_gpu: [false, true, false], ..Default::default() });
+        assert_eq!(working_gpu(Path::new(r"Q:\ffmpeg.exe"), VideoCodec::H264, &Control::default()), None);
     }
 
     #[test]
@@ -2120,6 +2449,123 @@ pub mod tests {
     }
 
     #[test]
+    fn graphics_cards_are_told_what_they_understand() {
+        let info = ProbeInfo::of(&film("HEVC", 8, "AAC"), "a.mkv");
+        let said = |encoder, codec, preset, quality| {
+            let options = EncodeOptions { codec, quality, hw_encode: true, ..EncodeOptions::new(preset) };
+            Plan::new(&options, &info).unwrap().words(Way { gpu: Some(encoder), ..Default::default() }).after.join(" ")
+        };
+        use VideoCodec::{Hevc, H264};
+        let rest = |pixels: &str| format!("-pix_fmt {pixels} -vf scale=trunc(iw/2)*2:trunc(ih/2)*2 -c:a aac -b:a 192k -movflags +faststart -f mp4");
+        for (encoder, codec, how, pixels) in [
+            ("h264_nvenc", H264, "-preset p5 -tune hq -rc vbr -cq 24 -b:v 0", "yuv420p"),
+            ("hevc_nvenc", Hevc, "-preset p5 -tune hq -rc vbr -cq 27 -b:v 0 -tag:v hvc1", "yuv420p"),
+            ("h264_qsv", H264, "-preset medium -global_quality 23", "nv12"),
+            ("hevc_qsv", Hevc, "-preset medium -global_quality 27 -tag:v hvc1", "nv12"),
+            ("h264_amf", H264, "-quality balanced -rc cqp -qp_i 21 -qp_p 23 -qp_b 25", "yuv420p"),
+            ("hevc_amf", Hevc, "-quality balanced -rc cqp -qp_i 25 -qp_p 27 -tag:v hvc1", "yuv420p"),
+        ] {
+            assert_eq!(said(encoder, codec, Preset::Mp4Compat, Quality::Normal), format!("-map 0:V:0 -map 0:a:0 -c:v {encoder} {how} {}", rest(pixels)));
+        }
+        let numbers = [Quality::Best, Quality::High, Quality::Normal, Quality::Small].map(|quality| said("h264_nvenc", H264, Preset::Mp4Small, quality));
+        assert!(numbers.iter().zip([22, 24, 27, 30]).all(|(said, number)| said.contains(&format!("-cq {number} "))), "{numbers:?}");
+
+        // Tiny pictures stay with the processor.
+        let may = |options: EncodeOptions, size| Plan::new(&options, &ProbeInfo { size, ..info.clone() }).unwrap().may_use_gpu();
+        let wanted = EncodeOptions { hw_encode: true, ..EncodeOptions::new(Preset::Mp4Compat) };
+        for (size, expected) in [(Some((1920, 1080)), true), (Some((128, 128)), true), (Some((1920, 126)), false), (Some((100, 1080)), false), (None, true)] {
+            assert_eq!(may(wanted.clone(), size), expected, "{size:?}");
+        }
+        let size_of = |max_height, size| Plan::new(&EncodeOptions { max_height, ..wanted.clone() }, &ProbeInfo { size: Some(size), ..info.clone() }).unwrap().made_size();
+        assert_eq!([size_of(MaxHeight::Original, (1920, 1080)), size_of(MaxHeight::P720, (1080, 1920)), size_of(MaxHeight::P1080, (640, 360))], [Some((1920, 1080)), Some((720, 1280)), Some((640, 360))]);
+        assert!(!may(EncodeOptions { hw_encode: false, ..wanted.clone() }, None) && !may(EncodeOptions { target_mb: Some(100), ..wanted.clone() }, None));
+        assert!(!may(EncodeOptions { preset: Preset::Gif, trim: cut(1.0, 2.0), ..wanted }, None));
+    }
+
+    #[test]
+    fn room_is_shared_out_between_pictures_and_sound() {
+        let info = ProbeInfo { bytes: 1 << 30, ..ProbeInfo::of(&film("HEVC", 8, "AAC"), "a.mkv") };
+        let limited = |most| EncodeOptions { target_mb: Some(most), ..EncodeOptions::new(Preset::Mp4Compat) };
+        let rates = |options: &EncodeOptions, info: &ProbeInfo| Plan::new(options, info).unwrap().rates(Way::default()).unwrap();
+        // A hundred seconds. All of it together never has more than was asked for.
+        for (most, pictures, sound) in [(100, 7609, 192), (25, 1758, 192), (10, 588, 192), (5, 294, 96), (3, 170, 64)] {
+            let found = rates(&limited(most), &info);
+            assert_eq!(found, Rates { pictures, sound }, "{most} MB");
+            assert!((found.pictures + found.sound) as u64 * 1000 * 100 / 8 < megabytes(most) * 94 / 100);
+        }
+        // Whoever wants less sound gets that, and none needs no room.
+        assert_eq!(rates(&EncodeOptions { audio_bitrate: AudioBitrate::K96, ..limited(10) }, &info), Rates { pictures: 684, sound: 96 });
+        assert_eq!(rates(&EncodeOptions { mute: true, ..limited(10) }, &info), Rates { pictures: 780, sound: 0 });
+        // A second does not need a hundred megabytes, and what comes out of a small file is no large one.
+        assert_eq!(rates(&EncodeOptions { trim: cut(1.0, 2.0), ..limited(100) }, &info).pictures, 1920 * 1080 * 30 / 4 / 1000);
+        assert_eq!(rates(&limited(100), &ProbeInfo { bytes: 25_000_000, ..info.clone() }).pictures, 4000);
+
+        let refused = |options: &EncodeOptions, info: &ProbeInfo| why_not(options, info).unwrap_or_default();
+        let long = ProbeInfo { duration: Some(7200.0), ..info.clone() };
+        assert!(refused(&limited(10), &long).contains("10 MB는 2:00:00 길이") && refused(&limited(100), &long).contains("너무 작습니다"));
+        assert!(refused(&EncodeOptions { trim: cut(0.0, 60.0), ..limited(10) }, &long).is_empty());
+        let endless = ProbeInfo { duration: None, ..info.clone() };
+        assert!(refused(&limited(10), &endless).contains("길이를 알 수 없는") && refused(&EncodeOptions { trim: cut(5.0, 9.0), ..limited(10) }, &endless).is_empty());
+        // Nothing else has a limit.
+        assert!(refused(&EncodeOptions { preset: Preset::AudioMp3, ..limited(1) }, &long).is_empty());
+
+        // Who gets more than that is told so.
+        assert_eq!([too_large(&limited(10), 10 << 20), too_large(&EncodeOptions { preset: Preset::Gif, ..limited(10) }, 99 << 20), too_large(&EncodeOptions::new(Preset::Mp4Compat), 99 << 20)], [None, None, None]);
+        assert!(too_large(&limited(10), (10 << 20) + 1).unwrap().contains("10 MB에 맞추려고 했지만"));
+
+        // What is small enough stays as it is. A piece is always made anew, however fast it is to be.
+        let plain = ProbeInfo { bytes: 9 << 20, ..ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mkv") };
+        assert!(line(&limited(10), &plain).0 && !line(&limited(10), &ProbeInfo { bytes: 10 << 20, ..plain.clone() }).0);
+        assert!(!line(&EncodeOptions { trim: cut(1.0, 2.0), fast_copy: true, ..limited(10) }, &plain).0);
+
+        // Word for word, as it was measured with ffmpeg 9.1.
+        let said = |codec, pass| {
+            let options = EncodeOptions { codec, ..limited(10) };
+            Plan::new(&options, &info).unwrap().words(Way { pass, ..Default::default() }).after.join(" ")
+        };
+        const EVEN: &str = "-pix_fmt yuv420p -vf scale=trunc(iw/2)*2:trunc(ih/2)*2";
+        const SOUND: &str = "-c:a aac -b:a 192k -movflags +faststart -f mp4";
+        assert_eq!(said(VideoCodec::H264, 1), format!("-map 0:V:0 -c:v libx264 -preset fast -b:v 588k -pass 1 -passlogfile pass {EVEN} -an -f null"));
+        assert_eq!(said(VideoCodec::H264, 2), format!("-map 0:V:0 -map 0:a:0 -c:v libx264 -preset fast -b:v 588k -pass 2 -passlogfile pass {EVEN} {SOUND}"));
+        assert_eq!(said(VideoCodec::H264, 3), said(VideoCodec::H264, 2).replace("-b:v 588k", "-b:v 588k -maxrate 588k -bufsize 588k"));
+        let hevc = |pass| format!("-c:v libx265 -preset fast -b:v 588k -tag:v hvc1 -x265-params pass={pass}:stats=pass.log:log-level=error {EVEN}");
+        assert_eq!(said(VideoCodec::Hevc, 1), format!("-map 0:V:0 {} -an -f null", hevc(1)));
+        assert_eq!(said(VideoCodec::Hevc, 2), format!("-map 0:V:0 -map 0:a:0 {} {SOUND}", hevc(2)));
+    }
+
+    #[test]
+    fn opus_has_its_own_samples() {
+        let music = |codec: &str, channels, rate| ProbeInfo { kind: Some(MediaKind::Audio), duration: Some(100.0), audio_codec: Some(codec.into()), channels: Some(channels), samples: Some(44_100), audio_bitrate: rate, ..Default::default() };
+        let of = |change: &dyn Fn(&mut EncodeOptions), info: &ProbeInfo| {
+            let mut options = EncodeOptions::new(Preset::AudioOpus);
+            change(&mut options);
+            let (copies, _, after) = line(&options, info);
+            (copies, after)
+        };
+        let anew = |rate: &str| (false, format!("-map 0:a:0 -vn -c:a libopus -b:a {rate} -f opus"));
+        let flac = music("FLAC", 2, None);
+        for sample_rate in [SampleRate::Original, SampleRate::K44, SampleRate::K48] {
+            assert_eq!(of(&|options| options.sample_rate = sample_rate, &flac), anew("128k -ar 48000"));
+        }
+        // One channel cannot have more, and nobody knows how many there are if that is not said.
+        let loud = |options: &mut EncodeOptions| options.audio_bitrate = AudioBitrate::K320;
+        assert_eq!(of(&loud, &flac), anew("320k -ar 48000"));
+        assert_eq!(of(&loud, &music("FLAC", 1, None)), anew("256k -ar 48000"));
+        assert_eq!(of(&loud, &ProbeInfo { channels: None, ..flac.clone() }), anew("256k -ar 48000"));
+        assert_eq!(of(&|options| (options.audio_bitrate, options.channels) = (AudioBitrate::K320, AudioChannels::Mono), &flac), anew("256k -ac 1 -ar 48000"));
+        assert_eq!(of(&|_| {}, &ProbeInfo { channels: Some(6), samples: Some(96_000), ..flac }), anew("128k -ar 48000 -ac 2"));
+
+        let copied = (true, "-map 0:a:0 -vn -c:a copy -f opus".to_string());
+        for (rate, expected) in [(Some(96_000), true), (None, true), (Some(256_000), false)] {
+            let found = of(&|options| options.sample_rate = SampleRate::K44, &music("Opus", 2, rate));
+            assert_eq!(found == copied, expected, "{rate:?}: {found:?}");
+        }
+        let opus = music("Opus", 2, Some(96_000));
+        assert!(!of(&|options| options.channels = AudioChannels::Mono, &opus).0 && !of(&|options| options.trim = cut(1.0, 2.0), &opus).0);
+        assert_eq!(output_name("노래.flac", Preset::AudioOpus, None), "노래.opus");
+    }
+
+    #[test]
     fn moving_pictures_are_short() {
         let long = ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mkv");
         for preset in [Preset::Gif, Preset::AnimWebp] {
@@ -2176,6 +2622,13 @@ pub mod tests {
         let (mut late, mut seen) = (Clock::new(Some(3.0), 3.0), Vec::new());
         late.feed(b"out_time_us=1000000\nprogress=continue\nout_time_us=4500000\nprogress=continue\nout_time_us=6060000\nprogress=end\n", &mut |progress| seen.push((progress.done * 100.0).round()));
         assert_eq!(seen, [0.0, 150.0, 306.0]);
+        // Twice through the film, each of which is half of it.
+        let (mut twice, mut seen) = (Clock::new(Some(10.0), 0.0), Vec::new());
+        for pass in [1, 2] {
+            twice.begin(pass);
+            twice.feed(b"out_time_us=5000000\nspeed=5x\nprogress=continue\nout_time_us=10000000\nspeed=5x\nprogress=end\n", &mut |progress| seen.push(progress));
+        }
+        assert_eq!(seen.iter().map(|progress| (progress.fraction.unwrap(), progress.done, progress.remaining.unwrap())).collect::<Vec<_>>(), [(0.25, 2.5, 3.0), (0.5, 5.0, 2.0), (0.75, 7.5, 1.0), (0.999, 10.0, 0.0)]);
         let mut endless = Clock::new(None, 0.0);
         endless.feed(b"out_time_us=1000000\nspeed=1x\nprogress=continue\n", &mut |progress| assert_eq!((progress.fraction, progress.done, progress.remaining), (None, 1.0, None)));
     }
@@ -2411,7 +2864,7 @@ pub mod tests {
         let mp4 = make(&tool, &folder, "aac.mp4", &format!("{how} -c:a aac")).unwrap();
         let mkv = make(&tool, &folder, "mp3.mkv", &format!("{how} -c:a libmp3lame")).unwrap();
         for source in [&mp4, &mkv] {
-            for preset in [Preset::AudioM4a, Preset::AudioMp3, Preset::AudioWav, Preset::AudioFlac] {
+            for preset in [Preset::AudioM4a, Preset::AudioMp3, Preset::AudioWav, Preset::AudioFlac, Preset::AudioOpus] {
                 let result = convert(&tool, source, &EncodeOptions { trim: cut(5.0, 7.0), ..EncodeOptions::new(preset) });
                 assert!(result.as_ref().is_err_and(|e| e.to_string().contains("변환할 내용이 없습니다")), "{} {preset:?}: {result:?}", source.display());
                 assert_eq!(names_in(&folder), ["aac.mp4", "mp3.mkv"]);
@@ -2549,6 +3002,9 @@ pub mod tests {
             ("a.m4a", "-c:a aac", Preset::AudioM4a),
             ("a.flac", "-c:a flac", Preset::AudioFlac),
             ("a.wav", "-c:a pcm_s16le", Preset::AudioWav),
+            ("a.opus", "-c:a libopus", Preset::AudioOpus),
+            // All of it lies on a few long pages.
+            ("low.opus", "-c:a libopus -b:a 6k -page_duration 5000000", Preset::AudioOpus),
         ] {
             let path = make(&tool, &folder, name, &format!("{SOUND} {how}")).unwrap();
             let made = Made::read(&path, preset).unwrap();
@@ -2561,7 +3017,7 @@ pub mod tests {
             assert!(made.has_what_it_needs(preset) && (is_one || (made.seconds() - 2.0).abs() < 0.01), "{name}: {made:?}");
         }
         // Damaged ones, and those that are something else.
-        for preset in [Preset::Mp4Compat, Preset::AudioMp3, Preset::AudioM4a, Preset::AudioFlac, Preset::AudioWav, Preset::Gif, Preset::AnimWebp] {
+        for preset in [Preset::Mp4Compat, Preset::AudioMp3, Preset::AudioM4a, Preset::AudioFlac, Preset::AudioWav, Preset::AudioOpus, Preset::Gif, Preset::AnimWebp] {
             for (name, data) in [("empty", &b""[..]), ("short", b"GIF89a"), ("other", &[7; 5000])] {
                 assert_eq!(Made::read(&folder.write(name, data), preset), None, "{preset:?} {name}");
             }
@@ -2638,7 +3094,7 @@ pub mod tests {
             let plan = Plan::new(&options, &about).unwrap();
             assert!(!plan.may_copy());
             let work = Work { tool: &tool, original: &held, server: held.serve().unwrap(), plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &Control::default() };
-            work.make(false, &mut |_| {}).unwrap();
+            work.make(Way::default(), &mut |_| {}).unwrap();
             let rate = info(&tool, &work.partial.path).rate.unwrap();
             assert!((rate - expected).abs() < 0.1, "{rate}");
         }
@@ -2928,6 +3384,220 @@ pub mod tests {
     }
 
     #[test]
+    fn sound_becomes_opus() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-opus");
+        if !probe_encoders(&tool).opus {
+            return;
+        }
+        let film = sample(&tool, &folder, "film.mkv");
+        let song = make(&tool, &folder, "song.flac", "-f lavfi -i anoisesrc=r=44100:d=5:a=0.5:seed=1 -ac 2 -c:a flac").unwrap();
+        let options = |change: &dyn Fn(&mut EncodeOptions)| {
+            let mut options = EncodeOptions::new(Preset::AudioOpus);
+            change(&mut options);
+            options
+        };
+        for (source, trim, seconds) in [(&film, None, 12.0), (&film, cut(6.5, 9.5), 3.0), (&song, None, 5.0), (&song, cut(1.0, 2.5), 1.5)] {
+            // It does not know 44100, and whoever chooses that still gets a file.
+            for sample_rate in [SampleRate::Original, SampleRate::K44, SampleRate::K48] {
+                let done = convert(&tool, source, &options(&|options| (options.trim, options.sample_rate) = (trim, sample_rate))).unwrap();
+                let made = info(&tool, &done.path);
+                assert_eq!((made.kind, made.audio_codec.as_deref(), made.samples, done.was_copied, done.is_short), (Some(MediaKind::Audio), Some("Opus"), Some(48_000), false, false));
+                assert!(done.path.extension().unwrap() == "opus" && (Made::read(&done.path, Preset::AudioOpus).unwrap().seconds() - seconds).abs() < 0.03, "{trim:?}");
+                lasts(&tool, &done.path, seconds, 0.05);
+            }
+        }
+        // As much as somebody wants, and as much as a single channel can have.
+        let loud = convert(&tool, &song, &options(&|options| options.audio_bitrate = AudioBitrate::K320)).unwrap();
+        let one = convert(&tool, &song, &options(&|options| (options.audio_bitrate, options.channels) = (AudioBitrate::K320, AudioChannels::Mono))).unwrap();
+        let (loud_info, one_info) = (info(&tool, &loud.path), info(&tool, &one.path));
+        assert!(one_info.channels == Some(1) && loud_info.channels == Some(2) && loud_info.audio_bitrate.unwrap() > 250_000 && one_info.audio_bitrate.unwrap() < 290_000, "{loud_info:?} {one_info:?}");
+
+        // What is Opus already stays as it is, unless it is too large or only a piece of it is wanted. That of a film as well.
+        let small = convert(&tool, &song, &options(&|options| options.audio_bitrate = AudioBitrate::K96)).unwrap().path;
+        // The names below must not have a space.
+        std::fs::rename(small, folder.0.join("small.opus")).unwrap();
+        let small = folder.0.join("small.opus");
+        let web = make(&tool, &folder, "web.mkv", &format!("-i {} -i {} -map 0:v -map 1:a -c copy -t 4", film.display(), small.display())).unwrap();
+        for (source, trim, was_copied) in [(&small, None, true), (&small, cut(1.0, 3.0), false), (&web, None, true), (&loud.path, None, false)] {
+            let done = convert(&tool, source, &options(&|options| options.trim = trim)).unwrap();
+            assert_eq!(done.was_copied, was_copied, "{} {trim:?}", source.display());
+            assert!(!done.is_short && Made::read(&done.path, Preset::AudioOpus).is_some());
+        }
+        assert!(samples(&tool, &small, "s16le") == samples(&tool, &convert(&tool, &small, &options(&|_| {})).unwrap().path, "s16le"));
+    }
+
+    /// Every way through the film begins at nothing.
+    fn rounds(seen: &[EncodeProgress]) -> usize {
+        seen.iter().filter(|progress| progress.fraction == Some(0.0) && progress.speed.is_none()).count()
+    }
+
+    /// The encoder of the processor writes its name into the pictures.
+    fn is_by_processor(path: &Path) -> bool {
+        std::fs::read(path).unwrap().windows(11).any(|w| w == b"x264 - core")
+    }
+
+    #[test]
+    fn the_processor_helps_when_the_graphics_card_cannot() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-fallback");
+        let film = make(&tool, &folder, "a.mkv", "-f lavfi -i testsrc2=s=320x240:r=10:d=4 -f lavfi -i sine=d=4 -c:v ffv1 -c:a flac").unwrap();
+        let options = EncodeOptions { hw_encode: true, ..EncodeOptions::new(Preset::Mp4Compat) };
+        // There is none with such a name, one does not understand what it is told, and one makes something that is no H.264 at all.
+        for broken in ["broken_nvenc", "libx264_nvenc", "h264_vaapi"] {
+            let mut seen = Vec::new();
+            let done = encode_with(&tool, &film, &options, &|| Some(broken), &Control::default(), &mut |progress| seen.push(progress)).unwrap();
+            assert!(is_by_processor(&done.path) && done.note.is_none() && !done.is_short && !done.was_copied, "{broken}: {done:?}");
+            assert!(seen.iter().filter(|progress| progress.fraction == Some(1.0)).count() == 1 && seen.last().unwrap().fraction == Some(1.0));
+            lasts(&tool, &done.path, 4.0, 0.1);
+        }
+        let hevc = EncodeOptions { codec: VideoCodec::Hevc, ..options.clone() };
+        if probe_encoders(&tool).hevc {
+            let done = encode_with(&tool, &film, &hevc, &|| Some("broken_amf"), &Control::default(), &mut |_| {}).unwrap();
+            assert_eq!(info(&tool, &done.path).video_codec.as_deref(), Some("HEVC"));
+        }
+        assert!(names_in(&folder).iter().all(|name| !name.starts_with("~dz-")));
+
+        // This one stands for a card that does what it should, and it only has to do it once.
+        let count = |source: &Path| {
+            let mut seen = Vec::new();
+            encode_with(&tool, source, &options, &|| Some("libx264"), &Control::default(), &mut |progress| seen.push(progress)).unwrap();
+            rounds(&seen)
+        };
+        assert_eq!(count(&film), 1);
+        // The film says that it is longer than its pictures are, and that looks as if the card had lost some.
+        let early = make(&tool, &folder, "early.mkv", "-f lavfi -i testsrc2=s=320x240:r=10:d=2 -f lavfi -i sine=d=8 -c:v ffv1 -c:a flac").unwrap();
+        assert_eq!(count(&early), 2);
+
+        // Nobody asks for the card where it has nothing to do.
+        let small = make(&tool, &folder, "small.mkv", "-f lavfi -i testsrc2=s=120x90:r=10:d=1 -c:v ffv1").unwrap();
+        let plain = sample(&tool, &folder, "plain.mkv");
+        for (source, options) in [
+            (&small, options.clone()),
+            (&plain, options.clone()),
+            (&film, EncodeOptions { hw_encode: false, ..options.clone() }),
+            (&film, EncodeOptions { target_mb: Some(10), ..options.clone() }),
+            (&film, EncodeOptions { hw_encode: true, ..EncodeOptions::new(Preset::AudioMp3) }),
+        ] {
+            encode_with(&tool, source, &options, &|| panic!(), &Control::default(), &mut |_| {}).unwrap();
+        }
+        // Whoever stops it does not get it from the processor instead.
+        let control = Control::default();
+        let mut begun = 0;
+        let stopped = encode_with(&tool, &film, &options, &|| Some("libx264"), &control, &mut |progress| {
+            begun += (progress.fraction == Some(0.0) && progress.speed.is_none()) as usize;
+            control.cancel();
+        });
+        assert_eq!((stopped, begun), (Err(Error::Cancelled), 1));
+    }
+
+    /// Only with a graphics card that can do it.
+    #[test]
+    fn graphics_cards_make_the_same_films() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-gpu");
+        let film = make(&tool, &folder, "a.mkv", &format!("{PICTURES} {SOUND} -t 4 -c:v ffv1 -pix_fmt yuv420p10le -c:a flac")).unwrap();
+        let unsteady = numbered(&tool, &folder, "b.mkv", "60", 3, "-c:v libx264").unwrap();
+        for (codec, name) in [(VideoCodec::H264, "H.264"), (VideoCodec::Hevc, "HEVC")] {
+            let Some(encoder) = working_gpu(&tool, codec, &Control::default()) else { continue };
+            assert!(gpu_encoders(codec).contains(&encoder) && working_gpu(&tool, codec, &Control::default()) == Some(encoder));
+            let options = EncodeOptions { codec, hw_encode: true, ..EncodeOptions::new(Preset::Mp4Compat) };
+            for (trim, seconds) in [(None, 4.0), (cut(1.0, 3.0), 2.0)] {
+                let mut seen = Vec::new();
+                let done = encode(&tool, &film, &EncodeOptions { trim, ..options.clone() }, &Control::default(), &mut |progress| seen.push(progress)).unwrap();
+                let made = info(&tool, &done.path);
+                assert_eq!((rounds(&seen), made.video_codec.as_deref(), made.bits, made.chroma, made.size, made.audio_codec.as_deref()), (1, Some(name), Some(8), "4:2:0", Some((322, 242)), Some("AAC")), "{encoder}");
+                let file = std::fs::read(&done.path).unwrap();
+                assert!(!is_by_processor(&done.path) && file.windows(4).any(|w| w == b"hvc1") == (codec == VideoCodec::Hevc));
+                let apart = difference(&picture(&tool, &done.path, 0.0), &picture(&tool, &film, trim.map_or(0.0, |trim| trim.start.unwrap())));
+                assert!(apart < 6.0, "{encoder}: {apart}");
+                lasts(&tool, &done.path, seconds, 0.1);
+            }
+            // Fewer pictures, whose times are not steady. These are too small for it, so they only become larger for this.
+            let wide = make(&tool, &folder, "wide.mkv", &format!("-i {} -vf scale=640:256:flags=neighbor -c:v ffv1 -c:a copy", unsteady.display())).unwrap();
+            let done = convert(&tool, &wide, &EncodeOptions { max_fps: MaxFps::F24, ..options }).unwrap();
+            let times = times(&tool, &done.path);
+            assert!(times.len().abs_diff(72) <= 1 && times[0] < 0.001 && times.windows(2).all(|pair| pair[0] < pair[1]), "{encoder}: {times:?}");
+        }
+    }
+
+    #[test]
+    fn films_are_no_larger_than_somebody_wants() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-size");
+        let film = make(&tool, &folder, "a.mkv", "-f lavfi -i testsrc2=s=640x360:r=30:d=12,noise=alls=20:allf=t -f lavfi -i anoisesrc=d=12:a=0.3:seed=1 -c:v libx264 -preset ultrafast -crf 12 -pix_fmt yuv420p -c:a flac").unwrap();
+        assert!(film.metadata().unwrap().len() > 5 << 20);
+        let has_hevc = probe_encoders(&tool).hevc;
+        for codec in [VideoCodec::H264, VideoCodec::Hevc].into_iter().filter(|codec| has_hevc || *codec == VideoCodec::H264) {
+            // Two seconds do not need all of it.
+            for (trim, most, seconds, least) in [(None, 1, 12.0, 0.6), (cut(2.0, 8.0), 1, 6.0, 0.6), (cut(3.0, 5.0), 1, 2.0, 0.3), (None, 2, 12.0, 0.6)] {
+                let options = EncodeOptions { codec, trim, target_mb: Some(most), fast_copy: true, hw_encode: true, ..EncodeOptions::new(Preset::Mp4Compat) };
+                let (mut seen, mut remembered) = (Vec::new(), 0);
+                let done = encode(&tool, &film, &options, &Control::default(), &mut |progress| {
+                    remembered += REMEMBERED.with_borrow(|folder| folder.as_ref().and_then(|folder| folder.read_dir().ok()).map_or(0, Iterator::count));
+                    seen.push(progress);
+                })
+                .unwrap();
+                assert!(done.bytes <= megabytes(most) && done.bytes as f64 > megabytes(most) as f64 * least, "{codec:?} {trim:?}: {} of {most} MB", done.bytes);
+                assert_eq!((done.note, done.was_copied, done.is_short, sounds(&tool, &done.path)), (None, false, false, 1));
+                lasts(&tool, &done.path, seconds, 0.1);
+                assert!(remembered > 0 && !REMEMBERED.take().unwrap().exists());
+                let fractions: Vec<f64> = seen.iter().map(|progress| progress.fraction.unwrap()).collect();
+                assert!(fractions.is_sorted() && fractions.iter().any(|f| (0.01..=0.5).contains(f)) && *fractions.last().unwrap() == 1.0, "{fractions:?}");
+                assert!(seen.iter().all(|progress| progress.done <= seconds + 0.1));
+            }
+        }
+
+        // It is far too long for that, and nothing is begun.
+        let long = make(&tool, &folder, "long.mkv", "-f lavfi -i color=s=64x48:r=1:d=300 -c:v ffv1").unwrap();
+        let before = names_in(&folder);
+        let limited = EncodeOptions { target_mb: Some(1), ..EncodeOptions::new(Preset::Mp4Compat) };
+        assert!(convert(&tool, &long, &limited).unwrap_err().to_string().contains("1 MB는 5:00 길이"));
+        assert!(names_in(&folder) == before && REMEMBERED.take().is_none());
+
+    }
+
+    #[test]
+    fn whoever_stops_or_waits_is_heard_both_times() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-size-stop");
+        let film = make(&tool, &folder, "a.mkv", "-f lavfi -i testsrc2=s=1280x720:r=60:d=20 -c:v libx264 -preset ultrafast -pix_fmt yuv420p").unwrap();
+        let options = EncodeOptions { target_mb: Some(5), quality: Quality::Small, ..EncodeOptions::new(Preset::Mp4Compat) };
+        for from in [0.01, 0.55] {
+            let control = Control::default();
+            let result = encode(&tool, &film, &options, &control, &mut |progress| {
+                if progress.fraction.unwrap() >= from {
+                    assert!(REMEMBERED.with_borrow(|folder| folder.as_ref().unwrap().is_dir()));
+                    control.cancel();
+                }
+            });
+            assert_eq!(result, Err(Error::Cancelled));
+            assert!(!REMEMBERED.take().unwrap().exists() && names_in(&folder) == ["a.mkv"]);
+        }
+        // Also if whoever listens breaks down.
+        let broken = std::panic::catch_unwind(|| encode(&tool, &film, &options, &Control::default(), &mut |progress| assert!(progress.done == 0.0)));
+        assert!(broken.is_err() && !REMEMBERED.take().unwrap().exists() && names_in(&folder) == ["a.mkv"]);
+
+        let (control, mut waited) = (Control::default(), [false; 2]);
+        std::thread::scope(|scope| {
+            encode(&tool, &film, &options, &control, &mut |progress| {
+                for (waited, from) in waited.iter_mut().zip([0.01, 0.55]) {
+                    if !*waited && progress.fraction.unwrap() >= from {
+                        *waited = true;
+                        control.set_paused(true);
+                        scope.spawn(|| {
+                            std::thread::sleep(Duration::from_millis(300));
+                            control.set_paused(false);
+                        });
+                    }
+                }
+            })
+            .unwrap();
+        });
+        assert_eq!(waited, [true; 2]);
+    }
+
+    #[test]
     fn nothing_is_left_of_what_was_stopped() {
         let Some(tool) = ffmpeg::find(None) else { return };
         let folder = Folder::new("encode-stop");
@@ -2969,7 +3639,7 @@ pub mod tests {
         let plan = Plan::new(&options, &info).unwrap();
         let server = Arc::new(Server::start(Arc::new(Torn(std::fs::read(&film).unwrap())), "a.mkv").unwrap());
         let work = Work { tool: &tool, original: &original, server, plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &Control::default() };
-        assert!(work.make(false, &mut |_| {}).unwrap_err().to_string().contains("끝까지 읽지"));
+        assert!(work.make(Way::default(), &mut |_| {}).unwrap_err().to_string().contains("끝까지 읽지"));
         drop(work);
         assert_eq!(names_in(&folder), ["a.mkv"]);
     }
