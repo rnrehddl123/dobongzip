@@ -435,6 +435,9 @@ pub struct MediaForm {
     is_part: bool,
     start: Edit,
     end: Edit,
+    /// What was marked in the player, and how that is written in the two fields. It is more exact than anything written there, and the picture
+    /// that it begins with would be missing otherwise. So it counts as long as nobody has written anything else.
+    marked: [(Option<f64>, String); 2],
     fast: bool,
     /// Another one than that of the originals.
     folder: Option<PathBuf>,
@@ -497,10 +500,12 @@ impl MediaForm {
             kind => Preset::all(kind)[0],
         };
         let (start, end) = input.initial_trim.unwrap_or_default();
+        let marked = [start, end].map(|time| (time, time_for_field(time)));
         MediaForm {
             is_part: input.initial_trim.is_some() && can_trim(&input),
-            start: Edit::new(&time_for_field(start)),
-            end: Edit::new(&time_for_field(end)),
+            start: Edit::new(&marked[0].1),
+            end: Edit::new(&marked[1].1),
+            marked,
             input,
             config,
             preset,
@@ -640,8 +645,13 @@ impl MediaForm {
         if !self.is_part {
             return Ok(None);
         }
-        let start = read_time(&self.start.text()).ok_or(Problem::Start)?;
-        let end = read_time(&self.end.text()).ok_or(Problem::End)?;
+        let [marked_start, marked_end] = &self.marked;
+        let time = |field: &Edit, (marked, shown): &(Option<f64>, String)| {
+            let text = field.text();
+            if text == *shown { Some(*marked) } else { read_time(&text) }
+        };
+        let start = time(&self.start, marked_start).ok_or(Problem::Start)?;
+        let end = time(&self.end, marked_end).ok_or(Problem::End)?;
         let duration = self.input.duration;
         if end.is_some_and(|end| start.unwrap_or(0.0) >= end) {
             return Err(Problem::Order);
@@ -689,8 +699,8 @@ impl MediaForm {
             let is_gif = self.input.kind == FormKind::AnimatedGif;
             match self.length() {
                 _ if self.input.sources.len() > 1 && !is_gif => return Some(Problem::Several),
-                // A little more than nothing, because 143.4 - 83.4 is not quite 60.
-                Some(length) if length > LONGEST + 0.0005 => return Some(Problem::TooLong),
+                // A little more than nothing, because 143.4 - 83.4 is not quite 60, and what was marked is only shown in milliseconds.
+                Some(length) if length > LONGEST + 0.0015 => return Some(Problem::TooLong),
                 None if !is_gif => return Some(Problem::UnknownLength),
                 _ => {}
             }
@@ -1565,6 +1575,56 @@ mod tests {
         assert!(!marked((Some(1.0), None), FormKind::AnimatedGif).is_part);
         let several = MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], initial_trim: Some((Some(1.0), None)), ..input(FormKind::Video) };
         assert!(!super::tests::form(several).is_part);
+    }
+
+    #[test]
+    fn what_was_marked_stays_exact_until_somebody_changes_it() {
+        let marked = (Some(1.066666666), Some(1.966666666));
+        let mut form = form(MediaInput { initial_trim: Some(marked), ..input(FormKind::Video) });
+        assert_eq!((form.start.text(), form.end.text()), ("0:01.067".into(), "0:01.967".into()));
+        assert_eq!(form.request().unwrap().trim, Some(marked));
+        // Each of them for itself.
+        form.start.set("0:01.1");
+        assert_eq!(form.request().unwrap().trim, Some((Some(1.1), marked.1)));
+        form.end.set("0:01.96");
+        assert_eq!(form.request().unwrap().trim, Some((Some(1.1), Some(1.96))));
+        form.start.set("");
+        assert_eq!(form.request().unwrap().trim, Some((None, Some(1.96))));
+        form.start.set("x");
+        assert_eq!(form.trim(), Err(Problem::Start));
+        // What is written there again is what was there.
+        form.start.set("0:01.067");
+        assert_eq!(form.request().unwrap().trim, Some((marked.0, Some(1.96))));
+
+        // A minute between two pictures is no more than that, whatever a fraction of a millisecond says.
+        let mut form = super::tests::form(MediaInput { initial_trim: Some((Some(1.0006), Some(61.0014))), ..input(FormKind::Video) });
+        form.choose(Preset::Gif);
+        assert_eq!(form.problem(), None);
+    }
+
+    /// From the player through this form to the new file: it begins with the picture that was there when somebody marked the start, and ends in
+    /// front of the one that was there when they marked the end.
+    #[test]
+    fn a_part_begins_with_the_picture_that_was_marked() {
+        use crate::encode::tests::{numbered, numbers};
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = crate::stream::tests::Folder::new("mediaform-exact");
+        for (name, rate, words) in [("a", 30.0, "30"), ("b", 30_000.0 / 1001.0, "30000/1001")] {
+            for between in [0, 3] {
+                let film = numbered(&tool, &folder, &format!("{name}{between}.mp4"), words, 4, &format!("-c:v libx264 -bf {between}")).unwrap();
+                assert_eq!(numbers(&tool, &film), (0..numbers(&tool, &film).len() as u32).collect::<Vec<_>>());
+                for (first, end) in [(32, 59), (59, 92), (31, 61)] {
+                    // The player counts in billionths, and Windows in ten millionths.
+                    let exact = [first, end].map(|number| number as f64 / rate);
+                    for [start, stop] in [exact, exact.map(|time| (time * 1e9).floor() / 1e9), exact.map(|time| (time * 1e7).round() / 1e7)] {
+                        let input = MediaInput { sources: vec![film.clone()], duration: Some(4.0), initial_trim: Some((Some(start), Some(stop))), ..input(FormKind::Video) };
+                        let options = to_encode_options(&form(input).request().unwrap());
+                        let done = encode::encode(&tool, &film, &options, &Control::default(), &mut |_| {}).unwrap();
+                        assert_eq!(numbers(&tool, &done.path), (first..end).collect::<Vec<u32>>(), "{words} -bf {between} {start}~{stop}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -570,6 +570,8 @@ pub struct App {
     stale: bool,
     /// Work in this window has changed something while something else was being opened, so it is read again after that.
     outdated: bool,
+    /// What a job has produced meanwhile is to be selected then, but only once. After that, somebody may select something else.
+    selects_produced: bool,
     was_active: bool,
     title: String,
 }
@@ -629,6 +631,7 @@ impl App {
             ground,
             stale: false,
             outdated: false,
+            selects_produced: false,
             was_active: true,
             title: String::new(),
         }
@@ -774,7 +777,7 @@ impl App {
             Some(shelf) => shelf.enter(spot.folder),
             None => {
                 self.produced.clear();
-                self.outdated = false;
+                (self.outdated, self.selects_produced) = (false, false);
                 self.shelf = Some(Box::new(Shelf::new(place, spot.folder, self.common.waker)));
             }
         }
@@ -809,22 +812,25 @@ impl App {
     /// password for it, or have dropped something, and that goes first.
     fn renew(&mut self, ui: &Ui) {
         self.outdated = self.dropped.is_some() || self.loading.as_ref().is_some_and(|l| l.arrival.how != How::Quietly);
-        if !self.outdated {
-            self.reload(ui, How::Update);
+        if self.outdated {
+            return;
+        }
+        match self.shelf.as_ref().map(|s| s.place.clone()) {
+            Some(Place::Folder(folder)) if std::mem::take(&mut self.selects_produced) => self.show_produced(ui, &folder.path),
+            _ => self.reload(ui, How::Update),
         }
     }
 
-    /// Reads the current place again.
+    /// Reads the current folder again, and selects in it what the running jobs have produced.
+    fn show_produced(&mut self, ui: &Ui, folder: &Path) {
+        let memory = Memory { selected: self.produced.clone(), ..Default::default() };
+        self.open_path(ui, folder.to_path_buf(), Arrival { how: How::Update, memory, ..Default::default() });
+    }
+
+    /// Reads the current place again. What is selected stays that.
     fn reload(&mut self, ui: &Ui, how: How) {
         match self.shelf.as_ref().map(|s| s.place.clone()) {
-            Some(Place::Folder(folder)) => {
-                let memory = if how == How::Update && !self.produced.is_empty() {
-                    Memory { selected: self.produced.clone(), ..Default::default() }
-                } else {
-                    Memory::default()
-                };
-                self.open_path(ui, folder.path.clone(), Arrival { how, memory, ..Default::default() });
-            }
+            Some(Place::Folder(folder)) => self.open_path(ui, folder.path.clone(), Arrival { how, ..Default::default() }),
             Some(Place::Archive(bundle)) if how != How::Quietly => self.reopen(ui, bundle.code_page, false, None),
             _ => {}
         }
@@ -1925,10 +1931,10 @@ impl App {
             Some(Place::Folder(folder)) if output.parent() == Some(&folder.path) || folder.path == output => {
                 self.produced.push(name);
                 if self.dropped.is_some() || self.loading.as_ref().is_some_and(|l| l.arrival.how != How::Quietly) {
-                    self.outdated = true;
+                    (self.outdated, self.selects_produced) = (true, true);
                 } else {
-                    let memory = Memory { selected: self.produced.clone(), ..Default::default() };
-                    self.open_path(ui, folder.path.clone(), Arrival { how: How::Update, memory, ..Default::default() });
+                    self.selects_produced = false;
+                    self.show_produced(ui, &folder.path);
                 }
             }
             _ => {
@@ -3709,6 +3715,90 @@ mod tests {
                 assert_eq!(toast.text, "‘c.mp4’ 파일을 변환했습니다");
                 assert!(matches!(&toast.action, Some((label, Go::Path(path))) if label == "열어 보기" && *path == other));
                 assert_eq!(shown(&app), (folder, wanted));
+                drop(app);
+                drop(c);
+                gfx::shutdown();
+            });
+        });
+    }
+
+    /// What comes out of a job while a password is asked for is selected after that, but only once.
+    #[test]
+    fn a_new_file_is_only_selected_until_somebody_selects_another() {
+        use crate::job::tests::converted;
+        use crate::job::Finished;
+        crate::setup::tests::with_own_registry(|_| {
+            let _com = shell::ShellThread::new();
+            crate::portable::tests::with_portable(b"", |_| {
+                let dir = Temp::new("app-produced");
+                let source = dir.write("영상/a.mkv", "x");
+                let folder = source.parent().unwrap().to_path_buf();
+                let secret = dz_engine::util::unique_id();
+                let locked = dir.pack(std::slice::from_ref(&source), "영상/locked.7z", Format::SevenZip, |o| (o.password, o.encrypt_names) = (Some(secret), true));
+                let c = Canvas::offscreen(600.0, 400.0, 1.0).unwrap();
+                let mut app = App::new(Start::Home, Config::default(), Waker::none());
+                (app.start, app.has_looked) = (None, true);
+                app.ask_no_more();
+                let mut state = State::default();
+                app.perform(&mut Ui::begin(&c, DARK, &mut state), Go::Path(folder.clone()));
+                settle(&mut app, &mut state, &c);
+                let frame = |app: &mut App, state: &mut State| {
+                    (state.time, state.dt) = (state.time + 0.02, 0.02);
+                    c.begin(Color::BLACK);
+                    let mut ui = Ui::begin(&c, DARK, state);
+                    app.frame(&mut ui);
+                    ui.end();
+                    c.end(false).unwrap();
+                };
+                let report = |name: &str| {
+                    let output = dir.write(&format!("영상/{name}"), "x");
+                    let about = converted(&output.to_string_lossy(), 1, 1, None).unwrap();
+                    let done = Finished { output, files: 1, bytes: 1, problems: Vec::new(), had_failures: false, warning: None, original: Original::Untouched, picture: None, converted: Some(about) };
+                    Report { purpose: Purpose::Convert, archive: source.clone(), result: Ok(done), left: Vec::new() }
+                };
+                let chosen = |app: &App| {
+                    let shelf = app.shelf.as_ref().unwrap();
+                    assert_eq!(shelf.place.path(), folder);
+                    let mut names: Vec<_> = shelf.content.chosen.iter().map(|node| shelf.content.tree.path(*node)).collect();
+                    names.sort();
+                    names
+                };
+                let is_asking = |app: &App| matches!(&app.loading, Some(Loading { what: Coming::Archive(opening), .. }) if opening.is_asking());
+
+                let notify = app.listen();
+                app.perform(&mut Ui::begin(&c, DARK, &mut state), Go::Path(locked));
+                until(|| {
+                    frame(&mut app, &mut state);
+                    is_asking(&app)
+                });
+                notify(&report("a.mp4"));
+                for _ in 0..10 {
+                    frame(&mut app, &mut state);
+                }
+                assert!(is_asking(&app) && app.outdated);
+                let Some(Loading { what: Coming::Archive(opening), .. }) = &app.loading else { panic!() };
+                opening.cancel();
+                settle(&mut app, &mut state, &c);
+                assert_eq!(chosen(&app), ["a.mp4"]);
+
+                // F5 shows what is new, and leaves the selection alone.
+                for round in ["new.txt", "newer.txt"] {
+                    app.shelf.as_mut().unwrap().content.select_names(&["a.mkv".into()]);
+                    dir.write(&format!("영상/{round}"), "x");
+                    app.perform(&mut Ui::begin(&c, DARK, &mut state), Go::Reload);
+                    settle(&mut app, &mut state, &c);
+                    assert_eq!(chosen(&app), ["a.mkv"]);
+                    assert!(app.shelf.as_ref().unwrap().content.tree.nodes.iter().any(|node| node.name == round));
+                }
+                // The same goes for other work of this window.
+                app.renew(&Ui::begin(&c, DARK, &mut state));
+                settle(&mut app, &mut state, &c);
+                assert_eq!(chosen(&app), ["a.mkv"]);
+
+                // The next file of the same job is selected together with the first one.
+                notify(&report("b.mp4"));
+                settle(&mut app, &mut state, &c);
+                assert_eq!(chosen(&app), ["a.mp4", "b.mp4"]);
                 drop(app);
                 drop(c);
                 gfx::shutdown();

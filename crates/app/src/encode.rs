@@ -430,8 +430,11 @@ pub struct ProbeInfo {
     pub video_codec: Option<String>,
     /// As it is stored, which may be lying on its side.
     pub size: Option<(u32, u32)>,
-    /// Pictures per second.
+    /// Pictures per second, over the whole film.
     pub rate: Option<f64>,
+    /// It is certain that all pictures are there for the same time. Otherwise there may be far more of them in some places than
+    /// [`ProbeInfo::rate`] says.
+    is_steady: bool,
     /// For every color of a pixel.
     pub bits: Option<u32>,
     /// "4:2:0"
@@ -676,7 +679,9 @@ impl Original {
             let mut movie = Movie::read(source, u64::MAX).unwrap_or_default();
             let floats = if tells_enough(&movie) { Vec::new() } else { self.ask(&mut movie, find, stop) };
             let info = ProbeInfo::of(&movie, &self.name);
-            ProbeInfo { is_float: floats.get(info.audio_at) == Some(&true), ..info }
+            // There is only one number for all pictures of an AVI file. That of a Matroska file may be nothing but the average.
+            let is_steady = movie.format == "AVI" || has_steady_pictures(source).unwrap_or(false);
+            ProbeInfo { is_float: floats.get(info.audio_at) == Some(&true), is_steady, ..info }
         };
         (info.bytes, info.is_wav) = (self.bytes, is_wave(&start));
         // It says so itself, and ffmpeg does not say everything.
@@ -778,9 +783,15 @@ fn add(words: &mut Vec<String>, more: &[&str]) {
     words.extend(more.iter().map(|word| word.to_string()));
 }
 
+/// Where a piece begins, in the microseconds that ffmpeg counts in. Never later than wanted, because the picture that begins right there would
+/// be missing then. What is only a little less because of how fractions are stored does not lose a whole one.
+fn beginning(seconds: f64) -> f64 {
+    (seconds * 1e6 + 1e-3).floor() / 1e6
+}
+
 fn time(words: &mut Vec<String>, name: &str, seconds: Option<f64>) {
     if let Some(seconds) = seconds.filter(|seconds| *seconds > 0.0) {
-        add(words, &[name, &format!("{seconds:.3}")]);
+        add(words, &[name, &format!("{seconds:.6}")]);
     }
 }
 
@@ -826,7 +837,7 @@ impl<'a> Plan<'a> {
             Preset::Mp4Compat => {
                 let fits = options.most_lines().is_none_or(|most| info.size.is_some_and(|(width, height)| width.min(height) <= most));
                 let can_copy = if options.mute { info.has_plain_pictures } else { info.can_remux_mp4 };
-                fits && can_copy && self.fewer_pictures(options.max_fps.pictures()).is_none() && options.quality != Quality::Small
+                fits && can_copy && self.film_pictures().is_none() && options.quality != Quality::Small
             }
             Preset::AudioMp3 => info.audio_codec.as_deref() == Some("MP3") && self.is_sound_small_enough() && self.keeps_samples(),
             Preset::AudioM4a => info.is_aac() && self.is_sound_small_enough() && self.keeps_samples(),
@@ -873,14 +884,26 @@ impl<'a> Plan<'a> {
         }
     }
 
+    /// The same for films, whose pictures may come at any time. If it is not certain that they are all there for the same time, the average says
+    /// nothing about a fast part or a piece of it. One picture is taken for each of so many parts of a second then, and slow parts stay as they are.
+    fn film_pictures(&self) -> Option<String> {
+        let most = self.options.max_fps.pictures()?;
+        if self.info.is_steady {
+            return self.fewer_pictures(Some(most));
+        }
+        // Matroska rounds its times to milliseconds. What only seems to be too early because of that is not left out.
+        let part = |time: &str| format!("floor(({time}-start_t)*{most}+0.07)");
+        Some(format!("select='isnan(prev_selected_t)+gt({},{})+gte(t-prev_selected_t,1/{most}-0.0007)'", part("t"), part("prev_selected_t")))
+    }
+
     /// Where to begin in the original, and how much of what comes from there has to be left out.
     fn seek(&self, way: Way) -> (f64, f64) {
-        let start = self.span.start;
+        let start = beginning(self.span.start);
         if way.from_beginning || self.options.preset.is_sound() && way.copies || self.info.is_animated_gif {
             // Otherwise it would begin where the pictures can. There is no such place in a GIF.
             (0.0, start)
         } else if self.info.needs_coarse_seek {
-            let first = (start - COARSE).max(0.0);
+            let first = beginning((start - COARSE).max(0.0));
             (first, start - first)
         } else {
             (start, 0.0)
@@ -958,6 +981,10 @@ impl<'a> Plan<'a> {
                 add(words, &["-tag:v", "hvc1", "-x265-params", "log-level=error"]);
             }
             add(words, &["-pix_fmt", "yuv420p", "-vf", &self.film_filter()]);
+            if !self.info.is_steady && self.options.max_fps != MaxFps::Original {
+                // Otherwise every picture is moved to where it would be if they were all there for the same time.
+                add(words, &["-fps_mode", "vfr", "-enc_time_base", "1/90000"]);
+            }
             if has_sound {
                 self.packed("aac", words);
             }
@@ -974,7 +1001,7 @@ impl<'a> Plan<'a> {
             Some(most) => format!("scale='if(gte(iw,ih),-2,trunc(min(iw,{most})/2)*2)':'if(gte(iw,ih),trunc(min(ih,{most})/2)*2,-2)'"),
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
         };
-        [self.fewer_pictures(self.options.max_fps.pictures()), Some(scale), self.to_usual_light()].into_iter().flatten().collect::<Vec<_>>().join(",")
+        [self.film_pictures(), Some(scale), self.to_usual_light()].into_iter().flatten().collect::<Vec<_>>().join(",")
     }
 
     /// Makes the brightness of HDR films into what every screen can show. They must not go on saying that they are something else.
@@ -1053,9 +1080,9 @@ impl<'a> Plan<'a> {
             _ => Some(format!("scale='max(2,trunc(min(iw*sar,{width})/2)*2)':'max(2,trunc(ow/dar/2)*2)':flags=lanczos,setsar=1")),
         };
         // The length above is counted from the first picture that comes, which may be later than the place that was looked for.
-        let end = self.span.end.map(|end| format!(":end={:.3}", end - first)).unwrap_or_default();
+        let end = self.span.end.map(|end| format!(":end={:.6}", end - first)).unwrap_or_default();
         let filters = [
-            (rest > 0.0).then(|| format!("trim=start={rest:.3}{end},setpts=PTS-STARTPTS")),
+            (rest > 0.0).then(|| format!("trim=start={rest:.6}{end},setpts=PTS-STARTPTS")),
             // More pictures than there are would only take up room.
             self.fewer_pictures(Some(fps)),
             scale,
@@ -1175,6 +1202,38 @@ fn ticks_of(source: &dyn Source, (from, _): Place) -> Option<f64> {
     (ticks > 0).then_some(ticks as f64)
 }
 
+/// How the samples of a track follow each other: so many of them that take so many ticks each.
+fn runs_of(source: &dyn Source, track: Place) -> Option<Vec<(u64, u64)>> {
+    let (from, to) = inner(source, track, &[b"mdia", b"minf", b"stbl", b"stts"])?;
+    let mut runs = util::try_vec((to - from).min(64 << 20) as usize)?;
+    let count = source.read_at(&mut runs, from, &PATIENT).ok()?;
+    let number = |run: &[u8; 8], at: usize| u32::from_be_bytes([run[at], run[at + 1], run[at + 2], run[at + 3]]) as u64;
+    Some(runs[..count].get(8..)?.as_chunks::<8>().0.iter().map(|run| (number(run, 0), number(run, 4))).collect())
+}
+
+/// Whether all pictures of an MP4 file are there for the same time. `None` if it does not say so, also because it comes in pieces.
+fn has_steady_pictures(source: &dyn Source) -> Option<bool> {
+    /// Times are often rounded to milliseconds, and are 33 and 34 of them in turn then.
+    const ROUNDED: f64 = 0.00101;
+    let moov = inner(source, (0, source.size()?), &[b"moov"])?;
+    let (mut film, mut is_in_pieces) = (None, false);
+    boxes(source, moov.0, moov.1, |kind, from, to| {
+        is_in_pieces |= &kind == b"mvex";
+        if &kind == b"trak" && film.is_none() {
+            let is_film = inner(source, (from, to), &[b"mdia", b"hdlr"]).and_then(|(from, _)| bytes::<4>(source, from + 8)).is_some_and(|kind| &kind == b"vide");
+            film = is_film.then_some((from, to));
+        }
+        true
+    });
+    let film = film.filter(|_| !is_in_pieces)?;
+    let (ticks, mut runs) = (ticks_of(source, inner(source, film, &[b"mdia", b"mdhd"])?)?, runs_of(source, film)?);
+    // Nothing comes after the last one, so its time says nothing.
+    let last = runs.iter().rposition(|(count, _)| *count > 0)?;
+    runs[last].0 -= 1;
+    let times = || runs.iter().filter(|(count, _)| *count > 0).map(|(_, each)| *each);
+    Some((times().max()? - times().min()?) as f64 / ticks <= ROUNDED)
+}
+
 /// Goes by the samples of each track and not by what the header says about the whole.
 fn in_mp4(source: &dyn Source) -> Option<Made> {
     let moov = inner(source, (0, source.size()?), &[b"moov"])?;
@@ -1191,15 +1250,7 @@ fn in_mp4(source: &dyn Source) -> Option<Made> {
             _ => continue,
         };
         let ticks = ticks_of(source, inner(source, track, &[b"mdia", b"mdhd"])?)?;
-        let (from, to) = inner(source, track, &[b"mdia", b"minf", b"stbl", b"stts"])?;
-        // So many samples that take so many ticks each.
-        let mut runs = util::try_vec((to - from).min(64 << 20) as usize)?;
-        let count = source.read_at(&mut runs, from, &PATIENT).ok()?;
-        let (mut samples, mut length) = (0, 0);
-        for run in runs[..count].get(8..)?.as_chunks::<8>().0 {
-            let [count, each] = [0, 4].map(|at| u32::from_be_bytes([run[at], run[at + 1], run[at + 2], run[at + 3]]) as u64);
-            (samples, length) = (samples + count, length + count * each);
-        }
+        let (samples, length) = runs_of(source, track)?.iter().fold((0, 0), |(samples, length), (count, each)| (samples + count, length + count * each));
         // A track that begins later has a hole at the beginning of its list.
         let hole = inner(source, track, &[b"edts", b"elst"]).and_then(|(from, _)| {
             let [version, _, _, _, _, _, _, count] = bytes(source, from)?;
@@ -1754,7 +1805,7 @@ fn straighten(pixels: &mut [u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     use crate::stream::tests::Folder;
@@ -1926,14 +1977,14 @@ mod tests {
 
         // Exactly, unless somebody would rather have it fast and the film can do that.
         let piece = options(Preset::Mp4Compat, cut(6.5, 9.5));
-        assert_eq!(line(&piece, &plain), said(false, "-ss 6.500", &format!("-t 3.000 {anew}")));
+        assert_eq!(line(&piece, &plain), said(false, "-ss 6.500000", &format!("-t 3.000000 {anew}")));
         let fast = EncodeOptions { fast_copy: true, ..piece.clone() };
-        assert_eq!(line(&fast, &plain), said(true, "-ss 6.500", "-t 3.000 -map 0:V:0 -map 0:a:0 -c copy -avoid_negative_ts make_zero -movflags +faststart -f mp4"));
-        assert_eq!(line(&fast, &hevc), said(false, "-ss 6.500", &format!("-t 3.000 {anew}")));
+        assert_eq!(line(&fast, &plain), said(true, "-ss 6.500000", "-t 3.000000 -map 0:V:0 -map 0:a:0 -c copy -avoid_negative_ts make_zero -movflags +faststart -f mp4"));
+        assert_eq!(line(&fast, &hevc), said(false, "-ss 6.500000", &format!("-t 3.000000 {anew}")));
         let stream = ProbeInfo::of(&Movie { format: "MPEG-TS".into(), ..film("H.264", 8, "AAC") }, "a.ts");
         assert!(stream.can_remux_mp4 && !stream.can_fast_copy && stream.needs_coarse_seek);
-        assert_eq!(line(&piece, &stream), said(false, "-ss 2.500", &format!("-ss 4.000 -t 3.000 {anew}")));
-        assert_eq!(line(&options(Preset::Mp4Compat, cut(3.0, None)), &stream), said(false, "", &format!("-ss 3.000 {anew}")));
+        assert_eq!(line(&piece, &stream), said(false, "-ss 2.500000", &format!("-ss 4.000000 -t 3.000000 {anew}")));
+        assert_eq!(line(&options(Preset::Mp4Compat, cut(3.0, None)), &stream), said(false, "", &format!("-ss 3.000000 {anew}")));
         assert_eq!(line(&fast, &stream), line(&piece, &stream));
         // The window does not show how large it may be as long as it is to be fast.
         assert!(line(&EncodeOptions { max_height: MaxHeight::P720, ..fast.clone() }, &plain).0);
@@ -1941,7 +1992,7 @@ mod tests {
         // If nothing was found that way, everything is read from the beginning. And there may be no sound in this piece.
         let plan = Plan::new(&piece, &stream).unwrap();
         let (near, far) = (Way::default(), Way { from_beginning: true, ..Default::default() });
-        assert_eq!((plan.is_guess(near), plan.is_guess(far), plan.words(far)), (true, false, Words { before: vec![], after: format!("-ss 6.500 -t 3.000 {anew}").split(' ').map(String::from).collect() }));
+        assert_eq!((plan.is_guess(near), plan.is_guess(far), plan.words(far)), (true, false, Words { before: vec![], after: format!("-ss 6.500000 -t 3.000000 {anew}").split(' ').map(String::from).collect() }));
         assert!(!Plan::new(&piece, &plain).unwrap().is_guess(near));
         let silent = plan.words(Way { is_silent: true, ..far }).after.join(" ");
         assert!(silent.contains(" -an ") && !silent.contains("0:a:0") && !silent.contains("aac"), "{silent}");
@@ -1985,11 +2036,21 @@ mod tests {
             (Some(240.0), MaxFps::Original, None),
             (None, MaxFps::F30, Some("fps=min(source_fps\\,30),")),
         ] {
-            let info = ProbeInfo { rate, ..plain.clone() };
+            let info = ProbeInfo { rate, is_steady: true, ..plain.clone() };
             let film = EncodeOptions { max_fps, ..options(Preset::Mp4Compat, None) };
             assert_eq!(line(&film, &info).0, filter.is_none(), "{rate:?} {max_fps:?}");
-            let anew = line(&EncodeOptions { quality: Quality::Small, ..film }, &info).2;
+            let anew = line(&EncodeOptions { quality: Quality::Small, ..film.clone() }, &info).2;
             assert_eq!((anew.contains("fps="), anew.contains(filter.unwrap_or("-vf scale"))), (filter.is_some(), true), "{anew}");
+            // The average says nothing about how many there are in one place.
+            let (copies, _, anew) = line(&film, &ProbeInfo { is_steady: false, ..info });
+            let thins = anew.contains("-vf select='isnan(prev_selected_t)+gt(") && anew.contains(" -fps_mode vfr -enc_time_base 1/90000 ");
+            assert_eq!((copies, thins, anew.contains("fps=")), (max_fps == MaxFps::Original, max_fps != MaxFps::Original, false), "{anew}");
+        }
+
+        // The picture at 32/30 seconds is still there, and what is a little less than 2.3 does not become less.
+        for (start, end, before, after) in [(32.0 / 30.0, 59.0 / 30.0, "-ss 1.066666", "-t 0.900000 "), (2.3, 4.6, "-ss 2.300000", "-t 2.300000 "), (1.0666667, 2.0, "-ss 1.066666", "-t 0.933333 ")] {
+            let (_, own_before, own_after) = line(&options(Preset::Mp4Compat, cut(start, end)), &plain);
+            assert!(own_before == before && own_after.starts_with(after), "{own_before} {own_after}");
         }
 
         // Without its sound, a film is copied whatever that sound was.
@@ -1997,7 +2058,7 @@ mod tests {
         let mute = |options: &EncodeOptions| EncodeOptions { mute: true, ..options.clone() };
         let whole = options(Preset::Mp4Compat, None);
         assert_eq!(line(&mute(&whole), &odd), said(true, "", "-map 0:V:0 -c copy -an -movflags +faststart -f mp4"));
-        assert_eq!(line(&mute(&fast), &odd), said(true, "-ss 6.500", "-t 3.000 -map 0:V:0 -c copy -avoid_negative_ts make_zero -an -movflags +faststart -f mp4"));
+        assert_eq!(line(&mute(&fast), &odd), said(true, "-ss 6.500000", "-t 3.000000 -map 0:V:0 -c copy -avoid_negative_ts make_zero -an -movflags +faststart -f mp4"));
         assert!(!line(&whole, &odd).0 && !line(&mute(&fast), &stream).0 && !line(&mute(&whole), &hevc).0);
         assert!(line(&mute(&whole), &hevc).2.contains(" -an ") && !line(&mute(&whole), &hevc).2.contains("aac"));
         // Whoever wants less sound does not lose anything of the pictures. The usual bitrate changes nothing.
@@ -2007,15 +2068,15 @@ mod tests {
         assert!(line(&EncodeOptions { audio_bitrate: AudioBitrate::K128, ..fast.clone() }, &loud).2.contains("-c copy "));
 
         // Sound that is copied out of a film is looked for behind the original.
-        assert_eq!(line(&options(Preset::AudioM4a, cut(6.5, 9.5)), &plain), said(true, "", "-ss 6.500 -t 3.000 -map 0:a:0 -vn -c:a copy -movflags +faststart -f ipod"));
-        assert_eq!(line(&options(Preset::AudioMp3, cut(6.5, 9.5)), &plain), said(false, "-ss 6.500", "-t 3.000 -map 0:a:0 -vn -c:a libmp3lame -b:a 192k -id3v2_version 3 -f mp3"));
+        assert_eq!(line(&options(Preset::AudioM4a, cut(6.5, 9.5)), &plain), said(true, "", "-ss 6.500000 -t 3.000000 -map 0:a:0 -vn -c:a copy -movflags +faststart -f ipod"));
+        assert_eq!(line(&options(Preset::AudioMp3, cut(6.5, 9.5)), &plain), said(false, "-ss 6.500000", "-t 3.000000 -map 0:a:0 -vn -c:a libmp3lame -b:a 192k -id3v2_version 3 -f mp3"));
         let loud = ProbeInfo { channels: Some(6), samples: Some(96_000), ..hevc.clone() };
         assert!(line(&options(Preset::Mp4Compat, None), &loud).2.contains("-b:a 192k -ac 2 -ar 48000"));
 
         let music = |codec: &str, bits, rate| ProbeInfo { kind: Some(MediaKind::Audio), duration: Some(100.0), audio_codec: Some(codec.into()), audio_bits: bits, audio_bitrate: rate, is_wav: codec == "PCM", ..Default::default() };
         let flac = line(&options(Preset::AudioFlac, cut(6.5, 9.5)), &music("FLAC", Some(24), None));
-        assert_eq!(flac, said(false, "-ss 6.500", "-t 3.000 -map 0:a:0 -vn -c:a flac -sample_fmt s32 -f flac"));
-        assert_eq!(line(&options(Preset::AudioWav, cut(6.5, 9.5)), &music("PCM", Some(24), None)), said(false, "-ss 6.500", "-t 3.000 -map 0:a:0 -vn -c:a pcm_s24le -rf64 auto -f wav"));
+        assert_eq!(flac, said(false, "-ss 6.500000", "-t 3.000000 -map 0:a:0 -vn -c:a flac -sample_fmt s32 -f flac"));
+        assert_eq!(line(&options(Preset::AudioWav, cut(6.5, 9.5)), &music("PCM", Some(24), None)), said(false, "-ss 6.500000", "-t 3.000000 -map 0:a:0 -vn -c:a pcm_s24le -rf64 auto -f wav"));
         assert_eq!(line(&options(Preset::AudioWav, None), &music("PCM", Some(24), None)), said(true, "", "-map 0:a:0 -vn -c:a copy -rf64 auto -f wav"));
         let fine = line(&options(Preset::AudioFlac, None), &music("PCM", Some(32), None)).2;
         assert!(fine.contains("-c:a flac -strict -2 -sample_fmt s32 -bits_per_raw_sample 32 -f flac"), "{fine}");
@@ -2078,9 +2139,9 @@ mod tests {
             (before.join(" "), filter)
         };
         let (before, filter) = moving(cut(10.0, 15.0), &long);
-        assert!(before == "-ss 10.000 -t 5.000" && filter.starts_with("fps=15,scale=") && filter.contains("min(iw*sar,480)"), "{before} {filter}");
+        assert!(before == "-ss 10.000000 -t 5.000000" && filter.starts_with("fps=15,scale=") && filter.contains("min(iw*sar,480)"), "{before} {filter}");
         let (before, filter) = moving(cut(10.0, 15.0), &ProbeInfo { needs_coarse_seek: true, ..long.clone() });
-        assert!(before == "-ss 6.000 -t 9.000" && filter.starts_with("trim=start=4.000:end=9.000,setpts=PTS-STARTPTS,fps=15,"), "{before} {filter}");
+        assert!(before == "-ss 6.000000 -t 9.000000" && filter.starts_with("trim=start=4.000000:end=9.000000,setpts=PTS-STARTPTS,fps=15,"), "{before} {filter}");
         assert!(!moving(cut(0.0, 5.0), &ProbeInfo { rate: Some(10.0), ..long }).1.contains("fps="));
     }
 
@@ -2580,6 +2641,94 @@ mod tests {
             work.make(false, &mut |_| {}).unwrap();
             let rate = info(&tool, &work.partial.path).rate.unwrap();
             assert!((rate - expected).abs() < 0.1, "{rate}");
+        }
+    }
+
+    /// A film whose pictures say in black and white which one they are, counted from zero before `rest` leaves out any of them. It has sound.
+    pub fn numbered(tool: &Path, folder: &Folder, name: &str, rate: &str, seconds: u32, rest: &str) -> Option<PathBuf> {
+        let pictures = format!("color=black:s=160x64:r={rate}:d={seconds},format=gray,geq=lum='if(mod(floor(N/pow(2,floor(X/16))),2),235,16)'");
+        make(tool, folder, name, &format!("-f lavfi -i {pictures} -f lavfi -i sine=d={seconds} -pix_fmt yuv420p -c:a aac {rest}"))
+    }
+
+    /// Which pictures of such a film there are in another one that was made out of it.
+    pub fn numbers(tool: &Path, path: &Path) -> Vec<u32> {
+        let how = ["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"];
+        let pixels = Command::new(tool).args(["-loglevel", "error", "-i"]).arg(path).args(how).output().unwrap().stdout;
+        pixels.chunks(160 * 64).map(|picture| (0..10).filter(|bit| picture[32 * 160 + bit * 16 + 8] > 128).map(|bit| 1 << bit).sum()).collect()
+    }
+
+    /// When they are shown, in seconds.
+    fn times(tool: &Path, path: &Path) -> Vec<f64> {
+        let how = ["-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base", "1/90000", "-f", "framecrc", "pipe:1"];
+        let said = Command::new(tool).args(["-loglevel", "error", "-i"]).arg(path).args(how).output().unwrap().stdout;
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.contains("#tb 0: 1/90000"), "{said}");
+        said.lines().filter(|line| !line.starts_with('#')).map(|line| line.split(',').nth(2).unwrap().trim().parse::<f64>().unwrap() / 90_000.0).collect()
+    }
+
+    /// Sixty pictures in the first second and ten in each of the four after it, which are twenty on average.
+    const UNSTEADY: &str = "-vf select='lt(n,60)+not(mod(n,6))' -fps_mode vfr -c:v libx264 -bf 0";
+
+    #[test]
+    fn a_fast_part_of_a_film_has_no_more_pictures_than_somebody_wants() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-unsteady");
+        // The filter comes behind the one that draws the numbers.
+        let source = format!("color=black:s=160x64:r=60:d=5,format=gray,geq=lum='if(mod(floor(N/pow(2,floor(X/16))),2),235,16)',{}", UNSTEADY.trim_start_matches("-vf "));
+        let mp4 = make(&tool, &folder, "a.mp4", &format!("-f lavfi -i {}", source.replacen(" -fps_mode", " -pix_fmt yuv420p -fps_mode", 1))).unwrap();
+        let mkv = make(&tool, &folder, "b.mkv", &format!("-i {} -c copy", mp4.display())).unwrap();
+        let all: Vec<u32> = (0..60).chain((60..300).step_by(6)).collect();
+        assert_eq!(numbers(&tool, &mp4), all);
+        assert!(info(&tool, &mp4).rate.is_some_and(|rate| rate < 24.0) && [&mp4, &mkv].iter().all(|film| !info(&tool, film).is_steady));
+
+        let has_hevc = make(&tool, &folder, "try.mp4", "-f lavfi -i testsrc2=s=64x64:r=5:d=1 -c:v libx265").is_some();
+        for source in [&mp4, &mkv] {
+            for codec in [VideoCodec::H264, VideoCodec::Hevc].into_iter().filter(|codec| has_hevc || *codec == VideoCodec::H264) {
+                for trim in [cut(0.0, 1.0), None] {
+                    let done = convert(&tool, source, &EncodeOptions { codec, trim, max_fps: MaxFps::F24, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+                    let (made, times) = (numbers(&tool, &done.path), times(&tool, &done.path));
+                    let what = format!("{} {codec:?} {trim:?}: {made:?} {times:?}", source.display());
+                    // As many as there may be, from the first one to the end of that second.
+                    let fast = made.iter().filter(|number| **number < 60).count();
+                    assert!(!done.was_copied && fast == 24 && made[0] == 0 && made[23] >= 57, "{what}");
+                    // The slow part keeps every picture, and none is there twice.
+                    let slow: Vec<u32> = if trim.is_some() { Vec::new() } else { (60..300).step_by(6).collect() };
+                    assert_eq!(made[24..], slow, "{what}");
+                    // Each is shown when it was shown before.
+                    assert!(times.len() == made.len() && times.iter().zip(&made).all(|(time, number)| (time - *number as f64 / 60.0).abs() < 0.0015), "{what}");
+                }
+            }
+        }
+        // Whoever does not want fewer of them gets all of them as they are.
+        let done = convert(&tool, &mp4, &EncodeOptions::new(Preset::Mp4Compat)).unwrap();
+        assert!(done.was_copied && numbers(&tool, &done.path) == all);
+    }
+
+    #[test]
+    fn only_steady_films_are_called_steady() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-steady");
+        let film = |name: &str, how: &str| make(&tool, &folder, name, &format!("-f lavfi -i testsrc2=s=160x120:d=3:r={how} -pix_fmt yuv420p")).unwrap();
+        for (name, how, is_steady) in [
+            ("slow.mp4", "10 -c:v libx264", true),
+            ("ntsc.mov", "30000/1001 -c:v libx264 -bf 3", true),
+            // 33 and 34 milliseconds in turn.
+            ("rounded.mp4", "30 -c:v libx264 -video_track_timescale 1000", true),
+            ("old.avi", "25 -c:v mpeg4", true),
+            ("pieces.mp4", "30 -c:v libx264 -movflags +frag_keyframe+empty_moov", false),
+            ("a.mkv", "30 -c:v libx264", false),
+        ] {
+            assert_eq!(info(&tool, &film(name, how)).is_steady, is_steady, "{name}");
+        }
+        for (name, max_fps, was_copied) in [("slow.mp4", MaxFps::F24, true), ("rounded.mp4", MaxFps::F30, true), ("rounded.mp4", MaxFps::F24, false), ("a.mkv", MaxFps::Original, true)] {
+            let done = convert(&tool, &folder.0.join(name), &EncodeOptions { max_fps, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+            assert_eq!(done.was_copied, was_copied, "{name} {max_fps:?}");
+        }
+        // Nobody can be sure about these, so they are made anew, but they do not lose anything although their times are rounded.
+        for (name, rate, max_fps, count) in [("film.mkv", "24000/1001", MaxFps::F24, 72), ("fast.mkv", "60", MaxFps::F60, 180)] {
+            let source = numbered(&tool, &folder, name, rate, 3, "-c:v libx264").unwrap();
+            let done = convert(&tool, &source, &EncodeOptions { max_fps, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+            assert_eq!((done.was_copied, numbers(&tool, &done.path)), (false, (0..count).collect()), "{name}");
         }
     }
 
