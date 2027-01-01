@@ -163,8 +163,18 @@ impl KeyChord {
     }
 
     fn write(self, name: &str) -> String {
-        let held = [(self.ctrl, "Ctrl+"), (self.shift, "Shift+"), (self.alt, "Alt+")];
-        held.iter().filter(|(is_held, _)| *is_held).map(|(_, name)| *name).chain([name]).collect()
+        let mut out = String::with_capacity(16);
+        if self.ctrl {
+            out.push_str("Ctrl+");
+        }
+        if self.shift {
+            out.push_str("Shift+");
+        }
+        if self.alt {
+            out.push_str("Alt+");
+        }
+        out.push_str(name);
+        out
     }
 
     /// For menus, tooltips and the settings: "Ctrl+G", "←".

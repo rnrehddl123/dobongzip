@@ -599,6 +599,7 @@ impl From<char> for Sign {
 }
 
 /// One of the tools that a film is cut with.
+#[derive(Clone, Copy)]
 struct EditTool {
     command: u32,
     sign: Sign,
@@ -606,6 +607,22 @@ struct EditTool {
     /// The action whose key is shown in the tooltip.
     action: Option<PlayerAction>,
     is_enabled: bool,
+}
+
+/// The three groups of tools for cutting, kept on the stack so drawing them needs no heap allocation.
+struct EditGroups {
+    items: [EditTool; 7],
+    len: usize,
+}
+
+impl EditGroups {
+    fn groups(&self) -> [&[EditTool]; 3] {
+        [&self.items[..2], &self.items[2..5], &self.items[5..self.len]]
+    }
+
+    fn all(&self) -> &[EditTool] {
+        &self.items[..self.len]
+    }
 }
 
 // ---- the page ----
@@ -2940,44 +2957,48 @@ impl Player {
     }
 
     /// What there is to cut a film with, in groups.
-    fn edit_entries(&self) -> Vec<Vec<EditTool>> {
+    fn edit_entries(&self) -> EditGroups {
         let (is_open, is_marked) = (self.is_open(), self.is_marked());
         let [back, next] = self.little_labels();
         let tool = |command, sign, label, action, is_enabled| EditTool { command, sign, label, action, is_enabled };
-        let mut last = vec![tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), None, self.can_convert())];
-        if !self.is_song() {
-            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), None, self.can_crop()));
-        }
-        vec![
-            vec![
+        let convert = tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), None, self.can_convert());
+        let (sixth, seventh, len) = if self.is_song() {
+            (convert, convert, 6)
+        } else {
+            (tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), None, self.can_crop()), convert, 7)
+        };
+        EditGroups {
+            items: [
                 tool(command::FRAME_BACK, icon::CHEVRON_LEFT.into(), back, Some(PlayerAction::FrameBack), is_open),
                 tool(command::FRAME_NEXT, icon::CHEVRON.into(), next, Some(PlayerAction::FrameNext), is_open),
-            ],
-            vec![
                 tool(command::MARK_START, Sign::Text("["), tr("구간 시작", "Start"), Some(PlayerAction::MarkStart), is_open),
                 tool(command::MARK_END, Sign::Text("]"), tr("구간 끝", "End"), Some(PlayerAction::MarkEnd), is_open),
                 tool(command::CLEAR_TRIM, icon::REMOVE.into(), tr("구간 지우기", "Clear"), Some(PlayerAction::ClearMarks), is_marked),
+                sixth,
+                seventh,
             ],
-            last,
-        ]
+            len,
+        }
     }
 
     /// They stay while somebody clicks on one after the other, which a menu would not. Without enough room, there are only signs.
+    #[inline(never)]
     fn edit_tools(&mut self, ui: &mut Ui, area: Rect) {
         const S: f32 = 32.0;
         const GAP: f32 = 11.0;
         let (c, t) = (ui.c, ui.t);
-        let groups = self.edit_entries();
-        let count: usize = groups.iter().map(Vec::len).sum();
+        let entries = self.edit_entries();
+        let groups = entries.groups();
+        let count = entries.len;
         let around = 8.0 + GAP * (groups.len() - 1) as f32;
-        let labels: f32 = groups.iter().flatten().map(|tool| (c.text_width(tool.label, SMALL) + 12.0).ceil()).sum();
+        let labels: f32 = entries.all().iter().map(|tool| (c.text_width(tool.label, SMALL) + 12.0).ceil()).sum();
         let small = S * count as f32 + around;
         let has_labels = small + labels <= area.w - 24.0;
         let bar = area.center(if has_labels { small + labels } else { small }, area.h);
         chrome::tool_card(ui, bar);
         let mut row = bar.inset(4.0);
         let mut chosen = None;
-        for (i, group) in groups.iter().enumerate() {
+        for (i, group) in groups.into_iter().enumerate() {
             if i > 0 {
                 chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
             }
@@ -3135,9 +3156,12 @@ impl Player {
             let part = ((ui.s.input.mouse.0 - line.x) / line.w).clamp(0.0, 1.0);
             self.set_volume(ui, (part * 100.0).round() as i32);
         }
-        let arrows = self.keys_for("", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]);
-        let keys = if arrows == "↑↓" { arrows } else { self.keys_for(" · ", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]) };
-        ui.tip(id("volume"), area, touch.hovered, &with_key(&trf!("소리 {}%", "Volume {}%", self.volume), &keys));
+        let tip = touch.hovered.then(|| {
+            let arrows = self.keys_for("", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]);
+            let keys = if arrows == "↑↓" { arrows } else { self.keys_for(" · ", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]) };
+            with_key(&trf!("소리 {}%", "Volume {}%", self.volume), &keys)
+        });
+        ui.tip(id("volume"), area, touch.hovered, tip.as_deref().unwrap_or(""));
         let wide = ui.glide(id("volume"), (touch.hovered || touch.held) as u8 as f32, 0.16);
         let (at, ink) = if self.is_muted { (0.0, t.dim) } else { (self.volume as f32 / 100.0, t.accent) };
         let track = Rect { y: line.cy() - 1.5, h: 3.0, ..line };
@@ -4699,11 +4723,11 @@ mod tests {
 
     /// Where one of the tools for cutting is, which are all as wide as their signs in a window like these.
     fn tool_at(stage: &Stage, size: (f32, f32), command: u32) -> (f32, f32) {
-        let groups = stage.player.edit_entries();
-        let count: usize = groups.iter().map(Vec::len).sum();
-        let mut x = (size.0 - 32.0 * count as f32 - 8.0 - 11.0 * (groups.len() - 1) as f32) / 2.0 + 4.0;
+        let entries = stage.player.edit_entries();
+        let groups = entries.groups();
+        let mut x = (size.0 - 32.0 * entries.len as f32 - 8.0 - 11.0 * (groups.len() - 1) as f32) / 2.0 + 4.0;
         let foot = if stage.player.is_song() { Deck::FOOT } else { 22.0 + 44.0 };
-        for group in &groups {
+        for group in groups {
             for tool in group {
                 if tool.command == command {
                     return (x + 16.0, size.1 - foot - 6.0 - 20.0);
@@ -4849,7 +4873,7 @@ mod tests {
             let said = stage.toast().to_string();
             click(&mut stage, command::CLEAR_TRIM);
             assert_eq!(stage.toast(), said);
-            assert_eq!(stage.player.edit_entries().iter().flatten().any(|tool| tool.command == command::CROP), !is_song);
+            assert_eq!(stage.player.edit_entries().all().iter().any(|tool| tool.command == command::CROP), !is_song);
             if !is_song {
                 click(&mut stage, command::CROP);
                 assert!(stage.player.is_cropping());
@@ -5290,7 +5314,7 @@ mod tests {
             }
             mark_at(&mut stage, 0.5, VK_OEM_4);
             mark_at(&mut stage, 1.5, VK_OEM_6);
-            assert!(stage.player.edit_entries().iter().flatten().any(|tool| tool.command == command::CLEAR_TRIM && tool.is_enabled));
+            assert!(stage.player.edit_entries().all().iter().any(|tool| tool.command == command::CLEAR_TRIM && tool.is_enabled));
             // It does not go on because of that if it stands still already.
             send(&mut stage, command::CONVERT);
             assert!(stage.player.playback.is_paused());
