@@ -26,7 +26,9 @@ use crate::crop::{self, Aspect, CropFormat, CropSession, Grip, Target};
 use crate::deck::Deck;
 use crate::decode::ImagingThread;
 use crate::facts::{self, Facts};
-use crate::factsview::{self, FactsView};
+#[cfg(test)]
+use crate::factsview;
+use crate::factsview::FactsView;
 use crate::flip::{self, Flip, Scene};
 use crate::gfx::{Align, Canvas, Color, Image, Pixels, Rect};
 use crate::loader::{Detail, Loader, Picture, Preview};

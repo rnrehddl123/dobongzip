@@ -128,24 +128,44 @@ impl<'a> Drawing<'a> {
         }
         let area = Area { left: self.area.left + first.0, top: self.area.top + first.1, width: last.0 - first.0 + 1, height: last.1 - first.1 + 1 };
         let inner = Area { left: first.0, top: first.1, ..area };
-        let pixels: Vec<(u8, bool)> = inner.rows(self.area.width).zip(area.rows(width)).flat_map(|(own, row)| self.pixels[own].iter().zip(&under[row])).map(|(pixel, under)| (*pixel, is_new(*pixel, *under))).collect();
+        let mut buf = Vec::with_capacity(area.width * area.height);
+        let (mut has_below, mut is_used) = (false, [false; 256]);
+        for (own, row) in inner.rows(self.area.width).zip(area.rows(width)) {
+            for (&pixel, &below) in self.pixels[own].iter().zip(&under[row]) {
+                buf.push(pixel);
+                let color = palette[pixel as usize];
+                if color == BELOW {
+                    has_below = true;
+                } else if color != below {
+                    is_used[pixel as usize] = true;
+                }
+            }
+        }
 
         let count = self.colors.len() / 3;
         let own_colors = if self.has_own_colors { self.colors } else { &[] };
         // All numbers have to fit into the first code.
         let bits = |most: usize| most.next_power_of_two().trailing_zeros().max(2);
         // Without leaving out anything in between. That is larger most of the time, but not if every other pixel is another one.
-        let whole = pixels.iter().all(|(pixel, _)| palette[*pixel as usize] != BELOW).then(|| {
-            let pixels: Vec<u8> = pixels.iter().map(|(pixel, _)| *pixel).collect();
-            write([about, low, high, hidden], area, own_colors, bits(count), &pixels)
-        });
-        let mut is_used = [false; 256];
-        pixels.iter().filter(|(_, is_new)| *is_new).for_each(|(pixel, _)| is_used[*pixel as usize] = true);
+        let whole = (!has_below).then(|| write([about, low, high, hidden], area, own_colors, bits(count), &buf));
         let free = self.hidden.map(usize::from).or_else(|| (0..count).find(|at| !is_used[*at])).or((count < 256).then_some(count));
         let sparse = free.map(|free| {
-            let pixels: Vec<u8> = pixels.iter().map(|(pixel, is_new)| if *is_new { *pixel } else { free as u8 }).collect();
-            let more = if self.hidden.is_none() && free == count { [self.colors, &vec![0; self.colors.len()]].concat() } else { Vec::new() };
-            write([about | 1, low, high, free as u8], area, if more.is_empty() { own_colors } else { &more }, bits(count.max(free + 1)), &pixels)
+            let mut at = 0;
+            for row in area.rows(width) {
+                for &below in &under[row] {
+                    if !is_new(buf[at], below) {
+                        buf[at] = free as u8;
+                    }
+                    at += 1;
+                }
+            }
+            let mut more = Vec::new();
+            if self.hidden.is_none() && free == count {
+                more.reserve_exact(self.colors.len() * 2);
+                more.extend_from_slice(self.colors);
+                more.resize(self.colors.len() * 2, 0);
+            }
+            write([about | 1, low, high, free as u8], area, if more.is_empty() { own_colors } else { &more }, bits(count.max(free + 1)), &buf)
         });
         // One of them is always there: if something cannot be seen, there is a color for that.
         whole.into_iter().chain(sparse).min_by_key(Vec::len).unwrap_or_default()
@@ -173,7 +193,7 @@ fn pack(pixels: &[u8], bits: u32, target: &mut Vec<u8>) {
     const PLACES: usize = CODES * 2;
     const FREE: u32 = u32::MAX;
     let (clear, mut width) = (1u32 << bits, bits + 1);
-    let (mut packed, mut waiting, mut held) = (Vec::new(), 0u32, 0);
+    let (mut packed, mut waiting, mut held) = (Vec::with_capacity((pixels.len() / 2).max(64)), 0u32, 0);
     let mut put = |code: u32, width: u32| {
         waiting |= code << held;
         held += width;
@@ -239,8 +259,8 @@ fn unpack(data: &[u8], count: usize) -> Option<Vec<u8>> {
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(count).ok()?;
     // Each code stands for pixels that are there already: where they begin, and how many they are.
-    let (mut known, mut next, mut width) = (vec![(0, 0); CODES], clear + 2, *bits as u32 + 1);
-    let mut last: Option<(usize, usize)> = None;
+    let (mut known, mut next, mut width) = (vec![(0u32, 0u32); CODES], clear + 2, *bits as u32 + 1);
+    let mut last: Option<(u32, u32)> = None;
     let (mut waiting, mut held, mut bytes) = (0u32, 0, packed.iter());
     while pixels.len() < count {
         while held < width {
@@ -268,7 +288,7 @@ fn unpack(data: &[u8], count: usize) -> Option<Vec<u8>> {
             pixels.push(code as u8);
             1
         } else if code < next {
-            let (start, length) = known[code];
+            let (start, length) = (known[code].0 as usize, known[code].1 as usize);
             // Some decoders let pictures have too much, and some do not even look at it.
             let length = length.min(count - place);
             // It may end with its own first pixel.
@@ -281,7 +301,7 @@ fn unpack(data: &[u8], count: usize) -> Option<Vec<u8>> {
         } else {
             return None;
         };
-        last = Some((place, length));
+        last = Some((place as u32, length as u32));
     }
     Some(pixels)
 }

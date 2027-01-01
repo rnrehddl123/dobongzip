@@ -11,6 +11,7 @@
 //!   everything that does not, see [`overlap`].
 
 use std::fmt;
+use std::marker::PhantomData;
 
 use dz_engine::lang::{tr, Text};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -209,10 +210,28 @@ pub struct Spec {
     pub habit: Habit,
 }
 
+impl Spec {
+    pub fn label(&self) -> &'static str {
+        self.label.get()
+    }
+
+    pub fn usual(&self) -> &'static [KeyChord] {
+        self.keys
+    }
+}
+
+/// One scope without generics, so the settings and the binding logic are only compiled once.
+#[derive(Clone, Copy)]
+pub struct Scope {
+    pub name: &'static str,
+    pub specs: &'static [Spec],
+}
+
 pub trait Action: Copy + PartialEq + fmt::Debug + 'static {
     const SCOPE: &'static str;
     const ALL: &'static [Self];
     const SPECS: &'static [Spec];
+    const INFO: Scope = Scope { name: Self::SCOPE, specs: Self::SPECS };
 
     fn index(self) -> usize;
 
@@ -220,13 +239,9 @@ pub trait Action: Copy + PartialEq + fmt::Debug + 'static {
         &Self::SPECS[self.index()]
     }
 
-    fn label(self) -> &'static str {
-        self.spec().label.get()
-    }
-
     /// The keys that it has at first.
     fn usual(self) -> &'static [KeyChord] {
-        self.spec().keys
+        self.spec().usual()
     }
 }
 
@@ -353,9 +368,8 @@ actions! {
 
 /// Whether two actions of one scope could not both have these keys. An arrow that turns pages is the other arrow from right to left, so
 /// nothing that stays where it is can have either of them.
-fn overlap<A: Action>(one: A, key: KeyChord, other: A, its: KeyChord) -> bool {
-    let turns = |action: A| action.spec().habit == Habit::Turns;
-    key == its || turns(one) != turns(other) && key.mirrored() == its
+fn overlap_specs(one: &Spec, key: KeyChord, other: &Spec, its: KeyChord) -> bool {
+    key == its || (one.habit == Habit::Turns) != (other.habit == Habit::Turns) && key.mirrored() == its
 }
 
 // ---- who has which key ----
@@ -377,15 +391,6 @@ impl<A> Default for Now<A> {
     }
 }
 
-/// The keys of one scope.
-#[derive(Clone, Debug)]
-pub struct Bindings<A: Action> {
-    /// What somebody has changed. `None` stands for no key at all.
-    own: Vec<(A, Option<KeyChord>)>,
-    /// What follows from that, for every action.
-    keys: Vec<Vec<KeyChord>>,
-}
-
 /// An action that was left without any key on purpose.
 const NO_KEY: &str = "None";
 
@@ -394,91 +399,209 @@ fn read_entry(entry: &str) -> Option<(&str, &str)> {
     entry.split_once('=').map(|(name, key)| (name.trim(), key.trim())).filter(|(name, key)| !name.is_empty() && !key.is_empty())
 }
 
-fn action_called<A: Action>(name: &str) -> Option<A> {
-    let name = name.strip_prefix(A::SCOPE)?.strip_prefix('.')?;
-    A::ALL.iter().copied().find(|action| action.spec().name == name)
+fn index_called(scope: Scope, name: &str) -> Option<usize> {
+    let name = name.strip_prefix(scope.name)?.strip_prefix('.')?;
+    scope.specs.iter().position(|spec| spec.name == name)
+}
+
+/// Non-generic binding storage shared by [`Bindings`] and the settings UI so the implementation is only compiled once.
+#[derive(Clone, Debug)]
+pub struct Table {
+    /// What somebody has changed. `None` stands for no key at all.
+    own: Vec<(usize, Option<KeyChord>)>,
+    /// What follows from that, for every action.
+    keys: Vec<Vec<KeyChord>>,
+}
+
+impl Table {
+    #[inline(never)]
+    pub fn new(scope: Scope, source: &str) -> Table {
+        let mut own: Vec<(usize, Option<KeyChord>)> = Vec::new();
+        for (name, key) in source.split(';').filter_map(read_entry) {
+            let Some(at) = index_called(scope, name) else { continue };
+            let usual = scope.specs[at].keys;
+            let chord = KeyChord::parse(key).filter(|chord| chord.problem().is_none() && (*chord != ESCAPE || usual.contains(chord)));
+            if (chord.is_some() || key == NO_KEY) && chord != usual.first().copied() {
+                own.retain(|(other, _)| *other != at);
+                own.push((at, chord));
+            }
+        }
+        let mut table = Table { own, keys: Vec::new() };
+        table.share_out(scope);
+        table
+    }
+
+    #[inline(never)]
+    pub fn write(&self, scope: Scope, source: &str) -> String {
+        let is_strange = |entry: &&str| read_entry(entry).is_some_and(|(name, _)| index_called(scope, name).is_none());
+        let mut entries: Vec<String> = source.split(';').map(str::trim).filter(is_strange).map(str::to_string).collect();
+        entries.extend(self.own.iter().map(|(at, key)| format!("{}.{}={}", scope.name, scope.specs[*at].name, key.map_or(NO_KEY.to_string(), |key| key.to_string()))));
+        entries.sort();
+        entries.join(";")
+    }
+
+    #[inline(never)]
+    fn share_out(&mut self, scope: Scope) {
+        let mut taken: Vec<(usize, KeyChord)> = Vec::new();
+        let is_free = |taken: &[(usize, KeyChord)], at: usize, key: KeyChord| {
+            !taken.iter().any(|(other, its)| *other != at && overlap_specs(&scope.specs[at], key, &scope.specs[*other], *its))
+        };
+        for at in 0..scope.specs.len() {
+            // Only somebody who writes the line by hand can choose a key twice. The first action gets it.
+            if let Some(key) = self.own(at).flatten().filter(|key| is_free(&taken, at, *key)) {
+                taken.push((at, key));
+            }
+        }
+        self.keys = (0..scope.specs.len())
+            .map(|at| {
+                let first = match self.own(at) {
+                    Some(None) => return Vec::new(),
+                    Some(Some(key)) if taken.contains(&(at, key)) => Some(key),
+                    _ => None,
+                };
+                let usual = scope.specs[at].keys.iter().copied().skip(first.is_some() as usize);
+                let usual = usual.filter(|key| Some(*key) != first && is_free(&taken, at, *key));
+                first.into_iter().chain(usual).collect()
+            })
+            .collect();
+    }
+
+    fn own(&self, at: usize) -> Option<Option<KeyChord>> {
+        self.own.iter().find(|(other, _)| *other == at).map(|(_, key)| *key)
+    }
+
+    pub fn keys(&self, at: usize) -> &[KeyChord] {
+        &self.keys[at]
+    }
+
+    pub fn is_changed(&self, at: usize) -> bool {
+        self.own(at).is_some()
+    }
+
+    pub fn count_changed(&self) -> usize {
+        self.own.len()
+    }
+
+    #[inline(never)]
+    fn owner(&self, scope: Scope, key: &Key, is_reversed: bool, is_idle: impl Fn(usize) -> bool) -> Option<usize> {
+        let pressed = KeyChord::of(key);
+        let has = |at: usize, needs_shift: bool| {
+            let turns = is_reversed && scope.specs[at].habit == Habit::Turns;
+            let chord = if turns { pressed.mirrored() } else { pressed };
+            self.keys[at].contains(&KeyChord { shift: needs_shift, ..chord })
+        };
+        let awake = || (0..scope.specs.len()).filter(|at| !is_idle(*at));
+        let loosely = || awake().find(|at| pressed.shift && scope.specs[*at].habit != Habit::Alone && has(*at, false));
+        awake().find(|at| has(*at, pressed.shift)).or_else(loosely)
+    }
+
+    #[inline(never)]
+    fn take_key(&self, scope: Scope, ui: &mut Ui, at: usize, is_reversed: bool, has_button: bool, is_idle: impl Fn(usize) -> bool) -> Option<KeyChord> {
+        // As long as a syllable is unfinished, keys belong to the input method.
+        if ui.is_blocked() || !ui.s.input.composing.is_empty() {
+            return None;
+        }
+        let presses_button = |key: &Key| [VK_SPACE.0, VK_RETURN.0].contains(&key.code) && !key.ctrl && !key.alt;
+        let means_it = |key: &Key| !(has_button && presses_button(key)) && self.owner(scope, key, is_reversed, &is_idle) == Some(at);
+        let repeats = matches!(scope.specs[at].habit, Habit::Repeats | Habit::Turns);
+        let keys = &mut ui.s.input.keys;
+        let found = keys.iter().position(|key| means_it(key) && (repeats || !key.again)).map(|pos| KeyChord::of(&keys.remove(pos)));
+        // Also while it is held down, or the keyboard would wander off to the next button.
+        keys.retain(|key| key.code != VK_TAB.0 || !means_it(key));
+        found
+    }
+
+    #[inline(never)]
+    pub fn hint_in(&self, scope: Scope, at: usize, is_reversed: bool) -> String {
+        let turns = is_reversed && scope.specs[at].habit == Habit::Turns;
+        self.keys[at].first().map_or(String::new(), |key| if turns { key.mirrored() } else { *key }.hint())
+    }
+
+    #[inline(never)]
+    pub fn conflicts(&self, scope: Scope, at: usize, key: KeyChord) -> Vec<usize> {
+        (0..scope.specs.len())
+            .filter(|other| *other != at && self.keys[*other].iter().any(|its| overlap_specs(&scope.specs[at], key, &scope.specs[*other], *its)))
+            .collect()
+    }
+
+    #[inline(never)]
+    pub fn assign(&mut self, scope: Scope, at: usize, key: KeyChord) {
+        let mut free = self.keys[at].first().copied();
+        let mut losers = self.conflicts(scope, at, key);
+        losers.retain(|other| self.keys[*other].first().is_some_and(|its| overlap_specs(&scope.specs[at], key, &scope.specs[*other], *its)));
+        // Whoever had exactly this key comes before the one that only had the opposite arrow.
+        losers.sort_by_key(|other| self.keys[*other].first() != Some(&key));
+        self.put(scope, at, Some(key));
+        for other in losers {
+            let instead = free.take_if(|free| self.conflicts(scope, other, *free).is_empty());
+            // Whoever has nothing of his own gets back what was there at first as soon as that is free again.
+            if instead.is_some() || self.is_changed(other) {
+                self.put(scope, other, instead);
+            }
+        }
+    }
+
+    pub fn unbind(&mut self, scope: Scope, at: usize) {
+        self.put(scope, at, None);
+    }
+
+    #[inline(never)]
+    fn put(&mut self, scope: Scope, at: usize, key: Option<KeyChord>) {
+        self.own.retain(|(other, _)| *other != at);
+        if key != scope.specs[at].keys.first().copied() {
+            self.own.push((at, key));
+        }
+        self.share_out(scope);
+    }
+
+    pub fn reset(&mut self, scope: Scope) {
+        self.own.clear();
+        self.share_out(scope);
+    }
+}
+
+/// The keys of one scope.
+#[derive(Clone, Debug)]
+pub struct Bindings<A: Action> {
+    table: Table,
+    _scope: PhantomData<A>,
 }
 
 impl<A: Action> Bindings<A> {
     /// Entries that make no sense leave their action as it is at first.
     pub fn new(source: &str) -> Bindings<A> {
-        let mut own: Vec<(A, Option<KeyChord>)> = Vec::new();
-        for (name, key) in source.split(';').filter_map(read_entry) {
-            let Some(action) = action_called::<A>(name) else { continue };
-            let chord = KeyChord::parse(key).filter(|chord| chord.problem().is_none() && (*chord != ESCAPE || action.usual().contains(chord)));
-            if (chord.is_some() || key == NO_KEY) && chord != action.usual().first().copied() {
-                own.retain(|(other, _)| *other != action);
-                own.push((action, chord));
-            }
-        }
-        let mut bindings = Bindings { own, keys: Vec::new() };
-        bindings.share_out();
-        bindings
+        Bindings { table: Table::new(A::INFO, source), _scope: PhantomData }
     }
 
     /// All of it for the setting, with what `source` says about other scopes and about actions of later versions.
+    #[cfg(test)]
     pub fn write(&self, source: &str) -> String {
-        let is_strange = |entry: &&str| read_entry(entry).is_some_and(|(name, _)| action_called::<A>(name).is_none());
-        let mut entries: Vec<String> = source.split(';').map(str::trim).filter(is_strange).map(str::to_string).collect();
-        entries.extend(self.own.iter().map(|(action, key)| format!("{}.{}={}", A::SCOPE, action.spec().name, key.map_or(NO_KEY.to_string(), |key| key.to_string()))));
-        entries.sort();
-        entries.join(";")
-    }
-
-    /// What somebody has chosen comes before what was there at first.
-    fn share_out(&mut self) {
-        let mut taken: Vec<(A, KeyChord)> = Vec::new();
-        let is_free = |taken: &[(A, KeyChord)], action: A, key: KeyChord| !taken.iter().any(|(other, its)| *other != action && overlap(action, key, *other, *its));
-        for action in A::ALL {
-            // Only somebody who writes the line by hand can choose a key twice. The first action gets it.
-            if let Some(key) = self.own(*action).flatten().filter(|key| is_free(&taken, *action, *key)) {
-                taken.push((*action, key));
-            }
-        }
-        let keys = A::ALL.iter().map(|action| {
-            let first = match self.own(*action) {
-                Some(None) => return Vec::new(),
-                Some(Some(key)) if taken.contains(&(*action, key)) => Some(key),
-                _ => None,
-            };
-            let usual = action.usual().iter().copied().skip(first.is_some() as usize);
-            let usual = usual.filter(|key| Some(*key) != first && is_free(&taken, *action, *key));
-            first.into_iter().chain(usual).collect()
-        });
-        self.keys = keys.collect();
-    }
-
-    fn own(&self, action: A) -> Option<Option<KeyChord>> {
-        self.own.iter().find(|(other, _)| *other == action).map(|(_, key)| *key)
+        self.table.write(A::INFO, source)
     }
 
     /// All keys of an action, those that stand in menus first.
+    #[cfg(test)]
     pub fn keys(&self, action: A) -> &[KeyChord] {
-        &self.keys[action.index()]
+        self.table.keys(action.index())
     }
 
-    /// Whether somebody has changed anything, or this one action.
+    #[cfg(test)]
     pub fn is_any_changed(&self) -> bool {
-        !self.own.is_empty()
+        self.table.count_changed() > 0
     }
 
+    /// Whether somebody has changed this one action.
+    #[cfg(test)]
     pub fn is_changed(&self, action: A) -> bool {
-        self.own(action).is_some()
+        self.table.is_changed(action.index())
     }
 
     // ---- listening ----
 
     /// The action that a key means. One with exactly this key comes before one that does not care about Shift.
+    #[cfg(test)]
     fn owner(&self, key: &Key, now: &Now<A>) -> Option<A> {
-        let pressed = KeyChord::of(key);
-        let has = |action: A, needs_shift: bool| {
-            let turns = now.is_reversed && action.spec().habit == Habit::Turns;
-            let chord = if turns { pressed.mirrored() } else { pressed };
-            self.keys(action).contains(&KeyChord { shift: needs_shift, ..chord })
-        };
-        let awake = || A::ALL.iter().copied().filter(|action| !now.idle.contains(action));
-        let loosely = || awake().find(|action| pressed.shift && action.spec().habit != Habit::Alone && has(*action, false));
-        awake().find(|action| has(*action, pressed.shift)).or_else(loosely)
+        self.table.owner(A::INFO, key, now.is_reversed, |at| now.idle.contains(&A::ALL[at])).map(|at| A::ALL[at])
     }
 
     /// Whether somebody wants this to happen. Takes the key away, so that nobody else hears of it.
@@ -488,31 +611,19 @@ impl<A: Action> Bindings<A> {
 
     /// The same for whoever wants to know which of the keys it was.
     pub fn take_key(&self, ui: &mut Ui, action: A, now: Now<A>) -> Option<KeyChord> {
-        // As long as a syllable is unfinished, keys belong to the input method.
-        if ui.is_blocked() || !ui.s.input.composing.is_empty() {
-            return None;
-        }
-        let presses_button = |key: &Key| [VK_SPACE.0, VK_RETURN.0].contains(&key.code) && !key.ctrl && !key.alt;
-        let means_it = |key: &Key| !(now.has_button && presses_button(key)) && self.owner(key, &now) == Some(action);
-        let repeats = matches!(action.spec().habit, Habit::Repeats | Habit::Turns);
-        let keys = &mut ui.s.input.keys;
-        let found = keys.iter().position(|key| means_it(key) && (repeats || !key.again)).map(|at| KeyChord::of(&keys.remove(at)));
-        // Also while it is held down, or the keyboard would wander off to the next button.
-        keys.retain(|key| key.code != VK_TAB.0 || !means_it(key));
-        found
+        self.table.take_key(A::INFO, ui, action.index(), now.is_reversed, now.has_button, |at| now.idle.contains(&A::ALL[at]))
     }
 
     // ---- telling ----
 
     /// For menus. Empty if there is no key.
     pub fn hint(&self, action: A) -> String {
-        self.hint_in(action, false)
+        self.table.hint_in(A::INFO, action.index(), false)
     }
 
     /// The same in a book that may be read from right to left.
     pub fn hint_in(&self, action: A, is_reversed: bool) -> String {
-        let turns = is_reversed && action.spec().habit == Habit::Turns;
-        self.keys(action).first().map_or(String::new(), |key| if turns { key.mirrored() } else { *key }.hint())
+        self.table.hint_in(A::INFO, action.index(), is_reversed)
     }
 
     /// For tooltips: "Play (Space)", or only "Play" if there is no key.
@@ -523,45 +634,27 @@ impl<A: Action> Bindings<A> {
     // ---- changing ----
 
     /// Who would lose a key if this action got it.
+    #[cfg(test)]
     pub fn conflicts(&self, action: A, key: KeyChord) -> Vec<A> {
-        let has = |other: &A| *other != action && self.keys(*other).iter().any(|its| overlap(action, key, *other, *its));
-        A::ALL.iter().copied().filter(has).collect()
+        self.table.conflicts(A::INFO, action.index(), key).into_iter().map(|at| A::ALL[at]).collect()
     }
 
     /// Gives a key to an action. If it was the first key of another one, that gets the key which has become free, as far as it can have it.
     /// A spare key is simply gone there.
+    #[cfg(test)]
     pub fn assign(&mut self, action: A, key: KeyChord) {
-        let mut free = self.keys(action).first().copied();
-        let mut losers = self.conflicts(action, key);
-        losers.retain(|other| self.keys(*other).first().is_some_and(|its| overlap(action, key, *other, *its)));
-        // Whoever had exactly this key comes before the one that only had the opposite arrow.
-        losers.sort_by_key(|other| self.keys(*other).first() != Some(&key));
-        self.put(action, Some(key));
-        for other in losers {
-            let instead = free.take_if(|free| self.conflicts(other, *free).is_empty());
-            // Whoever has nothing of his own gets back what was there at first as soon as that is free again.
-            if instead.is_some() || self.is_changed(other) {
-                self.put(other, instead);
-            }
-        }
+        self.table.assign(A::INFO, action.index(), key);
     }
 
     /// Leaves an action without any key.
+    #[cfg(test)]
     pub fn unbind(&mut self, action: A) {
-        self.put(action, None);
+        self.table.unbind(A::INFO, action.index());
     }
 
-    fn put(&mut self, action: A, key: Option<KeyChord>) {
-        self.own.retain(|(other, _)| *other != action);
-        if key != action.usual().first().copied() {
-            self.own.push((action, key));
-        }
-        self.share_out();
-    }
-
+    #[cfg(test)]
     pub fn reset(&mut self) {
-        self.own.clear();
-        self.share_out();
+        self.table.reset(A::INFO);
     }
 }
 
@@ -584,16 +677,22 @@ pub enum Heard {
 
 /// What somebody has pressed who was asked for the new key of an action. `None` as long as only Ctrl, Shift or Alt are held down, and for
 /// what belongs to an input method.
-pub fn hear<A: Action>(keys: &[Key], action: A) -> Option<Heard> {
+#[inline(never)]
+pub fn hear_spec(keys: &[Key], spec: &Spec) -> Option<Heard> {
     let counts = |key: &&Key| !key.again && !is_modifier(key.code as u32) && key.code != VK_PROCESSKEY.0;
     let key = KeyChord::of(keys.iter().find(counts)?);
     Some(match key.problem() {
         _ if key == ESCAPE => Heard::Cancel,
         // Whatever had one of these at first can have it again.
-        _ if [plain(VK_BACK), plain(VK_DELETE)].contains(&key) && !action.usual().contains(&key) => Heard::Clear,
+        _ if [plain(VK_BACK), plain(VK_DELETE)].contains(&key) && !spec.keys.contains(&key) => Heard::Clear,
         Some(problem) => Heard::Refused(problem),
         None => Heard::Key(key),
     })
+}
+
+#[cfg(test)]
+pub fn hear<A: Action>(keys: &[Key], action: A) -> Option<Heard> {
+    hear_spec(keys, action.spec())
 }
 
 #[cfg(test)]

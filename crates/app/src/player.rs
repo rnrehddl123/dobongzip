@@ -232,6 +232,9 @@ pub struct ConvertLaunch {
     pub crop: Option<FilmCrop>,
 }
 
+type Copier = Arc<dyn Fn(Option<isize>, &[u8], &str) -> Result<(), String> + Send + Sync>;
+type Picker = Arc<dyn Fn(HWND, &str) -> Option<PathBuf>>;
+
 /// What reaches out of this window. Tests bring something else.
 #[derive(Clone)]
 struct Tools {
@@ -245,9 +248,9 @@ struct Tools {
     /// Opens another window, outside of any frame.
     convert: Arc<dyn Fn(ConvertLaunch, Option<isize>) + Send + Sync>,
     /// Puts the file of a picture with this name into the clipboard.
-    copy: Arc<dyn Fn(Option<isize>, &[u8], &str) -> Result<(), String> + Send + Sync>,
+    copy: Copier,
     /// Asks where a picture is to be saved, beginning with this name.
-    pick: Arc<dyn Fn(HWND, &str) -> Option<PathBuf>>,
+    pick: Picker,
 }
 
 impl Tools {
@@ -587,8 +590,8 @@ struct EditTool {
     command: u32,
     sign: Sign,
     label: &'static str,
-    /// The keys that do the same.
-    keys: String,
+    /// The action whose key is shown in the tooltip.
+    action: Option<PlayerAction>,
     is_enabled: bool,
 }
 
@@ -2886,21 +2889,20 @@ impl Player {
     fn edit_entries(&self) -> Vec<Vec<EditTool>> {
         let (is_open, is_marked) = (self.is_open(), self.is_marked());
         let [back, next] = self.little_labels();
-        let key = |action| self.shortcuts.hint(action);
-        let tool = |command, sign, label, keys: String, is_enabled| EditTool { command, sign, label, keys, is_enabled };
-        let mut last = vec![tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), String::new(), self.can_convert())];
+        let tool = |command, sign, label, action, is_enabled| EditTool { command, sign, label, action, is_enabled };
+        let mut last = vec![tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), None, self.can_convert())];
         if !self.is_song() {
-            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), String::new(), self.can_crop()));
+            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), None, self.can_crop()));
         }
         vec![
             vec![
-                tool(command::FRAME_BACK, icon::CHEVRON_LEFT.into(), back, key(PlayerAction::FrameBack), is_open),
-                tool(command::FRAME_NEXT, icon::CHEVRON.into(), next, key(PlayerAction::FrameNext), is_open),
+                tool(command::FRAME_BACK, icon::CHEVRON_LEFT.into(), back, Some(PlayerAction::FrameBack), is_open),
+                tool(command::FRAME_NEXT, icon::CHEVRON.into(), next, Some(PlayerAction::FrameNext), is_open),
             ],
             vec![
-                tool(command::MARK_START, Sign::Text("["), tr("구간 시작", "Start"), key(PlayerAction::MarkStart), is_open),
-                tool(command::MARK_END, Sign::Text("]"), tr("구간 끝", "End"), key(PlayerAction::MarkEnd), is_open),
-                tool(command::CLEAR_TRIM, icon::REMOVE.into(), tr("구간 지우기", "Clear"), key(PlayerAction::ClearMarks), is_marked),
+                tool(command::MARK_START, Sign::Text("["), tr("구간 시작", "Start"), Some(PlayerAction::MarkStart), is_open),
+                tool(command::MARK_END, Sign::Text("]"), tr("구간 끝", "End"), Some(PlayerAction::MarkEnd), is_open),
+                tool(command::CLEAR_TRIM, icon::REMOVE.into(), tr("구간 지우기", "Clear"), Some(PlayerAction::ClearMarks), is_marked),
             ],
             last,
         ]
@@ -2933,8 +2935,8 @@ impl Player {
                 let by_key = tool.is_enabled && ui.focusable(id, place, ui.style.tool).1;
                 let hover = ui.glide(id, touch.hovered as u8 as f32, 0.16);
                 c.fill(place, ui.style.tool, t.hover.fade(hover).mix(t.press, (touch.held && touch.hovered) as u8 as f32));
-                let tip = if tool.keys.is_empty() { tool.label.to_string() } else { format!("{} ({})", tool.label, tool.keys) };
-                ui.tip(id, place, touch.hovered, &tip);
+                let tip = touch.hovered.then(|| tool.action.map(|action| self.shortcuts.tip(action, tool.label))).flatten();
+                ui.tip(id, place, touch.hovered, tip.as_deref().unwrap_or(tool.label));
                 let color = if tool.is_enabled { t.text.fade(0.8 + 0.2 * hover) } else { t.faint.fade(0.7) };
                 let sign = place.cut_left(S, 0.0);
                 match tool.sign {
@@ -4933,9 +4935,10 @@ mod tests {
 
         // From the upper left corner of the selection to the middle of the picture.
         mark_at(&mut stage, 0.5, VK_OEM_4);
-        let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
-        stage.player.start_crop(&mut ui);
-        drop(ui);
+        {
+            let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+            stage.player.start_crop(&mut ui);
+        }
         stage.frame();
         let picture = cropped_picture(&mut stage);
         let at = |x: f32, y: f32| (picture.x + picture.w * x, picture.y + picture.h * y);
@@ -4964,9 +4967,10 @@ mod tests {
         // Another film has another picture.
         send(&mut stage, command::CROP);
         stage.frame();
-        let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
-        stage.player.open_at(&mut ui, 0);
-        drop(ui);
+        {
+            let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+            stage.player.open_at(&mut ui, 0);
+        }
         assert!(!stage.player.is_cropping());
         stage.until(is_playing);
         drop(stage);
@@ -5524,7 +5528,7 @@ mod tests {
             stage.player.command(&mut ui, command);
         };
         let menu = menu_of(&mut stage);
-        assert!(menu.rows().len() == 10 && menu.rows_of(command::SOUNDS) == [command::SOUND, command::SOUND + 1]);
+        assert!(menu.rows().len() == 11 && menu.rows_of(command::SOUNDS) == [command::SOUND, command::SOUND + 1]);
         send(&mut stage, command::SOUND + 1);
         assert_eq!((stage.player.playback.sound(), said(&stage).as_deref()), (Some(1), Some("오디오 · 트랙 2 · 영어 (AAC 모노)")));
         assert!(!stage.player.playback.is_helped() && stage.player.speed == 1.0);

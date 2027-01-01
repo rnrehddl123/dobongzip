@@ -6,7 +6,7 @@ use dz_engine::trf;
 use crate::config::Config;
 use crate::gfx::{Align, Rect};
 use crate::options::Page;
-use crate::shortcuts::{hear, Action, Bindings, Habit, Heard, KeyChord, PlayerAction, ViewerAction, ENTER};
+use crate::shortcuts::{hear_spec, Action, Habit, Heard, KeyChord, PlayerAction, Scope, Table, ViewerAction, ENTER};
 use crate::theme::{icon, STRONG};
 use crate::ui::{id, Cursor, Key, Look, Ui};
 
@@ -68,24 +68,22 @@ impl KeyRows {
         is_new
     }
 
+    fn active_scope(&self) -> Scope {
+        if self.is_viewer { ViewerAction::INFO } else { PlayerAction::INFO }
+    }
+
     /// How many actions of the scope have another key than at first.
     pub fn count_changes(&self, config: &Config) -> usize {
-        fn count<A: Action>(config: &Config) -> usize {
-            let bindings = Bindings::<A>::new(&config.shortcuts);
-            A::ALL.iter().filter(|action| bindings.is_changed(**action)).count()
-        }
-        if self.is_viewer { count::<ViewerAction>(config) } else { count::<PlayerAction>(config) }
+        Table::new(self.active_scope(), &config.shortcuts).count_changed()
     }
 
     /// Every action of the scope gets back the key that it had at first.
     pub fn reset(&mut self, config: &mut Config) {
-        fn reset<A: Action>(config: &mut Config) {
-            let mut bindings = Bindings::<A>::new(&config.shortcuts);
-            bindings.reset();
-            config.shortcuts = bindings.write(&config.shortcuts);
-        }
         self.stop();
-        if self.is_viewer { reset::<ViewerAction>(config) } else { reset::<PlayerAction>(config) }
+        let scope = self.active_scope();
+        let mut table = Table::new(scope, &config.shortcuts);
+        table.reset(scope);
+        config.shortcuts = table.write(scope, &config.shortcuts);
     }
 
     pub fn rows(&mut self, page: &mut Page) {
@@ -95,42 +93,40 @@ impl KeyRows {
         }
         page.heading(tr("단축키", "Shortcuts"));
         page.action(tr("단축키 바꾸기", "Changing a shortcut"), tr("오른쪽의 키를 누른 다음, 새 키를 누르세요", "Click a key on the right, then press the new one"), "", false);
-        match self.is_viewer {
-            false => self.scope::<PlayerAction>(page),
-            true => self.scope::<ViewerAction>(page),
-        }
+        self.scope(self.active_scope(), page);
     }
 
-    fn scope<A: Action>(&mut self, page: &mut Page) {
-        let mut bindings = Bindings::<A>::new(&page.config.shortcuts);
-        let mut is_changed = self.answer(&mut bindings);
+    #[inline(never)]
+    fn scope(&mut self, scope: Scope, page: &mut Page) {
+        let mut table = Table::new(scope, &page.config.shortcuts);
+        let mut is_changed = self.answer(scope, &mut table);
         let mut group = "";
-        for action in A::ALL {
-            let name = action.spec().group.get();
+        for (at, spec) in scope.specs.iter().enumerate() {
+            let name = spec.group.get();
             if name != std::mem::replace(&mut group, name) {
                 page.heading(name);
             }
-            is_changed |= self.row(page, &mut bindings, *action);
+            is_changed |= self.row(scope, page, &mut table, at);
         }
         // Whoever only looks at this changes nothing, not even entries that make no sense.
         if is_changed {
-            page.config.shortcuts = bindings.write(&page.config.shortcuts);
+            page.config.shortcuts = table.write(scope, &page.config.shortcuts);
             page.ui.s.animating = true;
         }
     }
 
     /// What follows from the keys that were pressed. True if an action has another key now.
-    fn answer<A: Action>(&mut self, bindings: &mut Bindings<A>) -> bool {
+    fn answer(&mut self, scope: Scope, table: &mut Table) -> bool {
         let Some(asked) = &mut self.asked else { return false };
-        let (keys, action) = (std::mem::take(&mut asked.keys), A::ALL[asked.at]);
-        match hear(&keys, action) {
+        let (keys, at) = (std::mem::take(&mut asked.keys), asked.at);
+        match hear_spec(&keys, &scope.specs[at]) {
             None => false,
             Some(Heard::Cancel) => {
                 self.asked = None;
                 false
             }
             Some(Heard::Clear) => {
-                bindings.unbind(action);
+                table.unbind(scope, at);
                 self.asked = None;
                 true
             }
@@ -139,49 +135,50 @@ impl KeyRows {
                 false
             }
             Some(Heard::Key(key)) => match asked.wish {
-                Some(wish) if key == ENTER => self.give(bindings, action, wish),
-                _ => self.want(bindings, action, key),
+                Some(wish) if key == ENTER => self.give(scope, table, at, wish),
+                _ => self.want(scope, table, at, key),
             },
         }
     }
 
-    fn give<A: Action>(&mut self, bindings: &mut Bindings<A>, action: A, key: KeyChord) -> bool {
-        bindings.assign(action, key);
+    fn give(&mut self, scope: Scope, table: &mut Table, at: usize, key: KeyChord) -> bool {
+        table.assign(scope, at, key);
         self.asked = None;
         true
     }
 
     /// Gives a key to an action, unless it has to be taken away from another one. Then that is asked first.
-    fn want<A: Action>(&mut self, bindings: &mut Bindings<A>, action: A, key: KeyChord) -> bool {
-        if bindings.conflicts(action, key).is_empty() {
-            return self.give(bindings, action, key);
+    fn want(&mut self, scope: Scope, table: &mut Table, at: usize, key: KeyChord) -> bool {
+        if table.conflicts(scope, at, key).is_empty() {
+            return self.give(scope, table, at, key);
         }
-        self.asked = Some(Asked { at: action.index(), wish: Some(key), is_new: true, ..Asked::default() });
+        self.asked = Some(Asked { at, wish: Some(key), is_new: true, ..Asked::default() });
         false
     }
 
     /// An action with its key. True if something has another key now.
-    fn row<A: Action>(&mut self, page: &mut Page, bindings: &mut Bindings<A>, action: A) -> bool {
-        let at = action.index();
+    #[inline(never)]
+    fn row(&mut self, scope: Scope, page: &mut Page, table: &mut Table, at: usize) -> bool {
+        let spec = &scope.specs[at];
         let mut row = page.row();
         let reset = row.cut_right(RESET, 6.0).center(RESET, RESET);
         let Some(asked) = self.asked.as_ref().filter(|asked| asked.at == at) else {
-            let hint = bindings.hint(action);
+            let hint = table.hint_in(scope, at, false);
             let label = if hint.is_empty() { tr("없음", "None") } else { &hint };
             let width = page.ui.button_width(label, false).max(72.0);
             let place = row.cut_right(width, 14.0).center(width, RESET);
             let look = if hint.is_empty() { Look::Quiet } else { Look::Normal };
-            if page.ui.button(("key", A::SCOPE, at), place, None, label, look) {
+            if page.ui.button(("key", scope.name, at), place, None, label, look) {
                 self.asked = Some(Asked { at, ..Asked::default() });
                 page.ui.s.animating = true;
             }
-            page.explain(row, action.label(), &about(bindings, action));
-            if bindings.is_changed(action) && page.ui.icon_button(("reset-key", A::SCOPE, at), reset, icon::RETURN, tr("처음 키로", "Back to the default"), true) {
+            page.explain(row, spec.label(), &about(table, scope, at));
+            if table.is_changed(at) && page.ui.icon_button(("reset-key", scope.name, at), reset, icon::RETURN, tr("처음 키로", "Back to the default"), true) {
                 page.ui.s.animating = true;
-                return match action.usual().first() {
-                    Some(key) => self.want(bindings, action, *key),
+                return match spec.usual().first() {
+                    Some(key) => self.want(scope, table, at, *key),
                     None => {
-                        bindings.unbind(action);
+                        table.unbind(scope, at);
                         self.asked = None;
                         true
                     }
@@ -195,15 +192,15 @@ impl KeyRows {
         let label = wish.map_or(tr("키를 누르세요…", "Press a key…").to_string(), KeyChord::hint);
         let width = page.ui.button_width(&label, false).max(72.0);
         let place = row.cut_right(width, 14.0).center(width, RESET);
-        let mut stops = recorder(page.ui, id(("key", A::SCOPE, at)), place, &label);
-        page.explain(row, action.label(), detail);
+        let mut stops = recorder(page.ui, id(("key", scope.name, at)), place, &label);
+        page.explain(row, spec.label(), detail);
         let mut is_given = false;
         if let Some(key) = wish {
-            let losers = bindings.conflicts(action, key);
-            let names: Vec<String> = losers.iter().map(|other| format!("‘{}’", other.label())).collect();
+            let losers = table.conflicts(scope, at, key);
+            let names: Vec<String> = losers.iter().map(|other| format!("‘{}’", scope.specs[*other].label())).collect();
             // How it would look like afterwards.
-            let mut after = bindings.clone();
-            after.assign(action, key);
+            let mut after = table.clone();
+            after.assign(scope, at, key);
             let keys: Vec<String> = losers.iter().flat_map(|other| after.keys(*other)).map(|key| key.hint()).collect();
             let keys = if keys.is_empty() { tr("없음", "none").to_string() } else { keys.join(", ") };
             let mut row = page.row();
@@ -221,7 +218,7 @@ impl KeyRows {
             page.explain(row, &label, &trf!("바꾸면 그쪽 키: {keys}", "Its keys after swapping: {keys}"));
         }
         if let (true, Some(key)) = (is_given, wish) {
-            return self.give(bindings, action, key);
+            return self.give(scope, table, at, key);
         }
         if stops {
             self.asked = None;
@@ -234,12 +231,12 @@ impl KeyRows {
 }
 
 /// What there is to know about the keys of an action besides the first one.
-fn about<A: Action>(bindings: &Bindings<A>, action: A) -> String {
-    let keys = bindings.keys(action);
+fn about(table: &Table, scope: Scope, at: usize) -> String {
+    let keys = table.keys(at);
     let spare: Vec<String> = keys.iter().skip(1).map(|key| key.hint()).collect();
     if !spare.is_empty() {
         trf!("이 키로도 됩니다: {}", "Also: {}", spare.join(", "))
-    } else if action.spec().habit == Habit::Turns && keys.iter().any(|key| key.mirrored() != *key) {
+    } else if scope.specs[at].habit == Habit::Turns && keys.iter().any(|key| key.mirrored() != *key) {
         tr("오른쪽부터 읽을 때는 반대쪽 화살표", "The other arrow when reading from the right").to_string()
     } else {
         String::new()
@@ -270,19 +267,19 @@ mod tests {
     use crate::ui::State;
 
     /// The list as the dialog shows it, without the dialog, which would write the settings down.
-    struct Table {
+    struct TableView {
         c: Canvas,
         state: State,
         rows: KeyRows,
         config: Config,
     }
 
-    impl Table {
-        fn new(is_viewer: bool, shortcuts: &str) -> Table {
+    impl TableView {
+        fn new(is_viewer: bool, shortcuts: &str) -> TableView {
             let config = Config { shortcuts: shortcuts.into(), ..Config::default() };
             let mut state = State::default();
             state.active_window = true;
-            Table { c: Canvas::offscreen(580.0, 600.0, 1.0).unwrap(), state, rows: KeyRows::new(is_viewer), config }
+            TableView { c: Canvas::offscreen(580.0, 600.0, 1.0).unwrap(), state, rows: KeyRows::new(is_viewer), config }
         }
 
         /// One frame with these keys. Returns how many of them are left for the dialog, and how high the list is.
@@ -308,7 +305,7 @@ mod tests {
 
     #[test]
     fn a_key_is_chosen_by_pressing_it() {
-        let mut table = Table::new(false, "player.mute=nonsense;viewer.keep=J");
+        let mut table = TableView::new(false, "player.mute=nonsense;viewer.keep=J");
         // Only looking changes nothing, and the dialog gets its keys.
         assert_eq!(table.press(&[(VK_ESCAPE, false), (VK_K, false)]).0, 2);
         assert_eq!(table.config.shortcuts, "player.mute=nonsense;viewer.keep=J");
@@ -329,7 +326,7 @@ mod tests {
 
     #[test]
     fn a_key_of_another_action_is_only_taken_when_somebody_agrees() {
-        let mut table = Table::new(true, "");
+        let mut table = TableView::new(true, "");
         let keep = ViewerAction::Keep as usize;
         let usual = table.press(&[]).1;
         table.choose(keep, VK_F5, false);
@@ -355,7 +352,7 @@ mod tests {
     /// Everything that can be clicked is clicked as somebody would do it.
     #[test]
     fn the_mouse_gets_to_everything() {
-        let mut table = Table::new(false, "player.play=K;player.mute=Space;viewer.keep=J");
+        let mut table = TableView::new(false, "player.play=K;player.mute=Space;viewer.keep=J");
         let row = table.state_row();
         // Below two headings and what to do. The key is at the right, next to what resets it.
         let first = table.head() + row * 1.5;
@@ -372,7 +369,7 @@ mod tests {
         crate::gfx::shutdown();
     }
 
-    impl Table {
+    impl TableView {
         fn state_row(&mut self) -> f32 {
             Ui::begin(&self.c, DARK, &mut self.state).style.option_row
         }
