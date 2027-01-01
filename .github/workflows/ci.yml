@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: Every file stays as it was committed
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: The engine asks Windows only where it may
@@ -54,5 +54,5 @@ jobs:
       # Before those of the engine, which build the codec in the same folder and without a network.
       - name: Tests of the codec
         run: cargo test --manifest-path crates/codec/Cargo.toml --locked --target-dir target/dz-codec
-      - name: Tests of the engine, the common parts and the translation
-        run: cargo test -p dz-common -p dz-engine --locked
+      - name: Tests of the engine, the CLI, the common parts and the translation
+        run: cargo test -p dz-common -p dz-engine -p dz-cli --locked

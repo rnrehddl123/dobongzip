@@ -1317,29 +1317,37 @@ impl Window {
         self.before_fullscreen.get().is_some() && self.frame.borrow().is_bar((at.x as f32 / scale, at.y as f32 / scale))
     }
 
-
     fn remember_place(&self) {
-        let Some(save) = self.options.on_place.filter(|_| !self.small.get()) else { return };
-        if let Some(Compacted { before, was_zoomed, .. }) = self.compacted.get() {
-            save([before.left, before.top, before.right - before.left, before.bottom - before.top], was_zoomed && !self.lent.get());
-            return;
+        if let Some(save) = self.look_at_place() {
+            save();
         }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut rect = RECT::default();
-        unsafe {
-            let mut zoomed = IsZoomed(self.hwnd).as_bool();
-            let info = monitor_info(self.hwnd);
-            if let Some((style, before)) = self.before_fullscreen.get() {
-                rect = on_screen(before.rcNormalPosition, info.rcMonitor, info.rcWork);
-                zoomed = style & WS_MAXIMIZE.0 as isize != 0;
-            } else if zoomed || IsIconic(self.hwnd).as_bool() {
-                let _ = GetWindowPlacement(self.hwnd, &mut placement);
-                rect = on_screen(placement.rcNormalPosition, info.rcMonitor, info.rcWork);
-            } else {
-                let _ = GetWindowRect(self.hwnd, &mut rect);
+    }
+
+    /// Sees where the window is right now, and returns what writes that down, if anybody wants to know. That may take seconds when a
+    /// portable copy lies on a slow drive, and whatever becomes of the window until then makes no difference.
+    fn look_at_place(&self) -> Option<impl FnOnce()> {
+        let save = self.options.on_place.filter(|_| !self.small.get())?;
+        let (rect, zoomed) = if let Some(Compacted { before, was_zoomed, .. }) = self.compacted.get() {
+            (before, was_zoomed)
+        } else {
+            let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            let mut rect = RECT::default();
+            unsafe {
+                let zoomed = IsZoomed(self.hwnd).as_bool();
+                let info = monitor_info(self.hwnd);
+                if let Some((style, before)) = self.before_fullscreen.get() {
+                    (on_screen(before.rcNormalPosition, info.rcMonitor, info.rcWork), style & WS_MAXIMIZE.0 as isize != 0)
+                } else if zoomed || IsIconic(self.hwnd).as_bool() {
+                    let _ = GetWindowPlacement(self.hwnd, &mut placement);
+                    (on_screen(placement.rcNormalPosition, info.rcMonitor, info.rcWork), zoomed)
+                } else {
+                    let _ = GetWindowRect(self.hwnd, &mut rect);
+                    (rect, zoomed)
+                }
             }
-            save([rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top], zoomed && !self.lent.get());
-        }
+        };
+        let (place, zoomed) = ([rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top], zoomed && !self.lent.get());
+        Some(move || save(place, zoomed))
     }
 
     fn composition(&self, kind: IME_COMPOSITION_STRING) -> String {
@@ -1654,7 +1662,12 @@ unsafe fn handle(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             let answer = window.core.try_borrow_mut().map(|mut core| core.view.closing());
             match answer {
                 Ok(true) => {
-                    window.remember_place();
+                    if let Some(save) = window.look_at_place() {
+                        // Nobody has to watch the window until that is on the drive. To Windows, hiding it is a change like any other, so
+                        // this comes after the look at its place.
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        save();
+                    }
                     let _ = DestroyWindow(hwnd);
                 }
                 // Something may have happened while the content was asked.
@@ -1894,8 +1907,10 @@ mod tests {
         inputs: RefCell<Vec<Did>>,
         /// How often somebody has clicked at [`BUTTON`].
         clicks: Cell<u32>,
-        /// How often it was asked whether the window may close. It never may.
+        /// How often it was asked whether the window may close.
         closings: Cell<u32>,
+        /// The answer to that.
+        may_close: Cell<bool>,
         /// What was dropped, and where.
         drops: RefCell<Vec<(Dropped, (f32, f32))>>,
         /// Nothing may be dropped for now.
@@ -1934,7 +1949,7 @@ mod tests {
 
         fn closing(&mut self) -> bool {
             self.story.closings.set(self.story.closings.get() + 1);
-            false
+            self.story.may_close.get()
         }
 
         fn accepts_drop(&self) -> bool {
@@ -2495,6 +2510,60 @@ mod tests {
         assert_eq!((hidden.story.closings.get(), posted()), (1, false));
         hidden.draw(|_| {});
         assert_eq!((hidden.story.closings.get(), posted()), (1, false));
+    }
+
+    /// Writing that down may take seconds on a slow drive.
+    #[test]
+    fn nobody_sees_a_window_while_its_place_is_written_down() {
+        thread_local! {
+            static CLOSING: Cell<isize> = const { Cell::new(0) };
+            /// Its place, whether it was maximized, and whether somebody could see it at that time.
+            static SAVED: RefCell<Vec<([i32; 4], bool, bool)>> = const { RefCell::new(Vec::new()) };
+        }
+        let is_shown = |hwnd: HWND| unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let on_place: Option<fn([i32; 4], bool)> = Some(|rect, zoomed| {
+            let is_shown = unsafe { IsWindowVisible(HWND(CLOSING.get() as *mut c_void)) }.as_bool();
+            SAVED.with_borrow_mut(|all| all.push((rect, zoomed, is_shown)));
+        });
+        let area = unsafe { work_area(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)) };
+        let usual = [area.left + 40, area.top + 30, 900, 640];
+        let compact = |window: &Window| window.compact(Some(Small { width: 300.0, height: 160.0, min: (260.0, 140.0) }));
+        let minimize = |window: &Window| {
+            let _ = unsafe { ShowWindow(window.hwnd, SW_SHOWMINNOACTIVE) };
+        };
+        // What becomes of the window before it is closed, and whether it is maximized the next time.
+        type Before<'a> = (&'a str, &'a dyn Fn(&Window), bool);
+        let all: [Before; 7] = [
+            ("as it was", &|_| {}, false),
+            ("minimized", &|window| minimize(window), false),
+            ("full screen", &|window| window.set_fullscreen(true), false),
+            ("full screen, maximized before", &|window| (window.set_fullscreen(true), window.zoom_after_fullscreen(true)).1, true),
+            // Nobody has maximized it, so that is not remembered.
+            ("full screen, lent", &|window| (window.set_fullscreen(true), window.lend(true)).1, false),
+            ("compact", &compact, false),
+            ("compact and minimized", &|window| (compact(window), minimize(window)).1, false),
+        ];
+        for (name, before, zoomed) in all {
+            let hidden = Hidden::with(Options { place: Some((usual, false)), on_place, ..Hidden::options() });
+            let hwnd = hidden.window.hwnd;
+            CLOSING.set(hwnd.0 as isize);
+            // To Windows it is a window that is shown, but nothing of it gets to the screen or takes the keyboard.
+            let cloak = BOOL(1);
+            unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak as *const BOOL as _, 4) }.unwrap();
+            before(&hidden.window);
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+            assert!(is_shown(hwnd), "{name}");
+            // Whoever is not ready to close stays there, and nothing is written down.
+            tell(hwnd, WM_CLOSE, 0, 0);
+            assert!(is_shown(hwnd) && SAVED.take().is_empty(), "{name}");
+
+            hidden.story.may_close.set(true);
+            hidden.seen.take();
+            tell(hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(SAVED.take(), [(usual, zoomed, false)], "{name}");
+            // It was asked once, and nothing has been drawn after the answer.
+            assert_eq!((hidden.story.closings.get(), hidden.seen.take().len(), hidden.window.gone.get()), (2, 0, true), "{name}");
+        }
     }
 
     #[test]

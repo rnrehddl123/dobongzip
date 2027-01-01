@@ -2183,6 +2183,8 @@ impl App {
             if left <= 0.0 && shown < 0.02 || go.is_some() || answered {
                 self.toast = None;
                 ui.reset_motion(id("message"));
+                // Something else may have waited for it to go, and where nothing moves, nobody else asks for the frame in which that comes.
+                ui.s.animating = true;
             }
             if answered {
                 self.ask_no_more();
@@ -2951,6 +2953,51 @@ mod tests {
                 }
                 assert!(frames < 4, "still moving");
             }
+        }
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    /// Nobody has to move the mouse for that, also if nothing else moves.
+    #[test]
+    fn what_waits_for_a_message_comes_as_soon_as_it_is_gone() {
+        let _com = shell::ShellThread::new();
+        let c = Canvas::offscreen(1040.0, 700.0, 1.0).unwrap();
+        for style in [&UiStyle::STILL, &UiStyle::STILL_CLASSIC] {
+            let mut app = App::new(Start::Home, Config::default(), Waker::none());
+            // This test is not to look for a new version.
+            (app.start, app.has_looked) = (None, true);
+            app.ask_no_more();
+            let mut state = State::default();
+            (state.style, state.active_window, state.time) = (style, true, 5.0);
+            // Draws a frame at that time, and says whether the next one comes by itself: at once, or later.
+            let mut frame = |app: &mut App, time: f64| {
+                (state.time, state.dt) = (time, 1.0 / 60.0);
+                c.begin(Color::BLACK);
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                app.frame(&mut ui);
+                ui.end();
+                c.end(false).unwrap();
+                (state.animating, state.wake_at)
+            };
+            let text = |app: &App| app.toast.as_ref().map(|toast| toast.text.clone());
+            while frame(&mut app, 5.0).0 {}
+
+            app.toast = Some(Toast { text: "deleted".into(), action: None, no: None, until: 8.0 });
+            app.offers_font = Some(true);
+            assert_eq!(frame(&mut app, 6.0), (false, Some(8.0)));
+            assert_eq!(text(&app).as_deref(), Some("deleted"));
+            // That is over, and there is one more frame.
+            assert!(frame(&mut app, 8.0).0 && app.toast.is_none());
+            // What has waited is there, and after that everything is at rest again.
+            assert!(frame(&mut app, 8.01).0 && text(&app).is_some_and(|text| text.contains("Pretendard")));
+            assert_eq!(frame(&mut app, 8.02), (false, None));
+
+            // If nothing has waited, it is only that one.
+            app.ask_no_more();
+            app.toast = Some(Toast { text: "deleted".into(), action: None, no: None, until: 9.0 });
+            assert!(frame(&mut app, 9.0).0 && app.toast.is_none());
+            assert_eq!(frame(&mut app, 9.01), (false, None));
         }
         drop(c);
         crate::gfx::shutdown();
