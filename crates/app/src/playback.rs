@@ -13,7 +13,7 @@ use dz_engine::{names, ArchiveInfo, Result};
 
 use crate::containers::{self, Pictures, Straight, Tracks};
 use crate::ffmpeg::{self, About, Bridge, Input, Inquiry};
-use crate::filminfo::{self, Kind, Movie, Track};
+use crate::filminfo::{self, Chapter, Kind, Movie, Track};
 use crate::gfx::{Canvas, Pixels, Rect};
 use crate::loopback::Server;
 use crate::media::{self, Event, Film};
@@ -581,6 +581,11 @@ impl Playback {
             self.study.known = Some((Rc::new(movie), teller));
         }
         self.study.known.as_ref().map(|(movie, _)| movie.clone())
+    }
+
+    /// Where its chapters begin, as the file says it, whoever plays it. There are none until [`Playback::study`] has found them.
+    pub fn chapters(&self) -> &[Chapter] {
+        self.study.own.as_ref().map_or(&[], |(movie, _)| &movie.chapter_list)
     }
 
     fn count_sounds(&self) -> usize {
@@ -1909,6 +1914,39 @@ pub mod tests {
             let own = said(&mut show);
             assert_eq!(own, [("WMV 8".to_string(), Some((96, 64)), None), sound("WMA")]);
         }
+        end();
+    }
+
+    /// It does not matter who plays the film, or whether it is still packed.
+    #[test]
+    fn chapters_are_known_as_soon_as_somebody_asks() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("chapters");
+        let film = crate::filminfo::tests::with_chapters(&[(2.25, "둘"), (0.5, "하나")]);
+        let chapters = [(0.5, "하나"), (2.25, "둘")].map(|(start, title)| Chapter { start, title: title.into() });
+        let tool = ffmpeg::find(None);
+        let mut ways = vec![(Origin::File(dir.write("film.mp4", &film)), false), (packed(&dir, "하나.mp4", &film, Level::Fast), false), (packed(&dir, "둘.mp4", &film, Level::Store), false)];
+        if tool.is_some() {
+            ways.push((Origin::File(dir.write("film.mp4", &film)), true));
+        }
+        for (origin, is_helped) in ways {
+            let mut show = Show::new(origin, tool.clone(), false);
+            show.until(is_playing);
+            assert!(show.playback.chapters().is_empty());
+            if is_helped {
+                show.playback.let_help(true);
+                show.until(|p| p.helper().is_some() && is_playing(p));
+            }
+            assert_eq!((said(&mut show).len(), show.playback.is_helped()), (2, is_helped));
+            assert_eq!((show.playback.study().unwrap().chapters, show.playback.chapters()), (2, &chapters[..]));
+        }
+        let mut show = Show::new(Origin::File(dir.write("plain.mp4", TINY)), None, false);
+        show.until(is_playing);
+        said(&mut show);
+        assert!(show.playback.chapters().is_empty());
+        drop(show);
         end();
     }
 

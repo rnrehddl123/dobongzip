@@ -25,7 +25,7 @@ use crate::edit::Edit;
 use crate::encode::{ArchiveSource, MediaSource};
 use crate::facts::{self, Facts};
 use crate::factsview::{self, FactsView};
-use crate::filminfo::{Movie, Track};
+use crate::filminfo::{Chapter, Movie, Track};
 use crate::gfx::{self, Align, Color, Font, Rect};
 use crate::mediaform::is_too_short;
 use crate::place::Place;
@@ -61,6 +61,12 @@ const SETTLED: f64 = 0.6;
 /// Nobody has to find a place again in a film that is shorter than this, or so close to its beginning or its end. In seconds.
 const LONG: f64 = 60.0;
 const EDGE: f64 = 5.0;
+/// What belongs to a chapter that somebody has marked while something was happening: so many seconds before it, and after it.
+const AROUND: f64 = 15.0;
+/// Whoever wants to go back from a chapter that began less than so many seconds ago means the one before it.
+const JUST_BEGUN: f64 = 2.0;
+/// The clock may be so many seconds beside the place that it was sent to.
+const BESIDE: f64 = 0.05;
 
 /// What music is played on.
 pub const DECK: Color = Color::hex(0x0E1110);
@@ -96,10 +102,15 @@ mod command {
     /// What had no room in the menu of a low window.
     pub const MORE: u32 = 23;
     pub const SUBTITLE_BOX: u32 = 24;
+    pub const CHAPTERS: u32 = 25;
+    pub const AROUND_CHAPTER: u32 = 26;
+    pub const CHAPTER_BACK: u32 = 27;
+    pub const CHAPTER_NEXT: u32 = 28;
     /// From here on they are counted.
     pub const SPEED: u32 = 100;
     pub const SOUND: u32 = 500;
     pub const TRACK: u32 = 1000;
+    pub const CHAPTER: u32 = 5000;
 }
 
 // ---- what there is to watch ----
@@ -332,6 +343,11 @@ fn name_of_sound(at: usize, track: &Track) -> String {
         all += &format!(" ({packed})");
     }
     all
+}
+
+/// What lies around a chapter, without leaving the film.
+fn around(chapter: &Chapter, whole: f64) -> (f64, f64) {
+    ((chapter.start - AROUND).max(0.0), (chapter.start + AROUND).min(whole))
 }
 
 fn tell_delay(delay: f64) -> String {
@@ -609,6 +625,11 @@ pub struct Player {
     jump: Option<Jump>,
     /// The subtitles in the menu as it was opened. More of them may have been found since then.
     listed: Vec<Which>,
+    /// The same for chapters, and the one that the menu is about.
+    listed_chapters: Vec<Chapter>,
+    meant: Option<Chapter>,
+    /// Where the line was in the last frame that shows where the film is, if it was there.
+    bar: Option<Rect>,
     /// Shows what is known about the film.
     info: FactsView,
     /// That, and what it was made from.
@@ -672,6 +693,9 @@ impl Player {
             spare: Vec::new(),
             jump: None,
             listed: Vec::new(),
+            listed_chapters: Vec::new(),
+            meant: None,
+            bar: None,
             info: FactsView::new(),
             facts: None,
             leave: None,
@@ -835,8 +859,9 @@ impl Player {
         // Whatever was asked for the last one and only comes now has nothing to do with this one.
         (self.is_told, self.looking, self.opening, self.picked, self.coming) = (false, None, None, channel(), None);
         (self.menu, self.facts, self.trim_start, self.trim_end) = (None, None, None, None);
-        self.jump = None;
+        (self.jump, self.meant, self.bar) = (None, None, None);
         self.listed.clear();
+        self.listed_chapters.clear();
         self.arrive();
         if self.is_song() {
             // Its name is there for as long as it is played.
@@ -1098,6 +1123,112 @@ impl Player {
         if self.is_marked() {
             (self.trim_start, self.trim_end) = (None, None);
             self.say(ui, tr("구간 표시를 지웠습니다", "Cleared trim selection"));
+        }
+    }
+
+    // ---- chapters ----
+
+    /// Those that begin before the film is over.
+    fn chapters(&self) -> &[Chapter] {
+        let all = self.playback.chapters();
+        let whole = self.playback.duration().filter(|whole| *whole > 0.0 && self.is_open()).unwrap_or(-1.0);
+        &all[..all.partition_point(|chapter| chapter.start <= whole)]
+    }
+
+    /// With a name in any case.
+    fn named_chapter(&self, at: usize) -> Chapter {
+        let chapter = &self.chapters()[at];
+        let title = if chapter.title.is_empty() { trf!("챕터 {}", "Chapter {}", at + 1) } else { chapter.title.clone() };
+        Chapter { title, ..*chapter }
+    }
+
+    /// The one that this time belongs to. There may be none before the first one.
+    fn chapter_at(&self, time: f64) -> Option<usize> {
+        self.chapters().partition_point(|chapter| chapter.start <= time + BESIDE).checked_sub(1)
+    }
+
+    /// The one whose pin is under the mouse, or next to it.
+    fn pin_at(&self, x: f32, area: Rect) -> Option<usize> {
+        const NEAR: f32 = 5.0;
+        let whole = self.playback.duration()?;
+        let far = |chapter: &Chapter| (area.x + area.w * (chapter.start / whole) as f32 - x).abs();
+        let all = self.chapters().iter().enumerate().map(|(at, chapter)| (at, far(chapter)));
+        all.filter(|(_, far)| *far <= NEAR).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(at, _)| at)
+    }
+
+    /// What is said about a place that the mouse points at, or about the chapter whose pin it is.
+    fn told_at(&self, time: f64, pin: Option<usize>, whole: f64, longest: usize) -> String {
+        let time = pin.map_or(time, |pin| self.chapters()[pin].start);
+        match pin.or(self.chapter_at(time)) {
+            Some(at) => format!("{} · {}", clock(time, whole), shorten(&self.named_chapter(at).title, longest)),
+            None => clock(time, whole),
+        }
+    }
+
+    /// Exactly to its beginning.
+    fn go_to_chapter(&mut self, ui: &mut Ui, chapter: &Chapter) {
+        if !self.is_open() {
+            return;
+        }
+        self.ending = None;
+        let frame = self.little();
+        if !self.playback.seek_exactly(chapter.start, frame) {
+            // As close to the end as ffmpeg gets.
+            self.playback.seek(chapter.start);
+        }
+        let whole = self.playback.duration().unwrap_or(0.0);
+        self.tell(ui, format!("{} · {}", clock(chapter.start, whole), shorten(&chapter.title, 40)));
+    }
+
+    fn go_by_chapter(&mut self, ui: &mut Ui, forward: bool) {
+        if !self.is_open() {
+            return;
+        }
+        if self.chapters().is_empty() {
+            return self.say(ui, tr("챕터가 없습니다", "There are no chapters"));
+        }
+        let (time, now) = (self.playback.time(), self.chapter_at(self.playback.time()));
+        let to = if forward {
+            Some(now.map_or(0, |now| now + 1)).filter(|next| *next < self.chapters().len())
+        } else {
+            now.and_then(|now| if time - self.chapters()[now].start > JUST_BEGUN { Some(now) } else { now.checked_sub(1) })
+        };
+        match to {
+            Some(at) => self.go_to_chapter(ui, &self.named_chapter(at)),
+            None => self.say(ui, if forward { tr("마지막 챕터입니다", "This is the last chapter") } else { tr("첫 챕터입니다", "This is the first chapter") }),
+        }
+    }
+
+    /// Marks what lies around the chapter that the menu was about.
+    fn mark_around(&mut self, ui: &mut Ui) {
+        let Some((chapter, whole)) = self.meant.clone().zip(self.playback.duration()).filter(|_| self.is_open()) else { return };
+        let (start, end) = around(&chapter, whole);
+        (self.trim_start, self.trim_end) = (Some(start), Some(end));
+        self.say(ui, &trf!("구간 {} · {}", "Part {} · {}", self.marked_part(), shorten(&chapter.title, 30)));
+    }
+
+    /// What the menu says about that. It means the chapter `at`, or the one that the film is in, or else the first one.
+    fn around_entry(&mut self, at: Option<usize>) -> Option<MenuItem> {
+        let at = at.or(self.chapter_at(self.playback.time())).unwrap_or(0);
+        let (whole, _) = (self.playback.duration()?, self.chapters().get(at)?);
+        let chapter = self.named_chapter(at);
+        let (start, end) = around(&chapter, whole);
+        self.meant = Some(chapter);
+        let label = trf!("현재 마커 앞뒤 {}초 구간 선택", "Select {} s around this marker", AROUND);
+        Some(MenuItem::new(command::AROUND_CHAPTER, None, label).hint(&part_of(start, end, whole)))
+    }
+
+    /// Short lines over the one that shows where the film is, with a dark edge because they may lie on what has been played.
+    fn draw_chapters(&self, ui: &Ui, area: Rect, whole: f64, pin: Option<usize>) {
+        let (c, t) = (ui.c, ui.t);
+        let round = if ui.style.hairlines { 0.0 } else { 1.0 };
+        for (at, chapter) in self.chapters().iter().enumerate() {
+            let is_meant = pin == Some(at);
+            let high = 7.0 + if is_meant { ui.style.grow(2.0) } else { 0.0 };
+            let x = area.x + area.w * (chapter.start / whole) as f32;
+            let line = c.snapped(Rect::new(x - 1.0, area.cy() - high / 2.0, 2.0, high));
+            c.fill(line.inset(-1.0), round * 2.0, Color::BLACK.alpha(0.55));
+            c.fill(line, round, if is_meant { t.accent } else { t.text.alpha(0.9) });
         }
     }
 
@@ -1453,6 +1584,10 @@ impl Player {
             }
         }
         self.look_after_help(ui);
+        if self.is_open() {
+            // The file says where its chapters are.
+            self.playback.study();
+        }
         if let Some(seconds) = self.resumed.take_if(|_| matches!(self.playback.status(), Status::Running)) {
             self.say(ui, &trf!("{}부터 이어서 재생", "Resumed from {}", clock(seconds as f64, 0.0)));
         }
@@ -1630,7 +1765,7 @@ impl Player {
     // ---- mouse and keys ----
 
     fn mouse(&mut self, ui: &mut Ui, view: Rect) {
-        let touch = ui.touch(id("film"), below_title(view));
+        let (touch, bar) = (ui.touch(id("film"), below_title(view)), self.bar.take());
         if ui.is_blocked() {
             return;
         }
@@ -1658,7 +1793,11 @@ impl Player {
         }
         if std::mem::take(&mut ui.s.input.right) {
             let at = ui.s.input.mouse;
-            self.open_menu(ui, Rect::new(at.0, at.1, 0.0, 0.0));
+            let anchor = Rect::new(at.0, at.1, 0.0, 0.0);
+            match bar.filter(|bar| bar.contains(at)).and_then(|bar| self.pin_at(at.0, bar)) {
+                Some(pin) => self.open_chapters(ui, anchor, Some(pin)),
+                None => self.open_menu(ui, anchor),
+            }
         }
     }
 
@@ -1704,7 +1843,9 @@ impl Player {
             self.seek(ui, 0.0);
         }
         for (key, forward) in [(VK_PRIOR, false), (VK_NEXT, true)] {
-            if ui.key_once(key) {
+            if ui.key_with(key, true, false) {
+                self.go_by_chapter(ui, forward);
+            } else if ui.key_once(key) {
                 self.go_by(ui, forward);
             }
         }
@@ -1784,11 +1925,16 @@ impl Player {
             items.push(MenuItem::new(command::FRAME_BACK, None, back).hint("Ctrl+←").enabled(is_open));
             items.push(MenuItem::new(command::FRAME_NEXT, None, next).hint("Ctrl+→").enabled(is_open));
         }
+        let has_chapters = !self.chapters().is_empty();
+        if has_chapters {
+            items.push(MenuItem::new(command::CHAPTERS, None, tr("챕터 / 마커…", "Chapters / markers…")).hint(&self.chapters().len().to_string()));
+        }
         items.push(MenuItem::separator());
         let can_convert = self.can_convert();
         if can_convert {
             items.push(MenuItem::new(command::MARK_START, None, tr("구간 시작 지정", "Set trim start")).hint("[").enabled(is_open));
             items.push(MenuItem::new(command::MARK_END, None, tr("구간 끝 지정", "Set trim end")).hint("]").enabled(is_open));
+            items.extend(self.around_entry(None));
         }
         let hint = if self.is_marked() { self.marked_part() } else { "[ · ]".to_string() };
         items.push(MenuItem::new(command::CONVERT, Some(icon::SAVE), tr("변환·구간 저장…", "Convert / Trim…")).hint(&hint).enabled(can_convert));
@@ -1816,8 +1962,8 @@ impl Player {
                 items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
             }
             items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
-            // The last one must not end up below a low window. The first two have a key as well.
-            let spare = [command::SUBTITLES, command::FACTS, command::OPEN, command::REVEAL, command::ELSEWHERE, command::HELP];
+            // The last one must not end up below a low window. Chapters, subtitles and facts have a key as well.
+            let spare = [command::AROUND_CHAPTER, command::CHAPTERS, command::SUBTITLES, command::FACTS, command::OPEN, command::REVEAL, command::ELSEWHERE, command::HELP];
             self.spare = take_spare(&mut items, ui.window().h, &spare);
             return self.menu = Some(Menu::below(anchor, items));
         }
@@ -1849,6 +1995,24 @@ impl Player {
             MenuItem::new(command::SOUND + at as u32, None, name_of_sound(at, track)).hint(&title).checked(chosen == Some(at))
         };
         self.menu = Some(Menu::below(anchor, sounds.iter().enumerate().take(room.max(4)).map(item).collect()));
+    }
+
+    /// All chapters, as far as there is room, and what can be done with the chapter `at`. Without one, it is that of the film now.
+    fn open_chapters(&mut self, ui: &Ui, anchor: Rect, at: Option<usize>) {
+        let now = self.chapter_at(self.playback.time());
+        let whole = self.playback.duration().unwrap_or(0.0);
+        let mut items: Vec<MenuItem> = self.around_entry(at).filter(|_| self.can_convert()).into_iter().collect();
+        items.push(MenuItem::new(command::CHAPTER_BACK, None, tr("이전 챕터", "Previous chapter")).hint("Ctrl+PageUp"));
+        items.push(MenuItem::new(command::CHAPTER_NEXT, None, tr("다음 챕터", "Next chapter")).hint("Ctrl+PageDown"));
+        items.push(MenuItem::separator());
+        self.listed_chapters = (0..self.chapters().len()).map(|at| self.named_chapter(at)).collect();
+        // The keys still get to those that have no room here, and so does the line.
+        let room = (((ui.window().h - 60.0) / 21.0) as usize).saturating_sub(4).max(3);
+        let first = at.or(now).unwrap_or(0).saturating_sub(room / 2).min(self.listed_chapters.len().saturating_sub(room));
+        for (i, chapter) in self.listed_chapters.iter().enumerate().skip(first).take(room) {
+            items.push(MenuItem::new(command::CHAPTER + i as u32, None, shorten(&chapter.title, 30)).hint(&clock(chapter.start, whole)).checked(now == Some(i)));
+        }
+        self.menu = Some(Menu::below(anchor, items));
     }
 
     fn open_subtitles(&mut self, ui: &Ui, anchor: Rect) {
@@ -1909,6 +2073,12 @@ impl Player {
                 let at = ui.s.input.mouse;
                 self.open_sounds(ui, Rect::new(at.0, at.1, 0.0, 0.0));
             }
+            command::CHAPTERS => {
+                let at = ui.s.input.mouse;
+                self.open_chapters(ui, Rect::new(at.0, at.1, 0.0, 0.0), None);
+            }
+            command::AROUND_CHAPTER => self.mark_around(ui),
+            command::CHAPTER_BACK | command::CHAPTER_NEXT => self.go_by_chapter(ui, command == command::CHAPTER_NEXT),
             command::REVEAL => {
                 if let Some(path) = self.path().or(self.films.archive.as_deref()) {
                     shell::show_in_explorer(path);
@@ -1966,6 +2136,11 @@ impl Player {
                         waker.wake();
                     }
                 });
+            }
+            chapter if chapter >= command::CHAPTER => {
+                if let Some(chapter) = self.listed_chapters.get((chapter - command::CHAPTER) as usize).cloned() {
+                    self.go_to_chapter(ui, &chapter);
+                }
             }
             track if track >= command::TRACK => {
                 let which = self.listed.get((track - command::TRACK) as usize);
@@ -2453,13 +2628,30 @@ impl Player {
             return ui.c.fill(Rect { y: area.cy() - 1.5, h: 3.0, ..area }, 1.5, Color::WHITE.alpha(0.18));
         };
         let at = self.pulled.unwrap_or((self.playback.time() / whole).clamp(0.0, 1.0) as f32);
-        let to = chrome::seek_bar_until(ui, area, area.y, at, self.playback.ready(), false, |part| clock(part as f64 * whole, whole));
+        if !self.playback.is_studied() {
+            // Its chapters may still come out of the archive.
+            ui.wake_in(0.3);
+        }
+        self.bar = Some(area);
+        let (mouse, is_pulled) = (ui.s.input.mouse, self.pulled.is_some());
+        let part_of_pin = |player: &Player, pin: usize| (player.chapters()[pin].start / whole) as f32;
+        // Whoever presses it gets to its chapter. Whoever pulls the film along gets everywhere, also right beside one.
+        let pin = self.pin_at(mouse.0, area).filter(|_| is_pulled || area.contains(mouse) && !ui.is_blocked());
+        let pin = pin.filter(|pin| self.pulled.is_none_or(|pulled| pulled == part_of_pin(self, *pin)));
+        let longest = (area.w / 14.0).clamp(12.0, 40.0) as usize;
+        let label = |part: f32| self.told_at(part as f64 * whole, pin, whole, longest);
+        let to = chrome::seek_bar_until(ui, area, area.y, at, self.playback.ready(), false, label);
+        let to = to.map(|part| pin.map_or(part, |pin| part_of_pin(self, pin)));
         self.draw_trim(ui, area, whole);
+        self.draw_chapters(ui, area, whole, pin);
         match (to, self.pulled) {
             (Some(part), before) if before != to => {
                 self.ending = None;
                 self.playback.hold(true);
-                self.playback.seek(part as f64 * whole);
+                match pin {
+                    Some(pin) => self.go_to_chapter(ui, &self.named_chapter(pin)),
+                    None => self.playback.seek(part as f64 * whole),
+                }
             }
             (None, Some(_)) => self.playback.hold(false),
             _ => {}
@@ -3928,6 +4120,194 @@ mod tests {
             let menu = menu_of(&mut stage);
             assert!([command::CONVERT, command::CLEAR_TRIM, command::SETTINGS].iter().all(|id| menu.has(*id)));
             assert_eq!([command::SUBTITLES, command::FACTS].map(|id| menu.has(id)), [size.1 >= Deck::LOW; 2], "{size:?}");
+        }
+        end();
+    }
+
+    /// Plays it until somebody has found its chapters, and stands still then.
+    fn with_chapters(path: &Path, size: (f32, f32), config: &Config) -> Stage {
+        let mut stage = Stage::sized(size, Films::around(path).unwrap().0, 0, config, no_tools());
+        stage.until(|p| is_playing(p) && p.playback.is_studied());
+        stage.press(VK_SPACE);
+        stage
+    }
+
+    /// Where the line at the bottom is, and how far its ends are from those of the window.
+    fn bar_of(stage: &Stage, size: (f32, f32)) -> (f32, f32) {
+        if stage.player.is_song() { (size.1 - Deck::FOOT + 8.0, 16.0) } else { (size.1 - 10.0, 12.0) }
+    }
+
+    fn x_of(stage: &Stage, time: f64, width: f32, side: f32) -> f32 {
+        side + (width - side * 2.0) * (time / stage.player.playback.duration().unwrap()) as f32
+    }
+
+    const CHAPTERS: [(f64, &str); 4] = [(0.5, "하나"), (1.5, "하이라이트 2"), (2.5, ""), (99.0, "밖")];
+
+    #[test]
+    fn chapters_can_be_seen_and_reached_with_the_mouse() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("chapter-pins");
+        let film = dir.write("1.mp4", crate::filminfo::tests::with_chapters(&CHAPTERS));
+        let config = Config { video_controls: Controls::Always, ..quiet() };
+        let size = (700.0, 500.0);
+        for style in [&crate::style::UiStyle::DEFAULT, &crate::style::UiStyle::CLASSIC] {
+            let mut stage = with_chapters(&film, size, &config);
+            stage.state.style = style;
+            let (y, side) = bar_of(&stage, size);
+            stage.player.playback.seek(0.2);
+            stage.until(|p| !p.playback.is_waiting());
+            (0..30).for_each(|_| stage.frame());
+            // Just above the line itself, where nothing else is. The one behind the end is not there.
+            let is_bright = |time: f64| color_at(&stage, time, y - 3.0, side).iter().all(|part| *part > 100);
+            assert_eq!([0.5, 1.5, 2.5, 1.0, 2.0, 2.8].map(is_bright), [true, true, true, false, false, false]);
+
+            // Right on it, or a little beside it, that is exactly where it begins.
+            for (at, time) in [(1, 1.5), (0, 0.5), (1, 1.5)] {
+                let x = x_of(&stage, time, size.0, side);
+                stage.click(x + if at == 0 { 3.0 } else { -2.0 }, y);
+                assert_eq!((stage.time(), stage.player.pulled), (time, None));
+                assert!(stage.note().ends_with(&format!(" · {}", CHAPTERS[at].1)), "{}", stage.note());
+            }
+            // Between them, it is where the mouse is.
+            let x = x_of(&stage, 1.0, size.0, side);
+            stage.click(x, y);
+            assert!((stage.time() - 1.0).abs() < 0.01, "{}", stage.time());
+            // Whoever pulls the film away from a pin is not held back, and passes the others.
+            stage.state.input.mouse = (x_of(&stage, 1.5, size.0, side), y);
+            stage.frame();
+            (stage.state.input.down, stage.state.input.pressed) = (true, true);
+            (0..3).for_each(|_| stage.frame());
+            assert_eq!(stage.time(), 1.5);
+            let x = x_of(&stage, 2.5, size.0, side) - 4.0;
+            stage.state.input.mouse = (x, y);
+            stage.frame();
+            let time = stage.time();
+            assert!(time < 2.5 && time > 2.45, "{time}");
+            (stage.state.input.down, stage.state.input.released) = (false, true);
+            stage.frame();
+
+            // What can be read there.
+            let whole = stage.player.playback.duration().unwrap();
+            let told = |time: f64, pin: Option<usize>| stage.player.told_at(time, pin, whole, 40);
+            assert_eq!([told(0.3, None), told(1.2, None), told(1.48, Some(1)), told(2.9, None)], ["0:00", "0:01 · 하나", "0:01 · 하이라이트 2", "0:02 · 챕터 3"]);
+
+            // The right button asks what to do with it, wherever the film is.
+            (stage.state.input.mouse, stage.state.input.right) = ((x_of(&stage, 1.5, size.0, side), y), true);
+            stage.frame();
+            let menu = stage.player.menu.take().unwrap();
+            let shown = [command::AROUND_CHAPTER, command::CHAPTER_BACK, command::CHAPTER_NEXT, command::CHAPTER, command::CHAPTER + 2, command::CHAPTER + 3, command::CONVERT];
+            assert_eq!(shown.map(|id| menu.has(id)), [true, true, true, true, true, false, false]);
+            assert_eq!(stage.player.meant.as_ref().map(|chapter| chapter.start), Some(1.5));
+            // Beside the line, and between the pins, it is the usual menu.
+            for at in [(x_of(&stage, 1.5, size.0, side), y - 60.0), (x_of(&stage, 1.0, size.0, side), y)] {
+                (stage.state.input.mouse, stage.state.input.right) = (at, true);
+                stage.frame();
+                let menu = stage.player.menu.take().unwrap();
+                assert!(menu.has(command::GO_TIME) && !menu.has(command::CHAPTER), "{at:?}");
+            }
+            drop(stage);
+        }
+        end();
+    }
+
+    #[test]
+    fn chapters_can_be_reached_with_the_keyboard_and_the_menu() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("chapter-keys");
+        let film = dir.write("1.mp4", crate::filminfo::tests::with_chapters(&CHAPTERS));
+        dir.write("2.mp4", TINY);
+        let mut stage = with_chapters(&film, (700.0, 500.0), &quiet());
+        stage.player.playback.seek(0.0);
+        for (key, time, said) in [
+            (VK_NEXT, 0.5, "0:00 · 하나"),
+            (VK_NEXT, 1.5, "0:01 · 하이라이트 2"),
+            (VK_NEXT, 2.5, "0:02 · 챕터 3"),
+            (VK_NEXT, 2.5, "마지막 챕터입니다"),
+            (VK_PRIOR, 1.5, "0:01 · 하이라이트 2"),
+            (VK_PRIOR, 0.5, "0:00 · 하나"),
+            (VK_PRIOR, 0.5, "첫 챕터입니다"),
+        ] {
+            stage.press_ctrl(key);
+            assert_eq!(stage.time(), time, "{said}");
+            assert!(stage.note() == said || stage.toast() == said, "{said}: {} {}", stage.note(), stage.toast());
+        }
+        assert_eq!(stage.player.title(), "1.mp4");
+
+        let menu = menu_of(&mut stage);
+        assert!(menu.has(command::CHAPTERS) && menu.has(command::AROUND_CHAPTER));
+        send(&mut stage, command::CHAPTERS);
+        assert!(stage.player.menu.take().unwrap().has(command::CHAPTER + 2));
+        send(&mut stage, command::CHAPTER + 1);
+        assert_eq!(stage.time(), 1.5);
+        // The film is shorter than that. What was marked before does not matter.
+        stage.player.trim_start = Some(1.0);
+        drop(menu_of(&mut stage));
+        send(&mut stage, command::AROUND_CHAPTER);
+        let whole = stage.player.playback.duration();
+        assert_eq!(marked(&stage), (Some("구간 0:00~0:03 · 하이라이트 2"), Some(0.0), whole));
+        let long = |start: f64| around(&Chapter { start, title: String::new() }, 120.0);
+        assert_eq!([60.0, 3.0, 118.0, 0.0].map(long), [(45.0, 75.0), (0.0, 18.0), (103.0, 120.0), (0.0, 15.0)]);
+
+        // The next film has none, and PageDown alone still leads there.
+        stage.press(VK_NEXT);
+        assert!(stage.player.title() == "2.mp4" && stage.player.meant.is_none() && stage.player.listed_chapters.is_empty());
+        stage.until(|p| is_playing(p) && p.playback.is_studied());
+        let menu = menu_of(&mut stage);
+        assert!(!menu.has(command::CHAPTERS) && !menu.has(command::AROUND_CHAPTER));
+        stage.press_ctrl(VK_NEXT);
+        assert_eq!((stage.toast(), stage.player.title().as_str()), ("챕터가 없습니다", "2.mp4"));
+        send(&mut stage, command::AROUND_CHAPTER);
+        assert!(!stage.player.is_marked());
+        drop(stage);
+
+        // Hundreds of them do not fit, but those around the film now do. The last ones are there as well.
+        let many: Vec<(f64, String)> = (0..250).map(|at| (at as f64 / 100.0, format!("{at}"))).collect();
+        let film = dir.write("많음/1.mp4", crate::filminfo::tests::with_chapters(&many.iter().map(|(start, title)| (*start, title.as_str())).collect::<Vec<_>>()));
+        let mut stage = with_chapters(&film, (700.0, 500.0), &quiet());
+        for (at, own, other) in [(0, 0, 100), (120, 120, 0), (249, 249, 120)] {
+            let canvas = &stage.canvas;
+            let ui = Ui::begin(canvas, DARK, &mut stage.state);
+            stage.player.open_chapters(&ui, Rect::new(10.0, 10.0, 0.0, 0.0), Some(at));
+            let menu = stage.player.menu.take().unwrap();
+            assert!(menu.has(command::CHAPTER + own) && !menu.has(command::CHAPTER + other), "{at}");
+        }
+        drop(stage);
+        end();
+    }
+
+    /// Books that somebody reads aloud have chapters, and their window is low.
+    #[test]
+    fn chapters_have_room_in_the_window_of_a_song() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("chapter-song");
+        let mut book = crate::filminfo::tests::with_chapters(&CHAPTERS);
+        // Without its pictures.
+        let at = book.windows(4).position(|word| word == b"trak").unwrap();
+        book[at..at + 4].copy_from_slice(b"free");
+        let book = dir.write("책.m4a", book);
+        for size in [(480.0, 156.0), (380.0, 148.0), (1040.0, 700.0)] {
+            let mut stage = with_chapters(&book, size, &quiet());
+            assert!(stage.player.is_song());
+            let (y, side) = bar_of(&stage, size);
+            let x = x_of(&stage, 1.5, size.0, side);
+            stage.click(x, y);
+            assert_eq!(stage.time(), 1.5, "{size:?}");
+            let menu = menu_of(&mut stage);
+            let is_low = size.1 < Deck::LOW;
+            for id in [command::CHAPTERS, command::AROUND_CHAPTER] {
+                assert!(menu.has(id) != is_low && stage.player.spare.iter().any(|item| item.id == id) == is_low, "{size:?} {id}");
+            }
+            send(&mut stage, command::CHAPTERS);
+            (0..3).for_each(|_| stage.frame());
+            stage.press(VK_ESCAPE);
+            send(&mut stage, command::AROUND_CHAPTER);
+            assert_eq!(stage.player.trim_start, Some(0.0));
         }
         end();
     }

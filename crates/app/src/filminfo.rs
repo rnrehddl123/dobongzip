@@ -52,6 +52,15 @@ pub struct Track {
     pub is_forced: bool,
 }
 
+/// Somebody has marked that something begins there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chapter {
+    /// In seconds.
+    pub start: f64,
+    /// Empty if nobody has given it a name.
+    pub title: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Movie {
     /// "Matroska"
@@ -62,6 +71,8 @@ pub struct Movie {
     pub made: Option<u64>,
     pub tracks: Vec<Track>,
     pub chapters: usize,
+    /// As far as it is known where they begin, one after the other. So far, only MP4 files are asked for that.
+    pub chapter_list: Vec<Chapter>,
     /// What else is written there: "title", "artist", "encoder".
     pub tags: Vec<(String, String)>,
     /// When the file was written, as others show it. That is not said in the file itself.
@@ -607,7 +618,7 @@ fn mp4(source: &dyn Source, reach: u64) -> Option<Movie> {
                 let format = if &brand == b"qt  " { "QuickTime" } else if brand.starts_with(b"3g") { "3GP" } else { "MP4" };
                 movie.format = format.to_string();
             }
-            b"moov" => in_moov(source, (from, to), &mut movie),
+            b"moov" => in_moov(source, (from, to), reach, &mut movie),
             _ => {}
         }
         &kind != b"moov" && to < reach
@@ -621,11 +632,12 @@ struct Trak {
     samples: u64,
     /// Another track that only has the names of the chapters.
     chapters: Option<usize>,
+    place: Place,
     track: Track,
 }
 
-fn in_moov(source: &dyn Source, moov: Place, movie: &mut Movie) {
-    let (mut tracks, mut steps) = (Vec::new(), Vec::new());
+fn in_moov(source: &dyn Source, moov: Place, reach: u64, movie: &mut Movie) {
+    let (mut tracks, mut steps, mut clock) = (Vec::new(), Vec::new(), 0);
     boxes(source, moov.0, moov.1, |kind, from, to| {
         match &kind {
             b"mvhd" => {
@@ -634,6 +646,7 @@ fn in_moov(source: &dyn Source, moov: Place, movie: &mut Movie) {
                     Some(1) => (large(&data, 4, 8), large(&data, 20, 4), length(&data, 24, 8)),
                     _ => (large(&data, 4, 4), large(&data, 12, 4), length(&data, 16, 4)),
                 };
+                clock = scale.unwrap_or(0);
                 if let (Some(scale @ 1..), Some(ticks)) = (scale, ticks) {
                     movie.duration = Some(ticks as f64 / scale as f64);
                 }
@@ -654,9 +667,16 @@ fn in_moov(source: &dyn Source, moov: Place, movie: &mut Movie) {
         true
     });
     let chapters: Vec<usize> = tracks.iter().filter_map(|trak: &Trak| trak.chapters).collect();
-    for Trak { number, scale, samples, mut track, .. } in tracks {
+    for Trak { number, scale, samples, place, mut track, .. } in tracks {
         if chapters.contains(&number) {
             movie.chapters = movie.chapters.max(samples as usize);
+            // Both lists say the same, but the other one may have been full.
+            if movie.chapter_list.is_empty() || movie.chapter_list.len() == FULL && samples > FULL as u64 {
+                let found = in_chapter_track(source, place, (scale, clock), reach).unwrap_or_default();
+                if found.len() > movie.chapter_list.len() {
+                    movie.chapter_list = found;
+                }
+            }
             continue;
         }
         if track.kind == Kind::Video && track.rate.is_none() {
@@ -664,11 +684,131 @@ fn in_moov(source: &dyn Source, moov: Place, movie: &mut Movie) {
         }
         movie.tracks.push(track);
     }
+    movie.chapters = movie.chapters.max(movie.chapter_list.len());
+}
+
+/// So many chapters have room in the list of their own, because most programs read their number from a single byte.
+const FULL: usize = 255;
+
+fn in_order(mut chapters: Vec<Chapter>) -> Vec<Chapter> {
+    chapters.retain(|chapter| chapter.start.is_finite() && chapter.start >= 0.0);
+    chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
+    chapters
+}
+
+/// It is shown in a single line.
+fn title_of_chapter(data: &[u8]) -> String {
+    words(data).replace(char::is_control, " ")
+}
+
+/// The list that Nero has invented: times in units of 100 ns, each with the length of its title and the title itself.
+fn in_chpl(data: &[u8]) -> Vec<Chapter> {
+    // Returns what is there, and whether that is exactly what there should be.
+    let read = |at: usize, count: usize| {
+        let (said, mut at) = (large(data, at, count).unwrap_or(0), at + count);
+        let mut found = Vec::new();
+        while found.len() < said.min(MOST) {
+            let Some((ticks, length)) = large(data, at, 8).zip(large(data, at + 8, 1)) else { break };
+            let Some(title) = data.get(at + 9..at + 9 + length) else { break };
+            found.push(Chapter { start: ticks as f64 / 1e7, title: title_of_chapter(title) });
+            at += 9 + length;
+        }
+        let is_exact = !found.is_empty() && found.len() == said && at == data.len();
+        (found, is_exact)
+    };
+    if data.first() == Some(&1) {
+        // One byte without a meaning, and a number with four. Others take that for four bytes and a number with one.
+        return in_order(read(5, 4).0);
+    }
+    // Nobody has written down what older ones look like, and programs do not agree about the bytes in front of the number.
+    let ways = [(4, 1), (4, 4), (5, 4)].map(|(at, count)| read(at, count));
+    let exact = ways.iter().position(|(_, is_exact)| *is_exact).unwrap_or(0);
+    in_order(ways.into_iter().nth(exact).unwrap_or_default().0)
+}
+
+/// How many seconds later than its own clock a track begins. Its own clock has `scale` ticks per second, and that of the film `clock`.
+fn delay(source: &dyn Source, track: Place, (scale, clock): (usize, usize)) -> Option<f64> {
+    let data = block(source, inner(source, track, &[b"edts", b"elst"])?, 1 << 12)?;
+    let (entry, wide) = if data.first() == Some(&1) { (20, 8) } else { (12, 4) };
+    let mut late = 0.0;
+    for entry in data.get(8..)?.chunks_exact(entry) {
+        let (length, begins) = (large(entry, 0, wide)?, large(entry, wide, wide)?);
+        if begins != usize::MAX >> (usize::BITS as usize - wide * 8) {
+            return Some(late - begins as f64 / scale as f64);
+        }
+        // Nothing is shown for so long.
+        late += length as f64 / clock.max(1) as f64;
+    }
+    Some(late)
+}
+
+/// The names in a track of their own, each of which is there until the next one comes. Those that lie behind `reach` are left out.
+fn in_chapter_track(source: &dyn Source, track: Place, clocks: (usize, usize), reach: u64) -> Option<Vec<Chapter>> {
+    if clocks.0 == 0 {
+        return None;
+    }
+    let table = inner(source, track, &[b"mdia", b"minf", b"stbl"])?;
+    // Nobody needs more than the beginning of each list.
+    let list = |name: &[u8; 4], front: usize, entry: usize| block(source, inner(source, table, &[name])?, front + entry * MOST);
+    let numbers = |data: &[u8], width: usize| data.get(8..).unwrap_or_default().chunks_exact(width).filter_map(|n| large(n, 0, width)).collect::<Vec<_>>();
+
+    let lengths = list(b"stts", 8, 8)?;
+    let runs = lengths.get(8..)?.as_chunks::<8>().0.iter().flat_map(|run| std::iter::repeat_n(large(run, 4, 4).unwrap_or(0), large(run, 0, 4).unwrap_or(0).min(MOST)));
+    let late = delay(source, track, clocks).unwrap_or(0.0);
+    let starts = runs.scan(0u64, |ticks, each| Some(std::mem::replace(ticks, *ticks + each as u64) as f64 / clocks.0 as f64 + late));
+
+    let sizes = list(b"stsz", 12, 4)?;
+    let count = large(&sizes, 8, 4)?.min(MOST);
+    let size = |at: usize| large(&sizes, 4, 4).filter(|each| *each > 0).or_else(|| large(&sizes, 12 + at * 4, 4));
+
+    let chunks = list(b"stco", 8, 4).map(|data| numbers(&data, 4)).or_else(|| list(b"co64", 8, 8).map(|data| numbers(&data, 8)))?;
+    let groups = list(b"stsc", 8, 12)?;
+    let groups: Vec<(usize, usize)> = groups.get(8..)?.as_chunks::<12>().0.iter().filter_map(|group| large(group, 0, 4).zip(large(group, 4, 4))).collect();
+
+    let mut places = Vec::new();
+    for (number, chunk) in chunks.into_iter().enumerate() {
+        let inside = groups.iter().rev().find(|(first, _)| *first <= number + 1).map_or(0, |(_, inside)| *inside);
+        let mut from = chunk as u64;
+        for _ in 0..inside.min(count - places.len()) {
+            let to = from.checked_add(size(places.len())? as u64)?;
+            places.push((from, to));
+            from = to;
+        }
+    }
+    let name = |place: Place| {
+        let data = block(source, place, 2 + LONGEST_NAME).filter(|_| place.1 <= reach)?;
+        let text = data.get(2..)?;
+        let text = &text[..large(&data, 0, 2)?.min(text.len())];
+        Some(match text {
+            [0xFE, 0xFF, wide @ ..] => String::from_utf16_lossy(&wide.as_chunks::<2>().0.iter().map(|pair| u16::from_be_bytes(*pair)).collect::<Vec<_>>()).trim().replace(char::is_control, " "),
+            _ => title_of_chapter(text),
+        })
+    };
+    // Without a name, it only fills the time until the first chapter, or after the last one.
+    let found = starts.zip(places).filter_map(|(start, place)| Some(Chapter { start: start.max(0.0), title: name(place).filter(|title| !title.is_empty())? }));
+    Some(in_order(found.collect()))
+}
+
+/// What the part of a program is called that plays a track, unless that only says what kind of track it is. Some write the name of the track
+/// itself there.
+fn handler(data: &[u8]) -> String {
+    let said = data.get(24..).unwrap_or_default();
+    // Apple writes the length in front of it, and everybody else a zero behind it.
+    let name = match said.split_first() {
+        Some((length, rest)) if *length < 32 && *length as usize <= rest.len() || *length as usize == rest.len() && rest.last() != Some(&0) => &rest[..*length as usize],
+        _ => said,
+    };
+    let name = words(name).trim_matches(char::is_control).to_string();
+    let lower = name.to_ascii_lowercase();
+    // "SoundHandler", "GPAC ISO Video Handler", "Core Media Audio" and many others.
+    let is_nobody = ["handler", "handle"].iter().any(|end| lower.ends_with(end)) || ["core media ", "iso media file"].iter().any(|start| lower.starts_with(start));
+    if is_nobody { String::new() } else { name }
 }
 
 fn trak(source: &dyn Source, place: Place) -> Option<Trak> {
     let part = |path: &[&[u8; 4]], most: usize| block(source, inner(source, place, path)?, most);
-    let kind = match part(&[b"mdia", b"hdlr"], 12)?.get(8..12)? {
+    let player = part(&[b"mdia", b"hdlr"], 24 + LONGEST_NAME)?;
+    let kind = match player.get(8..12)? {
         b"vide" => Kind::Video,
         b"soun" => Kind::Sound,
         b"sbtl" | b"subt" | b"text" | b"clcp" => Kind::Subtitles,
@@ -688,6 +828,7 @@ fn trak(source: &dyn Source, place: Place) -> Option<Trak> {
         scale: large(&times, scale, 4).unwrap_or(0),
         samples: 0,
         chapters: part(&[b"tref", b"chap"], 4).and_then(|data| large(&data, 0, 4)),
+        place,
         track: Track {
             kind,
             turn: match [0, 4, 12, 16].map(sign) {
@@ -697,7 +838,7 @@ fn trak(source: &dyn Source, place: Place) -> Option<Trak> {
                 _ => 0,
             },
             language: language(NUMBERED.get(code).map_or_else(written, |name| name.to_string())),
-            title: part(&[b"udta", b"name"], LONGEST_NAME).map(|data| words(&data)).unwrap_or_default(),
+            title: part(&[b"udta", b"name"], LONGEST_NAME).map(|data| words(&data)).filter(|name| !name.is_empty()).unwrap_or_else(|| handler(&player)),
             is_default: large(&head, 3, 1).is_some_and(|flags| flags & 1 == 1),
             ..Default::default()
         },
@@ -891,6 +1032,10 @@ fn in_udta(source: &dyn Source, (from, to): Place, movie: &mut Movie) {
     boxes(source, from, to, |kind, from, to| {
         match &kind {
             b"meta" => in_meta(source, (from, to), movie),
+            b"chpl" if movie.chapter_list.is_empty() => {
+                // No title is longer than 255 bytes.
+                movie.chapter_list = block(source, (from, to), 9 + MOST * (9 + 255)).map(|data| in_chpl(&data)).unwrap_or_default();
+            }
             // The length and the language come first.
             [0xA9, rest @ ..] => {
                 let value = block(source, (from, to), LONGEST).unwrap_or_default();
@@ -1758,6 +1903,183 @@ pub mod tests {
         assert_eq!((first.codec.as_str(), first.profile.as_str(), first.bits, first.chroma, first.colors.as_deref()), ("VP9", "Profile 2@L3.1", Some(10), "4:2:0", Some("BT.2020 PQ (HDR)")));
     }
 
+    /// As DobongCam writes it: version 1, a byte without a meaning, and a number with four bytes.
+    fn chpl(chapters: &[(f64, &str)]) -> Vec<u8> {
+        let list: Vec<u8> = chapters.iter().flat_map(|(start, title)| [&((start * 1e7).round() as u64).to_be_bytes()[..], &[title.len() as u8], title.as_bytes()].concat()).collect();
+        atom(b"chpl", &[&[1, 0, 0, 0, 0], &be(chapters.len() as u32), &list])
+    }
+
+    /// The film from [`TINY`](crate::media::tests::TINY) with such a list. What belongs to it lies so much further behind.
+    #[cfg(debug_assertions)]
+    pub fn with_chapters(chapters: &[(f64, &str)]) -> Vec<u8> {
+        let mut film = crate::media::tests::TINY.to_vec();
+        let udta = atom(b"udta", &[&chpl(chapters)]);
+        let more = udta.len() as u32;
+        let add = |film: &mut Vec<u8>, at: usize| {
+            let number = large(film, at, 4).unwrap() as u32 + more;
+            film[at..at + 4].copy_from_slice(&be(number));
+        };
+        let begin = large(&film, 0, 4).unwrap();
+        let end = begin + large(&film, begin, 4).unwrap();
+        for at in (begin..end).filter(|at| film[*at..].starts_with(b"stco")).collect::<Vec<_>>() {
+            (0..large(&film, at + 8, 4).unwrap()).for_each(|i| add(&mut film, at + 12 + i * 4));
+        }
+        add(&mut film, begin);
+        film.splice(end..end, udta);
+        film
+    }
+
+    fn listed(movie: &Movie) -> Vec<(f64, &str)> {
+        movie.chapter_list.iter().map(|chapter| (chapter.start, chapter.title.as_str())).collect()
+    }
+
+    fn film_with(parts: &[Vec<u8>]) -> Vec<u8> {
+        [atom(b"ftyp", &[b"isom", &[0; 8]]), atom(b"moov", &[&mvhd(0, 60), &parts.concat()])].concat()
+    }
+
+    #[test]
+    fn chapters_are_listed_as_nero_does() {
+        let said = [(12.3456, "하이라이트 1"), (0.0, "처음"), (59.9999, "")];
+        let movie = Movie::read(&film_with(&[atom(b"udta", &[&chpl(&said)])]), u64::MAX).unwrap();
+        assert_eq!((listed(&movie), movie.chapters), (vec![said[1], said[0], said[2]], 3));
+
+        // Programs do not agree about the bytes in front of the number, as long as there is no version.
+        let list = [&20_000_000u64.to_be_bytes()[..], &[3], b"two", &10_000_000u64.to_be_bytes(), &[4], b"o\nne"].concat();
+        for front in [&[0, 0, 0, 0, 2][..], &[0, 0, 0, 0, 0, 0, 0, 2], &[0, 0, 0, 0, 0, 0, 0, 0, 2], &[1, 0, 0, 0, 0, 0, 0, 0, 2]] {
+            let found = in_chpl(&[front, &list].concat());
+            assert_eq!(found.iter().map(|chapter| (chapter.start, chapter.title.as_str())).collect::<Vec<_>>(), [(1.0, "o ne"), (2.0, "two")], "{front:?}");
+        }
+    }
+
+    #[test]
+    fn damaged_lists_of_chapters_do_no_harm() {
+        let all = chpl(&[(1.0, "one"), (2.0, "two"), (3.0, "three")])[8..].to_vec();
+        for version in [0, 1] {
+            for length in 0..all.len() {
+                let data = [&[version], &all[1..length.max(1)]].concat();
+                let found = in_chpl(&data);
+                assert!(found.len() <= 2 && found.iter().zip([1.0, 2.0]).all(|(chapter, start)| chapter.start == start), "{version} {length}: {found:?}");
+            }
+        }
+        // What is complete counts, even if there should be more.
+        assert_eq!(in_chpl(&all[..all.len() - 1]).len(), 2);
+        let many = [&all[..5], &be(u32::MAX), &all[9..]].concat();
+        assert_eq!(in_chpl(&many).len(), 3);
+        // Nobody wants to see thousands of them.
+        let many = [&[1, 0, 0, 0, 0][..], &be(5000), &[0; 9 * 5000]].concat();
+        assert_eq!(in_chpl(&many).len(), MOST);
+        let broken = [f64::NAN, -1.0, f64::INFINITY, 2.0, 1.0].map(|start| Chapter { start, title: String::new() });
+        assert_eq!(in_order(broken.to_vec()).iter().map(|chapter| chapter.start).collect::<Vec<_>>(), [1.0, 2.0]);
+    }
+
+    /// A film with a track of titles, which lie at the end of it, each behind something else. With `is_new`, its numbers are longer.
+    fn with_titles(titles: &[(u32, Vec<u8>)], edits: &[(i64, i64)], is_new: bool, more: &[Vec<u8>]) -> (Vec<u8>, u64) {
+        let samples: Vec<Vec<u8>> = titles.iter().map(|(_, title)| [&(title.len() as u16).to_be_bytes()[..], title].concat()).collect();
+        let make = |begin: u64| {
+            let count = be(titles.len() as u32);
+            let wide = |n: i64| if is_new { n.to_be_bytes().to_vec() } else { (n as i32).to_be_bytes().to_vec() };
+            let edits: Vec<u8> = edits.iter().flat_map(|(length, begins)| [wide(*length), wide(*begins), be(0x10000).to_vec()].concat()).collect();
+            let edts = atom(b"edts", &[&atom(b"elst", &[&[is_new as u8, 0, 0, 0], &be(2), &edits])]);
+            let stts = atom(b"stts", &[&[0; 4], &count, &titles.iter().flat_map(|(ticks, _)| [be(1), be(*ticks)].concat()).collect::<Vec<_>>()]);
+            let stsz = atom(b"stsz", &[&[0; 8], &count, &samples.iter().flat_map(|sample| be(sample.len() as u32)).collect::<Vec<_>>()]);
+            let stsc = atom(b"stsc", &[&[0; 4], &be(1), &be(1), &be(1), &be(1)]);
+            let places = samples.iter().scan(begin, |at, sample| Some(std::mem::replace(at, *at + sample.len() as u64 + 8) + 8));
+            let chunks = if is_new { atom(b"co64", &[&[0; 4], &count, &places.flat_map(u64::to_be_bytes).collect::<Vec<_>>()]) } else { atom(b"stco", &[&[0; 4], &count, &places.flat_map(|at| be(at as u32)).collect::<Vec<_>>()]) };
+            let text = trak_of(2, b"text", b"und", UPRIGHT, 10_000, &[entry_of(b"text", &[0; 40], &[]), stts, stsc, stsz, chunks], &[edts]);
+            let video = trak_of(1, b"vide", b"und", UPRIGHT, 600, &[picture_of(b"avc1", (96, 64), &[])], &[atom(b"tref", &[&atom(b"chap", &[&be(2)])])]);
+            film_with(&[video, text, more.concat()])
+        };
+        let begin = make(0).len() as u64;
+        (make(begin).into_iter().chain(samples.iter().flat_map(|sample| [&[7; 8][..], sample].concat())).collect(), begin)
+    }
+
+    #[test]
+    fn chapters_are_listed_in_a_track_of_their_own() {
+        let titles = |names: &[&str]| names.iter().map(|name| (25_000, name.as_bytes().to_vec())).collect::<Vec<_>>();
+        let all = titles(&["하이라이트 1", "둘", "셋"]);
+        // The first one begins after 1.5 seconds, which only the list of edits says. The clock of the film has 1000 ticks per second.
+        for is_new in [true, false] {
+            let (film, begin) = with_titles(&all, &[(1500, -1), (7500, 0)], is_new, &[]);
+            let movie = Movie::read(&film, u64::MAX).unwrap();
+            assert_eq!((listed(&movie), movie.chapters, movie.tracks.len()), (vec![(1.5, "하이라이트 1"), (4.0, "둘"), (6.5, "셋")], 3, 1));
+            // What has not come out of the archive yet is not waited for.
+            let second = begin + 8 + 2 + "하이라이트 1".len() as u64;
+            for (reach, count) in [(begin, 0), (second - 1, 0), (second, 1), (film.len() as u64, 3)] {
+                let movie = Movie::read(&film, reach).unwrap();
+                assert_eq!((movie.chapter_list.len(), movie.chapters), (count, 3), "{reach}");
+            }
+            // Or what is missing.
+            assert_eq!(Movie::read(&film[..film.len() - 1].to_vec(), u64::MAX).unwrap().chapter_list.len(), 2);
+        }
+        // Without such a list, they begin at once. One without a name is none, and others have two bytes for each letter.
+        let wide = [&[0xFE, 0xFF][..], &"둘".encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>()].concat();
+        let movie = Movie::read(&with_titles(&[(5000, Vec::new()), (5000, wide), (5000, b"three".to_vec())], &[], false, &[]).0, u64::MAX).unwrap();
+        assert_eq!(listed(&movie), [(0.5, "둘"), (1.0, "three")]);
+
+        // The other list comes first, unless it was full.
+        let nero = |count: usize| atom(b"udta", &[&chpl(&(0..count).map(|at| (at as f64, "nero")).collect::<Vec<_>>())]);
+        let movie = Movie::read(&with_titles(&all, &[], true, &[nero(2)]).0, u64::MAX).unwrap();
+        assert_eq!((listed(&movie), movie.chapters), (vec![(0.0, "nero"), (1.0, "nero")], 3));
+        let many = titles(&["track"; 280]);
+        let movie = Movie::read(&with_titles(&many, &[], true, &[nero(FULL)]).0, u64::MAX).unwrap();
+        assert!(movie.chapter_list.len() == 280 && movie.chapter_list[279] == Chapter { start: 697.5, title: "track".into() });
+    }
+
+    /// Several titles may lie next to each other.
+    #[test]
+    fn titles_of_chapters_lie_in_groups() {
+        let samples = b"\0\x01a\0\x01b\0\x01c";
+        let make = |begin: u32| {
+            let stsc = atom(b"stsc", &[&[0; 4], &be(2), &be(1), &be(2), &be(1), &be(2), &be(1), &be(1)]);
+            let stco = atom(b"stco", &[&[0; 4], &be(2), &be(begin), &be(begin + 6)]);
+            let text = trak_of(2, b"text", b"und", UPRIGHT, 1000, &[steady(3, 2000), stsc, sizes(3, 3), stco], &[]);
+            let video = trak_of(1, b"vide", b"und", UPRIGHT, 600, &[picture_of(b"avc1", (96, 64), &[])], &[atom(b"tref", &[&atom(b"chap", &[&be(2)])])]);
+            film_with(&[video, text])
+        };
+        let film = [make(make(0).len() as u32), samples.to_vec()].concat();
+        assert_eq!(listed(&Movie::read(&film, u64::MAX).unwrap()), [(0.0, "a"), (2.0, "b"), (4.0, "c")]);
+    }
+
+    #[test]
+    fn tracks_are_called_what_their_handler_says() {
+        let of = |name: &[u8]| handler(&[&[0; 24], name].concat());
+        for (name, title) in [
+            (&b"Mix\0"[..], "Mix"),
+            (b"Microphone", "Microphone"),
+            (b"\x06System", "System"),
+            (b"\x06System\0\0", "System"),
+            ("도봉캠\0".as_bytes(), "도봉캠"),
+            (b"SoundHandler\0", ""),
+            (b"VideoHandler\0", ""),
+            (b"SubtitleHandler\0", ""),
+            (b"ClosedCaptionHandler\0", ""),
+            (b"\x10Core Media Audio", ""),
+            (b"Core Media Video\0", ""),
+            (b"GPAC ISO Audio Handler\0", ""),
+            (b"\0", ""),
+            (b"", ""),
+            (b"\x1Fshort", "short"),
+        ] {
+            assert_eq!(of(name), title, "{name:?}");
+        }
+        assert_eq!((handler(&[]), handler(&[0; 12])), (String::new(), String::new()));
+
+        // The name of the track itself counts more.
+        let sound = |number: u32, name: &str, more: &[Vec<u8>]| {
+            let track = trak_of(number, b"soun", b"und", UPRIGHT, 48000, &[sound_of(b"mp4a", 2, 48000, &[])], more);
+            // The handler of these has only a zero for its name.
+            let at = track.windows(4).position(|word| word == b"hdlr").unwrap() - 4;
+            let hdlr = atom(b"hdlr", &[&[0; 8], b"soun", &[0; 12], name.as_bytes(), &[0]]);
+            let rest = &track[at + large(&track, at, 4).unwrap()..];
+            let mdia = track.windows(4).position(|word| word == b"mdia").unwrap() + 4;
+            atom(b"trak", &[&track[8..mdia - 8], &atom(b"mdia", &[&track[mdia..at], &hdlr, rest])])
+        };
+        let named = |name: &str| atom(b"udta", &[&atom(b"name", &[name.as_bytes()])]);
+        let tracks = [sound(1, "Mix", &[]), sound(2, "SoundHandler", &[named("System")]), sound(3, "Microphone", &[named("")]), sound(4, "SoundHandler", &[]), sound(5, "other", &[named("해설")])];
+        let movie = Movie::read(&film_with(&tracks), u64::MAX).unwrap();
+        assert_eq!(movie.tracks.iter().map(|track| track.title.as_str()).collect::<Vec<_>>(), ["Mix", "System", "Microphone", "", "해설"]);
+    }
+
     fn element(kind: u32, contents: &[u8]) -> Vec<u8> {
         let kind: Vec<u8> = kind.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
         [&kind[..], &(contents.len() as u32 | 0x1000_0000).to_be_bytes(), contents].concat()
@@ -1990,7 +2312,7 @@ pub mod tests {
         let packets: Vec<u8> = (0..400).map(|at| if at % 188 == 0 { 0x47 } else { 1 }).collect();
         assert_eq!(Movie::read(&packets, u64::MAX).unwrap().format, "MPEG-TS");
         let starts: [&[u8]; 3] = [b"\0\0\0\x14ftypisom\0\0\0\0\0\0\0\0", &[0x1A, 0x45, 0xDF, 0xA3, 0x80, 0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], b"RIFF\0\0\0\0AVI "];
-        let kinds: [&[u8; 4]; 12] = [b"moov", b"trak", b"mdia", b"stbl", b"stsd", b"meta", b"ilst", b"udta", b"LIST", b"strl", b"\x16\x54\xAE\x6B", b"\x12\x54\xC3\x67"];
+        let kinds: [&[u8; 4]; 13] = [b"moov", b"trak", b"mdia", b"stbl", b"stsd", b"meta", b"ilst", b"udta", b"chpl", b"LIST", b"strl", b"\x16\x54\xAE\x6B", b"\x12\x54\xC3\x67"];
         // Some numbers that are not very random, but always the same.
         let mut seed = 7u32;
         let mut next = |most: u32| {
@@ -2002,7 +2324,7 @@ pub mod tests {
             for _ in 0..next(40) {
                 match next(3) {
                     0 => file.extend(next(200).to_be_bytes()),
-                    1 => file.extend(kinds[next(12) as usize]),
+                    1 => file.extend(kinds[next(13) as usize]),
                     _ => file.extend((0..next(30)).map(|_| next(256) as u8)),
                 }
             }
