@@ -1564,9 +1564,8 @@ impl Menu {
                 Menu::reveal(ui, self.key, &self.items, self.least, self.current);
             }
         }
-        if ui.key(VK_LEFT) {
+        if ui.key(VK_LEFT) && self.close_sub(ui) {
             self.is_turned = false;
-            self.close_sub(ui);
         }
         let (goes_in, chooses) = (ui.key(VK_RIGHT), ui.key_once(VK_RETURN) || ui.key_once(VK_SPACE));
         if !goes_in && !chooses {
@@ -2518,6 +2517,7 @@ mod tests {
                 desk.state.input.wheel = 50.0;
                 desk.wait(0.0);
                 assert_eq!(desk.press(VK_A), None);
+                assert_eq!(desk.press(VK_LEFT), None);
                 settle(&mut desk);
                 let main_end = desk.cards().0.item_at(&desk.menu.items, desk.state.input.mouse).unwrap();
                 assert!(main_end > 5 && desk.now().0 == Some(main_end));
