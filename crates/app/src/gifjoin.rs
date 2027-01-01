@@ -8,6 +8,16 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
+use dz_engine::Control;
+
+use crate::stream::stopped;
+
+/// So much is copied at a time. Whoever pauses or cancels does not wait for more than that.
+pub const BLOCK: usize = 1 << 16;
+/// All that may be taken to draw the first pictures once more, which is less than a single ffmpeg needs for a film in 4K. Those that would
+/// need more stay as they are, and the file only becomes a little larger.
+const MOST: usize = 512 << 20;
+
 /// Nothing has been drawn here yet, so whatever was there before can be seen.
 const BELOW: u32 = 0;
 /// There is nothing at all. All real colors have their highest byte set.
@@ -19,6 +29,18 @@ const UNDONE: u8 = 3;
 
 fn is_different() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+/// Waits as long as it is paused. An error as soon as somebody cancels it.
+pub fn proceed(control: &Control) -> io::Result<()> {
+    if control.proceed() { Ok(()) } else { Err(stopped()) }
+}
+
+/// Empty, with room for so many. `None` if there is not enough memory.
+fn reserved<T>(count: usize) -> Option<Vec<T>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(count).ok()?;
+    Some(data)
 }
 
 /// How many bytes a list of colors has. Their number is a power of two.
@@ -58,6 +80,17 @@ impl Picture {
     fn disposal(&self) -> u8 {
         self.control()[0] >> 2 & 7
     }
+
+    /// So many bytes are needed at most to unpack it: what stands in the file and its blocks put together, and then the pixels, twice if
+    /// their rows are in another order.
+    fn to_unpack(&self) -> usize {
+        ((self.end - self.at) as usize).saturating_add(self.area.width * self.area.height).saturating_mul(2)
+    }
+
+    /// The same to draw it once more: what is different, and that packed in two ways, none of which has more than twelve bits for a pixel.
+    fn to_redraw(&self) -> usize {
+        self.to_unpack().saturating_add(self.area.width * self.area.height * 6)
+    }
 }
 
 /// An unpacked picture.
@@ -85,7 +118,8 @@ impl<'a> Drawing<'a> {
             return None;
         }
         if flags & 0x40 != 0 {
-            let stored = pixels.clone();
+            let mut stored = reserved(pixels.len())?;
+            stored.extend_from_slice(&pixels);
             let order = [(0, 8), (4, 8), (2, 4), (1, 2)].into_iter().flat_map(|(first, step)| (first..area.height).step_by(step));
             for (row, y) in stored.chunks_exact(area.width).zip(order) {
                 pixels[y * area.width..][..area.width].copy_from_slice(row);
@@ -106,8 +140,9 @@ impl<'a> Drawing<'a> {
         palette
     }
 
-    /// Draws only what is different from `under`. `control` is what has been said about this picture, and its time stays the same.
-    fn redrawn(&self, [about, low, high, hidden]: [u8; 4], width: usize, under: &[u32]) -> Vec<u8> {
+    /// Draws only what is different from `under`. `control` is what has been said about this picture, and its time stays the same. `None` if
+    /// there is not enough memory.
+    fn redrawn(&self, [about, low, high, hidden]: [u8; 4], width: usize, under: &[u32]) -> Option<Vec<u8>> {
         let palette = self.palette();
         let is_new = |pixel: u8, under: u32| palette[pixel as usize] != BELOW && palette[pixel as usize] != under;
         let (mut first, mut last) = ((usize::MAX, usize::MAX), (0, 0));
@@ -128,7 +163,7 @@ impl<'a> Drawing<'a> {
         }
         let area = Area { left: self.area.left + first.0, top: self.area.top + first.1, width: last.0 - first.0 + 1, height: last.1 - first.1 + 1 };
         let inner = Area { left: first.0, top: first.1, ..area };
-        let mut buf = Vec::with_capacity(area.width * area.height);
+        let mut buf = reserved(area.width * area.height)?;
         let (mut has_below, mut is_used) = (false, [false; 256]);
         for (own, row) in inner.rows(self.area.width).zip(area.rows(width)) {
             for (&pixel, &below) in self.pixels[own].iter().zip(&under[row]) {
@@ -147,9 +182,9 @@ impl<'a> Drawing<'a> {
         // All numbers have to fit into the first code.
         let bits = |most: usize| most.next_power_of_two().trailing_zeros().max(2);
         // Without leaving out anything in between. That is larger most of the time, but not if every other pixel is another one.
-        let whole = (!has_below).then(|| write([about, low, high, hidden], area, own_colors, bits(count), &buf));
+        let whole = if has_below { None } else { Some(write([about, low, high, hidden], area, own_colors, bits(count), &buf)?) };
         let free = self.hidden.map(usize::from).or_else(|| (0..count).find(|at| !is_used[*at])).or((count < 256).then_some(count));
-        let sparse = free.map(|free| {
+        let sparse = if let Some(free) = free {
             let mut at = 0;
             for row in area.rows(width) {
                 for &below in &under[row] {
@@ -165,21 +200,23 @@ impl<'a> Drawing<'a> {
                 more.extend_from_slice(self.colors);
                 more.resize(self.colors.len() * 2, 0);
             }
-            write([about | 1, low, high, free as u8], area, if more.is_empty() { own_colors } else { &more }, bits(count.max(free + 1)), &buf)
-        });
+            Some(write([about | 1, low, high, free as u8], area, if more.is_empty() { own_colors } else { &more }, bits(count.max(free + 1)), &buf)?)
+        } else {
+            None
+        };
         // One of them is always there: if something cannot be seen, there is a color for that.
-        whole.into_iter().chain(sparse).min_by_key(Vec::len).unwrap_or_default()
+        whole.into_iter().chain(sparse).min_by_key(Vec::len)
     }
 }
 
-/// A picture with everything that belongs to it. `colors` is empty if it uses those of the file.
-fn write([about, low, high, hidden]: [u8; 4], area: Area, colors: &[u8], bits: u32, pixels: &[u8]) -> Vec<u8> {
+/// A picture with everything that belongs to it. `colors` is empty if it uses those of the file. `None` if there is not enough memory.
+fn write([about, low, high, hidden]: [u8; 4], area: Area, colors: &[u8], bits: u32, pixels: &[u8]) -> Option<Vec<u8>> {
     let mut data = vec![0x21, 0xF9, 4, about, low, high, hidden, 0, 0x2C];
     data.extend([area.left, area.top, area.width, area.height].iter().flat_map(|side| (*side as u16).to_le_bytes()));
     data.push(if colors.is_empty() { 0 } else { 0x80 | ((colors.len() / 3).trailing_zeros() - 1) as u8 });
     data.extend_from_slice(colors);
-    pack(pixels, bits, &mut data);
-    data
+    pack(pixels, bits, &mut data)?;
+    Some(data)
 }
 
 // ---- LZW ----
@@ -187,13 +224,14 @@ fn write([about, low, high, hidden]: [u8; 4], area: Area, colors: &[u8], bits: u
 /// No code is longer than twelve bits.
 const CODES: usize = 4096;
 
-/// Writes the numbers of colors, all of which have so many bits at most, the way they are stored in a GIF.
-fn pack(pixels: &[u8], bits: u32, target: &mut Vec<u8>) {
+/// Writes the numbers of colors, all of which have so many bits at most, the way they are stored in a GIF. `None` if there is not enough memory.
+fn pack(pixels: &[u8], bits: u32, target: &mut Vec<u8>) -> Option<()> {
     /// Twice as many places as codes, so that a free one is never far. Each has the code in front, the pixel behind it, and the code of both.
     const PLACES: usize = CODES * 2;
     const FREE: u32 = u32::MAX;
     let (clear, mut width) = (1u32 << bits, bits + 1);
-    let (mut packed, mut waiting, mut held) = (Vec::with_capacity((pixels.len() / 2).max(64)), 0u32, 0);
+    // At worst there is a code of twelve bits for every pixel, and one that clears the list whenever that is full. So it never has to grow.
+    let (mut packed, mut waiting, mut held) = (reserved(pixels.len() / 2 * 3 + pixels.len() / 2048 + 64)?, 0u32, 0);
     let mut put = |code: u32, width: u32| {
         waiting |= code << held;
         held += width;
@@ -237,18 +275,20 @@ fn pack(pixels: &[u8], bits: u32, target: &mut Vec<u8>) {
     // Pushes out the last bits.
     put(0, 7);
 
+    target.try_reserve_exact(packed.len() + packed.len().div_ceil(255) + 2).ok()?;
     target.push(bits as u8);
     for block in packed.chunks(255) {
         target.push(block.len() as u8);
         target.extend_from_slice(block);
     }
     target.push(0);
+    Some(())
 }
 
-/// The other way round. `None` if there are fewer pixels than that, or if anything else is wrong.
+/// The other way round. `None` if there are fewer pixels than that, if there is not enough memory, or if anything else is wrong.
 fn unpack(data: &[u8], count: usize) -> Option<Vec<u8>> {
     let (bits, mut data) = data.split_first().filter(|(bits, _)| (1..=8).contains(*bits))?;
-    let mut packed = Vec::with_capacity(data.len());
+    let mut packed = reserved(data.len())?;
     while let Some((length, rest)) = data.split_first().filter(|(length, _)| **length > 0) {
         let (block, rest) = rest.split_at_checked(*length as usize)?;
         packed.extend_from_slice(block);
@@ -256,8 +296,7 @@ fn unpack(data: &[u8], count: usize) -> Option<Vec<u8>> {
     }
 
     let clear = 1usize << bits;
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(count).ok()?;
+    let mut pixels = reserved(count)?;
     // Each code stands for pixels that are there already: where they begin, and how many they are.
     let (mut known, mut next, mut width) = (vec![(0u32, 0u32); CODES], clear + 2, *bits as u32 + 1);
     let mut last: Option<(u32, u32)> = None;
@@ -317,8 +356,7 @@ struct Canvas {
 
 impl Canvas {
     fn new(count: usize) -> Option<Self> {
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(count).ok()?;
+        let mut pixels = reserved(count)?;
         pixels.resize(count, BELOW);
         Some(Canvas { pixels, left: count })
     }
@@ -354,7 +392,7 @@ struct Piece<R> {
 }
 
 impl<R: Read + Seek> Piece<R> {
-    fn open(file: R) -> io::Result<Self> {
+    fn open(file: R, job: &Control) -> io::Result<Self> {
         fn take<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
             let mut data = [0; N];
             file.read_exact(&mut data).map(|()| data)
@@ -369,7 +407,7 @@ impl<R: Read + Seek> Piece<R> {
             }
         }
         let number = |low: u8, high: u8| u16::from_le_bytes([low, high]) as usize;
-        let mut file = BufReader::with_capacity(1 << 16, file);
+        let mut file = BufReader::with_capacity(BLOCK, file);
         let mut head = take::<13>(&mut file)?.to_vec();
         if !head.starts_with(b"GIF8") {
             return Err(is_different());
@@ -380,6 +418,7 @@ impl<R: Read + Seek> Piece<R> {
 
         let (mut start, mut control, mut pictures) = (None, None, Vec::new());
         loop {
+            proceed(job)?;
             let at = file.stream_position()?;
             match take::<1>(&mut file)? {
                 [0x21] => match take::<1>(&mut file)? {
@@ -415,9 +454,11 @@ impl<R: Read + Seek> Piece<R> {
     }
 
     /// Goes from the last picture to the first one, and only as long as there are pixels of which nobody knows yet what they look like at the
-    /// end. What is removed or undone after it has been shown does not even have to be unpacked.
-    fn canvas(&mut self) -> Option<Canvas> {
+    /// end. What is removed or undone after it has been shown does not even have to be unpacked. `None` if that takes more than `room`, if
+    /// anything is wrong, or if somebody has cancelled it.
+    fn canvas(&mut self, room: usize, control: &Control) -> Option<Canvas> {
         let (width, height) = self.size;
+        let room = room.checked_sub(width * height * size_of::<u32>())?;
         let (mut canvas, mut data) = (Canvas::new(width * height)?, Vec::new());
         for picture in self.pictures.iter().rev() {
             if canvas.left == 0 {
@@ -426,6 +467,7 @@ impl<R: Read + Seek> Piece<R> {
             match picture.disposal() {
                 UNDONE => {}
                 REMOVED => picture.area.rows(width).flatten().for_each(|at| canvas.put(at, CLEAR)),
+                _ if picture.to_unpack() > room || !control.proceed() => return None,
                 _ => {
                     read(&mut self.file, picture, &mut data).ok()?;
                     let drawing = Drawing::read(&data, picture, &self.head[13..])?;
@@ -438,55 +480,69 @@ impl<R: Read + Seek> Piece<R> {
         Some(canvas)
     }
 
-    /// The first picture, if it gets smaller by leaving out what is there already. `None` if it has to stay as it is.
-    fn first(&mut self, under: &[u32]) -> Option<Vec<u8>> {
+    /// The first picture, if it gets smaller by leaving out what is there already. `None` if it has to stay as it is, also because it would
+    /// take more than `room`.
+    fn first(&mut self, under: &[u32], room: usize) -> Option<Vec<u8>> {
         let (picture, mut data) = (self.pictures.first()?, Vec::new());
         let (at, control) = picture.control?;
         // If it does not stay, something else than what it has drawn may go away with it.
-        if picture.disposal() >= REMOVED || at + 8 != picture.at {
+        if picture.disposal() >= REMOVED || at + 8 != picture.at || picture.to_redraw() > room {
             return None;
         }
         read(&mut self.file, picture, &mut data).ok()?;
-        let new = Drawing::read(&data, picture, &self.head[13..])?.redrawn(control, self.size.0, under);
+        let new = Drawing::read(&data, picture, &self.head[13..])?.redrawn(control, self.size.0, under)?;
         ((new.len() as u64) < picture.end - at).then_some(new)
     }
 
-    fn copy(&mut self, from: u64, to: u64, target: &mut impl Write) -> io::Result<()> {
+    fn copy(&mut self, from: u64, to: u64, target: &mut impl Write, control: &Control) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(from))?;
-        let mut left = to - from;
-        while left > 0 {
-            let data = self.file.fill_buf()?;
-            let count = (data.len() as u64).min(left) as usize;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            target.write_all(&data[..count])?;
-            self.file.consume(count);
-            left -= count as u64;
-        }
-        Ok(())
+        copy(&mut self.file, to - from, target, control)
     }
+}
+
+/// Copies so many bytes from where the file is, and never has more of them in memory than what the reader keeps.
+pub fn copy(file: &mut impl BufRead, mut left: u64, target: &mut impl Write, control: &Control) -> io::Result<()> {
+    while left > 0 {
+        proceed(control)?;
+        let data = file.fill_buf()?;
+        let count = (data.len() as u64).min(left) as usize;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        target.write_all(&data[..count])?;
+        file.consume(count);
+        left -= count as u64;
+    }
+    Ok(())
 }
 
 fn read(file: &mut BufReader<impl Read + Seek>, picture: &Picture, data: &mut Vec<u8>) -> io::Result<()> {
     file.seek(SeekFrom::Start(picture.at))?;
-    data.resize((picture.end - picture.at) as usize, 0);
+    let count = (picture.end - picture.at) as usize;
+    data.clear();
+    data.try_reserve_exact(count).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    data.resize(count, 0);
     file.read_exact(data)
 }
 
-/// Puts GIF files behind each other that have the same size and the same colors. Returns how many pictures there are.
-pub fn join_gifs(paths: &[PathBuf], target: &mut File) -> io::Result<usize> {
-    join(paths.iter().map(File::open).collect::<io::Result<_>>()?, target)
+/// Puts GIF files behind each other that have the same size and the same colors. Returns how many pictures there are. Whoever cancels it gets
+/// [`stopped`].
+pub fn join_gifs(paths: &[PathBuf], target: &mut File, control: &Control) -> io::Result<usize> {
+    join(paths.iter().map(File::open).collect::<io::Result<_>>()?, target, MOST, control)
 }
 
-fn join<R: Read + Seek + Send>(files: Vec<R>, target: &mut impl Write) -> io::Result<usize> {
+/// Takes no more than `most` bytes for what only makes the file smaller.
+fn join<R: Read + Seek + Send>(files: Vec<R>, target: &mut impl Write, most: usize, control: &Control) -> io::Result<usize> {
+    proceed(control)?;
+    // All pieces but the last one keep how they end, and then one first picture after the other is drawn once more.
+    let room = most / files.len().max(1);
     // Unpacking takes the longest, and no piece needs another one for that.
     let pieces = std::thread::scope(|scope| {
         let count = files.len();
         let look = move |at: usize, file: R| {
-            let mut piece = Piece::open(file)?;
+            let mut piece = Piece::open(file, control)?;
             // Nothing comes after the last one.
-            let canvas = if at + 1 < count { piece.canvas() } else { None };
+            let canvas = if at + 1 < count { piece.canvas(room, control) } else { None };
             io::Result::Ok((piece, canvas))
         };
         let workers = files.into_iter().enumerate().map(|(at, file)| std::thread::Builder::new().spawn_scoped(scope, move || look(at, file))).collect::<io::Result<Vec<_>>>()?;
@@ -497,15 +553,16 @@ fn join<R: Read + Seek + Send>(files: Vec<R>, target: &mut impl Write) -> io::Re
     }
     let (mut under, mut count) = (None, 0);
     for (at, (mut piece, canvas)) in pieces.into_iter().enumerate() {
+        proceed(control)?;
         count += piece.pictures.len();
         let mut from = if at == 0 { 0 } else { piece.start };
-        if let Some(first) = under.as_deref().and_then(|under| piece.first(under)) {
+        if let Some(first) = under.as_deref().and_then(|under| piece.first(under, room)) {
             let (place, end) = (piece.pictures[0].at - 8, piece.pictures[0].end);
-            piece.copy(from, place, target)?;
-            target.write_all(&first)?;
+            piece.copy(from, place, target, control)?;
+            first.chunks(BLOCK).try_for_each(|part| copy(&mut &*part, part.len() as u64, target, control))?;
             from = end;
         }
-        piece.copy(from, piece.end, target)?;
+        piece.copy(from, piece.end, target, control)?;
         under = canvas.and_then(|canvas| canvas.over(under, at == 0));
     }
     target.write_all(&[0x3B])?;
@@ -513,10 +570,73 @@ fn join<R: Read + Seek + Send>(files: Vec<R>, target: &mut impl Write) -> io::Re
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// A file to which somebody does something as soon as so much has been written.
+    pub struct Slow<'a> {
+        file: Cursor<Vec<u8>>,
+        writes: &'a AtomicUsize,
+        then: (usize, &'a (dyn Fn() + Sync)),
+    }
+
+    impl Write for Slow<'_> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let count = self.file.write(data)?;
+            if self.writes.fetch_add(1, Ordering::SeqCst) + 1 == self.then.0 {
+                self.then.1();
+            }
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Slow<'_> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    /// Pauses and cancels while the new file is written. Nothing more may be written then, until somebody lets it go on.
+    pub fn waits_and_ends(join: &(dyn Fn(&mut Slow, &Control) -> io::Result<usize> + Sync)) {
+        let run = |after: usize, control: &Control, writes: &AtomicUsize, then: &(dyn Fn() + Sync)| {
+            let mut target = Slow { file: Cursor::default(), writes, then: (after, then) };
+            join(&mut target, control).map(|count| (count, target.file.into_inner())).map_err(|e| e.kind())
+        };
+        let writes = AtomicUsize::new(0);
+        let whole = run(0, &Control::default(), &writes, &|| {});
+        assert!(whole.is_ok() && writes.into_inner() > 6);
+        let ended = Err(stopped().kind());
+        for after in [1, 5] {
+            let (control, writes) = (Control::default(), AtomicUsize::new(0));
+            assert!(run(after, &control, &writes, &|| control.cancel()) == ended && writes.into_inner() == after);
+            for goes_on in [true, false] {
+                let (control, writes) = (Control::default(), AtomicUsize::new(0));
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| run(after, &control, &writes, &|| control.set_paused(true)));
+                    while !control.is_paused() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(writes.load(Ordering::SeqCst) == after && !worker.is_finished());
+                    if goes_on { control.set_paused(false) } else { control.cancel() }
+                    assert!(worker.join().unwrap() == if goes_on { whole.clone() } else { ended.clone() });
+                });
+                assert_eq!(writes.into_inner() == after, !goes_on);
+            }
+        }
+        // Nobody wants it any more before it has begun.
+        let (control, writes) = (Control::default(), AtomicUsize::new(0));
+        control.cancel();
+        assert!(run(0, &control, &writes, &|| {}) == ended && writes.into_inner() == 0);
+    }
 
     #[derive(Clone)]
     struct Shot {
@@ -544,7 +664,7 @@ mod tests {
                 let rows = |first: usize, step| (first..self.area.height).step_by(step);
                 pixels = rows(0, 8).chain(rows(4, 8)).chain(rows(2, 4)).chain(rows(1, 2)).flat_map(|y| self.pixels[y * width..][..width].to_vec()).collect();
             }
-            let mut data = write([self.disposal << 2 | self.hidden.is_some() as u8, low, high, self.hidden.unwrap_or(0)], self.area, &self.colors, bits, &pixels);
+            let mut data = write([self.disposal << 2 | self.hidden.is_some() as u8, low, high, self.hidden.unwrap_or(0)], self.area, &self.colors, bits, &pixels).unwrap();
             data[17] |= (self.is_interlaced as u8) << 6;
             data
         }
@@ -627,7 +747,7 @@ mod tests {
     /// Joins them, looks whether everything is the same as if nothing had been drawn once more, and returns both files: that one and the new one.
     fn joined(size: (u16, u16), global: &[u8], pieces: &[Vec<Shot>]) -> (Vec<u8>, Vec<u8>) {
         let (files, mut new) = (pieces.iter().map(|shots| Cursor::new(gif(size, global, shots))).collect(), Vec::new());
-        assert_eq!(join(files, &mut new).unwrap(), pieces.iter().map(Vec::len).sum::<usize>());
+        assert_eq!(join(files, &mut new, MOST, &Control::default()).unwrap(), pieces.iter().map(Vec::len).sum::<usize>());
         let plain = gif(size, global, &pieces.concat());
         assert!(new.len() <= plain.len() && shown(&new) == shown(&plain));
         (plain, new)
@@ -706,7 +826,7 @@ mod tests {
 
     #[test]
     fn the_end_of_a_piece_is_known() {
-        let canvas = |global: &[u8], shots: &[Shot]| Piece::open(Cursor::new(gif((3, 1), global, shots))).unwrap().canvas().unwrap().pixels;
+        let canvas = |global: &[u8], shots: &[Shot]| Piece::open(Cursor::new(gif((3, 1), global, shots)), &Control::default()).unwrap().canvas(MOST, &Control::default()).unwrap().pixels;
         let global = colors(4);
         let color = |at: u8| u32::from_be_bytes([0xFF, at, 255 - at, (at as usize * 37) as u8]);
         let all = Shot::new(0, 0, 3, 1, vec![1, 1, 1]);
@@ -759,6 +879,36 @@ mod tests {
             assert!(new.len() <= once.len() && shown(&new) == shown(&once) && new.len() * count * 3 / 4 < plain.len());
             assert!(shown_by_windows(&new) == shown_by_windows(&plain) && shown_by_windows(&new) == shown(&new));
         }
+    }
+
+    #[test]
+    fn with_too_little_room_pieces_stay_as_they_are() {
+        let ((pieces, _), global) = (sprite(4, 5), colors(256));
+        let (plain, best) = joined((160, 90), &global, &pieces);
+        let with = |most: usize| {
+            let (files, mut new) = (pieces.iter().map(|shots| Cursor::new(gif((160, 90), &global, shots))).collect(), Vec::new());
+            assert_eq!(join(files, &mut new, most, &Control::default()).unwrap(), 20);
+            new
+        };
+        // Not even for how a piece ends, and then not for its pictures.
+        const CANVAS: usize = 160 * 90 * 4;
+        for most in [0, 4 * CANVAS - 1, 4 * CANVAS] {
+            assert!(with(most) == plain, "{most}");
+        }
+        // It is known by now, but there is no room to draw anything once more.
+        let first = Piece::open(Cursor::new(gif((160, 90), &global, &pieces[0])), &Control::default()).unwrap().pictures.remove(0);
+        let (unpacked, redrawn) = (CANVAS + first.to_unpack(), first.to_redraw());
+        assert!(unpacked < redrawn && with(unpacked * 4) == plain);
+        assert!(with(redrawn * 5) == best && best.len() < plain.len() && shown(&best) == shown(&plain));
+        // Nobody has that much memory, and nothing breaks because of that.
+        assert!(reserved::<u32>(usize::MAX).is_none() && reserved::<u8>(isize::MAX as usize).is_none());
+    }
+
+    #[test]
+    fn joining_waits_and_ends_when_somebody_says_so() {
+        let mut dice = Dice(6);
+        let pieces: Vec<Vec<u8>> = (0..3).map(|_| gif((500, 400), &colors(256), &[Shot::new(0, 0, 500, 400, dice.pixels(200_000, 256))])).collect();
+        waits_and_ends(&|target, control| join(pieces.iter().map(Cursor::new).collect(), target, MOST, control));
     }
 
     #[test]
@@ -822,7 +972,7 @@ mod tests {
         }
         // Nobody knows what these mean, or what is outside. A single ffmpeg makes it then.
         for shot in [Shot { disposal: 4, ..Shot::new(0, 0, 1, 1, vec![0]) }, Shot::new(32, 0, 1, 1, vec![0]), Shot::new(0, 0, 0, 1, vec![])] {
-            assert!(join(vec![Cursor::new(gif((32, 32), &colors(2), &[shot]))], &mut Vec::new()).is_err());
+            assert!(join(vec![Cursor::new(gif((32, 32), &colors(2), &[shot]))], &mut Vec::new(), MOST, &Control::default()).is_err());
         }
     }
 
