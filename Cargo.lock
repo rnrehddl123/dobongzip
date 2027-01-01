@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dobongzip"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "dz-engine",
  "windows",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "dz-cli"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "dz-codec-static",
  "dz-engine",
@@ -24,18 +24,18 @@ dependencies = [
 
 [[package]]
 name = "dz-codec-static"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "zlib-rs",
 ]
 
 [[package]]
 name = "dz-common"
-version = "2.2.0"
+version = "2.2.1"
 
 [[package]]
 name = "dz-engine"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "dz-common",
  "windows",
