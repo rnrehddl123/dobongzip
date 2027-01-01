@@ -49,6 +49,8 @@ pub struct Watch {
     pub moved: bool,
     /// Controls that can be seen at the moment, and until when the mouse counts as close to each.
     pub out: Parts,
+    /// Somebody works with the controls at the lower edge, so they stay wherever the mouse is.
+    pub keeps_foot: bool,
     near_until: (f64, f64),
 }
 
@@ -115,6 +117,7 @@ impl Watch {
             }
         }
         self.out = Parts::out(when, near, is_moving, has_menu, self.out);
+        self.out.foot |= self.keeps_foot;
         let at_rest = !is_moving && near == Parts::default() && !has_menu;
         if at_rest && ui.s.fullscreen && inside {
             ui.s.cursor = Cursor::Hidden;
