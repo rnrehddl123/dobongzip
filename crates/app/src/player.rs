@@ -407,9 +407,19 @@ struct Jump {
     now: String,
     /// Why it does not go there.
     problem: Option<String>,
-    /// The key that has asked for it also writes something, and Windows only says so after the frame that the key itself had. That is not
-    /// meant for the field.
+    /// The key that has asked for it, if it also writes something. As long as it is held down, nothing of that is meant for the field.
+    opener: Option<u32>,
+    /// Something that this key has written is still to come. Windows only says so after the frame that the key itself had.
     skips_letter: bool,
+}
+
+/// Whether a key may write something. With Ctrl and Alt together, that depends on the keyboard: on a German one, they make an @ of Q.
+fn writes(chord: KeyChord) -> bool {
+    const SIGNS: [VIRTUAL_KEY; 12] =
+        [VK_SPACE, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_PLUS, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD];
+    // Digits, letters, and the numbers and signs of the number pad.
+    let is_sign = matches!(chord.vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F) || SIGNS.iter().any(|key| key.0 as u32 == chord.vk);
+    is_sign && chord.ctrl == chord.alt
 }
 
 /// What somebody can answer to a card.
@@ -1063,7 +1073,7 @@ impl Player {
         if self.playback.duration().is_none() {
             return self.say(ui, tr("길이를 알 수 없어 시간으로 이동할 수 없습니다", "Cannot go to a time because the length is not known"));
         }
-        self.jump = Some(Jump { edit: Edit::default(), now: clock_millis(self.playback.time()), problem: None, skips_letter: false });
+        self.jump = Some(Jump { edit: Edit::default(), now: clock_millis(self.playback.time()), problem: None, opener: None, skips_letter: false });
         ui.s.focus = Some(id("jump-time"));
         ui.s.animating = true;
     }
@@ -1090,8 +1100,18 @@ impl Player {
     fn show_jump(&mut self, ui: &mut Ui) {
         let Some(mut jump) = self.jump.take().filter(|_| self.is_open()) else { return };
         let whole = self.playback.duration().unwrap_or(0.0);
-        // What a key writes comes before any other key, so nothing that somebody writes here on purpose is ever lost.
-        jump.skips_letter &= ui.s.input.keys.is_empty();
+        if let Some(opener) = jump.opener {
+            let keys = &mut ui.s.input.keys;
+            if !keys.iter().all(|key| key.again && key.code as u32 == opener) {
+                // What a key writes comes before any other key, so nothing that somebody writes here on purpose is ever lost. That may also
+                // be the same key once more.
+                (jump.opener, jump.skips_letter) = (None, false);
+            } else if let Some(key) = keys.last() {
+                // It is still held down. Ctrl or Alt may have been let go before it.
+                jump.skips_letter = writes(KeyChord::of(key));
+                keys.clear();
+            }
+        }
         if jump.skips_letter && !ui.s.input.text.is_empty() {
             ui.s.input.text.remove(0);
             jump.skips_letter = false;
@@ -2205,8 +2225,9 @@ impl Player {
         if let Some(chord) = self.pressed_key(ui, Do::GoToTime) {
             self.ask_time(ui);
             if let Some(jump) = &mut self.jump {
+                jump.opener = writes(chord).then_some(chord.vk);
                 // If it is here already, it goes away below with everything else.
-                jump.skips_letter = !chord.ctrl && !chord.alt && ui.s.input.text.is_empty();
+                jump.skips_letter = jump.opener.is_some() && ui.s.input.text.is_empty();
             }
         }
         if self.pressed(ui, Do::FileList) {
@@ -4189,11 +4210,8 @@ mod tests {
             stage.player.adopt(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state), &chosen(key));
             match key {
                 "Ctrl+G" => stage.press_ctrl(VK_G),
-                "F9" => {
-                    stage.press(VK_F9);
-                    // Whoever writes a digit presses its key first.
-                    stage.press(VK_1);
-                }
+                // The digit may come without a key, for example from the keyboard on the screen.
+                "F9" => stage.press(VK_F9),
                 _ => {
                     send(&mut stage, command::GO_TIME);
                     stage.frame();
@@ -4206,6 +4224,65 @@ mod tests {
         drop(stage);
         end();
     }
+
+    /// Nobody lets go of a key at once, and Windows repeats it together with what it writes.
+    #[test]
+    fn a_key_that_is_held_down_to_ask_for_a_time_writes_nothing() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("held-time");
+        let chosen = |key: &str| Config { shortcuts: format!("player.time={key}"), ..quiet() };
+        let mut stage = Stage::new(Films::around(&dir.write("1.mp4", TINY)).unwrap().0, 0, &chosen("1"), no_tools());
+        stage.until(is_playing);
+        stage.press(VK_SPACE);
+        let written = |stage: &Stage| stage.player.jump.as_ref().unwrap().edit.text();
+        // `held` is Ctrl and Alt, which are one key on many keyboards.
+        let send = |stage: &mut Stage, code: VIRTUAL_KEY, held: bool, again: bool| {
+            stage.state.input.keys.push(Key { code: code.0, ctrl: held, shift: false, alt: held, again });
+            stage.frame();
+        };
+
+        for (key, code, held, text) in [("1", VK_1, false, "1"), ("Num1", VK_NUMPAD1, false, "1"), (".", VK_OEM_PERIOD, false, "."), ("Ctrl+Alt+Q", VK_Q, true, "@")] {
+            stage.player.adopt(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state), &chosen(key));
+            for repeats in [0, 1, 5] {
+                send(&mut stage, code, held, false);
+                stage.write(text);
+                for _ in 0..repeats {
+                    send(&mut stage, code, held, true);
+                    stage.write(text);
+                }
+                assert_eq!(written(&stage), "", "{key} {repeats}");
+                // The same key once more is meant, and so is everything that it writes from then on.
+                send(&mut stage, code, held, false);
+                stage.write(text);
+                assert_eq!(written(&stage), text, "{key} {repeats}");
+                send(&mut stage, code, held, true);
+                stage.write(text);
+                assert_eq!(written(&stage), text.repeat(2), "{key} {repeats}");
+                stage.press(VK_ESCAPE);
+            }
+            // So is what comes without any key, after the key has written its own.
+            send(&mut stage, code, held, false);
+            stage.write(text);
+            stage.write("5");
+            assert_eq!(written(&stage), "5", "{key}");
+            stage.press(VK_ESCAPE);
+        }
+
+        // Whoever lets go of Ctrl and Alt first goes on with the letter alone. With Alt alone, it writes nothing that could be skipped.
+        send(&mut stage, VK_Q, true, false);
+        stage.write("@");
+        send(&mut stage, VK_Q, false, true);
+        stage.write("q");
+        stage.state.input.keys.push(Key { code: VK_Q.0, ctrl: false, shift: false, alt: true, again: true });
+        stage.frame();
+        stage.write("5");
+        assert_eq!(written(&stage), "5");
+        drop(stage);
+        end();
+    }
+
     #[test]
     fn a_film_can_be_watched_picture_by_picture() {
         if !ready() {

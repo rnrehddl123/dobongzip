@@ -1419,6 +1419,8 @@ struct Sub {
     current: Option<usize>,
     /// The keyboard is in here, and not in the menu itself.
     has_keys: bool,
+    /// The wheel moves its items along under the mouse.
+    is_turned: bool,
     since: f64,
     /// Where it was in the last frame, and whether that is at the left of the menu.
     card: Rect,
@@ -1515,11 +1517,11 @@ impl Menu {
             // It may have been here before, and was left further down.
             ui.reset_scroll(self.sub_key(of));
             self.left_at = (!by_key).then_some(ui.s.input.mouse);
-            self.sub = Some(Sub { of, current: None, has_keys: false, since: ui.s.time, card: Rect::default(), is_left: false });
+            self.sub = Some(Sub { of, current: None, has_keys: false, is_turned: false, since: ui.s.time, card: Rect::default(), is_left: false });
             ui.s.animating = true;
         }
         if let Some(sub) = self.sub.as_mut().filter(|_| by_key) {
-            sub.has_keys = true;
+            (sub.has_keys, sub.is_turned) = (true, false);
             sub.current = sub.current.or(step(&self.items[of].children, None, true));
             let current = sub.current;
             Menu::reveal(ui, self.sub_key(of), &self.items[of].children, 0.0, current);
@@ -1556,7 +1558,7 @@ impl Menu {
             self.waiting = None;
             if let Some(sub) = self.sub.as_mut().filter(|sub| sub.has_keys) {
                 let (of, items) = (sub.of, &self.items[sub.of].children);
-                sub.current = step(items, sub.current, forward);
+                (sub.current, sub.is_turned) = (step(items, sub.current, forward), false);
                 Menu::reveal(ui, self.sub_key(of), &self.items[of].children, 0.0, self.sub.as_ref().and_then(|sub| sub.current));
             } else {
                 self.close_sub(ui);
@@ -1680,7 +1682,20 @@ impl Menu {
         ui.s.input.wheel += wheel;
         let mut beside = self.place_sub(ui, &main);
 
-        let is_pulled = [Some(self.key), self.sub.as_ref().map(|sub| self.sub_key(sub.of))].into_iter().flatten().any(|key| ui.s.captured == Some(key ^ 0x5C));
+        let sub_key = self.sub.as_ref().map(|sub| self.sub_key(sub.of));
+        let [is_main_pulled, is_sub_pulled] = [Some(self.key), sub_key].map(|key| key.is_some_and(|key| ui.s.captured == Some(key ^ 0x5C)));
+        let is_pulled = is_main_pulled || is_sub_pulled;
+        // The same for what has come out beside it.
+        let mut is_sub_moved = is_sub_pulled;
+        if let Some((sub, key)) = self.sub.as_mut().zip(sub_key) {
+            let is_turned = sub.is_turned || wheel != 0.0 && ui.s.input.wheel == 0.0;
+            sub.is_turned = is_turned && ui.is_gliding(key);
+            is_sub_moved |= is_turned;
+            if is_sub_moved {
+                // It may have moved out of sight. Only what is under the mouse now can be meant.
+                sub.current = None;
+            }
+        }
         let (is_let_go, is_blocked) = (ui.s.input.is_let_go() && !is_pulled, ui.is_blocked());
         if is_turned || is_pulled {
             // Whatever the mouse was waiting for has moved away.
@@ -1690,13 +1705,16 @@ impl Menu {
             // It lies still, and is not on its way to a submenu.
             self.left_at = None;
         }
+        if (is_turned || is_main_pulled) && self.sub.is_none() {
+            self.current = None;
+        }
         let before = self.sub.as_ref().map(|sub| sub.of);
         if let Some((sub, place)) = self.sub.as_mut().zip(beside.as_ref()).filter(|(_, place)| place.card.contains(mouse)) {
             let items = &self.items[sub.of].children;
             let at = place.item_at(items, mouse);
-            if has_moved && !is_blocked {
+            if (has_moved || is_sub_moved) && !is_blocked {
                 sub.has_keys = true;
-                sub.current = at.or(sub.current);
+                sub.current = at;
                 (self.current, self.waiting) = (Some(sub.of), None);
             }
             if let Some(at) = at.filter(|_| is_let_go && (sub.current.is_some() || ui.s.time - sub.since > Menu::TWICE)) {
@@ -2399,6 +2417,122 @@ mod tests {
                 // At once, and not only after it has come back from there.
                 assert!(desk.now() == (Some(0), Some(0), Some(0)) && is_seen(&mut desk, 0) && !is_seen(&mut desk, 11));
                 assert_eq!(desk.press(VK_RETURN), Some(10));
+            }
+        }
+        crate::gfx::shutdown();
+    }
+
+    /// Enter means what is lit, so that must be something that can be seen.
+    #[test]
+    fn whatever_scrolls_out_of_sight_is_not_chosen() {
+        for style in [&UiStyle::DEFAULT, &UiStyle::CLASSIC] {
+            for (at, is_left) in LOW {
+                // The mouse lies on the first of them.
+                let open = || {
+                    let children = (10..30).map(|id| MenuItem::new(id, None, "항목")).collect();
+                    let mut desk = Desk::with((480.0, 156.0), at, style, vec![MenuItem::submenu(1, None, "자막", children), MenuItem::new(2, None, "다른 것")]);
+                    let parent = desk.spot(0);
+                    desk.move_to(parent);
+                    desk.wait(0.2);
+                    let first = desk.sub_spot(0);
+                    desk.move_to(first);
+                    assert_eq!((desk.now(), desk.cards().1.unwrap().is_left), ((Some(0), Some(0), Some(0)), is_left));
+                    desk
+                };
+                let settle = |desk: &mut Desk| (0..60).for_each(|_| desk.wait(0.0));
+                let under = |desk: &mut Desk| {
+                    // Nothing glides on while somebody looks.
+                    desk.state.dt = 0.0;
+                    let place = desk.cards().1.unwrap();
+                    place.item_at(&desk.menu.items[0].children, desk.state.input.mouse)
+                };
+                let is_seen = |desk: &mut Desk, at: usize| {
+                    let place = desk.cards().1.unwrap();
+                    let row = place.row(&desk.menu.items[0].children, at);
+                    row.bottom() > place.view().y && row.y < place.view().bottom()
+                };
+
+                // To the end, and something is pressed meanwhile that the menu does not know.
+                let mut desk = open();
+                desk.state.input.wheel = 50.0;
+                desk.wait(0.0);
+                assert_eq!(desk.now().2, under(&mut desk));
+                assert_eq!(desk.press(VK_A), None);
+                settle(&mut desk);
+                let end = under(&mut desk).unwrap();
+                assert!(end > 5 && desk.now() == (Some(0), Some(0), Some(end)) && is_seen(&mut desk, end) && !is_seen(&mut desk, 0));
+                assert_eq!(desk.press(VK_RETURN), Some(10 + end as u32));
+                // The keyboard goes on from there, and scrolls without the mouse.
+                for step in 1..=3 {
+                    assert_eq!((desk.press(VK_UP), desk.now().2), (None, Some(end - step)));
+                }
+                settle(&mut desk);
+                assert!(desk.now().2 == Some(end - 3) && is_seen(&mut desk, end - 3));
+                // Also if the wheel has not come to rest yet.
+                desk.state.input.wheel = -50.0;
+                desk.wait(0.0);
+                let now = desk.now().2.unwrap();
+                assert_eq!(desk.press(VK_DOWN), None);
+                settle(&mut desk);
+                assert!(desk.now().2 == Some(now + 1) && is_seen(&mut desk, now + 1));
+
+                // Something that cannot be used comes under the mouse.
+                let mut desk = open();
+                desk.menu.items[0].children[end].enabled = false;
+                desk.state.input.wheel = 50.0;
+                settle(&mut desk);
+                assert_eq!((desk.now(), desk.press(VK_RETURN)), ((Some(0), Some(0), None), None));
+
+                // The mouse goes away while they are on their way.
+                let mut desk = open();
+                desk.state.input.wheel = 50.0;
+                desk.wait(0.0);
+                desk.move_to((if is_left { 2.0 } else { 478.0 }, 154.0));
+                settle(&mut desk);
+                // In a static design they have arrived before, so what was under it can still be seen.
+                assert_eq!(desk.now(), (Some(0), Some(0), style.static_mode.then_some(end)));
+                assert!(!style.static_mode || is_seen(&mut desk, end));
+
+                // The scroll bar does the same.
+                let mut desk = open();
+                let view = desk.cards().1.unwrap().view();
+                desk.move_to((view.right() - 5.0, view.y + 10.0));
+                assert_eq!((desk.press(VK_DOWN), desk.now().2), (None, Some(0)));
+                (desk.state.input.down, desk.state.input.pressed) = (true, true);
+                desk.wait(0.0);
+                desk.move_to((view.right() - 5.0, view.bottom() - 6.0));
+                desk.wait(0.0);
+                assert!(!is_seen(&mut desk, 0));
+                assert_eq!((desk.now(), desk.press(VK_RETURN)), ((Some(0), Some(0), None), None));
+                (desk.state.input.down, desk.state.input.released) = (false, true);
+                desk.wait(0.0);
+                assert_eq!(desk.press(VK_RETURN), None);
+
+                // Neither does the menu itself choose what has gone.
+                let items = (0..20).map(|id| MenuItem::new(id, None, "항목").enabled(id == 1)).collect();
+                let mut desk = Desk::with((480.0, 156.0), at, style, items);
+                let second = desk.spot(1);
+                desk.move_to(second);
+                assert_eq!(desk.now().0, Some(1));
+                desk.state.input.wheel = 50.0;
+                settle(&mut desk);
+                assert_eq!((desk.now().0, desk.press(VK_RETURN)), (None, None));
+            }
+
+            // A mouse that comes to a line, or to something that cannot be used, means neither that nor what it was on before.
+            for at in [100.0, 890.0] {
+                let mut desk = Desk::new((900.0, 600.0), (at, 100.0), style);
+                desk.menu.items[1].children.insert(2, MenuItem::separator());
+                let parent = desk.spot(1);
+                desk.move_to(parent);
+                desk.wait(0.2);
+                for other in [1, 2] {
+                    let (first, other) = (desk.sub_spot(0), desk.sub_spot(other));
+                    desk.move_to(first);
+                    assert_eq!(desk.now(), (Some(1), Some(1), Some(0)));
+                    desk.move_to(other);
+                    assert_eq!((desk.now(), desk.press(VK_RETURN)), ((Some(1), Some(1), None), None));
+                }
             }
         }
         crate::gfx::shutdown();
