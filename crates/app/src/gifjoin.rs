@@ -43,6 +43,23 @@ fn reserved<T>(count: usize) -> Option<Vec<T>> {
     Some(data)
 }
 
+/// Behind all the small blocks with their lengths in front of them. A large picture has very many of these.
+pub fn skip(file: &mut BufReader<impl Read + Seek>, control: &Control) -> io::Result<()> {
+    for number in 1.. {
+        let mut length = [0];
+        file.read_exact(&mut length)?;
+        if length == [0] {
+            break;
+        }
+        file.seek_relative(length[0] as i64)?;
+        // None is larger than that.
+        if number % (BLOCK / 256) == 0 {
+            proceed(control)?;
+        }
+    }
+    Ok(())
+}
+
 /// How many bytes a list of colors has. Their number is a power of two.
 fn colors_in(flags: u8) -> usize {
     if flags & 0x80 == 0 { 0 } else { 3 * (2 << (flags & 7)) }
@@ -397,15 +414,7 @@ impl<R: Read + Seek> Piece<R> {
             let mut data = [0; N];
             file.read_exact(&mut data).map(|()| data)
         }
-        /// Behind all the small blocks with their lengths in front of them.
-        fn skip(file: &mut BufReader<impl Read + Seek>) -> io::Result<()> {
-            loop {
-                match take::<1>(file)? {
-                    [0] => return Ok(()),
-                    [length] => file.seek_relative(length as i64)?,
-                }
-            }
-        }
+
         let number = |low: u8, high: u8| u16::from_le_bytes([low, high]) as usize;
         let mut file = BufReader::with_capacity(BLOCK, file);
         let mut head = take::<13>(&mut file)?.to_vec();
@@ -430,11 +439,11 @@ impl<R: Read + Seek> Piece<R> {
                         }
                         start.get_or_insert(at);
                         control = Some((at, data));
-                        skip(&mut file)?;
+                        skip(&mut file, job)?;
                     }
                     // Text that is drawn over the picture, which hardly anybody shows.
                     [1] => return Err(is_different()),
-                    _ => skip(&mut file)?,
+                    _ => skip(&mut file, job)?,
                 },
                 [0x2C] => {
                     start.get_or_insert(at);
@@ -444,7 +453,7 @@ impl<R: Read + Seek> Piece<R> {
                         return Err(is_different());
                     }
                     file.seek_relative(colors_in(flags) as i64 + 1)?;
-                    skip(&mut file)?;
+                    skip(&mut file, job)?;
                     pictures.push(Picture { control: control.take(), at, end: file.stream_position()?, area });
                 }
                 [0x3B] => return Ok(Piece { file, head, size, start: start.unwrap_or(at), end: at, pictures }),
@@ -565,6 +574,7 @@ fn join<R: Read + Seek + Send>(files: Vec<R>, target: &mut impl Write, most: usi
         piece.copy(from, piece.end, target, control)?;
         under = canvas.and_then(|canvas| canvas.over(under, at == 0));
     }
+    proceed(control)?;
     target.write_all(&[0x3B])?;
     Ok(count)
 }
@@ -612,9 +622,11 @@ pub mod tests {
         };
         let writes = AtomicUsize::new(0);
         let whole = run(0, &Control::default(), &writes, &|| {});
-        assert!(whole.is_ok() && writes.into_inner() > 6);
+        let count = writes.into_inner();
+        assert!(whole.is_ok() && count > 6);
         let ended = Err(stopped().kind());
-        for after in [1, 5] {
+        // At last, all pictures are there, and only what makes a file of them is missing.
+        for after in [1, 5, count - 1] {
             let (control, writes) = (Control::default(), AtomicUsize::new(0));
             assert!(run(after, &control, &writes, &|| control.cancel()) == ended && writes.into_inner() == after);
             for goes_on in [true, false] {
@@ -636,6 +648,47 @@ pub mod tests {
         let (control, writes) = (Control::default(), AtomicUsize::new(0));
         control.cancel();
         assert!(run(0, &control, &writes, &|| {}) == ended && writes.into_inner() == 0);
+    }
+
+    /// A file that somebody cancels as soon as it has been read so many times.
+    pub struct Watched<'a> {
+        pub file: Cursor<Vec<u8>>,
+        pub reads: &'a AtomicUsize,
+        pub then: (usize, &'a Control),
+    }
+
+    impl Read for Watched<'_> {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.then.0 {
+                self.then.1.cancel();
+            }
+            self.file.read(data)
+        }
+    }
+
+    impl Seek for Watched<'_> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    /// Looks through a GIF with a single picture that is very large.
+    pub fn stops_within_a_picture(look: &dyn Fn(Watched, &Control) -> io::Result<()>) {
+        let mut file = gif((1, 1), &colors(4), &[Shot::new(0, 0, 1, 1, vec![1])]);
+        // In front of the end of the picture and of the file.
+        let more: Vec<u8> = std::iter::repeat_n([&[255][..], &[7; 255]].concat(), 20_000).flatten().collect();
+        file.splice(file.len() - 2..file.len() - 2, more);
+        let (control, reads) = (Control::default(), AtomicUsize::new(0));
+        assert!(look(Watched { file: Cursor::new(file.clone()), reads: &reads, then: (0, &control) }, &control).is_ok());
+        assert!(reads.into_inner() > 50);
+        let reads = AtomicUsize::new(0);
+        let result = look(Watched { file: Cursor::new(file), reads: &reads, then: (3, &control) }, &control);
+        assert!(result.map_err(|e| e.kind()) == Err(stopped().kind()) && reads.into_inner() <= 5);
+    }
+
+    #[test]
+    fn whoever_cancels_does_not_wait_for_the_end_of_a_picture() {
+        stops_within_a_picture(&|file, control| Piece::open(file, control).map(|_| ()));
     }
 
     #[derive(Clone)]
