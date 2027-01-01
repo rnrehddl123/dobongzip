@@ -8,8 +8,10 @@ use std::ops::Range;
 
 use dz_engine::lang::tr;
 use dz_engine::names;
+use windows::core::Result;
+use windows::Win32::Foundation::E_FAIL;
 
-use crate::gfx::{Align, Canvas, Color, Font, Rect};
+use crate::gfx::{Align, Canvas, Color, Font, Pixels, Rect};
 use crate::markup::{Event, Markup};
 use crate::novel;
 use crate::sorting;
@@ -603,6 +605,32 @@ pub fn draw(c: &Canvas, window: Rect, lift: f32, text: &str, percent: u32, backd
     c.paragraph(place, text, font, Align::Center, Color::WHITE, line, lines);
 }
 
+/// How large one unit of [`draw`] is in a picture that is so many pixels high. Its largest letters are meant for windows, and would be
+/// tiny in a picture of a 4K film. So everything looks as it does in a window 1080 high. Smaller pictures keep letters that can be read.
+fn zoom_for(height: u32) -> f32 {
+    (height as f32 / 1080.0).max(1.0)
+}
+
+/// A picture of a film with its subtitles written into it, with as many pixels as before. Without any text it stays as it is.
+pub fn written_on(picture: Pixels, text: &str, percent: u32, backdrop: bool) -> Result<Pixels> {
+    if text.is_empty() {
+        return Ok(picture);
+    }
+    let (width, height, zoom) = (picture.width, picture.height, zoom_for(picture.height));
+    let c = Canvas::offscreen(width as f32 / zoom, height as f32 / zoom, zoom)?;
+    let image = c.upload(&picture).ok_or(E_FAIL)?;
+    // It is on the graphics card now, and a second one is about to come back from there.
+    drop(picture);
+    let whole = Rect::new(0.0, 0.0, c.size.0, c.size.1);
+    c.begin(Color::BLACK);
+    // Every pixel stays what it is.
+    c.image_part(&image, whole, 1.0, true);
+    draw(&c, whole, 0.0, text, percent, backdrop);
+    c.end(false)?;
+    let written = c.read_pixels()?;
+    if (written.width, written.height) == (width, height) { Ok(written) } else { Err(E_FAIL.into()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,5 +906,54 @@ Dialogue: 0,0:00:06.00,0:00:07.00,Sign,,0,0,0,,{\an5\p2}m 0 0 l 1 1
         assert!(box_dark > outline_dark * 2, "box ({box_dark}) should cover much more area than outline ({outline_dark})");
         assert_eq!(outline_pad, 0, "outline mode must not paint a wide background box (pad_dark={outline_pad})");
         assert!(box_pad > 10, "backdrop mode should paint the rounded dark box (pad_dark={box_pad})");
+    }
+
+    fn gray(width: u32, height: u32) -> Pixels {
+        Pixels { width, height, data: [90, 120, 60, 255].repeat(width as usize * height as usize) }
+    }
+
+    /// The first and the last row that is not as it was, and how many pixels are not.
+    fn written_rows(before: &Pixels, after: &Pixels) -> (usize, usize, usize) {
+        let row = before.width as usize * 4;
+        let rows = || before.data.chunks(row).zip(after.data.chunks(row));
+        let changed = before.data.as_chunks::<4>().0.iter().zip(after.data.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        (rows().position(|(a, b)| a != b).unwrap(), rows().rposition(|(a, b)| a != b).unwrap(), changed)
+    }
+
+    #[test]
+    fn subtitles_are_written_into_a_picture() {
+        // An odd size that no scale divides evenly, too.
+        for (width, height) in [(640, 360), (1921, 1081), (2538, 1439)] {
+            let picture = gray(width, height);
+            // Without a text, not even the graphics card is asked.
+            assert!(written_on(picture.clone(), "", 100, true).unwrap().data == picture.data);
+            for backdrop in [false, true] {
+                let written = written_on(picture.clone(), "자막 Subtitle", 100, backdrop).unwrap();
+                assert_eq!((written.width, written.height), (width, height));
+                let (top, bottom, changed) = written_rows(&picture, &written);
+                // Only the lower part is another one, and nothing becomes transparent.
+                assert!(changed > 300 && top > height as usize * 3 / 4 && bottom < height as usize, "{width}x{height}: {top} {bottom} {changed}");
+                assert!(written.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+                assert!(written.data.as_chunks::<4>().0.contains(&[255; 4]), "white letters");
+            }
+        }
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn letters_are_as_large_in_a_picture_of_a_4k_film() {
+        // From 1080 on, they take the same part of the picture, whatever its shape.
+        let part = |width: u32, height: u32| {
+            let picture = gray(width, height);
+            let (top, bottom, _) = written_rows(&picture, &written_on(picture.clone(), "자막 Subtitle", 100, true).unwrap());
+            (bottom + 1 - top) as f32 / height as f32
+        };
+        let usual = part(1920, 1080);
+        for (width, height) in [(1280, 720), (2560, 1440), (3840, 2160), (2160, 3840)] {
+            let part = part(width, height);
+            assert!((part / usual - 1.0).abs() < 0.06, "{width}x{height}: {part} {usual}");
+        }
+        assert_eq!([360, 720, 1080, 2160, 4320].map(zoom_for), [1.0, 1.0, 1.0, 2.0, 4.0]);
+        crate::gfx::shutdown();
     }
 }
