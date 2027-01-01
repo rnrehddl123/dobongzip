@@ -33,6 +33,7 @@ use crate::playback::{Finder, Need, News, Origin, Playback, Status};
 use crate::prompts::HEADING;
 use crate::session::{StayAlive, WindowSession};
 use crate::shell::{self, ScreenOn};
+use crate::shortcuts::{with_key, Bindings, Now, PlayerAction};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{kind_of, kind_of_file, Kind};
@@ -570,6 +571,8 @@ pub struct Player {
     tools: Tools,
     waker: Waker,
     config: Config,
+    /// What the keys mean.
+    shortcuts: Bindings<PlayerAction>,
     /// In percent, and since when it has been something else than what is written down.
     volume: u32,
     volume_since: Option<f64>,
@@ -658,6 +661,7 @@ impl Player {
             tools,
             waker,
             config: config.clone(),
+            shortcuts: Bindings::new(&config.shortcuts),
             volume: config.video_volume,
             volume_since: None,
             number: 0,
@@ -700,6 +704,7 @@ impl Player {
             facts: None,
             leave: None,
         };
+        player.info.key = player.shortcuts.hint(PlayerAction::Info);
         player.arrive();
         player
     }
@@ -766,6 +771,8 @@ impl Player {
             self.apply_volume();
         }
         self.config = config.clone();
+        self.shortcuts = Bindings::new(&config.shortcuts);
+        self.info.key = self.shortcuts.hint(PlayerAction::Info);
         ui.s.animating = true;
     }
 
@@ -1816,34 +1823,35 @@ impl Player {
         }
     }
 
+    /// Whether a key has been pressed that means this. The button that has the keyboard needs Space and Enter itself.
+    fn pressed(&self, ui: &mut Ui, action: PlayerAction) -> bool {
+        let now = Now { has_button: ui.s.focus.is_some(), ..Now::default() };
+        self.shortcuts.take(ui, action, now)
+    }
+
     fn keys(&mut self, ui: &mut Ui) {
+        use PlayerAction as Do;
         if ui.is_blocked() {
             return;
         }
-        // The button that has the keyboard needs these itself.
-        let is_free = ui.s.focus.is_none();
-        if is_free && ui.key_once(VK_SPACE) {
+        if self.pressed(ui, Do::PlayPause) {
             self.toggle(ui);
         }
-        if ui.key_once(VK_F) || ui.key_once(VK_F11) || is_free && ui.key_once(VK_RETURN) {
+        if self.pressed(ui, Do::FullScreen) {
             self.toggle_fullscreen(ui);
         }
-        for (key, by) in [(VK_LEFT, -1.0), (VK_RIGHT, 1.0)] {
-            if ui.key_with(key, true, false) {
-                self.step_little(ui, by > 0.0);
-            } else if ui.key_shift(key) {
-                self.step(ui, by * LEAP);
-            } else if ui.key(key) {
-                self.step(ui, by * STEP);
+        for (action, by) in [(Do::SeekBack, -STEP), (Do::SeekForward, STEP), (Do::LeapBack, -LEAP), (Do::LeapForward, LEAP)] {
+            if self.pressed(ui, action) {
+                self.step(ui, by);
             }
         }
-        for (key, by) in [(VK_UP, LOUDER), (VK_DOWN, -LOUDER)] {
-            if ui.key(key) {
+        for (action, by) in [(Do::VolumeUp, LOUDER), (Do::VolumeDown, -LOUDER)] {
+            if self.pressed(ui, action) {
                 self.change_volume(ui, by);
             }
         }
-        // The keyboard needs it to get to the buttons of a question.
-        if self.card().is_none() && factsview::is_wanted(ui) {
+        // The keyboard needs Tab to get to the buttons of a question.
+        if self.card().is_none() && self.pressed(ui, Do::Info) {
             if self.is_song() {
                 // The most important of it is always there.
                 self.info.toggle(ui);
@@ -1851,20 +1859,18 @@ impl Player {
                 self.say(ui, hint);
             }
         }
-        if ui.key_once(VK_M) {
+        if self.pressed(ui, Do::Mute) {
             self.mute(ui);
         }
-        if ui.key(VK_HOME) {
+        if self.pressed(ui, Do::GoToStart) {
             self.seek(ui, 0.0);
         }
-        for (key, forward) in [(VK_PRIOR, false), (VK_NEXT, true)] {
-            if ui.key_with(key, true, false) {
-                self.go_by_chapter(ui, forward);
-            } else if ui.key_once(key) {
+        for (action, forward) in [(Do::PreviousFile, false), (Do::NextFile, true)] {
+            if self.pressed(ui, action) {
                 self.go_by(ui, forward);
             }
         }
-        if ui.key_shift(VK_C) {
+        if self.pressed(ui, Do::NextSubtitle) {
             self.captions.choose_next();
             if self.captions.choices().is_empty() {
                 self.say(ui, tr("찾은 자막이 없습니다", "No subtitles found"));
@@ -1873,29 +1879,30 @@ impl Player {
                 self.tell_subtitles(ui);
             }
         }
-        for (key, by) in [(VK_OEM_COMMA, NUDGE), (VK_OEM_PERIOD, -NUDGE)] {
-            if ui.key(key) {
-                self.move_subtitles(ui, self.captions.delay + by);
-            }
-        }
-        if ui.key_once(VK_A) {
+        if self.pressed(ui, Do::AudioTrack) {
             self.next_sound(ui);
         }
-        // [ and ], and \ for neither of them.
-        for (key, is_start) in [(VK_OEM_4, true), (VK_OEM_6, false)] {
-            if ui.key_once(key) {
-                self.mark(ui, is_start);
-            }
-        }
-        if ui.key_once(VK_OEM_5) {
-            self.clear_trim(ui);
-        }
-        for (key, command) in [(VK_C, command::SUBTITLES), (VK_H, command::NEAR), (VK_R, command::REPEAT), (VK_L, command::KEEP)] {
-            if ui.key_once(key) {
+        for (action, command) in [
+            (Do::FrameBack, command::FRAME_BACK),
+            (Do::FrameNext, command::FRAME_NEXT),
+            (Do::PreviousChapter, command::CHAPTER_BACK),
+            (Do::NextChapter, command::CHAPTER_NEXT),
+            (Do::SubtitleLater, command::LATER),
+            (Do::SubtitleSooner, command::SOONER),
+            (Do::MarkStart, command::MARK_START),
+            (Do::MarkEnd, command::MARK_END),
+            (Do::ClearMarks, command::CLEAR_TRIM),
+            (Do::Subtitles, command::SUBTITLES),
+            (Do::Controls, command::NEAR),
+            (Do::Loop, command::REPEAT),
+            (Do::Keep, command::KEEP),
+            (Do::Pin, command::PIN),
+        ] {
+            if self.pressed(ui, action) {
                 self.command(ui, command);
             }
         }
-        if ui.key_once(VK_ESCAPE) {
+        if self.pressed(ui, Do::Close) {
             if self.ending.is_some() {
                 self.ending = None;
             } else if self.bringing.is_some() || self.regret.is_some() {
@@ -1906,20 +1913,18 @@ impl Player {
                 self.leave = Some(Leave::Back);
             }
         }
-        if ui.key_with(VK_LEFT, false, true) {
+        if self.pressed(ui, Do::Back) {
             self.leave = Some(Leave::Back);
         }
-        if ui.key_with(VK_G, true, false) {
+        if self.pressed(ui, Do::GoToTime) {
             self.ask_time(ui);
         }
-        if ui.key(VK_G) {
+        if self.pressed(ui, Do::FileList) {
             self.leave = Some(Leave::Overview);
         }
+        // This one closes every window, so it is always the same.
         if ui.key_with(VK_W, true, false) {
             self.leave = Some(Leave::Window);
-        }
-        if chrome::wants_pin(ui) {
-            self.command(ui, command::PIN);
         }
         ui.s.input.text.clear();
     }
@@ -1930,15 +1935,17 @@ impl Player {
         let (is_open, is_helped) = (self.is_open(), self.playback.is_helped());
         let can_change = is_open && (!is_helped || matches!(self.playback.need(), Need::Wish | Need::Speed));
         let is_song = self.is_song();
-        let mut items = vec![MenuItem::new(command::GO_TIME, None, tr("시간으로 이동…", "Go to time…")).hint("Ctrl+G").enabled(is_open)];
+        let shortcuts = self.shortcuts.clone();
+        let key = |action| shortcuts.hint(action);
+        let mut items = vec![MenuItem::new(command::GO_TIME, None, tr("시간으로 이동…", "Go to time…")).hint(&key(PlayerAction::GoToTime)).enabled(is_open)];
         if !is_song {
             let (back, next) = if !is_open || self.playback.knows_pictures() {
                 (tr("이전 프레임", "Previous frame"), tr("다음 프레임", "Next frame"))
             } else {
                 (tr("조금 뒤로", "Back a little"), tr("조금 앞으로", "Forward a little"))
             };
-            items.push(MenuItem::new(command::FRAME_BACK, None, back).hint("Ctrl+←").enabled(is_open));
-            items.push(MenuItem::new(command::FRAME_NEXT, None, next).hint("Ctrl+→").enabled(is_open));
+            items.push(MenuItem::new(command::FRAME_BACK, None, back).hint(&key(PlayerAction::FrameBack)).enabled(is_open));
+            items.push(MenuItem::new(command::FRAME_NEXT, None, next).hint(&key(PlayerAction::FrameNext)).enabled(is_open));
         }
         let has_chapters = !self.chapters().is_empty();
         if has_chapters {
@@ -1947,14 +1954,14 @@ impl Player {
         items.push(MenuItem::separator());
         let can_convert = self.can_convert();
         if can_convert {
-            items.push(MenuItem::new(command::MARK_START, None, tr("구간 시작 지정", "Set trim start")).hint("[").enabled(is_open));
-            items.push(MenuItem::new(command::MARK_END, None, tr("구간 끝 지정", "Set trim end")).hint("]").enabled(is_open));
+            items.push(MenuItem::new(command::MARK_START, None, tr("구간 시작 지정", "Set trim start")).hint(&key(PlayerAction::MarkStart)).enabled(is_open));
+            items.push(MenuItem::new(command::MARK_END, None, tr("구간 끝 지정", "Set trim end")).hint(&key(PlayerAction::MarkEnd)).enabled(is_open));
             items.extend(self.around_entry(None));
         }
-        let hint = if self.is_marked() { self.marked_part() } else { "[ · ]".to_string() };
+        let hint = if self.is_marked() { self.marked_part() } else { self.keys_for(" · ", [PlayerAction::MarkStart, PlayerAction::MarkEnd]) };
         items.push(MenuItem::new(command::CONVERT, Some(icon::SAVE), tr("변환·구간 저장…", "Convert / Trim…")).hint(&hint).enabled(can_convert));
         if self.is_marked() {
-            items.push(MenuItem::new(command::CLEAR_TRIM, None, tr("구간 표시 지우기", "Clear trim marks")).hint("\\"));
+            items.push(MenuItem::new(command::CLEAR_TRIM, None, tr("구간 표시 지우기", "Clear trim marks")).hint(&key(PlayerAction::ClearMarks)));
         }
         items.extend([
             MenuItem::separator(),
@@ -1962,7 +1969,7 @@ impl Player {
             MenuItem::new(command::ELSEWHERE, Some(icon::EXPORT), tr("기본 앱으로 열기", "Open in default app")),
         ]);
         if !is_song {
-            items.push(MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L").enabled(is_open && self.playback.has_pictures()));
+            items.push(MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint(&key(PlayerAction::Keep)).enabled(is_open && self.playback.has_pictures()));
         }
         if !self.films.is_inside {
             let label = if self.films.archive.is_some() { tr("압축파일 위치 열기", "Show archive in Explorer") } else { tr("파일 위치 열기", "Show file in Explorer") };
@@ -1974,7 +1981,7 @@ impl Player {
             // As few as possible, because the window may be very low. A button is there for everything else.
             items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
             if !self.captions.choices().is_empty() {
-                items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
+                items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint(&self.shortcuts.hint(PlayerAction::Subtitles)).checked(self.config.video_subtitles));
             }
             items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
             // The last one must not end up below a low window. Chapters, subtitles and facts have a key as well.
@@ -1983,16 +1990,21 @@ impl Player {
             return self.menu = Some(Menu::below(anchor, items));
         }
         if self.playback.sounds().len() > 1 {
-            items.push(MenuItem::new(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙…", "Audio track…")).hint("A"));
+            items.push(MenuItem::new(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙…", "Audio track…")).hint(&key(PlayerAction::AudioTrack)));
         }
         items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
-        items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
-        items.push(MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint("R").checked(self.config.video_loop));
+        items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint(&self.shortcuts.hint(PlayerAction::Subtitles)).checked(self.config.video_subtitles));
+        items.push(MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint(&key(PlayerAction::Loop)).checked(self.config.video_loop));
         let is_near = self.config.video_controls == Controls::Near;
-        items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near));
-        items.push(chrome::pin_entry(command::PIN, ui.s.topmost));
+        items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint(&key(PlayerAction::Controls)).checked(is_near));
+        items.push(chrome::pin_entry(command::PIN, ui.s.topmost).hint(&key(PlayerAction::Pin)));
         items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
         self.menu = Some(Menu::below(anchor, items));
+    }
+
+    /// Two keys that belong together, as far as they are there.
+    fn keys_for(&self, between: &str, actions: [PlayerAction; 2]) -> String {
+        actions.map(|action| self.shortcuts.hint(action)).into_iter().filter(|key| !key.is_empty()).collect::<Vec<_>>().join(between)
     }
 
     fn open_speeds(&mut self, anchor: Rect) {
@@ -2017,8 +2029,8 @@ impl Player {
         let now = self.chapter_at(self.playback.time());
         let whole = self.playback.duration().unwrap_or(0.0);
         let mut items: Vec<MenuItem> = self.around_entry(at).filter(|_| self.can_convert()).into_iter().collect();
-        items.push(MenuItem::new(command::CHAPTER_BACK, None, tr("이전 챕터", "Previous chapter")).hint("Ctrl+PageUp"));
-        items.push(MenuItem::new(command::CHAPTER_NEXT, None, tr("다음 챕터", "Next chapter")).hint("Ctrl+PageDown"));
+        items.push(MenuItem::new(command::CHAPTER_BACK, None, tr("이전 챕터", "Previous chapter")).hint(&self.shortcuts.hint(PlayerAction::PreviousChapter)));
+        items.push(MenuItem::new(command::CHAPTER_NEXT, None, tr("다음 챕터", "Next chapter")).hint(&self.shortcuts.hint(PlayerAction::NextChapter)));
         items.push(MenuItem::separator());
         self.listed_chapters = (0..self.chapters().len()).map(|at| self.named_chapter(at)).collect();
         // The keys still get to those that have no room here, and so does the line.
@@ -2032,7 +2044,7 @@ impl Player {
 
     fn open_subtitles(&mut self, ui: &Ui, anchor: Rect) {
         let choices = self.captions.choices();
-        let mut items = vec![MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles), MenuItem::separator()];
+        let mut items = vec![MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint(&self.shortcuts.hint(PlayerAction::Subtitles)).checked(self.config.video_subtitles), MenuItem::separator()];
         if choices.is_empty() {
             items.push(MenuItem::new(0, None, tr("찾은 자막이 없습니다", "No subtitles found")).enabled(false));
         }
@@ -2044,8 +2056,8 @@ impl Player {
             items.push(item.hint(&shorten(&choice.detail, 28)).checked(choice.is_chosen));
         }
         items.push(MenuItem::separator());
-        items.push(MenuItem::new(command::LATER, None, tr("0.5초 느리게", "0.5 s later")).hint(",").enabled(!choices.is_empty()));
-        items.push(MenuItem::new(command::SOONER, None, tr("0.5초 빠르게", "0.5 s earlier")).hint(".").enabled(!choices.is_empty()));
+        items.push(MenuItem::new(command::LATER, None, tr("0.5초 느리게", "0.5 s later")).hint(&self.shortcuts.hint(PlayerAction::SubtitleLater)).enabled(!choices.is_empty()));
+        items.push(MenuItem::new(command::SOONER, None, tr("0.5초 빠르게", "0.5 s earlier")).hint(&self.shortcuts.hint(PlayerAction::SubtitleSooner)).enabled(!choices.is_empty()));
         if self.captions.delay != 0.0 {
             items.push(MenuItem::new(command::IN_TIME, None, tr("싱크 되돌리기", "Reset timing")).hint(&trf!("{:+}초", "{:+} s", self.captions.delay)));
         }
@@ -2387,14 +2399,14 @@ impl Player {
             // Exactly where the listing has its arrow, unless the window is too low for a listing.
             let back = Rect::new(10.0, (high - 34.0) / 2.0, 34.0, 34.0);
             ui.no_drag(back);
-            let (glyph, tip) = if below { (icon::BACK, tr("목록으로 (Esc)", "Back to list (Esc)")) } else { (icon::FOLDER, tr("폴더에서 보기 (G)", "Show in folder (G)")) };
-            if ui.icon_button("leave", back, glyph, tip, true) {
+            let (glyph, tip) = if below { (icon::BACK, self.shortcuts.tip(PlayerAction::Close, tr("목록으로", "Back to list"))) } else { (icon::FOLDER, self.shortcuts.tip(PlayerAction::FileList, tr("폴더에서 보기", "Show in folder"))) };
+            if ui.icon_button("leave", back, glyph, &tip, true) {
                 self.leave = Some(if below { Leave::Back } else { Leave::Overview });
             }
             let taken = if ui.s.fullscreen {
                 let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, high);
-                let tip = if self.came_full { tr("전체 화면 끝내기 (F)", "Exit full screen (F)") } else { tr("전체 화면 끝내기 (Esc)", "Exit full screen (Esc)") };
-                if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, tip, true) {
+                let tip = self.shortcuts.tip(if self.came_full { PlayerAction::FullScreen } else { PlayerAction::Close }, tr("전체 화면 끝내기", "Exit full screen"));
+                if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, &tip, true) {
                     self.toggle_fullscreen(ui);
                 }
                 ui.no_drag(exit);
@@ -2402,7 +2414,7 @@ impl Player {
             } else {
                 ui.caption_buttons(high, true, !self.is_song())
             };
-            let (is_pressed, taken) = chrome::pin_button_in(ui, taken, high);
+            let (is_pressed, taken) = chrome::pin_button_in(ui, taken, high, &self.shortcuts.hint(PlayerAction::Pin));
             if is_pressed {
                 self.command(ui, command::PIN);
             }
@@ -2487,19 +2499,19 @@ impl Player {
         self.speed_and_repeat(ui, &mut row, S, SPEED);
         let place = row.cut_left(S, 0.0);
         let is_read = self.config.video_subtitles && self.captions.choices().iter().any(|choice| choice.is_chosen);
-        if ui.toggle_button("subtitles", place, icon::SUBTITLES, tr("자막 (C)", "Subtitles (C)"), true, is_read) {
+        if ui.toggle_button("subtitles", place, icon::SUBTITLES, &self.shortcuts.tip(PlayerAction::Subtitles, tr("자막", "Subtitles")), true, is_read) {
             self.open_subtitles(ui, place);
         }
         if has_sounds {
             let place = row.cut_left(S, 0.0);
-            if ui.icon_button("sounds", place, icon::MUSIC, tr("오디오 트랙 (A)", "Audio track (A)"), true) {
+            if ui.icon_button("sounds", place, icon::MUSIC, &self.shortcuts.tip(PlayerAction::AudioTrack, tr("오디오 트랙", "Audio track")), true) {
                 self.open_sounds(ui, place);
             }
         }
         chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
 
-        let (glyph, tip) = if ui.s.fullscreen { (icon::TO_WINDOW, tr("전체 화면 끝내기 (F)", "Exit full screen (F)")) } else { (icon::FULLSCREEN, tr("전체 화면 (F)", "Full screen (F)")) };
-        if ui.icon_button("fullscreen", row.cut_left(S, 0.0), glyph, tip, true) {
+        let (glyph, tip) = if ui.s.fullscreen { (icon::TO_WINDOW, tr("전체 화면 끝내기", "Exit full screen")) } else { (icon::FULLSCREEN, tr("전체 화면", "Full screen")) };
+        if ui.icon_button("fullscreen", row.cut_left(S, 0.0), glyph, &self.shortcuts.tip(PlayerAction::FullScreen, tip), true) {
             self.toggle_fullscreen(ui);
         }
         self.more(ui, &mut row, S);
@@ -2523,7 +2535,7 @@ impl Player {
         self.loudness(ui, &mut row, TOOL, spare.slider);
         row.cut_left(GAP, 0.0);
         self.speed_and_repeat(ui, &mut row, TOOL, SPEED);
-        if spare.has_info && ui.toggle_button("info", row.cut_left(TOOL, 0.0), icon::INFO, tr("자세한 정보 (Tab)", "All details (Tab)"), true, self.info.level == factsview::Level::Full) {
+        if spare.has_info && ui.toggle_button("info", row.cut_left(TOOL, 0.0), icon::INFO, &self.shortcuts.tip(PlayerAction::Info, tr("자세한 정보", "All details")), true, self.info.level == factsview::Level::Full) {
             self.command(ui, command::FACTS);
         }
         self.more(ui, &mut row, TOOL);
@@ -2562,23 +2574,24 @@ impl Player {
     fn steps(&mut self, ui: &mut Ui, row: &mut Rect, side: f32) {
         let (is_open, has_more) = (self.is_open(), self.films.entries.len() > 1);
         let (previous, next) = match self.is_music() {
-            false => (tr("이전 동영상 (PageUp)", "Previous video (PageUp)"), tr("다음 동영상 (PageDown)", "Next video (PageDown)")),
-            true => (tr("이전 곡 (PageUp)", "Previous track (PageUp)"), tr("다음 곡 (PageDown)", "Next track (PageDown)")),
+            false => (tr("이전 동영상", "Previous video"), tr("다음 동영상", "Next video")),
+            true => (tr("이전 곡", "Previous track"), tr("다음 곡", "Next track")),
         };
-        if has_more && ui.icon_button("previous", row.cut_left(side, 0.0), icon::LAST_TRACK, previous, self.at > 0) {
+        let (previous, next) = (self.shortcuts.tip(PlayerAction::PreviousFile, previous), self.shortcuts.tip(PlayerAction::NextFile, next));
+        if has_more && ui.icon_button("previous", row.cut_left(side, 0.0), icon::LAST_TRACK, &previous, self.at > 0) {
             self.go_by(ui, false);
         }
         let (glyph, tip) = match (self.playback.is_over(), self.playback.is_paused()) {
-            (true, _) => (icon::RETURN, tr("처음부터 다시 (Space)", "Play again (Space)")),
-            (false, true) => (icon::PLAY, tr("재생 (Space)", "Play (Space)")),
-            (false, false) => (icon::PAUSE, tr("잠깐 멈추기 (Space)", "Pause (Space)")),
+            (true, _) => (icon::RETURN, tr("처음부터 다시", "Play again")),
+            (false, true) => (icon::PLAY, tr("재생", "Play")),
+            (false, false) => (icon::PAUSE, tr("잠깐 멈추기", "Pause")),
         };
-        if ui.icon_button("play", row.cut_left(side, 0.0), glyph, tip, is_open) {
+        if ui.icon_button("play", row.cut_left(side, 0.0), glyph, &self.shortcuts.tip(PlayerAction::PlayPause, tip), is_open) {
             self.toggle(ui);
         }
         if has_more {
             let is_last = self.at + 1 == self.films.entries.len();
-            if ui.icon_button("next", row.cut_left(side, 0.0), icon::NEXT_TRACK, next, !is_last) {
+            if ui.icon_button("next", row.cut_left(side, 0.0), icon::NEXT_TRACK, &next, !is_last) {
                 self.go_by(ui, true);
             }
         }
@@ -2586,8 +2599,8 @@ impl Player {
 
     fn loudness(&mut self, ui: &mut Ui, row: &mut Rect, side: f32, slider: f32) {
         let is_silent = self.is_muted || self.volume == 0;
-        let (glyph, tip) = if is_silent { (icon::MUTED, tr("소리 켜기 (M)", "Unmute (M)")) } else { (icon::VOLUME, tr("소리 끄기 (M)", "Mute (M)")) };
-        if ui.icon_button("mute", row.cut_left(side, 0.0), glyph, tip, true) {
+        let (glyph, tip) = if is_silent { (icon::MUTED, tr("소리 켜기", "Unmute")) } else { (icon::VOLUME, tr("소리 끄기", "Mute")) };
+        if ui.icon_button("mute", row.cut_left(side, 0.0), glyph, &self.shortcuts.tip(PlayerAction::Mute, tip), true) {
             self.mute(ui);
         }
         if slider > 0.0 {
@@ -2606,7 +2619,7 @@ impl Player {
         if touch.clicked {
             self.open_speeds(place);
         }
-        if ui.toggle_button("repeat", row.cut_left(side, 0.0), icon::REPEAT, tr("반복 재생 (R)", "Repeat (R)"), true, self.config.video_loop) {
+        if ui.toggle_button("repeat", row.cut_left(side, 0.0), icon::REPEAT, &self.shortcuts.tip(PlayerAction::Loop, tr("반복 재생", "Repeat")), true, self.config.video_loop) {
             self.command(ui, command::REPEAT);
         }
     }
@@ -2629,7 +2642,9 @@ impl Player {
             let part = ((ui.s.input.mouse.0 - line.x) / line.w).clamp(0.0, 1.0);
             self.set_volume(ui, (part * 100.0).round() as i32);
         }
-        ui.tip(id("volume"), area, touch.hovered, &trf!("소리 {}% (↑↓)", "Volume {}% (↑↓)", self.volume));
+        let arrows = self.keys_for("", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]);
+        let keys = if arrows == "↑↓" { arrows } else { self.keys_for(" · ", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]) };
+        ui.tip(id("volume"), area, touch.hovered, &with_key(&trf!("소리 {}%", "Volume {}%", self.volume), &keys));
         let wide = ui.glide(id("volume"), (touch.hovered || touch.held) as u8 as f32, 0.16);
         let (at, ink) = if self.is_muted { (0.0, t.dim) } else { (self.volume as f32 / 100.0, t.accent) };
         let track = Rect { y: line.cy() - 1.5, h: 3.0, ..line };
@@ -2864,6 +2879,34 @@ mod tests {
         assert_eq!((around("2.mp4"), around("4.mkv")), ((films.clone(), 0), (films, 1)));
         // Something that nobody knows is taken for a film, as ever.
         assert!(!around("이름 없음").0.iter().any(|name| songs.contains(name)));
+    }
+
+    /// Also when they change while a film is open. What was chosen for the viewer does not matter here.
+    #[test]
+    fn chosen_shortcuts_count_in_the_player() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("chosen-keys");
+        for name in ["1.mp4", "2.mp4"] {
+            dir.write(name, "x");
+        }
+        let films = Films::around(&dir.0.join("1.mp4")).unwrap().0;
+        let mut stage = Stage::new(films, 0, &quiet(), no_tools());
+        let press = |stage: &mut Stage, code: VIRTUAL_KEY| {
+            stage.state.input.keys = vec![Key { code: code.0, ctrl: false, shift: false, alt: false, again: false }];
+            stage.player.keys(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state));
+            (stage.player.at, stage.player.leave.take())
+        };
+        assert!(press(&mut stage, VK_Q) == (0, None) && press(&mut stage, VK_G) == (0, Some(Leave::Overview)));
+        let chosen = Config { shortcuts: "player.list=Q;player.next=N;player.close=X;player.info=None;viewer.keep=G".into(), ..quiet() };
+        stage.player.adopt(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state), &chosen);
+        assert_eq!((stage.player.info.key.as_str(), stage.player.shortcuts.hint(PlayerAction::FileList).as_str()), ("", "Q"));
+        assert!(press(&mut stage, VK_G) == (0, None) && press(&mut stage, VK_Q) == (0, Some(Leave::Overview)));
+        assert!(press(&mut stage, VK_ESCAPE) == (0, None) && press(&mut stage, VK_X) == (0, Some(Leave::Back)));
+        assert!(press(&mut stage, VK_NEXT) == (0, None) && press(&mut stage, VK_N) == (1, None));
+        drop(stage);
+        end();
     }
 
     #[test]

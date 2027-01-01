@@ -72,7 +72,8 @@ impl<'a, 'c> Page<'a, 'c> {
         self.heading = text;
     }
 
-    fn row(&mut self) -> Rect {
+    /// Room for the next row, for whoever draws it himself.
+    pub fn row(&mut self) -> Rect {
         let heading = std::mem::take(&mut self.heading);
         if !heading.is_empty() {
             let row = self.rows.cut_top(self.ui.style.option_head, 0.0);
@@ -95,7 +96,7 @@ impl<'a, 'c> Page<'a, 'c> {
     }
 
     /// The label of a row. What does not fit next to it can be read at the mouse.
-    fn explain(&mut self, row: Rect, label: &str, detail: &str) {
+    pub fn explain(&mut self, row: Rect, label: &str, detail: &str) {
         self.ui.labels(row, label, detail);
         if self.ui.c.text_width(detail, SMALL) > row.w {
             let over = self.ui.is_over(row);

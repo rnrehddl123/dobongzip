@@ -47,6 +47,7 @@ mod job;
 mod jobview;
 mod json;
 mod keep;
+mod keyrows;
 mod licenses;
 mod loader;
 mod loopback;
@@ -82,6 +83,7 @@ mod setup;
 mod setupform;
 mod shelf;
 mod shell;
+mod shortcuts;
 #[cfg(debug_assertions)]
 mod shots;
 mod sidebar;

@@ -489,6 +489,9 @@ settings! {
     /// Films go on where somebody has stopped watching them.
     remember_video: bool = true, "RememberVideo";
 
+    /// Keys that somebody has chosen for the viewer and the player, see [crate::shortcuts].
+    shortcuts: String = String::new(), "Shortcuts";
+
     // ---- extracting ----
     after: After = After::Close, "After";
     /// Tenths of a second until the window closes by itself.
@@ -1366,6 +1369,7 @@ pub(crate) mod tests {
             video_memory: 4096,
             ffmpeg_path: Some(r"D:\도구\ffmpeg".into()),
             remember_video: false,
+            shortcuts: r"player.mark-clear=\;player.play=K;viewer.keep=Ctrl+[".into(),
             after: After::Stay,
             after_time: 100,
             delete_for_good: true,

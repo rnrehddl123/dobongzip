@@ -15,6 +15,7 @@ use crate::edit::Edit;
 use crate::explorer;
 use crate::forms::Dialog;
 use crate::gfx::{Align, Rect};
+use crate::keyrows::KeyRows;
 use crate::licenses::Licenses;
 use crate::options::{
     self, End, Field,
@@ -43,22 +44,28 @@ pub enum Tab {
     Comics,
     Books,
     Videos,
+    Shortcuts,
     Extracting,
     Compressing,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [Tab::General, Tab::Viewer, Tab::Comics, Tab::Books, Tab::Videos, Tab::Extracting, Tab::Compressing];
+    pub const ALL: [Tab; 8] = [Tab::General, Tab::Viewer, Tab::Comics, Tab::Books, Tab::Videos, Tab::Shortcuts, Tab::Extracting, Tab::Compressing];
 
     fn name(self) -> &'static str {
+        self.label().get()
+    }
+
+    fn label(self) -> Text {
         match self {
-            Tab::General => tr("일반", "General"),
-            Tab::Viewer => tr("뷰어", "Viewer"),
-            Tab::Comics => tr("만화책", "Comics"),
-            Tab::Books => tr("전자책", "Books"),
-            Tab::Videos => tr("동영상", "Videos"),
-            Tab::Extracting => tr("풀기", "Extract"),
-            Tab::Compressing => tr("압축", "Compress"),
+            Tab::General => Text("일반", "General"),
+            Tab::Viewer => Text("뷰어", "Viewer"),
+            Tab::Comics => Text("만화책", "Comics"),
+            Tab::Books => Text("전자책", "Books"),
+            Tab::Videos => Text("동영상", "Videos"),
+            Tab::Shortcuts => Text("단축키", "Keys"),
+            Tab::Extracting => Text("풀기", "Extract"),
+            Tab::Compressing => Text("압축", "Compress"),
         }
     }
 }
@@ -110,6 +117,7 @@ pub struct Settings {
     was_active: bool,
     leave_out: Edit,
     picked: Picked,
+    keys: KeyRows,
     /// All options of the tab become what they were at first.
     reset: bool,
     /// From before that.
@@ -128,6 +136,8 @@ impl Settings {
             was_active: false,
             leave_out: Edit::default(),
             picked: Picked::default(),
+            // Whoever comes from pictures wants to see their keys.
+            keys: KeyRows::new(matches!(tab, Tab::Viewer | Tab::Comics)),
             reset: false,
             undo: None,
             content: Default::default(),
@@ -168,6 +178,7 @@ impl Settings {
         if let Some((field, folder)) = self.picked.take() {
             *field(&mut common.config) = Some(folder);
         }
+        self.keys.listen(ui);
         let mut close = false;
         let mut next = None;
         ui.dialog("settings", 620.0, 640.0, |ui, card| {
@@ -234,6 +245,7 @@ impl Settings {
         if chosen != self.tab {
             self.tab = chosen;
             self.undo = None;
+            self.keys.stop();
             ui.s.animating = true;
         }
         close
@@ -251,6 +263,7 @@ impl Settings {
             Tab::Comics => comics(&mut page),
             Tab::Books => reader(&mut page),
             Tab::Videos => videos(&mut page, &self.picked),
+            Tab::Shortcuts => self.keys.rows(&mut page),
             Tab::Extracting => extracting(&mut page, &self.picked),
             Tab::Compressing => compressing(&mut page, &self.picked, &mut self.leave_out),
         }
@@ -721,5 +734,18 @@ mod tests {
     fn times_are_easy_to_read() {
         assert_eq!([10, 17, 24, 100, 600].map(tenths), ["1초", "1.7초", "2.4초", "10초", "1분"]);
         assert_eq!([4, 60, 90, 600].map(seconds), ["4초", "1분", "90초", "10분"]);
+    }
+
+    /// The dialog is as wide as it is for everybody, and nobody can scroll to a tab.
+    #[test]
+    fn there_is_room_for_every_tab() {
+        let c = crate::gfx::Canvas::offscreen(16.0, 16.0, 1.0).unwrap();
+        for names in [Tab::ALL.map(|tab| tab.label().0), Tab::ALL.map(|tab| tab.label().1)] {
+            let wide: f32 = names.iter().map(|name| c.text_width(name, STRONG) + 26.0).sum();
+            assert!(wide <= 620.0 - 24.0, "{wide} {names:?}");
+        }
+        assert!(Tab::ALL.iter().enumerate().all(|(at, tab)| *tab as usize == at));
+        drop(c);
+        crate::gfx::shutdown();
     }
 }

@@ -1500,7 +1500,7 @@ impl Reader {
             } else {
                 ui.caption_buttons(HEAD, true, true)
             };
-            let (is_pressed, taken) = chrome::pin_button(ui, taken);
+            let (is_pressed, taken) = chrome::pin_button(ui, taken, "Ctrl+T");
             if is_pressed {
                 self.command(ui, command::PIN);
             }

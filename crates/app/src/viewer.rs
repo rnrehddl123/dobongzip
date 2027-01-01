@@ -35,6 +35,7 @@ use crate::pairs::{self, Pairs, Shift};
 use crate::pdf::Pdf;
 use crate::place::{Bundle, Place};
 use crate::session::StayAlive;
+use crate::shortcuts::{with_key, Action, Bindings, KeyChord, Now, ViewerAction};
 use crate::store::{affordable, Bytes, Reach, Store};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, LIGHT, SMALL, SMALL_STRONG, STRONG};
@@ -552,6 +553,8 @@ pub struct Show {
     /// Tests bring something else.
     bring: fn(&Progress) -> Result<(), String>,
     was_active: bool,
+    /// What the keys mean.
+    shortcuts: Bindings<ViewerAction>,
 
     // ---- reading like a book ----
     /// What it is known by, from when it was opened. There may be another file in its place by now.
@@ -732,6 +735,7 @@ impl Show {
             mode_chosen: plan.is_certain,
             strip_width: config.strip_width as f32,
             config: config.clone(),
+            shortcuts: Bindings::new(&config.shortcuts),
             sizes,
             turns: HashMap::new(),
             missing: HashMap::new(),
@@ -803,6 +807,7 @@ impl Show {
             leave: None,
             waker,
         };
+        show.info.key = show.shortcuts.hint(ViewerAction::Info);
         show.polish();
         show
     }
@@ -860,6 +865,8 @@ impl Show {
         }
         let had_room = self.controls() == Controls::Always;
         let old = std::mem::replace(&mut self.config, config.clone());
+        self.shortcuts = Bindings::new(&config.shortcuts);
+        self.info.key = self.shortcuts.hint(ViewerAction::Info);
         if old.right_to_left != config.right_to_left {
             self.right_to_left = config.right_to_left;
         }
@@ -975,6 +982,17 @@ impl Show {
     /// Reading goes from right to left.
     fn is_reversed(&self) -> bool {
         self.right_to_left && self.mode == PageMode::Comic
+    }
+
+    /// What the keys depend on. Only pairs can be shifted, so without any, Shift does not matter.
+    fn now(&self) -> Now<ViewerAction> {
+        let idle: &[_] = if self.pairs { &[] } else { &[ViewerAction::ShiftForward, ViewerAction::ShiftBack] };
+        Now { is_reversed: self.is_reversed(), idle, has_button: false }
+    }
+
+    /// Whether a key has been pressed that means this. Arrows are turned around already in a book that is read from right to left.
+    fn pressed(&self, ui: &mut Ui, action: ViewerAction) -> bool {
+        self.shortcuts.take(ui, action, self.now())
     }
 
     fn cuts_margins(&self) -> bool {
@@ -1861,6 +1879,7 @@ impl Show {
         let fit_scale = self.fit_scale(view, &sheet, dips);
         let first_scale = self.first_scale(view, &sheet, dips);
         let wheel_zooms = self.wheel_zooms(ui);
+        let now = self.now();
         let (wheel_step, key_step) = match self.config.zoom_step {
             Amount::Small => (1.1f32, 1.1),
             Amount::Usual => (1.22, 1.25),
@@ -1918,14 +1937,14 @@ impl Show {
             let factor = wheel_step.powf(-std::mem::take(&mut ui.s.input.wheel));
             zoom(camera, camera.target * factor, mouse);
         }
-        let mut pressed = |keys: &[VIRTUAL_KEY]| keys.iter().any(|k| ui.key(*k) || ui.key_with(*k, true, false));
-        let step = if pressed(&[VK_ADD, VK_OEM_PLUS]) {
+        let mut pressed = |action| self.shortcuts.take(ui, action, now);
+        let step = if pressed(ViewerAction::ZoomIn) {
             Some(Zoom::In)
-        } else if pressed(&[VK_SUBTRACT, VK_OEM_MINUS]) {
+        } else if pressed(ViewerAction::ZoomOut) {
             Some(Zoom::Out)
-        } else if pressed(&[VK_1, VK_NUMPAD1]) {
+        } else if pressed(ViewerAction::ActualSize) {
             Some(Zoom::Actual)
-        } else if pressed(&[VK_0, VK_NUMPAD0, VK_MULTIPLY]) {
+        } else if pressed(ViewerAction::Fit) {
             Some(Zoom::Fit)
         } else {
             self.zoom.take()
@@ -2096,18 +2115,17 @@ impl Show {
                 self.push_on(ui, wheel, paused);
             }
         }
-        let back = ui.key_shift(VK_SPACE);
-        let on = ui.key(VK_SPACE) || ui.key(VK_NEXT);
-        if on || back || ui.key(VK_PRIOR) || ui.key(VK_BACK) {
+        let on = self.pressed(ui, ViewerAction::ReadOn);
+        if on || self.pressed(ui, ViewerAction::ReadBack) {
             self.read_on(ui, view, on, view.h * 0.86);
         }
-        let down = ui.key(VK_DOWN);
-        if down || ui.key(VK_UP) {
+        let down = self.pressed(ui, ViewerAction::ScrollDown);
+        if down || self.pressed(ui, ViewerAction::ScrollUp) {
             self.read_on(ui, view, down, 140.0);
         }
-        let right = ui.key(VK_RIGHT);
-        if right || ui.key(VK_LEFT) {
-            self.step(ui, right != self.is_reversed());
+        let forward = self.pressed(ui, ViewerAction::Next);
+        if forward || self.pressed(ui, ViewerAction::Previous) {
+            self.step(ui, forward);
         }
         if std::mem::take(&mut ui.s.input.forward) {
             self.step(ui, true);
@@ -2115,15 +2133,18 @@ impl Show {
         if std::mem::take(&mut ui.s.input.back) {
             self.step(ui, false);
         }
-        if ui.key(VK_R) && self.mode == PageMode::Single {
-            self.turn_picture(ui);
+        for (action, quarters) in [(ViewerAction::RotateRight, 1), (ViewerAction::RotateLeft, 3)] {
+            if self.mode == PageMode::Single && self.pressed(ui, action) {
+                self.turn_picture(ui, quarters);
+            }
         }
     }
 
-    fn turn_picture(&mut self, ui: &mut Ui) {
+    /// By so many quarters to the right.
+    fn turn_picture(&mut self, ui: &mut Ui, quarters: u8) {
         let id = self.id(self.at);
         let turn = self.turns.entry(id).or_default();
-        *turn = (*turn + 1) % 4;
+        *turn = (*turn + quarters) % 4;
         self.camera = Camera::new();
         ui.s.animating = true;
     }
@@ -2301,14 +2322,8 @@ impl Show {
                 by += wheel * 170.0;
             }
             let page = view.h * 0.88;
-            let back = ui.key_shift(VK_SPACE);
-            let keys = [
-                (ui.key(VK_DOWN), 130.0),
-                (ui.key(VK_UP), -130.0),
-                (ui.key(VK_SPACE) || ui.key(VK_NEXT), page),
-                (back || ui.key(VK_PRIOR) || ui.key(VK_BACK), -page),
-            ];
-            by += keys.iter().filter(|(pressed, _)| *pressed).map(|(_, by)| by).sum::<f32>();
+            let keys = [(ViewerAction::ScrollDown, 130.0), (ViewerAction::ScrollUp, -130.0), (ViewerAction::ReadOn, page), (ViewerAction::ReadBack, -page)];
+            by += keys.iter().filter(|(action, _)| self.pressed(ui, *action)).map(|(_, by)| by).sum::<f32>();
             if by > 0.0 && self.strip.at_end || by < 0.0 && self.strip.at_start {
                 self.beyond(ui, by > 0.0);
             } else if by != 0.0 {
@@ -2319,16 +2334,17 @@ impl Show {
                 self.strip.from_end = false;
                 self.ending = None;
             }
-            if ui.key(VK_ADD) || ui.key(VK_OEM_PLUS) {
-                self.widen(ui, 1.15, view);
+            for (action, factor) in [(ViewerAction::ZoomIn, 1.15), (ViewerAction::ZoomOut, 1.0 / 1.15)] {
+                // Together with Ctrl, the usual keys have never done anything to a strip.
+                let is_meant = |key: KeyChord| !key.ctrl || !action.usual().contains(&KeyChord { shift: false, ..key });
+                if self.shortcuts.take_key(ui, action, self.now()).is_some_and(is_meant) {
+                    self.widen(ui, factor, view);
+                }
             }
-            if ui.key(VK_SUBTRACT) || ui.key(VK_OEM_MINUS) {
-                self.widen(ui, 1.0 / 1.15, view);
-            }
-            if ui.key(VK_RIGHT) || std::mem::take(&mut ui.s.input.forward) {
+            if self.pressed(ui, ViewerAction::Next) || std::mem::take(&mut ui.s.input.forward) {
                 self.jump(ui, true);
             }
-            if ui.key(VK_LEFT) || std::mem::take(&mut ui.s.input.back) {
+            if self.pressed(ui, ViewerAction::Previous) || std::mem::take(&mut ui.s.input.back) {
                 self.jump(ui, false);
             }
         }
@@ -2471,33 +2487,33 @@ impl Show {
 
     // ---- commands ----
 
-    /// Keys for reading, with Shift and Ctrl. They come before the plain arrows.
+    /// Keys for reading.
     fn book_keys(&mut self, ui: &mut Ui) {
         if ui.is_blocked() {
             return;
         }
-        if self.pairs {
-            let right = ui.key_shift(VK_RIGHT);
-            if right || ui.key_shift(VK_LEFT) {
-                self.shift_pairs(ui, right != self.is_reversed());
-            }
+        // Without any pairs, nobody has these keys.
+        let forward = self.pressed(ui, ViewerAction::ShiftForward);
+        if forward || self.pressed(ui, ViewerAction::ShiftBack) {
+            self.shift_pairs(ui, forward);
         }
-        let right = ui.key_with(VK_RIGHT, true, false);
-        if right || ui.key_with(VK_LEFT, true, false) {
-            let forward = right != self.is_reversed();
+        let forward = self.pressed(ui, ViewerAction::NextVolume);
+        if forward || self.pressed(ui, ViewerAction::PreviousVolume) {
             if self.volumes.get(forward).is_some() {
                 self.open_volume(ui, forward);
             } else if self.finding.is_none() {
                 self.say(ui, if forward { tr("이 폴더에는 다음 권이 없습니다", "There is no next volume in this folder") } else { tr("이 폴더에는 이전 권이 없습니다", "There is no previous volume in this folder") });
             }
         }
-        if ui.key(VK_B) {
+        if self.pressed(ui, ViewerAction::BookMode) {
             let comic = self.mode == PageMode::Comic;
             self.set_mode(ui, if comic { PageMode::Single } else { PageMode::Comic });
             self.say(ui, if comic { tr("사진처럼 한 장씩 봅니다", "Showing single pictures") } else { tr("만화책처럼 봅니다", "Showing it like a comic") });
         }
-        if ui.key(VK_T) && self.mode == PageMode::Comic {
-            self.command(ui, command::TRIM);
+        for (action, command) in [(ViewerAction::Trim, command::TRIM), (ViewerAction::ReadingDirection, command::RIGHT_TO_LEFT)] {
+            if self.mode == PageMode::Comic && self.pressed(ui, action) {
+                self.command(ui, command);
+            }
         }
     }
 
@@ -2557,34 +2573,25 @@ impl Show {
             return;
         }
         // In a strip, the very top and the very end are meant, even within the same picture.
-        if ui.key(VK_HOME) {
+        if self.pressed(ui, ViewerAction::First) {
             self.go(ui, 0);
             self.strip = Strip::default();
             ui.s.animating = true;
         }
-        if ui.key(VK_END) {
+        if self.pressed(ui, ViewerAction::Last) {
             self.go(ui, self.album.entries.len() - 1);
             self.strip = Strip { from_end: true, ..Default::default() };
             ui.s.animating = true;
         }
-        if ui.key_once(VK_F) || ui.key_once(VK_F11) || ui.key_once(VK_RETURN) {
+        if self.pressed(ui, ViewerAction::FullScreen) {
             self.toggle_fullscreen(ui);
         }
-        if ui.key_once(VK_F5) {
-            self.toggle_slides(ui);
-        }
-        if factsview::is_wanted(ui) {
+        if self.pressed(ui, ViewerAction::Info) {
             if let Some(hint) = self.info.next(ui, self.config.tab_key) {
                 self.say(ui, hint);
             }
         }
-        if ui.key_once(VK_H) {
-            self.command(ui, command::NEAR);
-        }
-        if ui.key_once(VK_E) {
-            self.command(ui, command::CLEAR);
-        }
-        if ui.key_once(VK_ESCAPE) {
+        if self.pressed(ui, ViewerAction::Close) {
             if self.ending.is_some() {
                 self.ending = None;
             } else if self.slides.is_some() {
@@ -2595,33 +2602,31 @@ impl Show {
                 self.leave = Some(Leave::Back);
             }
         }
-        if ui.key_with(VK_LEFT, false, true) {
+        if self.pressed(ui, ViewerAction::Back) {
             self.leave = Some(Leave::Back);
         }
-        if ui.key(VK_G) && !self.is_dropped() {
+        if !self.is_dropped() && self.pressed(ui, ViewerAction::Overview) {
             self.leave = Some(Leave::Overview);
         }
+        // This one closes every window, so it is always the same.
         if ui.key_with(VK_W, true, false) {
             self.leave = Some(Leave::Window);
         }
-        if chrome::wants_pin(ui) {
-            self.command(ui, command::PIN);
-        }
-        if ui.key_with(VK_C, true, false) {
-            self.command(ui, command::COPY);
-        }
-        // Only the key alone. The one before looks at Ctrl, but nobody else looks at Shift.
-        if ui.s.input.keys.iter().any(|k| k.code == VK_C.0 && !k.shift) && ui.key_once(VK_C) {
-            self.command(ui, command::CROP);
-        }
-        if ui.key_with(VK_S, true, false) {
-            self.command(ui, command::SAVE);
-        }
-        if ui.key_once(VK_DELETE) {
-            self.command(ui, command::DELETE);
-        }
-        if ui.key_once(VK_L) {
-            self.command(ui, command::KEEP);
+        for (action, command) in [
+            (ViewerAction::Slideshow, command::SLIDES),
+            (ViewerAction::Controls, command::NEAR),
+            (ViewerAction::Clear, command::CLEAR),
+            (ViewerAction::Pin, command::PIN),
+            (ViewerAction::Copy, command::COPY),
+            (ViewerAction::Crop, command::CROP),
+            (ViewerAction::Convert, command::CONVERT),
+            (ViewerAction::Save, command::SAVE),
+            (ViewerAction::Delete, command::DELETE),
+            (ViewerAction::Keep, command::KEEP),
+        ] {
+            if self.pressed(ui, action) {
+                self.command(ui, command);
+            }
         }
         if std::mem::take(&mut ui.s.input.middle) {
             match self.config.middle_click {
@@ -2662,35 +2667,37 @@ impl Show {
     }
 
     /// Where all of this comes from, for the way out: other pictures, or what a PDF file lies next to.
-    fn elsewhere(&self) -> (char, &'static str) {
+    fn elsewhere(&self) -> (char, String) {
+        let tip = |action, text| self.shortcuts.tip(action, text);
         match self.album.store.pdf() {
-            None if self.is_dropped() => (icon::CANCEL, tr("닫기 (Esc)", "Close (Esc)")),
-            None => (icon::GRID, tr("모아 보기 (G)", "Overview (G)")),
-            Some(pdf) if pdf.is_inside() => (icon::ZIP, tr("압축파일에서 보기 (G)", "Show in archive (G)")),
-            Some(_) => (icon::FOLDER, tr("폴더에서 보기 (G)", "Show in folder (G)")),
+            None if self.is_dropped() => (icon::CANCEL, tip(ViewerAction::Close, tr("닫기", "Close"))),
+            None => (icon::GRID, tip(ViewerAction::Overview, tr("모아 보기", "Overview"))),
+            Some(pdf) if pdf.is_inside() => (icon::ZIP, tip(ViewerAction::Overview, tr("압축파일에서 보기", "Show in archive"))),
+            Some(_) => (icon::FOLDER, tip(ViewerAction::Overview, tr("폴더에서 보기", "Show in folder"))),
         }
     }
 
     fn open_menu(&mut self, anchor: Rect, is_pinned: bool) {
         let in_folder = matches!(self.album.origin, Origin::Folder(_));
         let pdf = self.album.store.pdf();
+        let key = |action| self.shortcuts.hint_in(action, self.is_reversed());
         let mut items = vec![
-            MenuItem::new(command::SAVE, Some(icon::SAVE), tr("다른 이름으로 저장…", "Save as…")).hint("Ctrl+S"),
-            MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint("Ctrl+C"),
-            MenuItem::new(command::KEEP, Some(icon::HEART), tr("찜하기", "Add to favorites")).hint("L"),
+            MenuItem::new(command::SAVE, Some(icon::SAVE), tr("다른 이름으로 저장…", "Save as…")).hint(&key(ViewerAction::Save)),
+            MenuItem::new(command::COPY, Some(icon::COPY), tr("복사", "Copy")).hint(&key(ViewerAction::Copy)),
+            MenuItem::new(command::KEEP, Some(icon::HEART), tr("찜하기", "Add to favorites")).hint(&key(ViewerAction::Keep)),
         ];
         if self.mode == PageMode::Single {
-            items.push(MenuItem::new(command::TURN, Some(icon::ROTATE), tr("오른쪽으로 돌리기", "Rotate right")).hint("R"));
+            items.push(MenuItem::new(command::TURN, Some(icon::ROTATE), tr("오른쪽으로 돌리기", "Rotate right")).hint(&key(ViewerAction::RotateRight)));
             if pdf.is_none() {
                 // What cannot be done says why.
                 let problem = self.crop_problem();
-                items.push(MenuItem::new(command::CROP, Some(CROP), tr("영역 잘라 저장…", "Crop & save…")).hint(problem.unwrap_or("C")).enabled(problem.is_none()));
+                items.push(MenuItem::new(command::CROP, Some(CROP), tr("영역 잘라 저장…", "Crop & save…")).hint(problem.unwrap_or(&key(ViewerAction::Crop))).enabled(problem.is_none()));
                 items.push(MenuItem::new(command::DESKTOP, Some(icon::DESKTOP), tr("배경화면으로 쓰기", "Set as wallpaper")));
             }
         }
         if pdf.is_none() {
             let problem = self.convert_problem();
-            items.push(MenuItem::new(command::CONVERT, Some(icon::PICTURE), tr("다른 형식으로 변환…", "Convert to another format…")).hint(problem.unwrap_or_default()).enabled(problem.is_none()));
+            items.push(MenuItem::new(command::CONVERT, Some(icon::PICTURE), tr("다른 형식으로 변환…", "Convert to another format…")).hint(problem.unwrap_or(&key(ViewerAction::Convert))).enabled(problem.is_none()));
         }
         items.push(self.info.entry(command::FACTS, self.config.tab_key));
         if !pdf.is_some_and(Pdf::is_inside) && !self.is_dropped() {
@@ -2698,24 +2705,24 @@ impl Show {
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
         }
         if in_folder {
-            items.push(MenuItem::new(command::DELETE, Some(icon::TRASH), tr("휴지통으로 보내기", "Move to Recycle Bin")).hint("Del"));
+            items.push(MenuItem::new(command::DELETE, Some(icon::TRASH), tr("휴지통으로 보내기", "Move to Recycle Bin")).hint(&key(ViewerAction::Delete)));
         }
         if self.mode == PageMode::Comic {
             items.push(MenuItem::separator());
-            items.push(MenuItem::new(command::RIGHT_TO_LEFT, None, tr("오른쪽부터 읽기 (일본 만화)", "Read from the right (Japanese comics)")).checked(self.right_to_left));
+            items.push(MenuItem::new(command::RIGHT_TO_LEFT, None, tr("오른쪽부터 읽기 (일본 만화)", "Read from the right (Japanese comics)")).hint(&key(ViewerAction::ReadingDirection)).checked(self.right_to_left));
             if self.pairs {
-                items.push(MenuItem::new(command::SHIFT, None, tr("한 쪽 밀어 짝 맞추기", "Shift by one page to match pairs")).hint(if self.is_reversed() { "Shift+←" } else { "Shift+→" }));
+                items.push(MenuItem::new(command::SHIFT, None, tr("한 쪽 밀어 짝 맞추기", "Shift by one page to match pairs")).hint(&key(ViewerAction::ShiftForward)));
                 items.push(MenuItem::new(command::COVER, None, tr("표지는 혼자 두기", "Keep the cover on its own")).checked(self.alone.contains(&0)));
             }
-            items.push(MenuItem::new(command::TRIM, None, tr("흰 여백 자르기", "Trim white margins")).hint("T").checked(self.config.trim));
+            items.push(MenuItem::new(command::TRIM, None, tr("흰 여백 자르기", "Trim white margins")).hint(&key(ViewerAction::Trim)).checked(self.config.trim));
             items.push(MenuItem::new(command::ONE_PAGE, None, tr("한 쪽씩만 보기", "Single pages only")).checked(self.config.one_page));
             items.push(MenuItem::new(command::FLIP, None, tr("책장 넘기는 효과", "Page-turning effect")).checked(self.config.flip));
         }
         let volumes = [(true, command::NEXT_VOLUME, tr("다음", "Next")), (false, command::LAST_VOLUME, tr("이전", "Previous"))];
         let volumes = volumes.iter().filter_map(|(forward, command, label)| {
             let title = shorten(&self.volume_title(*forward)?, 26);
-            let hint = if *forward != self.is_reversed() { "Ctrl+→" } else { "Ctrl+←" };
-            Some(MenuItem::new(*command, None, format!("{label}: {title}")).hint(hint))
+            let hint = key(if *forward { ViewerAction::NextVolume } else { ViewerAction::PreviousVolume });
+            Some(MenuItem::new(*command, None, format!("{label}: {title}")).hint(&hint))
         });
         let volumes: Vec<_> = volumes.collect();
         if !volumes.is_empty() {
@@ -2724,15 +2731,15 @@ impl Show {
         }
         items.push(MenuItem::separator());
         if self.album.entries.len() > 1 {
-            items.push(MenuItem::new(command::SLIDES, Some(icon::PLAY), tr("슬라이드쇼", "Slideshow")).hint("F5").checked(self.slides.is_some()));
+            items.push(MenuItem::new(command::SLIDES, Some(icon::PLAY), tr("슬라이드쇼", "Slideshow")).hint(&key(ViewerAction::Slideshow)).checked(self.slides.is_some()));
             if self.mode == PageMode::Single {
                 items.push(MenuItem::new(command::SHUFFLE, None, tr("슬라이드쇼 순서 섞기", "Shuffle slideshow")).checked(self.config.shuffle));
             }
         }
-        items.push(MenuItem::new(command::CLEAR, None, tr("또렷하게 보기", "Clearer view")).hint("E").checked(self.is_clear));
+        items.push(MenuItem::new(command::CLEAR, None, tr("또렷하게 보기", "Clearer view")).hint(&key(ViewerAction::Clear)).checked(self.is_clear));
         let is_near = self.controls() == Controls::Near;
-        items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near));
-        items.push(chrome::pin_entry(command::PIN, is_pinned));
+        items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint(&key(ViewerAction::Controls)).checked(is_near));
+        items.push(chrome::pin_entry(command::PIN, is_pinned).hint(&key(ViewerAction::Pin)));
         items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
         self.menu = Some(Menu::below(anchor, items));
     }
@@ -2820,7 +2827,7 @@ impl Show {
             command::DELETE if self.recycling.is_some() => self.say(ui, tr("앞의 사진을 아직 지우고 있습니다", "The previous picture is still being deleted")),
             command::DELETE if self.config.ask_delete => self.deleting = Some(id),
             command::DELETE => self.recycle(id),
-            command::TURN => self.turn_picture(ui),
+            command::TURN => self.turn_picture(ui, 1),
             command::CROP => self.start_crop(ui),
             command::CONVERT => match self.convert_problem() {
                 Some(problem) => self.say(ui, problem),
@@ -3512,14 +3519,14 @@ impl Show {
             // Exactly where the listing has its arrow.
             let back = Rect::new(10.0, 6.0, 34.0, 34.0);
             ui.no_drag(back);
-            let (glyph, tip) = if below { (icon::BACK, tr("목록으로 (Esc)", "Back to list (Esc)")) } else { self.elsewhere() };
-            if ui.icon_button("leave", back, glyph, tip, true) {
+            let (glyph, tip) = if below { (icon::BACK, self.shortcuts.tip(ViewerAction::Close, tr("목록으로", "Back to list"))) } else { self.elsewhere() };
+            if ui.icon_button("leave", back, glyph, &tip, true) {
                 self.leave = Some(if below || self.is_dropped() { Leave::Back } else { Leave::Overview });
             }
             let taken = if ui.s.fullscreen {
                 let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, HEAD);
-                let tip = if self.came_full { tr("전체 화면 끝내기 (F)", "Exit full screen (F)") } else { tr("전체 화면 끝내기 (Esc)", "Exit full screen (Esc)") };
-                if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, tip, true) {
+                let tip = self.shortcuts.tip(if self.came_full { ViewerAction::FullScreen } else { ViewerAction::Close }, tr("전체 화면 끝내기", "Exit full screen"));
+                if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, &tip, true) {
                     self.toggle_fullscreen(ui);
                 }
                 ui.no_drag(exit);
@@ -3527,7 +3534,7 @@ impl Show {
             } else {
                 ui.caption_buttons(HEAD, true, true)
             };
-            let (is_pressed, taken) = chrome::pin_button(ui, taken);
+            let (is_pressed, taken) = chrome::pin_button(ui, taken, &self.shortcuts.hint(ViewerAction::Pin));
             if is_pressed {
                 self.command(ui, command::PIN);
             }
@@ -3617,20 +3624,21 @@ impl Show {
 
         let reversed = self.is_reversed();
         let step = |s: &mut Show, ui: &mut Ui, forward: bool| if s.mode == PageMode::Strip { s.jump(ui, forward) } else { s.step(ui, forward) };
-        let tip = if reversed { tr("다음 (←)", "Next (←)") } else { tr("이전 (←)", "Previous (←)") };
-        if ui.icon_button("previous", row.cut_left(S, 0.0), icon::CHEVRON_LEFT, tip, self.can_step(reversed)) {
+        let tips = [(ViewerAction::Previous, tr("이전", "Previous")), (ViewerAction::Next, tr("다음", "Next"))];
+        let [previous, next] = tips.map(|(action, text)| with_key(text, &self.shortcuts.hint_in(action, reversed)));
+        let (left, right) = if reversed { (next, previous) } else { (previous, next) };
+        if ui.icon_button("previous", row.cut_left(S, 0.0), icon::CHEVRON_LEFT, &left, self.can_step(reversed)) {
             step(self, ui, reversed);
         }
         c.text(row.cut_left(counter, 0.0), position, SMALL_STRONG.tabular(), Align::Center, t.text);
-        let tip = if reversed { tr("이전 (→)", "Previous (→)") } else { tr("다음 (→)", "Next (→)") };
-        if ui.icon_button("next", row.cut_left(S, 0.0), icon::CHEVRON, tip, self.can_step(!reversed)) {
+        if ui.icon_button("next", row.cut_left(S, 0.0), icon::CHEVRON, &right, self.can_step(!reversed)) {
             step(self, ui, !reversed);
         }
         chrome::tool_gap(ui, row.cut_left(gap, 0.0));
 
         let strip = self.mode == PageMode::Strip;
         let view = ui.stage();
-        let zoom_out = ui.icon_button("zoom-out", row.cut_left(S, 0.0), icon::ZOOM_OUT, tr("축소 (−)", "Zoom out (−)"), true);
+        let zoom_out = ui.icon_button("zoom-out", row.cut_left(S, 0.0), icon::ZOOM_OUT, &self.shortcuts.tip(ViewerAction::ZoomOut, tr("축소", "Zoom out")), true);
         let label = if strip {
             format!("{}%", (self.strip_width.min(view.w) / view.w * 100.0).round())
         } else {
@@ -3638,10 +3646,11 @@ impl Show {
         };
         let reset = row.cut_left(percent, 0.0);
         let touch = ui.touch(id("percent"), reset);
-        ui.tip(id("percent"), reset, touch.hovered && !strip, if self.camera.fit { tr("실제 크기로 (1)", "Actual size (1)") } else { tr("창에 맞추기 (0)", "Fit window (0)") });
+        let (action, tip) = if self.camera.fit { (ViewerAction::ActualSize, tr("실제 크기로", "Actual size")) } else { (ViewerAction::Fit, tr("창에 맞추기", "Fit window")) };
+        ui.tip(id("percent"), reset, touch.hovered && !strip, &self.shortcuts.tip(action, tip));
         c.fill(reset.inset_xy(2.0, 5.0), ui.style.item, if touch.hovered && !strip { t.hover } else { Color::CLEAR });
         c.text(reset, &label, SMALL.tabular(), Align::Center, t.text);
-        let zoom_in = ui.icon_button("zoom-in", row.cut_left(S, 0.0), icon::ZOOM_IN, tr("확대 (+)", "Zoom in (+)"), true);
+        let zoom_in = ui.icon_button("zoom-in", row.cut_left(S, 0.0), icon::ZOOM_IN, &self.shortcuts.tip(ViewerAction::ZoomIn, tr("확대", "Zoom in")), true);
         if strip && (zoom_in || zoom_out) {
             self.widen(ui, if zoom_in { 1.15 } else { 1.0 / 1.15 }, view);
         } else if zoom_in || zoom_out || touch.clicked && !strip {
@@ -3655,9 +3664,10 @@ impl Show {
         }
         chrome::tool_gap(ui, row.cut_left(gap, 0.0));
 
+        let comic = self.shortcuts.tip(ViewerAction::BookMode, tr("만화책", "Comic"));
         let modes = [
             (PageMode::Single, icon::ONE_PAGE, tr("한 장씩", "Single")),
-            (PageMode::Comic, icon::BOOK, tr("만화책 (B)", "Comic (B)")),
+            (PageMode::Comic, icon::BOOK, comic.as_str()),
             (PageMode::Strip, icon::SCROLL, tr("이어 보기 (웹툰)", "Scrolling (webtoon)")),
         ];
         for (mode, glyph, tip) in modes {
@@ -3669,20 +3679,20 @@ impl Show {
 
         match self.mode {
             PageMode::Single => {
-                if ui.icon_button("turn", row.cut_left(S, 0.0), icon::ROTATE, tr("돌리기 (R)", "Rotate (R)"), true) {
-                    self.turn_picture(ui);
+                if ui.icon_button("turn", row.cut_left(S, 0.0), icon::ROTATE, &self.shortcuts.tip(ViewerAction::RotateRight, tr("돌리기", "Rotate")), true) {
+                    self.turn_picture(ui, 1);
                 }
             }
             PageMode::Comic => {
-                let tip = tr("오른쪽부터 읽기 (일본 만화)", "Read from the right (Japanese comics)");
-                if ui.toggle_button("direction", row.cut_left(S, 0.0), icon::BACK, tip, true, self.right_to_left) {
+                let tip = self.shortcuts.tip(ViewerAction::ReadingDirection, tr("오른쪽부터 읽기 (일본 만화)", "Read from the right (Japanese comics)"));
+                if ui.toggle_button("direction", row.cut_left(S, 0.0), icon::BACK, &tip, true, self.right_to_left) {
                     self.command(ui, command::RIGHT_TO_LEFT);
                 }
             }
             PageMode::Strip => {}
         }
-        let (glyph, tip) = if ui.s.fullscreen { (icon::TO_WINDOW, tr("전체 화면 끝내기 (F)", "Exit full screen (F)")) } else { (icon::FULLSCREEN, tr("전체 화면 (F)", "Full screen (F)")) };
-        if ui.icon_button("fullscreen", row.cut_left(S, 0.0), glyph, tip, true) {
+        let (glyph, tip) = if ui.s.fullscreen { (icon::TO_WINDOW, tr("전체 화면 끝내기", "Exit full screen")) } else { (icon::FULLSCREEN, tr("전체 화면", "Full screen")) };
+        if ui.icon_button("fullscreen", row.cut_left(S, 0.0), glyph, &self.shortcuts.tip(ViewerAction::FullScreen, tip), true) {
             self.toggle_fullscreen(ui);
         }
         let more = row.cut_left(S, 0.0);
@@ -4055,6 +4065,34 @@ mod tests {
         show.at = 5;
         assert_eq!((keys(&mut show, VK_LEFT), &show.alone), (vec![5], &before));
         assert_eq!((keys(&mut show, VK_RIGHT), &show.alone), (vec![5], &before));
+        crate::gfx::shutdown();
+    }
+
+    /// What was chosen in the settings counts from the next frame on, and the keys from before mean nothing any more.
+    #[test]
+    fn chosen_shortcuts_count_at_once() {
+        let (c, view) = (Canvas::offscreen(800.0, 600.0, 1.0).unwrap(), Rect::new(0.0, 0.0, 800.0, 600.0));
+        let mut state = crate::ui::State::default();
+        let mut press = |show: &mut Show, code: VIRTUAL_KEY| {
+            state.input.keys = vec![crate::ui::Key { code: code.0, ctrl: false, shift: false, alt: false, again: false }];
+            let mut ui = Ui::begin(&c, DARK, &mut state);
+            show.book_keys(&mut ui);
+            show.page_input(&mut ui, view);
+            show.common_keys(&mut ui);
+            (show.at, show.turns.get(&show.id(show.at)).copied(), show.leave.take().is_some())
+        };
+        let mut show = comic();
+        show.mode = PageMode::Single;
+        show.pairs = false;
+        assert_eq!((press(&mut show, VK_RIGHT).0, press(&mut show, VK_LEFT).0, press(&mut show, VK_D).0), (1, 0, 0));
+        let chosen = Config { shortcuts: "viewer.next=D;viewer.rotate-left=Q;viewer.close=X;viewer.info=I;player.play=A".into(), ..show.config.clone() };
+        with_ui(|ui| show.adopt(ui, &chosen));
+        assert_eq!((show.info.key.as_str(), show.elsewhere().1.contains("(G)")), ("I", true));
+        assert_eq!((press(&mut show, VK_D).0, press(&mut show, VK_RIGHT).0, press(&mut show, VK_A).0), (1, 1, 1));
+        // A quarter to the left is three to the right.
+        assert_eq!((press(&mut show, VK_Q).1, press(&mut show, VK_R).1), (Some(3), Some(0)));
+        assert_eq!((press(&mut show, VK_ESCAPE).2, press(&mut show, VK_X).2), (false, true));
+        drop(c);
         crate::gfx::shutdown();
     }
 
