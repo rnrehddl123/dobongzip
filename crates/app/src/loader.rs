@@ -12,9 +12,10 @@ use dz_engine::Control;
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
-use crate::decode::{decode, decode_still, Decoded, ImagingThread};
+use crate::chan::{Receiver, TryRecvError};
+use crate::decode::{decode, decode_still, Decoded, ImagingThread, Reel};
 use crate::drawing::Drawing;
-use crate::gfx::{self, Canvas, Color, Image, Rect};
+use crate::gfx::{self, Canvas, Color, Image, Pixels, Rect};
 use crate::polish::{Look, Polisher};
 use crate::sorting;
 use crate::stills;
@@ -65,8 +66,9 @@ pub trait Source: Send + Sync {
     /// The same, but of what moves only the beginning. Also says whether it would move.
     fn load_still(&self, picture: u32, detail: Detail, reach: Reach, stop: &Control) -> Option<(Decoded, bool)> {
         let mut decoded = self.load(picture, detail, reach, stop)?;
-        let would_move = decoded.frames.len() > 1;
+        let would_move = decoded.frames.len() > 1 || decoded.reel.is_some();
         decoded.frames.truncate(1);
+        decoded.reel = None;
         Some((decoded, would_move))
     }
 }
@@ -198,6 +200,8 @@ pub struct Picture {
     /// With more memory it would have become larger.
     is_short: bool,
     frames: Vec<Frame>,
+    /// Shows the rest of an animation that is too large, of which `frames` only has the first.
+    show: Option<RefCell<Show>>,
     bytes: usize,
     used: u64,
     /// The number of the look that it has, see [`Loader::improve`].
@@ -216,6 +220,69 @@ struct Tile {
     area: Rect,
 }
 
+impl Frame {
+    fn upload(c: &Canvas, pixels: &Pixels, seconds: f32) -> Option<Frame> {
+        let (w, h) = (pixels.width as f32, pixels.height as f32);
+        let mut tiles = Vec::new();
+        for piece in gfx::pieces(pixels.width, pixels.height, c.largest_image()) {
+            let area = Rect::new(piece.x as f32 / w, piece.y as f32 / h, piece.width as f32 / w, piece.height as f32 / h);
+            tiles.push(Tile { image: c.upload_piece(pixels, piece)?, area });
+        }
+        (!tiles.is_empty()).then_some(Frame { tiles, seconds })
+    }
+}
+
+/// An animation whose frames come while it is shown. There is never more than one of them on the graphics card.
+struct Show {
+    reel: Reel,
+    /// `None` until somebody looks at it.
+    coming: Option<Receiver<(Pixels, f32)>>,
+    /// What is shown now. `None` stands for the first frame of the picture.
+    frame: Option<Frame>,
+    /// When the next one is due, and when somebody has last looked.
+    until: f64,
+    seen: f64,
+}
+
+impl Show {
+    fn new(reel: Reel) -> Show {
+        Show { reel, coming: None, frame: None, until: 0.0, seen: 0.0 }
+    }
+
+    /// Goes on to the frame that belongs to this time. Returns how long it stays.
+    fn go_on(&mut self, c: &Canvas, time: f64) -> f64 {
+        /// If a frame is not ready, somebody looks for it again after that.
+        const SOON: f64 = 0.01;
+        /// Whoever is later than that does not hurry after it, but goes on from here.
+        const LATE: f64 = 0.25;
+        /// Nothing more comes of it, so it stands still.
+        const NEVER: f64 = 60.0;
+        if time < self.seen || self.coming.is_none() {
+            // Somebody has come back to it, and sees it from its beginning.
+            let until = if time > LATE { time } else { 0.0 };
+            *self = Show { coming: Some(self.reel.play()), until, ..Show::new(self.reel.clone()) };
+        }
+        self.seen = time;
+        let mut newest = None;
+        let left = loop {
+            if time < self.until {
+                break self.until - time;
+            }
+            let (pixels, seconds) = match self.coming.as_ref().map_or(Err(TryRecvError::Disconnected), Receiver::try_recv) {
+                Ok(frame) => frame,
+                Err(TryRecvError::Empty) => break SOON,
+                Err(TryRecvError::Disconnected) => break NEVER,
+            };
+            self.until = if time - self.until > LATE { time } else { self.until } + seconds as f64;
+            newest = Some((pixels, seconds));
+        };
+        if let Some(frame) = newest.and_then(|(pixels, seconds)| Frame::upload(c, &pixels, seconds)) {
+            self.frame = Some(frame);
+        }
+        left
+    }
+}
+
 fn bytes_of(decoded: &Decoded) -> usize {
     decoded.frames.iter().map(|(p, _)| p.data.len()).sum()
 }
@@ -224,21 +291,13 @@ impl Picture {
     fn upload(c: &Canvas, decoded: &Decoded) -> Option<Picture> {
         let mut frames = Vec::new();
         for (pixels, seconds) in &decoded.frames {
-            let (w, h) = (pixels.width as f32, pixels.height as f32);
-            let mut tiles = Vec::new();
-            for piece in gfx::pieces(pixels.width, pixels.height, c.largest_image()) {
-                let area = Rect::new(piece.x as f32 / w, piece.y as f32 / h, piece.width as f32 / w, piece.height as f32 / h);
-                tiles.push(Tile { image: c.upload_piece(pixels, piece)?, area });
-            }
-            if tiles.is_empty() {
-                return None;
-            }
-            frames.push(Frame { tiles, seconds: *seconds });
+            frames.push(Frame::upload(c, pixels, *seconds)?);
         }
         let bytes = bytes_of(decoded);
         let reduced = decoded.frames.first().is_some_and(|(p, _)| p.width < decoded.width || p.height < decoded.height);
         let Decoded { width, height, content, is_ink, is_short, is_drawing, .. } = *decoded;
-        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, is_drawing, is_short, frames, bytes, used: 0, look: 0 })
+        let show = decoded.reel.clone().map(|reel| RefCell::new(Show::new(reel)));
+        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, is_drawing, is_short, frames, show, bytes, used: 0, look: 0 })
     }
 
     /// How many there really are, whatever was asked for.
@@ -265,14 +324,25 @@ impl Picture {
     /// Draws the picture into a rectangle. Pixels become squares when they are more than `sharp` times as large as
     /// those of the screen. Returns the time until an animation continues.
     pub fn draw(&self, c: &Canvas, rect: Rect, time: f64, sharp: f32) -> f64 {
-        let (at, left) = self.frame_at(time);
-        for tile in &self.frames[at].tiles {
+        let Some(show) = &self.show else {
+            let (at, left) = self.frame_at(time);
+            self.draw_frame(c, &self.frames[at], rect, sharp);
+            return left;
+        };
+        // Whoever only wants to see its beginning, like somebody who turns a page, does not disturb it.
+        let mut show = show.borrow_mut();
+        let left = if time > 0.0 { show.go_on(c, time) } else { 0.0 };
+        self.draw_frame(c, show.frame.as_ref().filter(|_| time > 0.0).unwrap_or(&self.frames[0]), rect, sharp);
+        left
+    }
+
+    fn draw_frame(&self, c: &Canvas, frame: &Frame, rect: Rect, sharp: f32) {
+        for tile in &frame.tiles {
             let place = tile.place(c, rect);
             // Those of a smaller version are not the ones that somebody wants to see, and a drawing has none at all.
             let sharp = !self.reduced && !self.is_drawing && place.w * c.scale > tile.image.width * sharp;
             c.image_part(&tile.image, place, 1.0, sharp);
         }
-        left
     }
 
     /// Draws ink in another color.
@@ -907,7 +977,6 @@ impl Shared {
 mod tests {
     use super::*;
     use crate::config::{Amount, Sharpness};
-    use crate::gfx::Pixels;
 
     /// Gray pages, of which the third one moves and the fourth one is broken.
     struct Pages;
@@ -918,7 +987,7 @@ mod tests {
             let data = (0..side * side).flat_map(|i| if i / side % 10 < 2 { [90, 90, 90, 255] } else { [210, 210, 210, 255] }).collect();
             let frame = (Pixels { width: side, height: side, data }, 0.1);
             let frames = vec![frame; if picture == 2 { 2 } else { 1 }];
-            (picture != 3).then_some(Decoded { width: 200, height: 200, frames, content: None, is_ink: false, is_short: false, is_drawing: false })
+            (picture != 3).then_some(Decoded { width: 200, height: 200, frames, content: None, is_ink: false, is_short: false, is_drawing: false, reel: None })
         }
     }
 
@@ -1050,6 +1119,42 @@ mod tests {
         assert_eq!(settle(&[2]), (false, 2));
         check(&loader);
         drop((loader, c));
+        gfx::shutdown();
+    }
+
+    #[test]
+    fn large_animations_move_as_well() {
+        let _imaging = ImagingThread::new();
+        let c = Canvas::offscreen(40.0, 20.0, 1.0).unwrap();
+        let file = crate::decode::tests::long_gif(9);
+        let picture = |most| Picture::upload(&c, &crate::decode::tests::decode_animation(&file, most).unwrap()).unwrap();
+        let (whole, part) = (picture(1 << 20), picture(4 * 2 * 4 * 8));
+        assert!(whole.show.is_none() && part.show.is_some() && part.bytes == 32 && !part.reduced);
+        let look = |picture: &Picture, time: f64| {
+            c.begin(Color::BLACK);
+            let left = picture.draw(&c, Rect::new(0.0, 0.0, 40.0, 20.0), time, 1.0);
+            c.end(false).unwrap();
+            (c.read_pixels().unwrap().data, left)
+        };
+        // Until it has caught up with the time, as the window does it.
+        let settle = |time: f64| {
+            for _ in 0..1000 {
+                look(&part, time);
+                if part.show.as_ref().unwrap().borrow().until > time {
+                    return look(&part, time).0;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("never got ready");
+        };
+        // Twice through all of it, and then from the beginning.
+        let times = (0..50).map(|i| 0.01 + i as f64 * 0.025);
+        for time in times.chain([0.01, 0.21]) {
+            assert!(settle(time) == look(&whole, time).0, "{time}");
+        }
+        // Its beginning can be had at any time.
+        assert!(look(&part, 0.0).0 == look(&whole, 0.0).0 && settle(0.26) == look(&whole, 0.26).0);
+        drop((whole, part, c));
         gfx::shutdown();
     }
 
@@ -1219,7 +1324,7 @@ mod tests {
         // Two columns, one black and one white, and how many different shades there are on the screen.
         let shades_of = |width: u32, sharp: f32, is_drawing: bool| {
             let pixels = Pixels { width: 2, height: 1, data: vec![0, 0, 0, 255, 255, 255, 255, 255] };
-            let decoded = Decoded { width, height: width / 2, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: width > 2, is_drawing };
+            let decoded = Decoded { width, height: width / 2, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: width > 2, is_drawing, reel: None };
             c.begin(Color::BLACK);
             Picture::upload(&c, &decoded).unwrap().draw(&c, Rect::new(0.0, 0.0, 100.0, 50.0), 0.0, sharp);
             c.end(false).unwrap();

@@ -2,7 +2,7 @@
 
 use std::alloc::{alloc_zeroed, Layout};
 use std::marker::PhantomData;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use dz_engine::streams::lock;
 use dz_engine::util;
@@ -11,9 +11,11 @@ use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+use crate::chan::{sync_channel, Receiver, Sender};
 use crate::gfx::{self, wic, Pixels, Rect};
 use crate::loader::Detail;
 use crate::sorting;
+use crate::task::try_spawn;
 
 /// Pictures with more pixels are scaled down. Four times that is what the pixels need in memory.
 const LARGEST: u64 = 256 << 20;
@@ -90,6 +92,8 @@ pub struct Decoded {
     pub is_short: bool,
     /// It consists of lines and areas, so it is just as sharp with any number of pixels, also with more than its size says.
     pub is_drawing: bool,
+    /// All of its frames together are too large, so there is only the first one. The others come one after the other while it is shown.
+    pub reel: Option<Reel>,
 }
 
 /// Lets a background thread decode pictures. It must have no other use for COM.
@@ -169,8 +173,7 @@ fn decode_mode(data: &[u8], detail: Detail, animate: bool, room: &Room) -> Resul
         let moves = !matches!(detail, Detail::Thumb(_)) && decoder.GetFrameCount()? > 1;
         let format = decoder.GetContainerFormat()?;
         let animation = match format {
-            GUID_ContainerFormatGif if moves && animate => gif_animation(&wic, &decoder).ok(),
-            GUID_ContainerFormatWebp if moves && animate => webp_animation(&wic, &decoder).ok(),
+            GUID_ContainerFormatGif | GUID_ContainerFormatWebp if moves && animate => animation(&wic, &decoder, data, most_frames(util::memory().1)),
             _ => None,
         };
         // Animations have no margins, so a picture that stands in for one must not have any either.
@@ -197,7 +200,7 @@ fn decode_mode(data: &[u8], detail: Detail, animate: bool, room: &Room) -> Resul
             Detail::Fit(..) if !stands_in => content = without_margins(&pixels),
             Detail::Fit(..) | Detail::Width(_) | Detail::Full => {}
         }
-        Ok(Decoded { width, height, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short, is_drawing: false })
+        Ok(Decoded { width, height, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short, is_drawing: false, reel: None })
     }
 }
 
@@ -212,7 +215,7 @@ pub fn drawn(pixels: Pixels, size: (u32, u32), detail: Detail) -> Decoded {
         }
         Detail::Width(_) | Detail::Full => (pixels, None),
     };
-    Decoded { width: size.0, height: size.1, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short: false, is_drawing: false }
+    Decoded { width: size.0, height: size.1, frames: vec![(pixels, 0.0)], content, is_ink: false, is_short: false, is_drawing: false, reel: None }
 }
 
 /// The same picture after some quarter turns to the right.
@@ -652,55 +655,69 @@ fn copied(data: &[u8]) -> Result<Vec<u8>> {
     Ok(copy)
 }
 
-/// Windows puts the frames together itself.
-unsafe fn webp_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> Result<Decoded> {
-    let count = decoder.GetFrameCount()?;
-    let (mut width, mut height) = (0, 0);
-    decoder.GetFrame(0)?.GetSize(&mut width, &mut height)?;
-    let most = most_frames(util::memory().1);
-    if is_too_large(width, height, count, most) {
-        return Err(E_FAIL.into());
+/// The frames of an animation, one after the other and each of them complete.
+struct Frames<'a> {
+    wic: &'a IWICImagingFactory,
+    decoder: &'a IWICBitmapDecoder,
+    is_gif: bool,
+    width: u32,
+    height: u32,
+    count: u32,
+    next: u32,
+    /// What can be seen of a GIF so far, because each frame only says what is different. Windows does that itself for the others.
+    screen: Vec<u8>,
+}
+
+impl<'a> Frames<'a> {
+    unsafe fn of(wic: &'a IWICImagingFactory, decoder: &'a IWICBitmapDecoder) -> Result<Frames<'a>> {
+        let is_gif = decoder.GetContainerFormat()? == GUID_ContainerFormatGif;
+        let (mut width, mut height) = (0, 0);
+        decoder.GetFrame(0)?.GetSize(&mut width, &mut height)?;
+        if is_gif {
+            let whole = decoder.GetMetadataQueryReader()?;
+            width = number(&whole, w!("/logscrdesc/Width")).filter(|w| *w > 0).unwrap_or(width);
+            height = number(&whole, w!("/logscrdesc/Height")).filter(|h| *h > 0).unwrap_or(height);
+        }
+        Ok(Frames { wic, decoder, is_gif, width, height, count: decoder.GetFrameCount()?, next: 0, screen: Vec::new() })
     }
-    let (mut frames, mut used) = (Vec::with_capacity(count as usize), 0);
-    for i in 0..count {
-        let frame = decoder.GetFrame(i)?;
+
+    /// The next one and the seconds it is shown, which takes up no more than `room`. `None` after the last one.
+    unsafe fn next(&mut self, room: usize) -> Result<Option<(Pixels, f32)>> {
+        if self.next >= self.count {
+            return Ok(None);
+        }
+        let frame = self.decoder.GetFrame(self.next)?;
+        self.next += 1;
+        if self.is_gif { self.next_of_gif(&frame) } else { self.next_of_webp(&frame, room) }.map(Some)
+    }
+
+    unsafe fn next_of_webp(&self, frame: &IWICBitmapFrameDecode, room: usize) -> Result<(Pixels, f32)> {
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
         // Before there are any pixels.
-        add_frame(&mut used, (width as usize).saturating_mul(height as usize).saturating_mul(4), most)?;
+        add_frame(&mut 0, (width as usize).saturating_mul(height as usize).saturating_mul(4), room)?;
         let delay = frame.GetMetadataQueryReader().ok().and_then(|r| number(&r, w!("/ANMF/FrameDuration"))).unwrap_or(0);
         // Like browsers do it.
         let seconds = if delay <= 10 { 0.1 } else { delay as f32 / 1000.0 };
-        frames.push((scaled(wic, &frame, 1.0, UPRIGHT)?, seconds));
+        Ok((scaled(self.wic, frame, 1.0, UPRIGHT)?, seconds))
     }
-    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false, is_drawing: false })
-}
 
-unsafe fn gif_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> Result<Decoded> {
-    let whole = decoder.GetMetadataQueryReader()?;
-    let count = decoder.GetFrameCount()?;
-    let first = decoder.GetFrame(0)?;
-    let (mut width, mut height) = (0, 0);
-    first.GetSize(&mut width, &mut height)?;
-    let width = number(&whole, w!("/logscrdesc/Width")).filter(|w| *w > 0).unwrap_or(width);
-    let height = number(&whole, w!("/logscrdesc/Height")).filter(|h| *h > 0).unwrap_or(height);
-    if is_too_large(width, height, count, most_frames(util::memory().1)) {
-        return Err(E_FAIL.into());
-    }
-    let row = width as usize * 4;
-    let mut screen = zeroed(row * height as usize).ok_or(E_OUTOFMEMORY)?;
-    let mut frames = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let frame = decoder.GetFrame(i)?;
+    unsafe fn next_of_gif(&mut self, frame: &IWICBitmapFrameDecode) -> Result<(Pixels, f32)> {
+        let (width, height) = (self.width, self.height);
+        let row = width as usize * 4;
+        if self.screen.is_empty() {
+            self.screen = zeroed(row * height as usize).ok_or(E_OUTOFMEMORY)?;
+        }
         let about = frame.GetMetadataQueryReader()?;
         let get = |name| number(&about, name).unwrap_or(0);
         let (left, top) = (get(w!("/imgdesc/Left")) as usize, get(w!("/imgdesc/Top")) as usize);
-        let converter = wic.CreateFormatConverter()?;
-        converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let converter = self.wic.CreateFormatConverter()?;
+        converter.Initialize(frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let part = copy(&converter.cast()?, UPRIGHT)?;
 
+        let screen = &mut self.screen;
         let disposal = get(w!("/grctlext/Disposal"));
-        let before = if disposal == 3 { Some(copied(&screen)?) } else { None };
+        let before = if disposal == 3 { Some(copied(screen)?) } else { None };
         let columns = (part.width as usize).min((width as usize).saturating_sub(left));
         let rows = (part.height as usize).min((height as usize).saturating_sub(top));
         // A frame may say that it lies outside of the picture.
@@ -718,20 +735,83 @@ unsafe fn gif_animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -
         // Browsers treat very short delays as "not set".
         let delay = get(w!("/grctlext/Delay"));
         let seconds = if delay <= 1 { 0.1 } else { delay as f32 / 100.0 };
-        frames.push((Pixels { width, height, data: copied(&screen)? }, seconds));
+        let shown = Pixels { width, height, data: copied(screen)? };
         match (disposal, before) {
             (2, _) => {
                 for y in 0..rows {
                     screen[(top + y) * row + left * 4..][..columns * 4].fill(0);
                 }
             }
-            (3, Some(before)) => screen = before,
+            (3, Some(before)) => *screen = before,
             _ => {}
         }
+        Ok((shown, seconds))
     }
-    Ok(Decoded { width, height, frames, content: None, is_ink: false, is_short: false, is_drawing: false })
 }
 
+/// All frames, or only the first one and a [`Reel`] if there is no room for all of them. `None` if it is damaged, or if even a few frames
+/// are too large. Then there is only a still picture.
+unsafe fn animation(wic: &IWICImagingFactory, decoder: &IWICBitmapDecoder, data: &[u8], most: usize) -> Option<Decoded> {
+    let mut all = Frames::of(wic, decoder).ok()?;
+    let (width, height, count) = (all.width, all.height, all.count);
+    let decoded = |frames, reel| Decoded { width, height, frames, content: None, is_ink: false, is_short: false, is_drawing: false, reel };
+    if !is_too_large(width, height, count, most) {
+        let (mut frames, mut used) = (Vec::with_capacity(count as usize), 0);
+        while let Some((pixels, seconds)) = all.next(most - used).ok()? {
+            add_frame(&mut used, pixels.data.len(), most).ok()?;
+            frames.push((pixels, seconds));
+        }
+        return Some(decoded(frames, None));
+    }
+    // Those that wait, the one that is being made, and what can be seen so far.
+    if is_too_large(width, height, AHEAD as u32 + 2, most) {
+        return None;
+    }
+    let first = all.next(most).ok()??;
+    Some(decoded(vec![first], Some(Reel(Arc::new(copied(data).ok()?)))))
+}
+
+/// So many frames are ready before they are needed.
+const AHEAD: usize = 3;
+
+/// The file of an animation that is unpacked while it is shown.
+#[derive(Clone)]
+pub struct Reel(Arc<Vec<u8>>);
+
+impl Reel {
+    /// Begins with the first frame, and again after the last one. It waits as long as nobody takes them, and ends with the receiver.
+    pub fn play(&self) -> Receiver<(Pixels, f32)> {
+        let (sender, receiver) = sync_channel(AHEAD);
+        let data = self.0.clone();
+        // Without a thread it stands still.
+        let _ = try_spawn(move || {
+            let _imaging = ImagingThread::new();
+            while unsafe { play_once(&data, &sender) }.is_some_and(|count| count > 0) {}
+        });
+        receiver
+    }
+}
+
+/// How many frames there were until the end, or until one that is damaged. `None` if nobody wants them any more.
+unsafe fn play_once(data: &[u8], sender: &Sender<(Pixels, f32)>) -> Option<u32> {
+    let open = || {
+        let wic = wic()?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(data)?;
+        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        Result::Ok((wic, decoder))
+    };
+    let Ok((wic, decoder)) = open() else { return Some(0) };
+    let Ok(mut frames) = Frames::of(&wic, &decoder) else { return Some(0) };
+    // Nobody has looked at the others before, and each of them may say that it is larger.
+    let room = frames.width as usize * frames.height as usize * 4;
+    let mut count = 0;
+    while let Ok(Some(frame)) = frames.next(room) {
+        sender.send(frame).ok()?;
+        count += 1;
+    }
+    Some(count)
+}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -801,6 +881,49 @@ pub(crate) mod tests {
         assert_eq!(pixel(1, 2, 1), [0, 255, 0, 255]);
         assert_eq!(pixel(1, 1, 1), [0, 0, 255, 255]);
         assert_eq!((decoded.frames[0].1, decoded.frames[1].1), (0.2, 0.05));
+    }
+
+    /// The same as [`decode`], if there is only so much room for all frames.
+    pub(crate) fn decode_animation(data: &[u8], most: usize) -> Option<Decoded> {
+        unsafe {
+            let wic = wic().unwrap();
+            let stream = wic.CreateStream().unwrap();
+            stream.InitializeFromMemory(data).unwrap();
+            let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).unwrap();
+            animation(&wic, &decoder, data, most)
+        }
+    }
+
+    /// As many frames as somebody likes, each of which has one more green pixel in an area of 4 × 2.
+    pub(crate) fn long_gif(count: u16) -> Vec<u8> {
+        let mut file = GIF[..GIF.len() - 1].to_vec();
+        for i in 2..count {
+            file.extend([0x21, 0xF9, 4, 0x04, 5, 0, 0, 0, 0x2C, (i % 4) as u8, 0, (i / 4 % 2) as u8, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0]);
+        }
+        file.push(0x3B);
+        file
+    }
+
+    #[test]
+    fn large_animations_come_one_frame_after_the_other() {
+        setup();
+        const FRAME: usize = 4 * 2 * 4;
+        let file = long_gif(9);
+        let whole = decode_animation(&file, FRAME * 9).unwrap();
+        assert!(whole.frames.len() == 9 && whole.reel.is_none());
+        let part = decode_animation(&file, FRAME * 9 - 1).unwrap();
+        assert!(part.frames.len() == 1 && (part.width, part.height) == (4, 2) && part.frames[0].0.data == whole.frames[0].0.data);
+        // It begins anew behind the last one.
+        let coming = part.reel.unwrap().play();
+        for (pixels, seconds) in whole.frames.iter().cycle().take(25) {
+            let (own, time) = coming.recv().unwrap();
+            assert!(own.data == pixels.data && time == *seconds);
+        }
+        // Not even a few of them.
+        assert!(decode_animation(&file, FRAME * 5 - 1).is_none());
+
+        // What is damaged goes on as far as it is good, and never turns in circles without showing anything.
+        assert_eq!(Reel(Arc::new(b"GIF89a".to_vec())).play().recv().err().map(|_| ()), Some(()));
     }
 
     #[test]

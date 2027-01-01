@@ -5,7 +5,7 @@
 //! is complete. Nothing that is there already is replaced, and nothing in here is written down anywhere.
 
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1076,6 +1076,15 @@ struct Rates {
     sound: u32,
 }
 
+/// A part of a moving picture, as it lies in the file.
+#[derive(Clone, Debug, PartialEq)]
+struct Piece {
+    start: f64,
+    end: Option<f64>,
+    /// So many pictures come out of it, if that is certain.
+    pictures: Option<usize>,
+}
+
 /// What ffmpeg is told, in front of the original and behind it.
 #[derive(Debug, Default, PartialEq)]
 struct Words {
@@ -1555,11 +1564,11 @@ impl<'a> Plan<'a> {
 
     /// For moving pictures, everything that is not wanted has to stay out of the filters: the one that looks for the best colors
     /// goes by all that it gets to see.
-    fn moving(&self, way: Way) -> (Vec<String>, String) {
-        let (first, rest) = self.seek(way);
+    fn moving(&self, way: Way, piece: Option<&Piece>) -> (Vec<String>, String) {
+        let ((first, rest), until) = piece.map_or((self.seek(way), self.span.end), |piece| ((piece.start, 0.0), piece.end));
         let mut before = Vec::new();
         time(&mut before, "-ss", Some(first));
-        time(&mut before, "-t", self.span.end.map(|end| end - first));
+        time(&mut before, "-t", until.map(|end| end - first));
         let (fps, width) = (self.options.gif_fps.clamp(1, 50), self.options.gif_width);
         let is_gif = self.info.is_animated_gif;
         let scale = match width {
@@ -1573,13 +1582,59 @@ impl<'a> Plan<'a> {
         let end = self.span.end.map(|end| format!(":end={:.6}", end - first)).unwrap_or_default();
         let filters = [
             (rest > 0.0).then(|| format!("trim=start={rest:.6}{end},setpts=PTS-STARTPTS")),
-            // More pictures than there are would only take up room.
-            self.fewer_pictures(Some(fps)),
+            // More pictures than there are would only take up room. Those of a piece are counted from where it begins, whenever its first one comes.
+            self.fewer_pictures(Some(fps)).map(|filter| if piece.is_some() { format!("{filter}:start_time=0") } else { filter }),
             scale,
             self.to_usual_light(),
         ];
         let filter = filters.into_iter().flatten().collect::<Vec<_>>().join(",");
         (before, if filter.is_empty() { "null".into() } else { filter })
+    }
+
+    /// Cuts a moving picture into up to so many pieces of the same length, which several ffmpegs can make at the same time. `None` if it is too
+    /// short for that, or if nobody knows for certain which pictures would get into which piece.
+    fn pieces(&self, way: Way, most: usize) -> Option<Vec<Piece>> {
+        /// With fewer pictures, it takes longer to start another ffmpeg than to make them.
+        const LEAST: usize = 12;
+        let info = self.info;
+        if !self.options.preset.is_moving_picture() || info.is_animated_gif || info.needs_coarse_seek || way.from_beginning {
+            return None;
+        }
+        let fps = self.options.gif_fps.clamp(1, 50);
+        let rate = info.rate.filter(|rate| *rate > 0.0)?;
+        let is_thinned = self.fewer_pictures(Some(fps)).is_some();
+        // The last picture of a piece does not say how long it is there.
+        if !is_thinned && !info.is_steady {
+            return None;
+        }
+        let pace = if is_thinned { fps as f64 } else { rate };
+        let all = (self.span.length()? * pace).round() as usize;
+        let count = most.min(all / LEAST);
+        if count < 2 {
+            return None;
+        }
+        let each = all.div_ceil(count);
+        // Never right where a picture begins, because then it would depend on how times are rounded in which piece it is.
+        let early = if is_thinned { 0.1 } else { 0.5 } / rate;
+        let begin = |at: usize| beginning(if at == 0 { self.span.start } else { self.span.start + (at * each) as f64 / pace - early });
+        let piece = |at: usize| Piece {
+            start: begin(at),
+            end: if at + 1 < count { Some(begin(at + 1)) } else { self.span.end },
+            pictures: is_thinned.then(|| each.min(all - at * each)),
+        };
+        // Rounded up, there may be nothing left for the last one.
+        ((count - 1) * each < all).then(|| (0..count).map(piece).collect())
+    }
+
+    /// How many ffmpegs may work at the same time. Each of them keeps some pictures of the original and some of its own.
+    fn helpers(&self, processors: usize, free: u64) -> usize {
+        const MOST: usize = 8;
+        /// Each piece of a GIF begins with a whole picture, which takes up room. Only the best colors are so slow that it is worth more.
+        const MOST_OF_GIF: usize = 4;
+        let most = if self.options.preset == Preset::Gif && self.options.quality != Quality::Best { MOST_OF_GIF } else { MOST };
+        let (width, height) = self.info.size.unwrap_or((3840, 2160));
+        let each = (160 << 20) + width as u64 * height as u64 * 60;
+        (processors / 2).min((free / 2 / each) as usize).min(most)
     }
 
     /// How the best colors are looked for, and how the pictures are drawn with them.
@@ -1594,8 +1649,8 @@ impl<'a> Plan<'a> {
         }
     }
 
-    fn webp(&self, way: Way) -> Words {
-        let (before, filter) = self.moving(way);
+    fn webp(&self, way: Way, piece: Option<&Piece>) -> Words {
+        let (before, filter) = self.moving(way, piece);
         let quality = match self.options.quality {
             Quality::Best => "90",
             Quality::High => "82",
@@ -1897,6 +1952,95 @@ fn gif_seconds(file: &mut BufReader<File>) -> io::Result<Option<f64>> {
     }
 }
 
+fn is_different() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+/// Puts GIF files behind each other that have the same size and the same colors. Returns how many pictures there are.
+fn join_gifs(paths: &[PathBuf], target: &mut File) -> io::Result<usize> {
+    let (mut head, mut count) = (Vec::new(), 0);
+    for path in paths {
+        let file = std::fs::read(path)?;
+        let byte = |at: usize| file.get(at).map(|b| *b as usize).ok_or_else(is_different);
+        let colors = |flags: usize| if flags & 0x80 == 0 { 0 } else { 3 * (2 << (flags & 7)) };
+        // Behind all the small pieces with their lengths in front of them.
+        let behind = |mut at: usize| loop {
+            match byte(at)? {
+                0 => return io::Result::Ok(at + 1),
+                length => at += 1 + length,
+            }
+        };
+        let start = 13 + colors(byte(10)?);
+        let own = file.get(..start).filter(|own| own.starts_with(b"GIF8")).ok_or_else(is_different)?;
+        let mut at = start;
+        // How often it is shown, which only the first one has to say.
+        while byte(at)? == 0x21 && byte(at + 1)? != 0xF9 {
+            at = behind(at + 2)?;
+        }
+        if head.is_empty() {
+            head = own.to_vec();
+            target.write_all(&file[..at])?;
+        } else if head != own {
+            return Err(is_different());
+        }
+        let first = at;
+        loop {
+            at = match byte(at)? {
+                0x21 => behind(at + 2)?,
+                0x2C => {
+                    count += 1;
+                    behind(at + 11 + colors(byte(at + 9)?))?
+                }
+                0x3B => break,
+                _ => return Err(is_different()),
+            };
+        }
+        target.write_all(&file[first..at])?;
+    }
+    target.write_all(&[0x3B])?;
+    Ok(count)
+}
+
+/// The same for WebP files with moving pictures, in which each picture is complete.
+fn join_webps(paths: &[PathBuf], target: &mut File) -> io::Result<usize> {
+    let (mut head, mut count, mut size) = (Vec::new(), 0, 4u64);
+    target.write_all(b"RIFF\0\0\0\0WEBP")?;
+    for path in paths {
+        let file = std::fs::read(path)?;
+        if !file.starts_with(b"RIFF") || file.get(8..12) != Some(b"WEBP") {
+            return Err(is_different());
+        }
+        let (mut own, mut pictures, mut at) = (Vec::new(), Vec::new(), 12);
+        while let Some((name, length)) = file.get(at..at + 8).map(|start| start.split_at(4)) {
+            let length = length.try_into().map_or(0, u32::from_le_bytes) as usize;
+            let chunk = file.get(at..at + 8 + length.next_multiple_of(2)).ok_or_else(is_different)?;
+            match name {
+                b"VP8X" | b"ANIM" => own.extend_from_slice(chunk),
+                b"ANMF" => {
+                    count += 1;
+                    pictures.push(chunk);
+                }
+                _ => return Err(is_different()),
+            }
+            at += chunk.len();
+        }
+        if head.is_empty() {
+            target.write_all(&own)?;
+            size += own.len() as u64;
+            head = own;
+        } else if head != own {
+            return Err(is_different());
+        }
+        for chunk in pictures {
+            target.write_all(chunk)?;
+            size += chunk.len() as u64;
+        }
+    }
+    target.seek(io::SeekFrom::Start(4))?;
+    target.write_all(&u32::try_from(size).map_err(|_| is_different())?.to_le_bytes())?;
+    Ok(count)
+}
+
 /// A single picture does not say how long it is there.
 fn webp_seconds(source: &dyn Source) -> Option<f64> {
     let start: [u8; 12] = bytes(source, 0)?;
@@ -2173,34 +2317,102 @@ impl Work<'_> {
         if self.plan.rates(way).is_some() && !way.copies {
             return self.twice(way, clock, on_progress);
         }
-        let mut follow = |data: &[u8]| clock.feed(data, on_progress);
-        match self.plan.options.preset {
-            Preset::Gif => {
-                // Twice through the original. Going through it once would mean to keep all of its pictures in the memory.
-                let ((before, filter), (look, draw), mut palette) = (self.plan.moving(way), self.plan.colors(), Vec::new());
-                let mut command = self.command(&before);
-                command.args(["-map", "0:V:0", "-an", "-vf", &format!("{filter},{look}"), "-c:v", "png", "-f", "image2pipe", "pipe:1"]);
-                self.run(command, None, |data| palette.extend_from_slice(data))?;
-                if palette.is_empty() {
-                    return Err(Trouble::Nothing);
-                }
-                // How often it is shown once more. Only without that number it stands still at the end.
-                let again = if self.plan.options.loop_once { "-1" } else { "0" };
-                let mut command = self.command(&before);
-                command.args(["-protocol_whitelist", "pipe", "-f", "png_pipe", "-i", "pipe:0", "-progress", "pipe:1"]);
-                command.args(["-filter_complex", &format!("[0:V:0]{filter}[s];[s][1:v]{draw}"), "-loop", again, "-f", "gif"]);
-                command.arg(self.partial.argument());
-                self.run(command, Some(&|input: &mut dyn Write| input.write_all(&palette)), &mut follow)
-            }
-            preset => {
-                let words = if preset == Preset::AnimWebp { self.plan.webp(way) } else { self.plan.words(way) };
-                let mut command = self.command(&words.before);
-                command.args(["-progress", "pipe:1"]).args(words.after).arg(self.partial.argument());
-                self.run(command, None, &mut follow)
+        if !self.plan.options.preset.is_moving_picture() {
+            let words = self.plan.words(way);
+            let mut command = self.command(&words.before);
+            command.args(["-progress", "pipe:1"]).args(words.after).arg(self.partial.argument());
+            return self.run(command, None, |data| clock.feed(data, on_progress));
+        }
+        let mut palette = Vec::new();
+        if self.plan.options.preset == Preset::Gif {
+            // Twice through the original. Going through it once would mean to keep all of its pictures in the memory.
+            let ((before, filter), (look, _)) = (self.plan.moving(way, None), self.plan.colors());
+            let mut command = self.command(&before);
+            command.args(["-map", "0:V:0", "-an", "-vf", &format!("{filter},{look}"), "-c:v", "png", "-f", "image2pipe", "pipe:1"]);
+            self.run(command, None, |data| palette.extend_from_slice(data))?;
+            if palette.is_empty() {
+                return Err(Trouble::Nothing);
             }
         }
+        if let Some(pieces) = self.pieces(way) {
+            match self.in_pieces(way, &pieces, &palette, clock, on_progress) {
+                Err(Trouble::Failed(e)) if self.is_hopeless(&e) => return Err(e.into()),
+                // Whatever is wrong with that, a single ffmpeg may still be able to do it.
+                Err(_) => self.partial.clear(),
+                Ok(()) => return Ok(()),
+            }
+        }
+        self.draw(way, None, &palette, self.partial.argument(), |data| clock.feed(data, on_progress))
     }
 
+    /// Makes a moving picture, or one piece of it. `palette` has the colors of a GIF.
+    fn draw(&self, way: Way, piece: Option<&Piece>, palette: &[u8], target: std::ffi::OsString, follow: impl FnMut(&[u8])) -> std::result::Result<(), Trouble> {
+        let pictures = piece.and_then(|piece| piece.pictures).map(|count| ["-frames:v".to_string(), count.to_string()]);
+        if self.plan.options.preset != Preset::Gif {
+            let words = self.plan.webp(way, piece);
+            let mut command = self.command(&words.before);
+            command.args(["-progress", "pipe:1"]).args(words.after).args(pictures.iter().flatten()).arg(target);
+            return self.run(command, None, follow);
+        }
+        let ((before, filter), (_, draw)) = (self.plan.moving(way, piece), self.plan.colors());
+        // How often it is shown once more. Only without that number it stands still at the end.
+        let again = if self.plan.options.loop_once { "-1" } else { "0" };
+        let mut command = self.command(&before);
+        command.args(["-protocol_whitelist", "pipe", "-f", "png_pipe", "-i", "pipe:0", "-progress", "pipe:1"]);
+        command.args(["-filter_complex", &format!("[0:V:0]{filter}[s];[s][1:v]{draw}"), "-loop", again, "-f", "gif"]);
+        command.args(pictures.iter().flatten()).arg(target);
+        self.run(command, Some(&|input: &mut dyn Write| input.write_all(palette)), follow)
+    }
+
+    /// An archive can only be read from one place at a time, so there is nothing to win.
+    fn pieces(&self, way: Way) -> Option<Vec<Piece>> {
+        #[cfg(test)]
+        if tests::IN_ONE_GO.get() {
+            return None;
+        }
+        let Body::File(_) = self.original.source.body else { return None };
+        self.plan.pieces(way, self.plan.helpers(util::cpu_count(), util::memory().1))
+    }
+
+    /// Neither the filter that gives a GIF its colors nor the encoder for WebP uses more than one processor. So several ffmpegs make a piece each,
+    /// and then these are put behind each other as they are.
+    fn in_pieces(&self, way: Way, pieces: &[Piece], palette: &[u8], clock: &mut Clock, on_progress: &mut dyn FnMut(EncodeProgress)) -> std::result::Result<(), Trouble> {
+        let session = Session::new().map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &crate::portable::temp(), &e))?;
+        let paths: Vec<PathBuf> = (0..pieces.len()).map(|at| session.root.join(format!("{at}.tmp"))).collect();
+        // How many seconds of each are there, and how fast it goes on.
+        let states = Mutex::new(vec![(0.0, 0.0); pieces.len()]);
+        std::thread::scope(|scope| {
+            let make = |at: usize| {
+                let (mut own, states, path) = (Clock::new(None, 0.0), &states, &paths[at]);
+                let made = self.draw(way, Some(&pieces[at]), palette, [std::ffi::OsStr::new("file:"), path.as_os_str()].into_iter().collect(), |data| {
+                    own.feed(data, &mut |progress| lock(states)[at] = (progress.done, progress.speed.unwrap_or(0.0)));
+                });
+                lock(states)[at].1 = 0.0;
+                made
+            };
+            let mut workers = Vec::new();
+            for at in 0..pieces.len() {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || make(at));
+                workers.push(worker.map_err(|e| Trouble::Failed(Error::Other(os_message(&e))))?);
+            }
+            while workers.iter().any(|worker| !worker.is_finished()) {
+                std::thread::sleep(Duration::from_millis(30));
+                let (done, speed) = lock(&states).iter().fold((0.0, 0.0), |all, state| (all.0 + state.0, all.1 + state.1));
+                (clock.done, clock.speed) = (done, Some(speed).filter(|speed| *speed > 0.0).or(clock.speed));
+                on_progress(clock.now(clock.done, clock.speed));
+            }
+            workers.into_iter().try_for_each(|worker| worker.join().unwrap_or(Err(Trouble::Nothing)))
+        })?;
+        let failed = |e: io::Error| Trouble::Failed(Error::io(tr("새 파일을 쓰지", "write the new file"), &self.partial.path, &e));
+        let mut target = File::create(&self.partial.path).map_err(failed)?;
+        #[cfg(test)]
+        tests::JOINED.set(pieces.len());
+        let join = if self.plan.options.preset == Preset::Gif { join_gifs } else { join_webps };
+        let count = join(&paths, &mut target).map_err(failed)?;
+        // One more or less in each does not matter, because pictures may begin right where it was cut.
+        let wanted = pieces.iter().map(|piece| piece.pictures).sum::<Option<usize>>();
+        if wanted.is_some_and(|wanted| wanted.abs_diff(count) > pieces.len()) { Err(Trouble::Nothing) } else { Ok(()) }
+    }
     /// Looks at all pictures first, and shares out the room between them when it goes through them again.
     ///
     /// With H.264, a few seconds may still get twice as large as they should, while long films hardly ever do. So what is too large is made
@@ -2550,6 +2762,88 @@ pub mod tests {
     thread_local! {
         /// Where the last film with a limit for its size has kept what it remembers of its pictures.
         pub static REMEMBERED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        /// Moving pictures are made by a single ffmpeg.
+        pub static IN_ONE_GO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Of how many pieces the last one consists.
+        pub static JOINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn long_moving_pictures_are_cut_into_pieces() {
+        let info = ProbeInfo { rate: Some(30.0), is_steady: true, ..ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mkv") };
+        let of = |trim, gif_fps, info: &ProbeInfo, most| Plan::new(&EncodeOptions { trim, gif_fps, ..EncodeOptions::new(Preset::Gif) }, info).unwrap().pieces(Way::default(), most);
+        let pieces = of(cut(10.0, 20.0), 15, &info, 4).unwrap();
+        // Nothing is missing in between, and nothing is there twice.
+        assert!(pieces.len() == 4 && pieces[0].start == 10.0 && pieces[3].end == Some(20.0) && pieces.windows(2).all(|pair| pair[0].end == Some(pair[1].start)), "{pieces:?}");
+        assert_eq!(pieces.iter().map(|piece| piece.pictures.unwrap()).collect::<Vec<_>>(), [38, 38, 38, 36]);
+        // None of them is left out, so nobody counts them.
+        assert!(of(cut(10.0, 20.0), 30, &info, 4).unwrap().iter().all(|piece| piece.pictures.is_none()));
+        // With times that nobody can foresee, only the filter says how long each of them is there.
+        let unsteady = ProbeInfo { is_steady: false, ..info.clone() };
+        assert!(of(cut(10.0, 20.0), 15, &unsteady, 4).is_some() && of(cut(10.0, 20.0), 30, &unsteady, 4).is_none());
+        assert_eq!((of(cut(0.0, 1.0), 15, &info, 8), of(cut(0.0, 10.0), 15, &info, 1)), (None, None));
+        assert!(of(cut(10.0, 20.0), 15, &ProbeInfo { needs_coarse_seek: true, ..info.clone() }, 4).is_none());
+
+        let helpers = |options: EncodeOptions, size, processors, free: u64| Plan::new(&EncodeOptions { trim: cut(0.0, 9.0), ..options }, &ProbeInfo { size: Some(size), ..info.clone() }).unwrap().helpers(processors, free << 30);
+        let of = |size, processors, free| helpers(EncodeOptions::new(Preset::AnimWebp), size, processors, free);
+        assert_eq!([of((1920, 1080), 32, 32), of((1920, 1080), 8, 32), of((3840, 2160), 32, 4), of((3840, 2160), 32, 0)], [8, 4, 3, 0]);
+        let of = |quality| helpers(EncodeOptions { quality, ..EncodeOptions::new(Preset::Gif) }, (1920, 1080), 32, 32);
+        assert_eq!([of(Quality::Best), of(Quality::High), of(Quality::Small)], [8, 4, 4]);
+    }
+
+    /// The pictures of a moving picture, and how long it is.
+    fn pictures_of(path: &Path, preset: Preset) -> (Vec<Vec<u8>>, f64) {
+        let seconds = Made::read(path, preset).unwrap().seconds();
+        let _thread = crate::decode::ImagingThread::new();
+        let decoded = crate::decode::decode(&std::fs::read(path).unwrap(), crate::loader::Detail::Full).unwrap();
+        (decoded.frames.into_iter().map(|(pixels, _)| pixels.data).collect(), seconds)
+    }
+
+    #[test]
+    fn pieces_look_like_the_whole() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-pieces");
+        let of = |name: &str, rate: &str| make(&tool, &folder, name, &format!("-f lavfi -i testsrc2=s=320x180:r={rate}:d=6 -c:v libx264 -preset ultrafast -g 50 -pix_fmt yuv420p")).unwrap();
+        let films = [(of("a.mp4", "30"), None, 15, 90), (of("b.mp4", "30000/1001"), cut(1.37, 5.37), 30, 120), (of("c.mkv", "60"), cut(0.5, 5.5), 24, 120)];
+        for (film, trim, gif_fps, count) in films {
+            for (preset, loop_once) in [(Preset::Gif, false), (Preset::Gif, true), (Preset::AnimWebp, false)] {
+                let options = EncodeOptions { trim, gif_fps, loop_once, gif_width: 160, ..EncodeOptions::new(preset) };
+                let one = {
+                    IN_ONE_GO.set(true);
+                    let one = convert(&tool, &film, &options);
+                    IN_ONE_GO.set(false);
+                    one.unwrap().path
+                };
+                JOINED.set(0);
+                let mut seen = Vec::new();
+                let all = encode(&tool, &film, &options, &Control::default(), &mut |progress| seen.push(progress.fraction.unwrap())).unwrap().path;
+                // A computer with very little to spare makes it in one go.
+                if JOINED.get() == 0 {
+                    return;
+                }
+                assert!(seen.is_sorted() && seen.last() == Some(&1.0), "{seen:?}");
+                let (one, all) = (pictures_of(&one, preset), pictures_of(&all, preset));
+                assert!(one.0.len().abs_diff(count) <= 1 && all.0.len().abs_diff(one.0.len()) <= 1 && (one.1 - all.1).abs() < 0.1, "{} {} {} {}", one.0.len(), all.0.len(), one.1, all.1);
+                let apart: Vec<f64> = one.0.iter().zip(&all.0).map(|(one, all)| difference(one, all)).collect();
+                // Here and there it may be the picture next to it.
+                assert!(apart.iter().all(|apart| *apart < 8.0), "{} {preset:?}: {apart:?}", film.display());
+            }
+        }
+    }
+
+    #[test]
+    fn only_pieces_of_the_same_kind_are_joined() {
+        let folder = Folder::new("encode-join");
+        let gif = crate::convert::tests::gif;
+        let mut other = gif(2);
+        other[6] = 2;
+        let paths = [("a", gif(3)), ("b", gif(2)), ("other", other), ("short", gif(2)[..40].to_vec()), ("text", b"x".to_vec())].map(|(name, data)| folder.write(name, data));
+        let target = folder.0.join("new");
+        let join = |files: &[usize]| join_gifs(&files.iter().map(|at| paths[*at].clone()).collect::<Vec<_>>(), &mut File::create(&target).unwrap()).ok();
+        assert_eq!(join(&[0, 1]), Some(5));
+        assert!(std::fs::read(&target).unwrap() == gif(5));
+        assert_eq!([join(&[0, 2]), join(&[0, 3]), join(&[4])], [None; 3]);
+        assert!(join_webps(&paths[..1], &mut File::create(&target).unwrap()).is_err());
     }
 
     #[test]
@@ -3033,7 +3327,7 @@ pub mod tests {
 
         let moving = |trim, info: &ProbeInfo| {
             let options = EncodeOptions { trim, ..EncodeOptions::new(Preset::Gif) };
-            let (before, filter) = Plan::new(&options, info).unwrap().moving(Way::default());
+            let (before, filter) = Plan::new(&options, info).unwrap().moving(Way::default(), None);
             (before.join(" "), filter)
         };
         let (before, filter) = moving(cut(10.0, 15.0), &long);

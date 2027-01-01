@@ -230,7 +230,7 @@ impl Polisher {
     pub fn improve(&self, decoded: &mut Decoded, (id, detail): (u32, Detail), look: Look, pages: &[u32], load: impl Fn(u32, Detail) -> Option<Decoded>) {
         // Nobody scans what moves. Small pictures only stand in for others.
         let [(pixels, _)] = decoded.frames.as_mut_slice() else { return };
-        if matches!(detail, Detail::Thumb(_)) {
+        if matches!(detail, Detail::Thumb(_)) || decoded.reel.is_some() {
             return;
         }
         let own = self.tones(id, pixels);
@@ -399,7 +399,7 @@ mod tests {
     }
 
     fn decoded(pixels: Pixels) -> Decoded {
-        Decoded { width: pixels.width, height: pixels.height, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: false, is_drawing: false }
+        Decoded { width: pixels.width, height: pixels.height, frames: vec![(pixels, 0.0)], content: None, is_ink: false, is_short: false, is_drawing: false, reel: None }
     }
 
     /// The first page of a book that consists of these.
