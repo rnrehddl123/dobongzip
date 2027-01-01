@@ -801,7 +801,6 @@ pub fn pieces(width: u32, height: u32, largest: u32) -> Vec<Piece> {
 
 enum Surface {
     Window(Layers),
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     Offscreen(ID2D1Bitmap1),
 }
 
@@ -962,8 +961,7 @@ impl Canvas {
         }
     }
 
-    /// Draws into memory, for screenshots and icons.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    /// Draws into memory, for screenshots, icons and pictures out of a film.
     pub fn offscreen(width: f32, height: f32, scale: f32) -> Result<Canvas> {
         let gpu = gpu()?;
         let (w, h) = ((width * scale).round() as u32, (height * scale).round() as u32);
@@ -1151,7 +1149,6 @@ impl Canvas {
     }
 
     /// Reads back an offscreen canvas as premultiplied BGRA.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn read_pixels(&self) -> Result<Pixels> {
         let Surface::Offscreen(bitmap) = &self.surface else { return Err(E_FAIL.into()) };
         let size = unsafe { bitmap.GetPixelSize() };

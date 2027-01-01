@@ -13,20 +13,22 @@ use dz_engine::lang::{tr, Text};
 use dz_engine::trf;
 use dz_engine::names;
 use dz_engine::util::format_size;
-use windows::Win32::Foundation::ERROR_CANCELLED;
+use dz_engine::Control;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::app::BAR as HEAD;
 use crate::captions::{Captions, Which};
 use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watch, BAR, FOOT};
 use crate::config::{self, Config, Controls, MiddleClick};
+use crate::crop::{self, CropFormat, Target};
 use crate::decode::ImagingThread;
 use crate::edit::Edit;
 use crate::encode::{ArchiveSource, MediaSource};
 use crate::facts::{self, Facts};
 use crate::factsview::{self, FactsView};
 use crate::filminfo::{Chapter, Movie, Track};
-use crate::gfx::{self, Align, Color, Font, Rect};
+use crate::gfx::{self, Align, Color, Font, Pixels, Rect};
 use crate::mediaform::is_too_short;
 use crate::place::Place;
 use crate::playback::{Finder, Need, News, Origin, Playback, Status};
@@ -106,6 +108,8 @@ mod command {
     pub const AROUND_CHAPTER: u32 = 26;
     pub const CHAPTER_BACK: u32 = 27;
     pub const CHAPTER_NEXT: u32 = 28;
+    pub const COPY: u32 = 29;
+    pub const SAVE: u32 = 30;
     /// From here on they are counted.
     pub const SPEED: u32 = 100;
     pub const SOUND: u32 = 500;
@@ -224,6 +228,10 @@ struct Tools {
     keep: Arc<dyn Fn(u64, Option<u32>)>,
     /// Opens another window, outside of any frame.
     convert: Arc<dyn Fn(ConvertLaunch, Option<isize>) + Send + Sync>,
+    /// Puts the file of a picture with this name into the clipboard.
+    copy: Arc<dyn Fn(Option<isize>, &[u8], &str) -> Result<(), String> + Send + Sync>,
+    /// Asks where a picture is to be saved, beginning with this name.
+    pick: Arc<dyn Fn(HWND, &str) -> Option<PathBuf>>,
 }
 
 impl Tools {
@@ -245,6 +253,8 @@ impl Tools {
                 let trim = (launch.start.is_some() || launch.end.is_some()).then_some((launch.start, launch.end));
                 crate::mediaform::launch(vec![launch.source], kind, trim, launch.duration, over, None, &Config::load());
             }),
+            copy: Arc::new(|owner, data, name| shell::copy_picture(owner, data, None, name).map_err(|e| e.message())),
+            pick: Arc::new(|hwnd, name| shell::pick_new_file(hwnd, tr("현재 화면 저장", "Save this frame"), name)),
         }
     }
 }
@@ -1895,6 +1905,14 @@ impl Player {
                 self.command(ui, command);
             }
         }
+        // Whoever is still writing a letter does not mean the film.
+        if ui.s.input.composing.is_empty() {
+            for (key, command) in [(VK_C, command::COPY), (VK_S, command::SAVE)] {
+                if ui.key_ctrl_once(key) {
+                    self.command(ui, command);
+                }
+            }
+        }
         if ui.key_once(VK_ESCAPE) {
             if self.ending.is_some() {
                 self.ending = None;
@@ -1926,6 +1944,17 @@ impl Player {
 
     // ---- menus ----
 
+    /// What can be done with the picture that can be seen right now.
+    fn capture_items(&self) -> Vec<MenuItem> {
+        let can_capture = self.is_open() && self.playback.has_pictures();
+        let items = [
+            MenuItem::new(command::COPY, Some(icon::COPY), tr("현재 화면 복사", "Copy this frame")).hint("Ctrl+C"),
+            MenuItem::new(command::SAVE, Some(icon::SAVE), tr("현재 화면 다른 이름으로 저장…", "Save this frame as…")).hint("Ctrl+S"),
+            MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L"),
+        ];
+        items.into_iter().map(|item| item.enabled(can_capture)).collect()
+    }
+
     fn open_menu(&mut self, ui: &Ui, anchor: Rect) {
         let (is_open, is_helped) = (self.is_open(), self.playback.is_helped());
         let can_change = is_open && (!is_helped || matches!(self.playback.need(), Need::Wish | Need::Speed));
@@ -1956,14 +1985,15 @@ impl Player {
         if self.is_marked() {
             items.push(MenuItem::new(command::CLEAR_TRIM, None, tr("구간 표시 지우기", "Clear trim marks")).hint("\\"));
         }
+        if !is_song {
+            items.push(MenuItem::separator());
+            items.extend(self.capture_items());
+        }
         items.extend([
             MenuItem::separator(),
             MenuItem::new(command::HELP, Some(icon::REFRESH), tr("FFmpeg로 다시 열기", "Open again with FFmpeg")).checked(is_helped).enabled(can_change),
             MenuItem::new(command::ELSEWHERE, Some(icon::EXPORT), tr("기본 앱으로 열기", "Open in default app")),
         ]);
-        if !is_song {
-            items.push(MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L").enabled(is_open && self.playback.has_pictures()));
-        }
         if !self.films.is_inside {
             let label = if self.films.archive.is_some() { tr("압축파일 위치 열기", "Show archive in Explorer") } else { tr("파일 위치 열기", "Show file in Explorer") };
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
@@ -2069,7 +2099,11 @@ impl Player {
                 }
             }
             command::ELSEWHERE => self.open_elsewhere(false),
-            command::KEEP => self.keep(ui),
+            // There is nothing to be seen in a song.
+            command::COPY | command::SAVE if self.is_music() => {}
+            command::COPY => self.copy_picture(ui),
+            command::SAVE => self.save_picture(ui),
+            command::KEEP => self.keep_picture(ui),
             command::CONVERT => self.convert(ui),
             command::CLEAR_TRIM => self.clear_trim(ui),
             command::MARK_START | command::MARK_END => self.mark(ui, command == command::MARK_START),
@@ -2182,14 +2216,71 @@ impl Player {
         }
     }
 
-    /// Puts what can be seen right now into the folder of favorites.
-    fn keep(&mut self, ui: &mut Ui) {
+    /// What can be seen right now in its real size, together with the subtitles if they are shown, and what to call it. If there is no
+    /// such picture, somebody is told why.
+    fn captured_frame(&mut self, ui: &mut Ui) -> Option<(Pixels, String)> {
         if self.playback.is_waiting() {
             // What can be seen is still the old place, and the time is the new one already.
-            return self.say(ui, tr("화면이 바뀌는 중입니다 · 잠시 뒤에 다시 찜해 주세요", "The picture is just changing · please try again in a moment"));
+            self.say(ui, tr("화면이 바뀌는 중입니다 · 잠시 뒤에 다시 해 주세요", "The picture is just changing · please try again in a moment"));
+            return None;
         }
-        let Some(pixels) = self.playback.picture() else { return self.say(ui, tr("찜할 화면이 아직 없습니다", "There is no frame to add yet")) };
-        let name = name_of_picture(&self.entry().name, self.playback.time());
+        let time = self.playback.time();
+        let Some(pixels) = self.playback.picture() else {
+            self.say(ui, tr("담을 화면이 아직 없습니다", "There is no frame yet"));
+            return None;
+        };
+        let text = self.captions.at(time).filter(|_| self.config.video_subtitles).unwrap_or_default();
+        match subtitle::written_on(pixels, &text, self.config.subtitle_size, self.config.subtitle_background) {
+            Ok(pixels) => Some((pixels, name_of_picture(&self.entry().name, time))),
+            Err(e) => {
+                // Better nothing than a picture that lacks something without a word.
+                self.say(ui, &trf!("화면에 자막을 넣지 못했습니다: {}", "Could not put the subtitles into the frame: {}", e.message()));
+                None
+            }
+        }
+    }
+
+    /// Puts what can be seen right now into the clipboard.
+    fn copy_picture(&mut self, ui: &mut Ui) {
+        let Some((pixels, name)) = self.captured_frame(ui) else { return };
+        let (copy, owner, alive) = (self.tools.copy.clone(), self.waker.owner(), StayAlive::new());
+        self.keeping = Some(Task::start(self.waker, move || {
+            let _alive = alive;
+            let _imaging = ImagingThread::new();
+            let data = gfx::png(&pixels).map_err(|e| e.message());
+            // It is packed by now, and is about to be there twice again.
+            drop(pixels);
+            data.and_then(|data| copy(owner, &data, &name)).map_err(|e| trf!("복사하지 못했습니다: {e}", "Could not copy: {e}"))?;
+            Ok(tr("현재 화면을 복사했습니다", "Copied this frame").to_string())
+        }));
+    }
+
+    /// Makes a file of what can be seen right now, wherever somebody wants it. The film may go on while they think about that.
+    fn save_picture(&mut self, ui: &mut Ui) {
+        let Some((pixels, name)) = self.captured_frame(ui) else { return };
+        let (sender, receiver) = channel::<PathBuf>();
+        let alive = StayAlive::new();
+        self.keeping = Some(Task::start(self.waker, move || {
+            let _alive = alive;
+            // Ends without an answer when the dialog is cancelled.
+            let chosen = receiver.recv().map_err(|_| String::new())?;
+            let _imaging = ImagingThread::new();
+            // JPG or PNG, as its name says. It never replaces another file, but gets a number.
+            let path = crop::save_cropped(&pixels, CropFormat::Png, &Target::At(chosen), None, &Control::default());
+            let path = path.map_err(|e| trf!("저장하지 못했습니다: {e}", "Could not save: {e}"))?;
+            Ok(trf!("저장했습니다: {}", "Saved: {}", shorten(&path.file_name().unwrap_or_default().to_string_lossy(), 48)))
+        }));
+        let pick = self.tools.pick.clone();
+        ui.later(move |hwnd| {
+            if let Some(chosen) = pick(hwnd, &name) {
+                let _ = sender.send(chosen);
+            }
+        });
+    }
+
+    /// Puts what can be seen right now into the folder of favorites.
+    fn keep_picture(&mut self, ui: &mut Ui) {
+        let Some((pixels, name)) = self.captured_frame(ui) else { return };
         let (sender, receiver) = channel::<PathBuf>();
         let alive = StayAlive::new();
         self.keeping = Some(Task::start(self.waker, move || {
@@ -2725,6 +2816,8 @@ mod tests {
             recall: Arc::new(|_| None),
             keep: Arc::new(|_, _| {}),
             convert: Arc::new(|_, _| {}),
+            copy: Arc::new(|_, _, _| Ok(())),
+            pick: Arc::new(|_, _| None),
         }
     }
 
@@ -4701,6 +4794,100 @@ mod tests {
         end();
     }
 
+    /// With a dialog and a clipboard of its own: nobody who runs this wants to lose what they have copied.
+    #[test]
+    fn what_can_be_seen_is_copied_and_saved() {
+        if !ready() {
+            return;
+        }
+        let see = |data: &[u8]| {
+            let _imaging = ImagingThread::new();
+            crate::decode::decode_exactly(data, crate::loader::Detail::Full).unwrap().frames.swap_remove(0).0
+        };
+        let dir = Folder::new("captured");
+        let film = dir.write("모음/영화.mp4", TINY);
+        dir.write("모음/영화.srt", "1\n00:00:00,000 --> 00:00:02,000\n안녕하세요\n");
+        let copied = Arc::<Mutex<Vec<(String, Vec<u8>)>>>::default();
+        let (own, target) = (copied.clone(), dir.0.join("장면.jpg"));
+        let chosen = target.clone();
+        let copy = move |_: Option<isize>, data: &[u8], name: &str| {
+            own.lock().unwrap().push((name.to_string(), data.to_vec()));
+            Ok(())
+        };
+        let pick = move |_: HWND, name: &str| (name == "영화 00-00-01.png").then(|| chosen.clone());
+        let tools = Tools { copy: Arc::new(copy), pick: Arc::new(pick), ..no_tools() };
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), tools);
+        stage.until(|p| is_playing(p) && p.captions.at(1.0).is_some());
+        stage.press(VK_SPACE);
+        stage.player.playback.seek(1.5);
+        stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+
+        // Whoever is still writing does not mean the film, and holding the keys down does not copy it again and again.
+        stage.state.input.composing = "ㅎ".into();
+        stage.press_ctrl(VK_C);
+        stage.state.input.composing.clear();
+        stage.state.input.keys.clear();
+        assert!(stage.player.keeping.is_none());
+        for has_subtitles in [true, false] {
+            assert_eq!(stage.player.config.video_subtitles, has_subtitles);
+            stage.press_ctrl(VK_C);
+            stage.until(|p| p.keeping.is_none());
+            assert_eq!(stage.toast(), "현재 화면을 복사했습니다");
+            stage.press(VK_C);
+        }
+        let all = std::mem::take(&mut *copied.lock().unwrap());
+        let plain = stage.player.playback.picture().unwrap();
+        assert_eq!(all.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["영화 00-00-01.png"; 2]);
+        let [with, without] = [0, 1].map(|i| see(&all[i].1));
+        assert_eq!([(with.width, with.height), (without.width, without.height)], [(plain.width, plain.height); 2]);
+        assert!(with.data != plain.data && without.data == plain.data);
+
+        // What is in a file is what its name says, and the file that was there stays what it was.
+        for expected in ["장면.jpg", "장면 (2).jpg"] {
+            stage.press_ctrl(VK_S);
+            for action in std::mem::take(&mut stage.state.later) {
+                action(Default::default());
+            }
+            stage.until(|p| p.keeping.is_none());
+            assert_eq!(stage.toast(), format!("저장했습니다: {expected}"));
+            let file = std::fs::read(dir.0.join(expected)).unwrap();
+            assert!(file.starts_with(&[0xFF, 0xD8]) && see(&file).width == plain.width);
+        }
+        // Nobody has to be told that they have cancelled it.
+        stage.player.playback.seek(0.0);
+        stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+        stage.player.toast = Toast::default();
+        stage.press_ctrl(VK_S);
+        for action in std::mem::take(&mut stage.state.later) {
+            action(Default::default());
+        }
+        stage.until(|p| p.keeping.is_none());
+        assert_eq!(stage.toast(), "");
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn there_is_nothing_to_capture_in_a_song() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("captured-song");
+        let song = dir.write("노래.wav", tone(3));
+        let mut stage = Stage::new(Films::around(&song).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(is_playing);
+        for key in [VK_C, VK_S] {
+            stage.press_ctrl(key);
+            assert!(stage.player.keeping.is_none() && stage.state.later.is_empty() && stage.toast().is_empty());
+        }
+        (stage.state.input.mouse, stage.state.input.right) = ((60.0, 80.0), true);
+        stage.frame();
+        let menu = stage.player.menu.as_ref().unwrap();
+        assert!([command::COPY, command::SAVE, command::KEEP].into_iter().all(|command| !menu.has(command)));
+        drop(stage);
+        end();
+    }
+
     /// The old picture would get the name of the new place.
     #[test]
     fn nothing_is_kept_on_the_way_to_another_place() {
@@ -4716,10 +4903,12 @@ mod tests {
         stage.player.playback.hold(true);
         stage.player.playback.seek(1.8);
         assert!(stage.player.playback.is_waiting());
-        for command in [command::KEEP, command::KEEP] {
+        for command in [command::KEEP, command::COPY, command::SAVE] {
+            stage.player.toast = Toast::default();
             let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
             stage.player.command(&mut ui, command);
-            assert!(stage.player.keeping.is_none());
+            assert!(stage.player.keeping.is_none() && stage.state.later.is_empty());
+            assert!(stage.toast().starts_with("화면이 바뀌는 중입니다"), "{}", stage.toast());
         }
         drop(stage);
 
