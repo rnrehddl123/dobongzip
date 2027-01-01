@@ -51,14 +51,14 @@ const MOST_ALONE: usize = 200;
 /// Number of an entry that stands for no picture at all.
 const NOTHING: u32 = u32::MAX;
 /// The symbol for cutting something out.
-const CROP: char = '\u{E7A8}';
+pub const CROP: char = '\u{E7A8}';
 /// The symbols for changing left and right, and above and below.
 const MIRROR: char = '\u{E8AB}';
 const TURN_OVER: char = '\u{E8CB}';
 /// Height of a row of the tools below a picture of which a part is chosen, the space between the two of them, and all of it.
-const CROP_ROW: f32 = 34.0;
-const CROP_GAP: f32 = 6.0;
-const CROP_BAR: f32 = 7.0 + CROP_ROW + CROP_GAP + CROP_ROW + 7.0;
+pub const CROP_ROW: f32 = 34.0;
+pub const CROP_GAP: f32 = 6.0;
+pub const CROP_BAR: f32 = 7.0 + CROP_ROW + CROP_GAP + CROP_ROW + 7.0;
 
 /// What lies behind the pictures.
 pub fn backdrop(config: &Config) -> Color {
@@ -3250,7 +3250,7 @@ impl Show {
         } else {
             let upper = rows.cut_top(CROP_ROW, CROP_GAP);
             let mut upper = upper.center(aspects + turns, CROP_ROW);
-            self.crop_shapes(ui, &mut crop.session, upper.cut_left(aspects, 2.0 * GAP), is_narrow);
+            crop_shapes(ui, &mut crop.session, upper.cut_left(aspects, 2.0 * GAP), is_narrow);
             for (key, glyph, tip, change) in [
                 ("crop-turn", icon::ROTATE, tr("오른쪽으로 90° 돌리기", "Rotate right by 90°"), CropSession::turn_right as fn(&mut CropSession)),
                 ("crop-mirror", MIRROR, tr("좌우 뒤집기", "Flip horizontally"), CropSession::mirror),
@@ -3294,24 +3294,6 @@ impl Show {
         choice
     }
 
-    /// All shapes that a selection can have. If there is no room for them, a button goes from one to the next.
-    fn crop_shapes(&self, ui: &mut Ui, session: &mut CropSession, area: Rect, is_narrow: bool) {
-        let labels = Aspect::ALL.map(Aspect::label);
-        let mut at = Aspect::ALL.iter().position(|aspect| *aspect == session.aspect()).unwrap_or(0);
-        let has_changed = if is_narrow {
-            let is_next = ui.button("crop-next-aspect", area, None, &labels[at], Look::Normal);
-            let is_over = ui.is_over(area);
-            ui.tip(id("crop-next-aspect"), area, is_over, tr("비율 바꾸기", "Change the shape"));
-            at = (at + is_next as usize) % labels.len();
-            is_next
-        } else {
-            ui.segments("crop-aspect", area, &labels.each_ref().map(String::as_str), &mut at)
-        };
-        if has_changed {
-            session.set_aspect(Aspect::ALL[at]);
-            ui.s.animating = true;
-        }
-    }
     /// Makes a file of the selection, or copies it. A picture in a folder gets the new one next to it. For all others, somebody has to
     /// say where it goes.
     fn cut_out(&mut self, ui: &mut Ui, crop: &Cropping, saves: bool) -> Task<Result<String, String>> {
@@ -3758,8 +3740,27 @@ impl Show {
     }
 }
 
+/// All shapes that a selection can have. If there is no room for them, a button goes from one to the next.
+pub fn crop_shapes(ui: &mut Ui, session: &mut CropSession, area: Rect, is_narrow: bool) {
+    let labels = Aspect::ALL.map(Aspect::label);
+    let mut at = Aspect::ALL.iter().position(|aspect| *aspect == session.aspect()).unwrap_or(0);
+    let has_changed = if is_narrow {
+        let is_next = ui.button("crop-next-aspect", area, None, &labels[at], Look::Normal);
+        let is_over = ui.is_over(area);
+        ui.tip(id("crop-next-aspect"), area, is_over, tr("비율 바꾸기", "Change the shape"));
+        at = (at + is_next as usize) % labels.len();
+        is_next
+    } else {
+        ui.segments("crop-aspect", area, &labels.each_ref().map(String::as_str), &mut at)
+    };
+    if has_changed {
+        session.set_aspect(Aspect::ALL[at]);
+        ui.s.animating = true;
+    }
+}
+
 /// Darkens everything around the selection, and shows where it can be held and how large it is.
-fn draw_selection(ui: &Ui, session: &CropSession, picture: Rect) {
+pub fn draw_selection(ui: &Ui, session: &CropSession, picture: Rect) {
     const HANDLE: f32 = 10.0;
     let (c, hair) = (ui.c, 1.0 / ui.c.scale);
     let (picture, area) = (c.snapped(picture), c.snapped(session.place(picture)));

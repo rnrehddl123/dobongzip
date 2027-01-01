@@ -52,6 +52,18 @@ pub struct Track {
     pub is_forced: bool,
 }
 
+impl Track {
+    /// Its pictures are stored on their side.
+    pub fn lies(&self) -> bool {
+        matches!(self.turn, 90 | 270)
+    }
+
+    /// How large its pictures are as they are seen: upright, and with square pixels.
+    pub fn upright(&self) -> Option<(u32, u32)> {
+        self.shown.or(self.size).map(|(w, h)| if self.lies() { (h, w) } else { (w, h) })
+    }
+}
+
 /// Somebody has marked that something begins there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chapter {

@@ -20,6 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 
 use crate::compress::{draw_ground, TOP};
 use crate::config::{Config, WindowSize};
+use crate::crop::{CropRect, FilmCrop};
 use crate::edit::Edit;
 use crate::encode::{self, MediaSource, ProbeInfo, VideoCodec};
 use crate::ffmpeg::{self, Worker};
@@ -60,6 +61,8 @@ pub struct MediaInput {
     pub can_fast_copy: bool,
     /// What was marked in the player.
     pub initial_trim: Option<Trim>,
+    /// The part of the pictures that was chosen there. Only a single film has one.
+    pub initial_crop: Option<FilmCrop>,
     /// What is chosen at first, if there is such a thing for this kind. Without it, that is the usual one.
     pub initial_preset: Option<Preset>,
     /// "mp3". Without it, the name of the file has to tell.
@@ -369,6 +372,8 @@ pub struct MediaRequest {
     pub sample_rate: Option<u32>,
     /// `None` takes all of it. At least one end is there otherwise, and neither is beyond the file.
     pub trim: Option<Trim>,
+    /// Only this part of the pictures. Always `None` for what is only heard, and never together with the next one.
+    pub crop: Option<CropRect>,
     /// Cuts without encoding anything again. Only together with `trim`.
     pub fast_copy: bool,
     /// Pictures per second and largest width of a GIF or WebP file.
@@ -555,6 +560,8 @@ pub struct MediaForm {
     /// What was marked in the player, and how that is written in the two fields. It is more exact than anything written there, and the picture
     /// that it begins with would be missing otherwise. So it counts as long as nobody has written anything else.
     marked: [(Option<f64>, String); 2],
+    /// Only a part of the pictures. It can be taken back here, but only the player can choose another one.
+    crop: Option<FilmCrop>,
     fast: bool,
     /// What makes MP4 files is the graphics card, wherever it can.
     gpu: bool,
@@ -607,6 +614,7 @@ const GAP: f32 = 8.0;
 const WIDE_GAP: f32 = 14.0;
 
 
+const CROP: Text = Text("화면 자르기", "Crop");
 const FAST: Text = Text("화질 그대로 빠르게 (앞에 몇 초가 더 들어갈 수 있습니다)", "Fast, same quality (may add a few seconds at the start)");
 const ON_GPU: Text = Text("하드웨어 가속 사용 (GPU)", "Use GPU acceleration");
 const ORIGINALS_STAY: Text = Text("새 파일로 저장합니다. 원본은 그대로 둡니다.", "Saved as a new file. The original stays as it is.");
@@ -633,6 +641,7 @@ impl MediaForm {
             start: Edit::new(&marked[0].1),
             end: Edit::new(&marked[1].1),
             marked,
+            crop: input.initial_crop.filter(|crop| input.kind == FormKind::Video && input.sources.len() == 1 && crop.rect.inside().is_some()),
             input,
             config,
             preset,
@@ -824,8 +833,19 @@ impl MediaForm {
 
     /// Whether the check box for cutting without encoding is there.
     fn offers_fast(&self) -> bool {
-        // Nobody knows how large it would be.
-        self.may_offer_fast() && self.preset == Preset::Mp4 && self.details().codec == VideoCodec::H264 && self.details().target_mb.is_none()
+        self.may_offer_fast() && self.preset == Preset::Mp4 && self.details().codec == VideoCodec::H264 && self.why_no_fast().is_none()
+    }
+
+    /// Why nothing can be copied, although this film could be.
+    fn why_no_fast(&self) -> Option<Text> {
+        if self.crop.is_some() {
+            Some(Text("화면을 자르려면 새로 인코딩해야 합니다", "Cropping needs encoding"))
+        } else if self.details().target_mb.is_some() {
+            // Nobody knows how large it would be.
+            Some(Text("용량 상한을 맞추려면 새로 인코딩해야 합니다", "A max size needs encoding"))
+        } else {
+            None
+        }
     }
 
     /// Whether the check box for the graphics card is there. It may say that it cannot be used just now.
@@ -864,9 +884,19 @@ impl MediaForm {
         if self.config.expert { fast.max(gpu) as f32 } else { (fast + gpu) as f32 }
     }
 
-    /// With another preset or codec it might be.
+    /// With another preset or codec it might be. What cannot be used anyway has no room next to the card about ffmpeg on small screens.
     fn may_offer_fast(&self) -> bool {
-        self.is_part && self.input.kind == FormKind::Video && self.input.can_fast_copy
+        self.is_part && self.input.kind == FormKind::Video && self.input.can_fast_copy && !(self.has_crop_row() && self.needs_tool())
+    }
+
+    /// Experts have it next to the length instead, because small screens have no room for another row.
+    fn has_crop_row(&self) -> bool {
+        self.crop.is_some() && !self.config.expert
+    }
+
+    /// How large the chosen part of the pictures becomes, before any limit for its size.
+    fn cropped_size(&self) -> Option<(u32, u32)> {
+        self.crop.map(|crop| encode::cropped_size(crop.shown, crop.rect, !self.preset.is_animation()))
     }
 
     fn is_fast(&self) -> bool {
@@ -929,6 +959,7 @@ impl MediaForm {
             mono: details.mono,
             sample_rate: details.sample_rate,
             trim,
+            crop: self.crop.map(|crop| crop.rect).filter(|_| self.preset.is_film() || self.preset.is_animation()),
             fast_copy: self.is_fast(),
             fps: details.fps,
             max_width: details.max_width,
@@ -953,6 +984,9 @@ impl MediaForm {
             if self.is_part {
                 rows += ROW + GAP;
             }
+        }
+        if self.has_crop_row() {
+            rows += ROW + GAP;
         }
         rows += self.check_rows() * (CHECK + GAP);
         rows += self.detail_rows() * (ROW + GAP);
@@ -1040,7 +1074,13 @@ impl MediaForm {
             self.tool_card(ui, body.cut_top(CARD, WIDE_GAP), waker);
         }
         self.presets(ui, body);
+        // Whoever takes the crop back in this frame still sees its row until the next one.
+        let has_crop_row = self.has_crop_row();
         let enter = can_trim(&self.input) && self.part(ui, body);
+        if has_crop_row {
+            let row = labelled(ui, body.cut_top(ROW, GAP), CROP.get());
+            self.chosen_crop(ui, row, false);
+        }
         self.checks(ui, body);
         let details = self.detail_rows() * (ROW + GAP);
         if details > 0.0 {
@@ -1173,7 +1213,11 @@ impl MediaForm {
         if let Some(length) = self.length() {
             let length = write_time(length, 1);
             let color = if problem == Some(Problem::TooLong) { t.danger } else { t.dim };
-            c.text(row, &trf!("길이 {length}", "Length {length}"), BODY.tabular(), Align::Left, color);
+            let length = trf!("길이 {length}", "Length {length}");
+            c.text(row.cut_left(c.text_width(&length, BODY.tabular()).min(row.w), 20.0), &length, BODY.tabular(), Align::Left, color);
+        }
+        if !self.has_crop_row() {
+            self.chosen_crop(ui, row, true);
         }
         if !self.is_part {
             return false;
@@ -1195,6 +1239,24 @@ impl MediaForm {
         first || second
     }
 
+    /// How large the part of the pictures is that was chosen in the player, and a button that takes all of them again. Nothing if there is none.
+    fn chosen_crop(&mut self, ui: &mut Ui, mut row: Rect, is_named: bool) {
+        let Some((width, height)) = self.cropped_size() else { return };
+        let (c, t) = (ui.c, ui.t);
+        let is_seen = self.preset.is_film() || self.preset.is_animation();
+        let size = format!("{width}×{height}");
+        let said = if is_named { format!("{}: {size}", CROP.get()) } else { size };
+        let place = row.cut_left(c.text_width(&said, BODY.tabular()).min(row.w - 40.0), 6.0);
+        c.text(place, &said, BODY.tabular(), Align::Left, if is_seen { t.text } else { t.faint });
+        if !is_seen {
+            ui.tip(id("media-crop"), place, ui.is_over(place), tr("소리만 저장할 때는 쓰지 않습니다", "Not used when only the sound is saved"));
+        }
+        if ui.icon_button("media-crop-reset", row.cut_left(34.0, 0.0), icon::CANCEL, tr("화면 전체로 되돌리기", "Use the whole picture"), true) {
+            self.crop = None;
+            ui.s.animating = true;
+        }
+    }
+
     /// The two ways to be faster. Their rows stay empty where a preset has nothing to do with them, so that nothing moves.
     fn checks(&mut self, ui: &mut Ui, body: &mut Rect) {
         let (has_fast, has_gpu) = (self.may_offer_fast(), self.may_offer_gpu());
@@ -1204,8 +1266,8 @@ impl MediaForm {
             let own = row.cut_left(MARK + ui.c.text_width(FAST.get(), BODY), COLUMN_GAP);
             if self.offers_fast() {
                 ui.checkbox("media-fast", own, FAST.get(), &mut self.fast);
-            } else if self.preset == Preset::Mp4 && self.details().target_mb.is_some() {
-                no_checkbox(ui, "media-fast", own, FAST, Text("용량 상한을 맞추려면 새로 인코딩해야 합니다", "A max size needs encoding"));
+            } else if let Some(reason) = self.why_no_fast().filter(|_| self.preset == Preset::Mp4) {
+                no_checkbox(ui, "media-fast", own, FAST, reason);
             }
         }
         if !has_gpu {
@@ -1463,12 +1525,17 @@ impl ConvertWindow {
 /// Probes single-file metadata in the background so calling this never blocks the UI thread. `notify` hears of every file that is done.
 pub fn launch<S: Into<MediaSource>>(sources: Vec<S>, kind: FormKind, initial_trim: Option<Trim>, duration: Option<f64>, over: Option<isize>, notify: Option<Notify>, config: &Config) {
     let sources = sources.into_iter().map(Into::into).collect();
-    launch_input(MediaInput { sources, kind, duration, can_fast_copy: false, initial_trim, initial_preset: None, original_audio_ext: None }, over, notify, config);
+    launch_input(MediaInput { sources, kind, duration, can_fast_copy: false, initial_trim, initial_crop: None, initial_preset: None, original_audio_ext: None }, over, notify, config);
+}
+
+/// The same for what somebody has open in the player, together with what they have chosen there.
+pub fn launch_played(source: MediaSource, kind: FormKind, initial_trim: Option<Trim>, initial_crop: Option<FilmCrop>, duration: Option<f64>, over: Option<isize>, config: &Config) {
+    launch_input(MediaInput { sources: vec![source], kind, duration, can_fast_copy: false, initial_trim, initial_crop, initial_preset: None, original_audio_ext: None }, over, None, config);
 }
 
 /// The same for a single file from the command line, where a format may be chosen already. One that this kind cannot become is left out.
 pub fn launch_preset(source: MediaSource, kind: FormKind, initial_preset: Option<Preset>, initial_trim: Option<Trim>, config: &Config) {
-    launch_input(MediaInput { sources: vec![source], kind, duration: None, can_fast_copy: false, initial_trim, initial_preset, original_audio_ext: None }, None, None, config);
+    launch_input(MediaInput { sources: vec![source], kind, duration: None, can_fast_copy: false, initial_trim, initial_crop: None, initial_preset, original_audio_ext: None }, None, None, config);
 }
 
 fn launch_input(mut input: MediaInput, over: Option<isize>, notify: Option<Notify>, config: &Config) {
@@ -1550,6 +1617,7 @@ pub fn to_encode_options(request: &MediaRequest) -> encode::EncodeOptions {
         channels: if request.mono { encode::AudioChannels::Mono } else { encode::AudioChannels::Original },
         sample_rate,
         trim: request.trim.map(|(start, end)| encode::Trim { start, end }),
+        crop: request.crop,
         fast_copy: request.fast_copy,
         gif_fps: request.fps,
         gif_width: request.max_width.unwrap_or(0),
@@ -1656,7 +1724,7 @@ mod tests {
             FormKind::Audio => "노래.flac",
             FormKind::AnimatedGif => "고양이.gif",
         };
-        MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name).into()], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, initial_preset: None, original_audio_ext: None }
+        MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name).into()], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, initial_crop: None, initial_preset: None, original_audio_ext: None }
     }
 
     /// There is no graphics card that could do it.
@@ -2050,6 +2118,80 @@ mod tests {
         assert!(!form(MediaInput { can_fast_copy: false, ..film() }).offers_fast());
         assert!(!form(MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], ..film() }).offers_fast());
         assert!(!form(MediaInput { kind: FormKind::Audio, ..film() }).offers_fast());
+    }
+
+    const MIDDLE: CropRect = CropRect { left: 0.25, top: 0.25, right: 0.75, bottom: 0.75 };
+    const CHOSEN: FilmCrop = FilmCrop { rect: MIDDLE, shown: (2560, 1440) };
+
+    #[test]
+    fn a_part_of_the_pictures_comes_from_the_player() {
+        let film = || MediaInput { can_fast_copy: true, initial_trim: Some((Some(10.0), Some(20.0))), initial_crop: Some(CHOSEN), ..input(FormKind::Video) };
+        for expert in [false, true] {
+            let mut form = form_with(film(), expert, EncoderSupport::ALL);
+            form.fast = true;
+            // Nothing can be copied, and whoever looks for that is told why.
+            assert!(form.may_offer_fast() && !form.offers_fast() && form.why_no_fast().unwrap().1.contains("Cropping"));
+            for preset in Preset::all(FormKind::Video) {
+                form.choose(*preset);
+                let request = form.request().unwrap();
+                let expected = (preset.is_film() || preset.is_animation()).then_some(MIDDLE);
+                assert_eq!((request.crop, request.fast_copy, request.trim), (expected, false, Some((Some(10.0), Some(20.0)))), "{preset:?}");
+                let options = to_encode_options(&request);
+                assert_eq!((options.crop, options.fast_copy), (expected, false));
+                assert_eq!(form.cropped_size(), Some((1280, 720)));
+            }
+            // The graphics card still has something to do.
+            form.choose(Preset::Mp4);
+            assert!(form.is_on_gpu());
+            form.crop = None;
+            assert!(form.offers_fast() && form.request().is_some_and(|request| request.crop.is_none() && request.fast_copy));
+        }
+        // All of it is no part, and neither music nor several films have one.
+        let whole = FilmCrop { rect: CropRect { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }, ..CHOSEN };
+        assert!(form(MediaInput { initial_crop: Some(whole), ..film() }).crop.is_none());
+        assert!(form(MediaInput { kind: FormKind::Audio, ..film() }).crop.is_none());
+        assert!(form(MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], ..film() }).crop.is_none());
+    }
+
+    #[test]
+    fn a_part_of_the_pictures_has_room_and_can_be_taken_back() {
+        for (design, scale) in [(Design::Default, 1.0), (Design::Classic, 1.5)] {
+            for (expert, is_part) in [(false, false), (false, true), (true, false), (true, true)] {
+                let initial_trim = is_part.then_some((Some(83.4), Some(125.0)));
+                let input = MediaInput { can_fast_copy: true, initial_trim, initial_crop: Some(CHOSEN), ..input(FormKind::Video) };
+                let mut desk = Desk::new(form_with(input.clone(), expert, EncoderSupport::ALL), design, LIGHT, scale);
+                for preset in Preset::all(FormKind::Video) {
+                    desk.window.form.choose(*preset);
+                    desk.frame();
+                    desk.check_height();
+                    assert!(desk.state.later.is_empty());
+                }
+                desk.state.focus = Some(id("media-crop-reset"));
+                desk.press(VK_RETURN);
+                assert!(desk.window.form.crop.is_none() && !desk.state.close);
+                // The row of its own is gone together with it.
+                desk.frame();
+                desk.check_height();
+                desk.window.form.choose(Preset::Mp4);
+                assert_eq!(desk.window.form.request().unwrap().crop, None);
+
+                let mut form = MediaForm::with(input, config(expert), without_ffmpeg());
+                form.tool = Tool::Missing(None);
+                let mut desk = Desk::new(form, design, LIGHT, scale);
+                desk.frame();
+                desk.check_height();
+            }
+        }
+        // Experts have it behind the length.
+        let c = Canvas::offscreen(WIDTH, 100.0, 1.0).unwrap();
+        for (crop, length) in [(CROP.0, "길이 1:02:03.4"), (CROP.1, "Length 1:02:03.4")] {
+            let taken = LABEL + 214.0 + c.text_width(length, BODY.tabular()) + 20.0;
+            assert!(taken + c.text_width(&format!("{crop}: 7680×4320"), BODY.tabular()) + 40.0 <= WIDE - 48.0);
+            assert!(c.text_width(crop, BODY) + 6.0 <= LABEL);
+        }
+        drop(c);
+        window::set_design(Design::Default);
+        crate::gfx::shutdown();
     }
 
     /// What was chosen before that cannot be seen any more, and would make all pictures anew.
@@ -2741,6 +2883,7 @@ mod tests {
             mono: false,
             sample_rate: None,
             trim: Some((Some(0.2), Some(1.4))),
+            crop: None,
             fast_copy: false,
             fps: 15,
             max_width: Some(480),
