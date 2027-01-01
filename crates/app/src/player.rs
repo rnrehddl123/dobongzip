@@ -35,7 +35,7 @@ use crate::playback::{Finder, Need, News, Origin, Playback, Status};
 use crate::prompts::HEADING;
 use crate::session::{StayAlive, WindowSession};
 use crate::shell::{self, ScreenOn};
-use crate::shortcuts::{with_key, Bindings, Now, PlayerAction};
+use crate::shortcuts::{with_key, Bindings, KeyChord, Now, PlayerAction};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{kind_of, kind_of_file, Kind};
@@ -407,6 +407,9 @@ struct Jump {
     now: String,
     /// Why it does not go there.
     problem: Option<String>,
+    /// The key that has asked for it also writes something, and Windows only says so after the frame that the key itself had. That is not
+    /// meant for the field.
+    skips_letter: bool,
 }
 
 /// What somebody can answer to a card.
@@ -621,8 +624,9 @@ pub struct Player {
     audible: u32,
     is_muted: bool,
     speed: f64,
-    /// Parts of a notch that the wheel has turned.
+    /// Parts of a notch that the wheel has turned, and whether they were meant to go through the film and not to change how loud it is.
     wheel: f32,
+    wheel_seeks: bool,
     /// Where the button went down on the film, unless that was the second half of a double click.
     press: Option<(f32, f32)>,
     /// When a click counts, if no other one makes it a double click until then.
@@ -714,6 +718,7 @@ impl Player {
             is_muted: false,
             speed: 1.0,
             wheel: 0.0,
+            wheel_seeks: false,
             press: None,
             click_due: None,
             pulled: None,
@@ -1058,7 +1063,7 @@ impl Player {
         if self.playback.duration().is_none() {
             return self.say(ui, tr("길이를 알 수 없어 시간으로 이동할 수 없습니다", "Cannot go to a time because the length is not known"));
         }
-        self.jump = Some(Jump { edit: Edit::default(), now: clock_millis(self.playback.time()), problem: None });
+        self.jump = Some(Jump { edit: Edit::default(), now: clock_millis(self.playback.time()), problem: None, skips_letter: false });
         ui.s.focus = Some(id("jump-time"));
         ui.s.animating = true;
     }
@@ -1085,6 +1090,12 @@ impl Player {
     fn show_jump(&mut self, ui: &mut Ui) {
         let Some(mut jump) = self.jump.take().filter(|_| self.is_open()) else { return };
         let whole = self.playback.duration().unwrap_or(0.0);
+        // What a key writes comes before any other key, so nothing that somebody writes here on purpose is ever lost.
+        jump.skips_letter &= ui.s.input.keys.is_empty();
+        if jump.skips_letter && !ui.s.input.text.is_empty() {
+            ui.s.input.text.remove(0);
+            jump.skips_letter = false;
+        }
         let (mut goes, mut stops) = (false, ui.key(VK_ESCAPE));
         ui.dialog("jump", 350.0, 114.0, |ui, card| {
             let (c, t) = (ui.c, ui.t);
@@ -1800,7 +1811,8 @@ impl Player {
         self.update(ui);
         let blocked = ui.is_blocked();
         ui.block(blocked || self.menu.is_some() || self.jump.is_some() || self.is_cropping() || flight < 1.0);
-        self.info.begin(ui, flight);
+        // What is known about the film makes room while somebody chooses a part of its pictures, and comes back after that.
+        self.info.begin(ui, if self.is_cropping() { 0.0 } else { flight });
         let (c, view, area) = (ui.c, ui.stage(), self.film_area(ui));
         let is_song = self.is_song();
         // Neither of them has room in a window that was opened for a song.
@@ -1993,15 +2005,22 @@ impl Player {
             return self.forget_click();
         }
         self.clicks(ui, touch);
-        // Up is louder, or forward.
-        self.wheel -= std::mem::take(&mut ui.s.input.wheel);
-        let notches = self.wheel.trunc();
-        if notches != 0.0 {
+        let wheel = std::mem::take(&mut ui.s.input.wheel);
+        if wheel != 0.0 {
+            // On its own line, it is always about how loud it is.
+            let seeks = self.config.video_wheel == VideoWheel::Seek && !slider.is_some_and(|slider| slider.contains(ui.s.input.mouse));
+            if std::mem::replace(&mut self.wheel_seeks, seeks) != seeks {
+                // What is left of a notch was meant for the other one.
+                self.wheel = 0.0;
+            }
+            // Up is louder, or forward.
+            self.wheel -= wheel;
+            let notches = self.wheel.trunc();
             self.wheel -= notches;
-            match self.config.video_wheel {
-                // On its own line, it is always about how loud it is.
-                VideoWheel::Seek if !slider.is_some_and(|slider| slider.contains(ui.s.input.mouse)) => self.step(ui, notches as f64 * STEP),
-                _ => self.change_volume(ui, notches as i32 * LOUDER),
+            match notches {
+                0.0 => {}
+                notches if seeks => self.step(ui, notches as f64 * STEP),
+                notches => self.change_volume(ui, notches as i32 * LOUDER),
             }
         }
         if std::mem::take(&mut ui.s.input.back) {
@@ -2032,8 +2051,13 @@ impl Player {
 
     /// Whether a key has been pressed that means this. The button that has the keyboard needs Space and Enter itself.
     fn pressed(&self, ui: &mut Ui, action: PlayerAction) -> bool {
+        self.pressed_key(ui, action).is_some()
+    }
+
+    /// The same for whoever wants to know which key it was.
+    fn pressed_key(&self, ui: &mut Ui, action: PlayerAction) -> Option<KeyChord> {
         let now = Now { has_button: ui.s.focus.is_some(), ..Now::default() };
-        self.shortcuts.take(ui, action, now)
+        self.shortcuts.take_key(ui, action, now)
     }
 
     /// Clicks on the film itself. If one click and two of them both mean something, the first one waits for the second one.
@@ -2178,8 +2202,12 @@ impl Player {
         if self.pressed(ui, Do::Back) {
             self.leave = Some(Leave::Back);
         }
-        if self.pressed(ui, Do::GoToTime) {
+        if let Some(chord) = self.pressed_key(ui, Do::GoToTime) {
             self.ask_time(ui);
+            if let Some(jump) = &mut self.jump {
+                // If it is here already, it goes away below with everything else.
+                jump.skips_letter = !chord.ctrl && !chord.alt && ui.s.input.text.is_empty();
+            }
         }
         if self.pressed(ui, Do::FileList) {
             self.leave = Some(Leave::Overview);
@@ -2199,10 +2227,10 @@ impl Player {
         let is_song = self.is_song();
         let mut items = vec![
             MenuItem::submenu(command::GO, Some(icon::FORWARD), tr("이동", "Go to"), self.go_entries(ui)),
-            MenuItem::submenu(command::CAPTIONS, Some(icon::SUBTITLES), tr("자막", "Subtitles"), self.subtitle_entries(ui)),
+            MenuItem::submenu(command::CAPTIONS, Some(icon::SUBTITLES), tr("자막", "Subtitles"), self.subtitle_entries()),
         ];
         if self.playback.sounds().len() > 1 {
-            items.push(MenuItem::submenu(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙", "Audio track"), self.sound_entries(ui)).hint(&self.shortcuts.hint(PlayerAction::AudioTrack)));
+            items.push(MenuItem::submenu(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙", "Audio track"), self.sound_entries()).hint(&self.shortcuts.hint(PlayerAction::AudioTrack)));
         }
         items.push(MenuItem::separator());
         if !is_song {
@@ -2302,20 +2330,20 @@ impl Player {
         self.menu = Some(Menu::below(anchor, SPEEDS.iter().enumerate().map(item).collect()));
     }
 
-    fn open_sounds(&mut self, ui: &Ui, anchor: Rect) {
-        self.menu = Some(Menu::below(anchor, self.sound_entries(ui)));
+    fn open_sounds(&mut self, anchor: Rect) {
+        self.menu = Some(Menu::below(anchor, self.sound_entries()));
     }
 
-    fn sound_entries(&mut self, ui: &Ui) -> Vec<MenuItem> {
+    /// All of them, however low the window is, because there may be no key that gets to the others.
+    fn sound_entries(&mut self) -> Vec<MenuItem> {
+        const MOST: usize = (command::TRACK - command::SOUND) as usize;
         let (sounds, chosen) = (self.playback.sounds(), self.playback.sound());
-        // A gets to those that have no room here.
-        let room = ((ui.window().h - 60.0) / 21.0) as usize;
         let item = |(at, track): (usize, &Track)| {
             // Without a language, the title is its name already.
             let title = if track.language.is_empty() { String::new() } else { shorten(&track.title, 28) };
             MenuItem::new(command::SOUND + at as u32, None, name_of_sound(at, track)).hint(&title).checked(chosen == Some(at))
         };
-        sounds.iter().enumerate().take(room.max(4)).map(item).collect()
+        sounds.iter().enumerate().take(MOST).map(item).collect()
     }
 
     /// What can be done with the chapter `at`, whose pin was clicked, and all others.
@@ -2344,20 +2372,20 @@ impl Player {
         items
     }
 
-    fn open_subtitles(&mut self, ui: &Ui, anchor: Rect) {
-        self.menu = Some(Menu::below(anchor, self.subtitle_entries(ui)));
+    fn open_subtitles(&mut self, anchor: Rect) {
+        self.menu = Some(Menu::below(anchor, self.subtitle_entries()));
     }
 
-    fn subtitle_entries(&mut self, ui: &Ui) -> Vec<MenuItem> {
+    /// Some films have dozens of them, and all of them are here, as with [`Player::sound_entries`].
+    fn subtitle_entries(&mut self) -> Vec<MenuItem> {
+        const MOST: usize = (command::CHAPTER - command::TRACK) as usize;
         let choices = self.captions.choices();
         let mut items = vec![MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint(&self.shortcuts.hint(PlayerAction::Subtitles)).checked(self.config.video_subtitles), MenuItem::separator()];
         if choices.is_empty() {
             items.push(MenuItem::new(0, None, tr("찾은 자막이 없습니다", "No subtitles found")).enabled(false));
         }
-        // Some films have dozens of them. Shift+C still gets to those that have no room here.
-        let room = ((ui.window().h - 60.0) / 21.0) as usize;
         self.listed = choices.iter().map(|choice| choice.which).collect();
-        for (i, choice) in choices.iter().enumerate().take(room.saturating_sub(7).max(4)) {
+        for (i, choice) in choices.iter().enumerate().take(MOST) {
             let item = MenuItem::new(command::TRACK + i as u32, None, shorten(&choice.label, 30));
             items.push(item.hint(&shorten(&choice.detail, 28)).checked(choice.is_chosen));
         }
@@ -2497,6 +2525,11 @@ impl Player {
     /// What can be seen right now in its real size, together with the subtitles if they are shown, and what to call it. If there is no
     /// such picture, somebody is told why.
     fn captured_frame(&mut self, ui: &mut Ui) -> Option<(Pixels, String)> {
+        if self.keeping.is_some() {
+            // Nobody would hear what became of the last one, and it might still come into the clipboard after this one.
+            self.say(ui, tr("이전 화면을 처리하는 중입니다", "Still saving the previous frame"));
+            return None;
+        }
         if self.playback.is_waiting() {
             // What can be seen is still the old place, and the time is the new one already.
             self.say(ui, tr("화면이 바뀌는 중입니다 · 잠시 뒤에 다시 해 주세요", "The picture is just changing · please try again in a moment"));
@@ -2868,12 +2901,12 @@ impl Player {
         let place = row.cut_left(S, 0.0);
         let is_read = self.config.video_subtitles && self.captions.choices().iter().any(|choice| choice.is_chosen);
         if ui.toggle_button("subtitles", place, icon::SUBTITLES, &self.shortcuts.tip(PlayerAction::Subtitles, tr("자막", "Subtitles")), true, is_read) {
-            self.open_subtitles(ui, place);
+            self.open_subtitles(place);
         }
         if has_sounds {
             let place = row.cut_left(S, 0.0);
             if ui.icon_button("sounds", place, icon::MUSIC, &self.shortcuts.tip(PlayerAction::AudioTrack, tr("오디오 트랙", "Audio track")), true) {
-                self.open_sounds(ui, place);
+                self.open_sounds(place);
             }
         }
         chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
@@ -3011,14 +3044,12 @@ impl Player {
 
     /// To the last one and to the next one, and what starts and stops it between them.
     fn steps(&mut self, ui: &mut Ui, row: &mut Rect, side: f32) {
-        let (is_open, has_more) = (self.is_open(), self.films.entries.len() > 1);
-        let (previous, next) = match self.is_music() {
-            false => (tr("이전 동영상", "Previous video"), tr("다음 동영상", "Next video")),
-            true => (tr("이전 곡", "Previous track"), tr("다음 곡", "Next track")),
-        };
-        let (previous, next) = (self.shortcuts.tip(PlayerAction::PreviousFile, previous), self.shortcuts.tip(PlayerAction::NextFile, next));
-        if has_more && ui.icon_button("previous", row.cut_left(side, 0.0), icon::LAST_TRACK, &previous, self.at > 0) {
-            self.go_by(ui, false);
+        let (is_open, has_more, is_music) = (self.is_open(), self.films.entries.len() > 1, self.is_music());
+        if has_more {
+            let tip = self.shortcuts.tip(PlayerAction::PreviousFile, if is_music { tr("이전 곡", "Previous track") } else { tr("이전 동영상", "Previous video") });
+            if ui.icon_button("previous", row.cut_left(side, 0.0), icon::LAST_TRACK, &tip, self.at > 0) {
+                self.go_by(ui, false);
+            }
         }
         let (glyph, tip) = match (self.playback.is_over(), self.playback.is_paused()) {
             (true, _) => (icon::RETURN, tr("처음부터 다시", "Play again")),
@@ -3030,7 +3061,8 @@ impl Player {
         }
         if has_more {
             let is_last = self.at + 1 == self.films.entries.len();
-            if ui.icon_button("next", row.cut_left(side, 0.0), icon::NEXT_TRACK, &next, !is_last) {
+            let tip = self.shortcuts.tip(PlayerAction::NextFile, if is_music { tr("다음 곡", "Next track") } else { tr("다음 동영상", "Next video") });
+            if ui.icon_button("next", row.cut_left(side, 0.0), icon::NEXT_TRACK, &tip, !is_last) {
                 self.go_by(ui, true);
             }
         }
@@ -3852,6 +3884,39 @@ mod tests {
         end();
     }
 
+    /// What is left of a notch belongs to what the mouse was on.
+    #[test]
+    fn parts_of_a_notch_are_not_added_up_across_the_volume() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("wheel-parts");
+        let config = Config { video_volume: 50, video_wheel: VideoWheel::Seek, video_controls: Controls::Always, ..quiet() };
+        let mut stage = with_mouse(&dir, "1.mp4", config);
+        stage.player.is_muted = true;
+        stage.player.apply_volume();
+        stage.press(VK_SPACE);
+        stage.player.playback.seek(0.0);
+        stage.frame();
+        let slider = stage.player.slider.unwrap();
+        let slider = (slider.cx(), slider.cy());
+        let turn = |stage: &mut Stage, at: (f32, f32), by: f32| {
+            (stage.state.input.mouse, stage.state.input.wheel) = (at, -by / 120.0);
+            stage.frame();
+            (stage.time(), stage.player.volume)
+        };
+        for places in [[slider, ON_FILM], [ON_FILM, slider]] {
+            stage.player.wheel = 0.0;
+            assert_eq!([turn(&mut stage, places[0], 90.0), turn(&mut stage, places[1], 30.0)], [(0.0, 50); 2]);
+        }
+        // All on the same one, it acts once.
+        stage.player.wheel = 0.0;
+        assert_eq!([(); 4].map(|()| turn(&mut stage, slider, 30.0).1), [50, 50, 50, 55]);
+        let times = [(); 4].map(|()| turn(&mut stage, ON_FILM, 30.0).0);
+        assert!(times[..3] == [0.0; 3] && times[3] > 2.0 && stage.player.volume == 55, "{times:?}");
+        drop(stage);
+        end();
+    }
     #[test]
     fn a_film_can_stay_above_the_other_windows() {
         if !ready() {
@@ -4090,6 +4155,57 @@ mod tests {
         end();
     }
 
+    /// Windows says in a message of its own what a key has written.
+    #[test]
+    fn the_key_that_asks_for_a_time_is_no_part_of_it() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("asked-time");
+        let chosen = |key: &str| Config { shortcuts: format!("player.time={key}"), ..quiet() };
+        let mut stage = Stage::new(Films::around(&dir.write("1.mp4", TINY)).unwrap().0, 0, &chosen("1"), no_tools());
+        stage.until(is_playing);
+        stage.press(VK_SPACE);
+        let written = |stage: &Stage| stage.player.jump.as_ref().unwrap().edit.text();
+        // Right after the key, or after some frames in which nothing has happened.
+        for frames in [0, 3] {
+            stage.press(VK_1);
+            (0..frames).for_each(|_| stage.frame());
+            stage.write("1");
+            assert_eq!(written(&stage), "");
+            stage.write("23");
+            assert_eq!(written(&stage), "23");
+            stage.press(VK_ESCAPE);
+        }
+        // Both in the same frame, after which there is nothing to wait for.
+        stage.state.input.text.push('1');
+        stage.press(VK_1);
+        stage.write("1");
+        assert_eq!(written(&stage), "1");
+        stage.press(VK_ESCAPE);
+
+        // Neither of these writes anything, so the first digit is meant.
+        for key in ["Ctrl+G", "F9", ""] {
+            stage.player.adopt(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state), &chosen(key));
+            match key {
+                "Ctrl+G" => stage.press_ctrl(VK_G),
+                "F9" => {
+                    stage.press(VK_F9);
+                    // Whoever writes a digit presses its key first.
+                    stage.press(VK_1);
+                }
+                _ => {
+                    send(&mut stage, command::GO_TIME);
+                    stage.frame();
+                }
+            }
+            stage.write("1");
+            assert_eq!(written(&stage), "1", "{key}");
+            stage.press(VK_ESCAPE);
+        }
+        drop(stage);
+        end();
+    }
     #[test]
     fn a_film_can_be_watched_picture_by_picture() {
         if !ready() {
@@ -4993,6 +5109,31 @@ mod tests {
         end();
     }
 
+    #[test]
+    fn a_film_is_cropped_in_all_of_the_window() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("film-crop-facts");
+        let mut stage = Stage::new(Films::around(&dir.write("1.mp4", TINY)).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(is_playing);
+        stage.player.info.level = factsview::Level::Full;
+        (0..60).for_each(|_| stage.frame());
+        assert_eq!(stage.state.aside, 300.0);
+        send(&mut stage, command::CROP);
+        for _ in 0..20 {
+            stage.frame();
+            assert!(stage.player.is_cropping() && stage.state.aside == 0.0, "{}", stage.state.aside);
+        }
+        // The wheel over there is not meant for what cannot be seen, and the column comes back as it was.
+        assert_eq!(stage.player.info.level, factsview::Level::Full);
+        stage.press(VK_ESCAPE);
+        stage.frame();
+        assert!(!stage.player.is_cropping() && stage.left.is_none());
+        assert_eq!((stage.player.info.level, stage.state.aside), (factsview::Level::Full, 300.0));
+        drop(stage);
+        end();
+    }
     /// Windows shows a film of a phone upright, just as ffmpeg makes it: what somebody chooses here is what they get.
     #[test]
     fn films_that_lie_on_their_side_are_cropped_as_they_are_seen() {
@@ -5541,6 +5682,52 @@ mod tests {
         end();
     }
 
+    /// Without the keys that go from one to the next, the menu is the only way to them, and the window of a song is low.
+    #[test]
+    fn the_last_track_can_be_reached_in_a_low_window() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("five-tracks");
+        let tool = ffmpeg::find(None);
+        let plain = dir.write("other/노래.wav", tone(3));
+        std::fs::create_dir(dir.0.join("노래")).unwrap();
+        let how = ["-map", "0:a", "-map", "0:a", "-map", "0:a", "-map", "0:a", "-map", "0:a", "-c:a", "aac"];
+        let song = match &tool {
+            Some(tool) => made_with(tool, &plain, &how, &dir.0.join("노래/노래.m4a")).unwrap(),
+            None => dir.write("노래/노래.wav", tone(3)),
+        };
+        for language in ["", ".ko", ".en", ".ja", ".zh"] {
+            dir.write(&format!("노래/노래{language}.srt"), "1\n00:00:00,000 --> 00:00:03,000\n가사\n");
+        }
+        let config = Config { shortcuts: "player.audio-track=None;player.subtitle-next=None".into(), ..quiet() };
+        for style in [&crate::style::UiStyle::DEFAULT, &crate::style::UiStyle::CLASSIC] {
+            let mut stage = Stage::sized((480.0, 156.0), Films::around(&song).unwrap().0, 0, &config, no_tools());
+            stage.state.style = style;
+            stage.until(|p| is_playing(p) && p.playback.is_studied() && p.captions.choices().len() == 5);
+            assert!(stage.player.is_song());
+            stage.press(VK_SPACE);
+            let choose = |stage: &mut Stage, row: usize, child: usize| {
+                (stage.state.input.mouse, stage.state.input.right) = ((60.0, 80.0), true);
+                stage.frame();
+                let keys = [vec![VK_DOWN; row + 1], vec![VK_RIGHT], vec![VK_DOWN; child], vec![VK_RETURN]].concat();
+                keys.into_iter().for_each(|key| stage.press(key));
+                assert!(stage.player.menu.is_none());
+            };
+            let menu = menu_of(&mut stage);
+            let tracks = |first: u32| (first..first + 5).collect::<Vec<_>>();
+            assert_eq!(menu.rows_of(command::CAPTIONS)[1..6], tracks(command::TRACK));
+            // Below the one that shows them at all.
+            choose(&mut stage, 1, 5);
+            assert!(stage.player.captions.choices()[4].is_chosen);
+            if tool.is_some() {
+                assert_eq!(menu.rows_of(command::SOUNDS), tracks(command::SOUND));
+                choose(&mut stage, 2, 4);
+                assert_eq!(stage.player.playback.sound(), Some(4));
+            }
+        }
+        end();
+    }
     #[test]
     fn tab_shows_what_is_known_about_a_film() {
         if !ready() {
@@ -5843,6 +6030,59 @@ mod tests {
         end();
     }
 
+    /// The first one may take its time, and comes into the clipboard before anything else is even looked at.
+    #[test]
+    fn one_picture_is_captured_after_the_other() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("captured-twice");
+        let film = dir.write("영화.mp4", TINY);
+        let (sender, receiver) = channel::<()>();
+        let receiver = Mutex::new(receiver);
+        let copied = Arc::<Mutex<Vec<String>>>::default();
+        let own = copied.clone();
+        let copy = move |_: Option<isize>, _: &[u8], name: &str| {
+            let _ = receiver.lock().unwrap().recv();
+            own.lock().unwrap().push(name.to_string());
+            Ok(())
+        };
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), Tools { copy: Arc::new(copy), ..no_tools() });
+        stage.until(is_playing);
+        stage.press(VK_SPACE);
+        let go = |stage: &mut Stage, time: f64| {
+            stage.player.playback.seek(time);
+            stage.until(|p| !p.playback.is_waiting() && p.playback.wakes_in().is_none());
+        };
+        go(&mut stage, 1.5);
+        send(&mut stage, command::COPY);
+        assert!(stage.player.keeping.is_some());
+        go(&mut stage, 0.5);
+        for command in [command::COPY, command::SAVE, command::KEEP] {
+            stage.player.toast = Toast::default();
+            send(&mut stage, command);
+            assert_eq!(stage.toast(), "이전 화면을 처리하는 중입니다");
+            assert!(stage.player.keeping.is_some() && stage.state.later.is_empty() && copied.lock().unwrap().is_empty());
+        }
+        sender.send(()).unwrap();
+        // It is still the first one that somebody hears of.
+        stage.until(|p| p.keeping.is_none());
+        assert_eq!((stage.toast(), copied.lock().unwrap().as_slice()), ("현재 화면을 복사했습니다", &["영화 00-00-01.png".to_string()][..]));
+
+        // Whoever cancels the dialog can go on at once.
+        send(&mut stage, command::SAVE);
+        assert!(stage.player.keeping.is_some());
+        for action in std::mem::take(&mut stage.state.later) {
+            action(Default::default());
+        }
+        stage.until(|p| p.keeping.is_none());
+        sender.send(()).unwrap();
+        send(&mut stage, command::COPY);
+        stage.until(|p| p.keeping.is_none());
+        assert_eq!(copied.lock().unwrap().as_slice(), ["영화 00-00-01.png", "영화 00-00-00.png"]);
+        drop(stage);
+        end();
+    }
     #[test]
     fn there_is_nothing_to_capture_in_a_song() {
         if !ready() || !media::has_speakers() {
