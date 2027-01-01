@@ -25,6 +25,7 @@ use crate::ffmpeg::{self, Input, Inquiry, Worker, FILMS};
 use crate::filminfo::{self, Kind, Movie, Track};
 #[cfg(test)]
 use crate::gfx::Pixels;
+use crate::gifjoin::join_gifs;
 use crate::imageinfo::Found;
 use crate::loopback::Server;
 use crate::session::{Session, WindowSession};
@@ -1629,7 +1630,7 @@ impl<'a> Plan<'a> {
     /// How many ffmpegs may work at the same time. Each of them keeps some pictures of the original and some of its own.
     fn helpers(&self, processors: usize, free: u64) -> usize {
         const MOST: usize = 8;
-        /// Each piece of a GIF begins with a whole picture, which takes up room. Only the best colors are so slow that it is worth more.
+        /// More than these do not make it any faster. Only the best colors are so slow that it is worth more.
         const MOST_OF_GIF: usize = 4;
         let most = if self.options.preset == Preset::Gif && self.options.quality != Quality::Best { MOST_OF_GIF } else { MOST };
         let (width, height) = self.info.size.unwrap_or((3840, 2160));
@@ -1956,52 +1957,7 @@ fn is_different() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-/// Puts GIF files behind each other that have the same size and the same colors. Returns how many pictures there are.
-fn join_gifs(paths: &[PathBuf], target: &mut File) -> io::Result<usize> {
-    let (mut head, mut count) = (Vec::new(), 0);
-    for path in paths {
-        let file = std::fs::read(path)?;
-        let byte = |at: usize| file.get(at).map(|b| *b as usize).ok_or_else(is_different);
-        let colors = |flags: usize| if flags & 0x80 == 0 { 0 } else { 3 * (2 << (flags & 7)) };
-        // Behind all the small pieces with their lengths in front of them.
-        let behind = |mut at: usize| loop {
-            match byte(at)? {
-                0 => return io::Result::Ok(at + 1),
-                length => at += 1 + length,
-            }
-        };
-        let start = 13 + colors(byte(10)?);
-        let own = file.get(..start).filter(|own| own.starts_with(b"GIF8")).ok_or_else(is_different)?;
-        let mut at = start;
-        // How often it is shown, which only the first one has to say.
-        while byte(at)? == 0x21 && byte(at + 1)? != 0xF9 {
-            at = behind(at + 2)?;
-        }
-        if head.is_empty() {
-            head = own.to_vec();
-            target.write_all(&file[..at])?;
-        } else if head != own {
-            return Err(is_different());
-        }
-        let first = at;
-        loop {
-            at = match byte(at)? {
-                0x21 => behind(at + 2)?,
-                0x2C => {
-                    count += 1;
-                    behind(at + 11 + colors(byte(at + 9)?))?
-                }
-                0x3B => break,
-                _ => return Err(is_different()),
-            };
-        }
-        target.write_all(&file[first..at])?;
-    }
-    target.write_all(&[0x3B])?;
-    Ok(count)
-}
-
-/// The same for WebP files with moving pictures, in which each picture is complete.
+/// The same as [`join_gifs`] for WebP files with moving pictures, in which each picture is complete.
 fn join_webps(paths: &[PathBuf], target: &mut File) -> io::Result<usize> {
     let (mut head, mut count, mut size) = (Vec::new(), 0, 4u64);
     target.write_all(b"RIFF\0\0\0\0WEBP")?;
@@ -2375,7 +2331,7 @@ impl Work<'_> {
     }
 
     /// Neither the filter that gives a GIF its colors nor the encoder for WebP uses more than one processor. So several ffmpegs make a piece each,
-    /// and then these are put behind each other as they are.
+    /// and then these are put behind each other without packing them once more.
     fn in_pieces(&self, way: Way, pieces: &[Piece], palette: &[u8], clock: &mut Clock, on_progress: &mut dyn FnMut(EncodeProgress)) -> std::result::Result<(), Trouble> {
         let session = Session::new().map_err(|e| Error::io(tr("임시 폴더를 만들지", "create a temporary folder"), &crate::portable::temp(), &e))?;
         let paths: Vec<PathBuf> = (0..pieces.len()).map(|at| session.root.join(format!("{at}.tmp"))).collect();

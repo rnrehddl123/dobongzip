@@ -38,6 +38,7 @@ mod ffmpeg;
 mod flip;
 mod forms;
 mod gfx;
+mod gifjoin;
 mod home;
 mod icons;
 mod imageinfo;
