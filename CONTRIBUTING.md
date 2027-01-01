@@ -31,7 +31,7 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
   - 전자책: `epub.rs`, `markup.rs`, `styles.rs`가 읽고, `typeset.rs`, `pages.rs`, `printer.rs`가 조판하고, `reader.rs`가 보여 줍니다. TXT는 `novel.rs`, PDF는 `pdf.rs`입니다.
   - 동영상: `player.rs`(화면), `playback.rs`(재생 방법 고르기), `media.rs`(Media Foundation), `ffmpeg.rs`, `subtitle.rs`
   - 사진과 동영상의 정보(Tab): `facts.rs`가 모으고 `factsview.rs`가 보여 줍니다. 사진은 `imageinfo.rs`, `exif.rs`, `recipe.rs`(AI로 만든 그림의 설정)가, 동영상은 `filminfo.rs`가 읽습니다.
-  - 폴더의 파일을 다른 형식으로 바꾸기: `convertform.rs`(창), `convert.rs`(변환. 지금은 사진만)
+  - 다른 형식으로 바꾸기와 자르기·이어 붙이기: `convertform.rs`·`convert.rs`(사진), `crop.rs`(사진 자르기), `mediaform.rs`·`encode.rs`(동영상·음악·움짤), `concatform.rs`·`concat.rs`(동영상 이어 붙이기)
   - 작업, 설정, 설치: `job.rs`, `config.rs`, `settings.rs`, `setup.rs`, `update.rs`
   - 포터블 모드: `portable.rs`. exe 옆에 `DobongZip.ini`가 있으면 `registry.rs`가 레지스트리 대신 그 파일을 읽고 씁니다. 파일을 새로 두는 곳이 생기면 `portable::data()`나 `portable::temp()`를 씁니다.
 
