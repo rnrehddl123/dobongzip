@@ -1152,7 +1152,8 @@ impl Canvas {
     pub fn read_pixels(&self) -> Result<Pixels> {
         let Surface::Offscreen(bitmap) = &self.surface else { return Err(E_FAIL.into()) };
         let size = unsafe { bitmap.GetPixelSize() };
-        let mut data = Vec::with_capacity(size.width as usize * 4 * size.height as usize);
+        // First of all, because without enough memory for it the rest is of no use.
+        let mut data = room_for(size.width, size.height)?;
         read_rows(&self.dc, bitmap, self.scale, |row| data.extend_from_slice(row))?;
         Ok(Pixels { width: size.width, height: size.height, data })
     }
@@ -1841,6 +1842,24 @@ pub fn draw_svg(svg: &[u8], width: u32, height: u32) -> Result<Pixels> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// As if there was no memory left for anything that [`Canvas::read_pixels`] brings back on this very thread.
+    pub static NO_ROOM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Empty, with room for all pixels of a picture. `Vec::with_capacity` would end the program if there is not enough memory.
+fn room_for(width: u32, height: u32) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    if NO_ROOM.get() {
+        return Err(E_OUTOFMEMORY.into());
+    }
+    let count = (width as usize).checked_mul(4).and_then(|row| row.checked_mul(height as usize)).ok_or(E_OUTOFMEMORY)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    Ok(data)
+}
+
 /// Brings the rows of a picture back from the graphics card, from top to bottom.
 fn read_rows(dc: &ID2D1DeviceContext, bitmap: &ID2D1Bitmap1, scale: f32, mut take: impl FnMut(&[u8])) -> Result<()> {
     unsafe {
@@ -2028,6 +2047,16 @@ unsafe fn write_flat_frame(encoder: &IWICBitmapEncoder, pixels: &Pixels, quality
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_that_has_no_room_is_an_error() {
+        let data = room_for(1921, 1081).unwrap();
+        assert!(data.is_empty() && data.capacity() >= 1921 * 1081 * 4);
+        // More bytes than can be counted, and more than any computer has.
+        for (width, height) in [(u32::MAX, u32::MAX), (u32::MAX, 1 << 20)] {
+            assert_eq!(room_for(width, height).unwrap_err().code(), E_OUTOFMEMORY, "{width}x{height}");
+        }
+    }
 
     /// A font that is part of every Windows. It knows no Korean.
     pub fn consolas() -> Arc<Vec<u8>> {

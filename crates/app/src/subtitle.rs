@@ -627,6 +627,8 @@ pub fn written_on(picture: Pixels, text: &str, percent: u32, backdrop: bool) -> 
     c.image_part(&image, whole, 1.0, true);
     draw(&c, whole, 0.0, text, percent, backdrop);
     c.end(false)?;
+    // Everything is drawn, and what comes back needs its room twice: once on the graphics card, and once here.
+    drop(image);
     let written = c.read_pixels()?;
     if (written.width, written.height) == (width, height) { Ok(written) } else { Err(E_FAIL.into()) }
 }
@@ -937,6 +939,22 @@ Dialogue: 0,0:00:06.00,0:00:07.00,Sign,,0,0,0,,{\an5\p2}m 0 0 l 1 1
                 assert!(written.data.as_chunks::<4>().0.contains(&[255; 4]), "white letters");
             }
         }
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn a_picture_without_room_for_its_subtitles_is_an_error() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        let picture = gray(640, 360);
+        let write = |text: &str| written_on(picture.clone(), text, 100, true);
+        let before = write("자막").unwrap();
+        crate::gfx::NO_ROOM.set(true);
+        assert_eq!(write("자막").err().map(|e| e.code()), Some(E_OUTOFMEMORY));
+        // Nothing has to be brought back without a text.
+        assert!(write("").unwrap().data == picture.data);
+        crate::gfx::NO_ROOM.set(false);
+        // The next one is as good as ever.
+        assert!(write("자막").unwrap().data == before.data);
         crate::gfx::shutdown();
     }
 

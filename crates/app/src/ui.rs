@@ -948,6 +948,16 @@ impl<'a> Ui<'a> {
         scroll.value += by;
     }
 
+    /// Back to the top, for a list that is new.
+    fn reset_scroll(&mut self, id: Id) {
+        self.s.scrolls.remove(&id);
+    }
+
+    /// Whether the content is still on its way to where it was scrolled.
+    fn is_gliding(&self, id: Id) -> bool {
+        self.s.scrolls.get(&id).is_some_and(|scroll| scroll.value != scroll.target)
+    }
+
     pub fn scroll_offset(&self, key: impl Hash) -> f32 {
         self.s.scrolls.get(&id(key)).map_or(0.0, |s| s.target)
     }
@@ -1316,16 +1326,46 @@ impl Placed {
         self.card.inset(Shape::PAD)
     }
 
-    fn row(&self, items: &[MenuItem], at: usize) -> Rect {
+    /// Where an item is that begins so far below the first one.
+    fn row_from(&self, top: f32, item: &MenuItem) -> Rect {
         let view = self.view();
         let w = view.w - if self.shape.is_cut { Shape::BAR } else { 0.0 };
-        Rect::new(view.x, view.y + self.shape.top_of(items, at) - self.offset, w, self.shape.height_of(&items[at]))
+        Rect::new(view.x, view.y + top - self.offset, w, self.shape.height_of(item))
+    }
+
+    fn row(&self, items: &[MenuItem], at: usize) -> Rect {
+        self.row_from(self.shape.top_of(items, at), &items[at])
+    }
+
+    /// All of them from top to bottom. Whoever needs more than one takes them from here, because there may be hundreds.
+    fn rows<'i>(&self, items: &'i [MenuItem]) -> impl Iterator<Item = (usize, &'i MenuItem, Rect)> {
+        let (place, mut top) = (*self, 0.0);
+        items.iter().enumerate().map(move |(at, item)| {
+            let row = place.row_from(top, item);
+            top += row.h;
+            (at, item, row)
+        })
     }
 
     /// The item under the mouse, if something can be done with it.
     fn item_at(&self, items: &[MenuItem], mouse: (f32, f32)) -> Option<usize> {
         let is_there = self.view().contains(mouse);
-        (0..items.len()).find(|at| is_there && items[*at].enabled && self.row(items, *at).contains(mouse))
+        self.rows(items).find(|(_, item, row)| is_there && item.enabled && row.contains(mouse)).map(|(at, ..)| at)
+    }
+
+    /// Where in its row the name of an item stands, its hint, and the sign of one that leads on. None of them lies on another one. If there
+    /// is not enough room, the hint gets what the name leaves, but may always have half of it.
+    fn parts(&self, c: &Canvas, item: &MenuItem, row: Rect) -> (Rect, Rect, Rect) {
+        const GAP: f32 = 12.0;
+        let mut label = Rect::new(row.x + self.shape.label_x - 5.0, row.y, (row.w - self.shape.label_x - 6.0).max(0.0), row.h);
+        let sign = if item.leads_on() { label.cut_right(10.0, Shape::SIGN - 10.0) } else { Rect { x: label.right(), w: 0.0, ..label } };
+        if item.hint.is_empty() {
+            return (label, Rect { x: label.right(), w: 0.0, ..label }, sign);
+        }
+        let left = label.w - GAP - c.text_width(&item.label, BODY).ceil();
+        let hint = c.text_width(&item.hint, SMALL).ceil().min(left.max((label.w - GAP) / 2.0)).max(0.0);
+        let hint = label.cut_right(hint, GAP);
+        (label, hint, sign)
     }
 }
 
@@ -1403,6 +1443,8 @@ pub struct Menu {
     waiting: Option<(usize, f64)>,
     /// Where the mouse was the last time on the item whose submenu is open.
     left_at: Option<(f32, f32)>,
+    /// The wheel moves the items of the menu itself along under the mouse.
+    is_turned: bool,
 }
 
 pub enum MenuResult {
@@ -1457,6 +1499,7 @@ impl Menu {
             sub: None,
             waiting: None,
             left_at: None,
+            is_turned: false,
         }
     }
 
@@ -1469,6 +1512,8 @@ impl Menu {
         (self.current, self.waiting) = (Some(of), None);
         if self.sub.as_ref().is_none_or(|sub| sub.of != of) {
             ui.reset_motion(self.sub_key(of));
+            // It may have been here before, and was left further down.
+            ui.reset_scroll(self.sub_key(of));
             self.left_at = (!by_key).then_some(ui.s.input.mouse);
             self.sub = Some(Sub { of, current: None, has_keys: false, since: ui.s.time, card: Rect::default(), is_left: false });
             ui.s.animating = true;
@@ -1476,6 +1521,8 @@ impl Menu {
         if let Some(sub) = self.sub.as_mut().filter(|_| by_key) {
             sub.has_keys = true;
             sub.current = sub.current.or(step(&self.items[of].children, None, true));
+            let current = sub.current;
+            Menu::reveal(ui, self.sub_key(of), &self.items[of].children, 0.0, current);
         }
     }
 
@@ -1497,6 +1544,8 @@ impl Menu {
 
     #[inline(never)]
     fn heed_keys(&mut self, ui: &mut Ui) -> Option<MenuResult> {
+        // From here on the keyboard decides, and not what goes by under the mouse.
+        self.is_turned &= ui.s.input.keys.is_empty();
         if ui.key(VK_ESCAPE) && !self.close_sub(ui) {
             return Some(MenuResult::Closed);
         }
@@ -1623,12 +1672,24 @@ impl Menu {
         // The wheel belongs to the card that lies on top.
         let is_beside = self.sub.as_ref().is_some_and(|sub| sub.card.contains(mouse));
         let wheel = if is_beside { std::mem::take(&mut ui.s.input.wheel) } else { 0.0 };
+        let turned = ui.s.input.wheel != 0.0;
         let (main, down) = self.place(ui);
+        // The menu has taken it. As long as its items are on their way, others come under a mouse that lies still.
+        let is_turned = self.is_turned || turned && ui.s.input.wheel == 0.0;
+        self.is_turned = is_turned && ui.is_gliding(self.key);
         ui.s.input.wheel += wheel;
         let mut beside = self.place_sub(ui, &main);
 
         let is_pulled = [Some(self.key), self.sub.as_ref().map(|sub| self.sub_key(sub.of))].into_iter().flatten().any(|key| ui.s.captured == Some(key ^ 0x5C));
         let (is_let_go, is_blocked) = (ui.s.input.is_let_go() && !is_pulled, ui.is_blocked());
+        if is_turned || is_pulled {
+            // Whatever the mouse was waiting for has moved away.
+            self.waiting = None;
+        }
+        if is_turned {
+            // It lies still, and is not on its way to a submenu.
+            self.left_at = None;
+        }
         let before = self.sub.as_ref().map(|sub| sub.of);
         if let Some((sub, place)) = self.sub.as_mut().zip(beside.as_ref()).filter(|(_, place)| place.card.contains(mouse)) {
             let items = &self.items[sub.of].children;
@@ -1643,7 +1704,7 @@ impl Menu {
             }
         } else if main.card.contains(mouse) {
             let at = main.item_at(&self.items, mouse);
-            if let Some(at) = at.filter(|_| has_moved && !is_blocked) {
+            if let Some(at) = at.filter(|_| (has_moved || is_turned) && !is_blocked) {
                 self.point_at(ui, at);
             }
             if let Some(at) = at.filter(|_| is_let_go) {
@@ -1691,8 +1752,11 @@ impl Menu {
                 if shape.is_cut {
                     ui.push_clip(place.view());
                 }
-                for (i, item) in items.iter().enumerate() {
-                    let row = place.row(items, i);
+                let view = place.view();
+                for (i, item, row) in place.rows(items) {
+                    if shape.is_cut && (row.bottom() <= view.y || row.y >= view.bottom()) {
+                        continue;
+                    }
                     if item.is_line() {
                         if row.h > 0.0 {
                             c.fill(Rect::new(row.x + 8.0, row.cy(), row.w - 16.0, 1.0), 0.0, t.line);
@@ -1709,12 +1773,12 @@ impl Menu {
                         let tone = if item.checked { t.accent } else { color };
                         c.icon(Rect::new(row.x + 8.0, row.y, 18.0, row.h), glyph, 14.0, tone);
                     }
-                    let mut label = Rect::new(row.x + shape.label_x - 5.0, row.y, row.w - shape.label_x - 6.0, row.h);
+                    let (label, hint, sign) = place.parts(c, item, row);
                     if item.leads_on() {
-                        c.icon(label.cut_right(10.0, Shape::SIGN - 10.0), icon::CHEVRON, 9.0, if current == Some(i) { t.text } else { t.dim });
+                        c.icon(sign, icon::CHEVRON, 9.0, if current == Some(i) { t.text } else { t.dim });
                     }
                     c.text(label, &item.label, BODY, Align::Left, color);
-                    c.text(label, &item.hint, SMALL, Align::Right, t.faint);
+                    c.text(hint, &item.hint, SMALL, Align::Right, t.faint);
                 }
                 if shape.is_cut {
                     ui.pop_clip();
@@ -2309,6 +2373,120 @@ mod tests {
         crate::gfx::shutdown();
     }
 
+    /// In the window of a song, at the left edge and at the right one, where submenus come out to the left.
+    const LOW: [((f32, f32), bool); 2] = [((10.0, 10.0), false), ((470.0, 10.0), true)];
+
+    /// Whoever leaves a submenu at its end and comes back must not choose what nobody can see.
+    #[test]
+    fn a_submenu_begins_at_its_top_whenever_it_is_opened() {
+        for style in [&UiStyle::DEFAULT, &UiStyle::CLASSIC] {
+            for (at, is_left) in LOW {
+                let children = (10..22).map(|id| MenuItem::new(id, None, "항목")).collect();
+                let mut desk = Desk::with((480.0, 156.0), at, style, vec![MenuItem::submenu(1, None, "자막", children), MenuItem::new(2, None, "다른 것")]);
+                let settle = |desk: &mut Desk| (0..60).for_each(|_| desk.wait(0.0));
+                let is_seen = |desk: &mut Desk, at: usize| {
+                    let place = desk.cards().1.unwrap();
+                    let row = place.row(&desk.menu.items[0].children, at);
+                    assert!(place.is_left == is_left && place.shape.is_cut, "{place:?}");
+                    row.y >= place.view().y - 0.5 && row.bottom() <= place.view().bottom() + 0.5
+                };
+                for key in [VK_DOWN, VK_RIGHT, VK_UP] {
+                    assert_eq!(desk.press(key), None);
+                }
+                settle(&mut desk);
+                assert!(desk.now() == (Some(0), Some(0), Some(11)) && is_seen(&mut desk, 11) && !is_seen(&mut desk, 0));
+                assert_eq!((desk.press(VK_LEFT), desk.press(VK_RIGHT)), (None, None));
+                // At once, and not only after it has come back from there.
+                assert!(desk.now() == (Some(0), Some(0), Some(0)) && is_seen(&mut desk, 0) && !is_seen(&mut desk, 11));
+                assert_eq!(desk.press(VK_RETURN), Some(10));
+            }
+        }
+        crate::gfx::shutdown();
+    }
+
+    /// The items move, and not the mouse.
+    #[test]
+    fn the_wheel_brings_other_items_under_a_mouse_that_waits() {
+        for style in [&UiStyle::DEFAULT, &UiStyle::CLASSIC] {
+            for (at, _) in LOW {
+                let items = (0..20).map(|id| MenuItem::submenu(id, None, "항목", vec![MenuItem::new(100 + id, None, "하위")])).collect();
+                let mut desk = Desk::with((480.0, 156.0), at, style, items);
+                let under = |desk: &mut Desk| {
+                    let main = desk.cards().0;
+                    main.item_at(&desk.menu.items, desk.state.input.mouse)
+                };
+                let second = desk.spot(1);
+                desk.move_to(second);
+                assert!(desk.now() == (Some(1), None, None) && desk.menu.waiting.is_some_and(|(at, _)| at == 1));
+                // Once while it waits for the first submenu, and back again while another one is open.
+                let mut last = 1;
+                for wheel in [1.0, -0.5] {
+                    desk.state.input.wheel = wheel;
+                    for _ in 0..90 {
+                        desk.wait(0.0);
+                        let now = desk.now();
+                        assert!(now.1 != Some(last) && now.1.is_none_or(|of| Some(of) == now.0), "{now:?}");
+                    }
+                    let now = under(&mut desk);
+                    assert!(now.is_some() && now != Some(last));
+                    assert_eq!(desk.now(), (now, now, None));
+                    last = now.unwrap();
+                }
+                // The keyboard moves them as well, and then the mouse does not matter.
+                for _ in 0..15 {
+                    desk.press(VK_DOWN);
+                }
+                (0..60).for_each(|_| desk.wait(0.0));
+                assert_eq!(desk.now(), (Some((last + 15) % 20), None, None));
+            }
+        }
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn names_and_hints_never_lie_on_each_other() {
+        let (name, detail) = ("아주 긴 이름을 가진 자막이라서 자리가 모자랍니다 정말로", "Movie.2024.1080p.Korean.srt");
+        let items = || {
+            let mut all: Vec<MenuItem> = (10..20).map(|id| MenuItem::new(id, None, name).hint(detail).checked(id == 12)).collect();
+            all.push(MenuItem::new(20, None, "짧게").hint("Ctrl+G"));
+            all.push(MenuItem::new(21, None, "짧게").hint(&detail.repeat(4)));
+            all.push(MenuItem::new(22, None, name.repeat(4)).hint("Ctrl+Shift+Alt+PageDown"));
+            all.push(MenuItem::new(23, None, name));
+            all
+        };
+        for style in [&UiStyle::DEFAULT, &UiStyle::CLASSIC] {
+            for size in [(480.0, 156.0), (380.0, 148.0), (300.0, 200.0)] {
+                for (x, is_left) in [(10.0, false), (size.0 - 10.0, true)] {
+                    let mut all = items();
+                    all.insert(0, MenuItem::submenu(1, None, name, items()).hint(detail));
+                    let mut desk = Desk::with(size, (x, 10.0), style, all);
+                    desk.press(VK_DOWN);
+                    desk.press(VK_RIGHT);
+                    let (main, sub) = desk.cards();
+                    let sub = sub.unwrap();
+                    assert!(main.shape.is_cut && sub.shape.is_cut);
+                    for (place, items) in [(main, &desk.menu.items), (sub, &desk.menu.items[0].children)] {
+                        for (at, item, row) in place.rows(items) {
+                            assert_eq!(row, place.row(items, at));
+                            let (label, hint, sign) = place.parts(&desk.c, item, row);
+                            let about = format!("{size:?} {is_left} {at}: {label:?} {hint:?} {sign:?}");
+                            let wide = [desk.c.text_width(&item.label, BODY), desk.c.text_width(&item.hint, SMALL)];
+                            assert!(label.x >= row.x && label.w >= wide[0].min(30.0) && hint.right() <= sign.x + 0.01 && sign.right() <= row.right(), "{about}");
+                            if item.hint.is_empty() {
+                                assert!(hint.w == 0.0, "{about}");
+                                continue;
+                            }
+                            assert!(hint.w >= wide[1].min(30.0) && label.right() + 11.9 <= hint.x, "{about}");
+                            // Nothing is cut off as long as both have room, and the name is not if the hint could make more of it.
+                            assert!(label.w >= wide[0] || hint.w <= (label.w + hint.w) / 2.0 + 0.01, "{about}");
+                            assert!(hint.w >= wide[1] || label.w <= wide[0].ceil().max(hint.w) + 0.01, "{about}");
+                        }
+                    }
+                }
+            }
+        }
+        crate::gfx::shutdown();
+    }
     #[test]
     fn what_leads_on_has_a_sign_and_room_for_it() {
         let c = Canvas::offscreen(900.0, 600.0, 1.0).unwrap();
