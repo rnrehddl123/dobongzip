@@ -20,13 +20,13 @@ use dz_engine::streams::{lock, open_shared, Files, ReadAt};
 use dz_engine::{names, trf, util, ArchiveInfo, Control, Error, Result};
 
 use crate::config::Config;
-use crate::containers::{boxes, bytes};
+use crate::containers::{boxes, bytes, unevenness};
 use crate::crop::CropRect;
 use crate::ffmpeg::{self, Input, Inquiry, Worker, FILMS};
 use crate::filminfo::{self, Kind, Movie, Track};
 #[cfg(test)]
 use crate::gfx::Pixels;
-use crate::gifjoin::{copy, join_gifs, proceed, BLOCK};
+use crate::gifjoin::{copy, join_gifs, proceed, skip, BLOCK};
 use crate::imageinfo::Found;
 use crate::loopback::Server;
 use crate::session::{Session, WindowSession};
@@ -1788,12 +1788,18 @@ fn bits(numbers: impl Iterator<Item = usize>) -> u64 {
 type Place = (u64, u64);
 
 impl Made {
-    /// `None` if it is damaged, or if there is nothing in it.
+    /// The same as [`Made::of`] if nobody cancels it.
+    #[cfg(test)]
     fn read(path: &Path, preset: Preset) -> Option<Made> {
+        Made::of(path, preset, &Control::default())
+    }
+
+    /// `None` if it is damaged, if there is nothing in it, or if somebody has cancelled it.
+    fn of(path: &Path, preset: Preset, control: &Control) -> Option<Made> {
         let file = File::open(path).ok()?;
         let only = |seconds: f64| Some(Part { begins: 0.0, seconds });
         if preset == Preset::Gif {
-            return Some(Made { pictures: only(gif_seconds(&mut BufReader::new(file)).ok()??), ..Default::default() });
+            return Some(Made { pictures: only(gif_seconds(&mut BufReader::with_capacity(BLOCK, file), control).ok()??), ..Default::default() });
         }
         let source = Held::of(file).ok()?;
         Some(match preset {
@@ -1845,7 +1851,8 @@ fn runs_of(source: &dyn Source, track: Place) -> Option<Vec<(u64, u64)>> {
     Some(runs[..count].get(8..)?.as_chunks::<8>().0.iter().map(|run| (number(run, 0), number(run, 4))).collect())
 }
 
-/// Whether all pictures of an MP4 file are there for the same time. `None` if it does not say so, also because it comes in pieces.
+/// Whether all pictures of an MP4 file are there for the same time. `None` if it does not say so, also because it comes in pieces, or if not
+/// everything could be read that it says about them.
 fn has_steady_pictures(source: &dyn Source) -> Option<bool> {
     /// Times are often rounded to milliseconds, and are 33 and 34 of them in turn then.
     const ROUNDED: f64 = 0.00101;
@@ -1860,12 +1867,8 @@ fn has_steady_pictures(source: &dyn Source) -> Option<bool> {
         true
     });
     let film = film.filter(|_| !is_in_pieces)?;
-    let (ticks, mut runs) = (ticks_of(source, inner(source, film, &[b"mdia", b"mdhd"])?)?, runs_of(source, film)?);
-    // Nothing comes after the last one, so its time says nothing.
-    let last = runs.iter().rposition(|(count, _)| *count > 0)?;
-    runs[last].0 -= 1;
-    let times = || runs.iter().filter(|(count, _)| *count > 0).map(|(_, each)| *each);
-    Some((times().max()? - times().min()?) as f64 / ticks <= ROUNDED)
+    let clock = ticks_of(source, inner(source, moov, &[b"mvhd"])?)? as u32;
+    Some(unevenness(source, film, clock)? <= ROUNDED)
 }
 
 /// Goes by the samples of each track and not by what the header says about the whole.
@@ -1969,19 +1972,10 @@ fn opus_seconds(source: &dyn Source) -> Option<f64> {
 }
 
 /// `None` if there is not a single picture in it.
-fn gif_seconds(file: &mut BufReader<File>) -> io::Result<Option<f64>> {
-    fn take<const N: usize>(file: &mut BufReader<File>) -> io::Result<[u8; N]> {
+fn gif_seconds(file: &mut BufReader<impl Read + Seek>, control: &Control) -> io::Result<Option<f64>> {
+    fn take<const N: usize>(file: &mut impl Read) -> io::Result<[u8; N]> {
         let mut data = [0; N];
         file.read_exact(&mut data).map(|()| data)
-    }
-    /// What comes in small pieces with their lengths in front of them.
-    fn skip(file: &mut BufReader<File>) -> io::Result<()> {
-        loop {
-            match take::<1>(file)? {
-                [0] => return Ok(()),
-                [length] => file.seek_relative(length as i64)?,
-            }
-        }
     }
     // Sizes of lists of colors are powers of two.
     let colors = |flags: u8| if flags & 0x80 == 0 { 0 } else { 3 * (2 << (flags & 7)) };
@@ -1992,6 +1986,7 @@ fn gif_seconds(file: &mut BufReader<File>) -> io::Result<Option<f64>> {
     file.seek_relative(colors(head[10]))?;
     let (mut pictures, mut seconds) = (0, 0.0);
     loop {
+        proceed(control)?;
         match take::<1>(file)? {
             [0x21] => {
                 if take::<1>(file)? == [0xF9] {
@@ -2000,12 +1995,12 @@ fn gif_seconds(file: &mut BufReader<File>) -> io::Result<Option<f64>> {
                     let time = u16::from_le_bytes([low, high]);
                     seconds += if time < 2 { 0.1 } else { time as f64 / 100.0 };
                 }
-                skip(file)?;
+                skip(file, control)?;
             }
             [0x2C] => {
                 let about: [u8; 9] = take(file)?;
                 file.seek_relative(colors(about[8]) + 1)?;
-                skip(file)?;
+                skip(file, control)?;
                 pictures += 1;
             }
             [0x3B] => return Ok((pictures > 0).then_some(seconds)),
@@ -2021,13 +2016,38 @@ fn is_different() -> io::Error {
 /// What a WebP file says about its size does not get larger than that, and nobody reads one that says so.
 const MOST_OF_WEBP: u32 = u32::MAX - 9;
 
+fn most_of_webp() -> u32 {
+    #[cfg(test)]
+    if let Some(most) = tests::MOST.get() {
+        return most;
+    }
+    MOST_OF_WEBP
+}
+
+/// It would be as large if a single ffmpeg made it.
+fn webp_too_large() -> Error {
+    Error::Other(tr("결과 WebP 파일이 최대 크기(4GB)를 넘습니다. 크기·프레임·길이를 줄여 주세요.", "The WebP file would exceed the 4 GB limit. Try a smaller size, frame rate, or duration.").into())
+}
+
+/// Whether a WebP file has more than `most` bytes after what it says about its size, or says so.
+fn is_too_large(path: &Path, most: u32) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let (size, mut start) = (file.metadata()?.len(), [0; 8]);
+    if size < 8 {
+        return Ok(false);
+    }
+    file.read_exact(&mut start)?;
+    let [_, _, _, _, said @ ..] = start;
+    Ok((size - 8).max(u32::from_le_bytes(said) as u64) > most as u64)
+}
+
 /// The same as [`join_gifs`] for WebP files with moving pictures, in which each picture is complete. Nothing is written that would make it say
-/// that it has more than `most` bytes.
+/// that it has more than `most` bytes, and the error is [`io::ErrorKind::FileTooLarge`] then.
 fn join_webps(paths: &[PathBuf], target: &mut (impl Write + Seek), most: u32, control: &Control) -> io::Result<usize> {
     proceed(control)?;
     let (mut head, mut count, mut size) = (Vec::new(), 0, 4u32);
     let mut grow = |more: u64| {
-        size = u32::try_from(size as u64 + more).ok().filter(|size| *size <= most).ok_or_else(is_different)?;
+        size = u32::try_from(size as u64 + more).ok().filter(|size| *size <= most).ok_or(io::ErrorKind::FileTooLarge)?;
         io::Result::Ok(size)
     };
     target.write_all(b"RIFF\0\0\0\0WEBP")?;
@@ -2050,7 +2070,7 @@ fn join_webps(paths: &[PathBuf], target: &mut (impl Write + Seek), most: u32, co
             left = left.checked_sub(length).ok_or_else(is_different)?;
             file.seek_relative(-8)?;
             match &[a, b, c, d] {
-                b"VP8X" | b"ANIM" if !has_pictures && length <= BLOCK as u64 => _ = (&mut file).take(length).read_to_end(&mut own)?,
+                b"VP8X" | b"ANIM" if !has_pictures && own.len() as u64 + length <= BLOCK as u64 => _ = (&mut file).take(length).read_to_end(&mut own)?,
                 b"ANMF" => {
                     // By now everything is known that has to be the same in all of them.
                     if !std::mem::replace(&mut has_pictures, true) {
@@ -2074,6 +2094,7 @@ fn join_webps(paths: &[PathBuf], target: &mut (impl Write + Seek), most: u32, co
         }
     }
     let size = grow(0)?;
+    proceed(control)?;
     target.seek(io::SeekFrom::Start(4))?;
     target.write_all(&size.to_le_bytes())?;
     Ok(count)
@@ -2170,6 +2191,10 @@ fn encode_source_with(tool: &Path, source: &MediaSource, options: &EncodeOptions
     drop(server);
     let bytes = partial.path.metadata().map_or(0, |about| about.len());
     let span = plan.span.is_cut().then(|| (plan.span.start, plan.span.until.unwrap_or(plan.span.start + made.seconds())));
+    // Whoever has paused it does not find a new file until it goes on.
+    if !control.proceed() {
+        return Err(Error::Cancelled);
+    }
     // From here on there is no way back, and nobody hears that it was cancelled if it is there after all.
     let _sealed = control.seal().ok_or(Error::Cancelled)?;
     let path = partial.finish(folder, &output_name(&original.name, options.preset, span), original.date)?;
@@ -2235,7 +2260,7 @@ impl From<Error> for Trouble {
 impl Work<'_> {
     /// Whether it would go wrong in any other way as well.
     fn is_hopeless(&self, e: &Error) -> bool {
-        *e == Error::Cancelled || self.server.failures() > 0
+        *e == Error::Cancelled || *e == webp_too_large() || self.server.failures() > 0
     }
 
     /// Packs everything anew. Whatever the graphics card has against it, the processor does it then.
@@ -2338,8 +2363,16 @@ impl Work<'_> {
             return Err(Error::Other(tr("원본 파일을 끝까지 읽지 못해서 변환을 그만두었습니다.", "The conversion was stopped because the original file could not be read to its end.").into()).into());
         }
         result?;
+        if plan.options.preset == Preset::AnimWebp && is_too_large(&self.partial.path, most_of_webp()).unwrap_or(false) {
+            return Err(webp_too_large().into());
+        }
+        let made = Made::of(&self.partial.path, plan.options.preset, self.control);
+        // What has not been read to its end is not empty.
+        if !self.control.proceed() {
+            return Err(Error::Cancelled.into());
+        }
         // An empty film has a header as well.
-        let made = Made::read(&self.partial.path, plan.options.preset).filter(|made| made.has_what_it_needs(plan.options.preset)).ok_or(Trouble::Nothing)?;
+        let made = made.filter(|made| made.has_what_it_needs(plan.options.preset)).ok_or(Trouble::Nothing)?;
         if (plan.is_guess(way) || way.gpu.is_some()) && plan.lacks_pictures(&made) {
             return Err(Trouble::Nothing);
         }
@@ -2373,7 +2406,12 @@ impl Work<'_> {
             }
         }
         if let Some(pieces) = self.pieces(way) {
-            match self.in_pieces(way, &pieces, &palette, clock, on_progress) {
+            let result = self.in_pieces(way, &pieces, &palette, clock, on_progress);
+            // Whatever has come of it, nobody wants a single ffmpeg to begin anew then.
+            if !self.control.proceed() {
+                return Err(Error::Cancelled.into());
+            }
+            match result {
                 Err(Trouble::Failed(e)) if self.is_hopeless(&e) => return Err(e.into()),
                 // Whatever is wrong with that, a single ffmpeg may still be able to do it.
                 Err(_) => {
@@ -2448,10 +2486,12 @@ impl Work<'_> {
         let failed = |e: io::Error| Trouble::Failed(Error::io(tr("새 파일을 쓰지", "write the new file"), &self.partial.path, &e));
         let mut target = File::create(&self.partial.path).map_err(failed)?;
         #[cfg(test)]
-        tests::before_join(pieces.len(), self.control);
-        let joined = if self.plan.options.preset == Preset::Gif { join_gifs(&paths, &mut target, self.control) } else { join_webps(&paths, &mut target, MOST_OF_WEBP, self.control) };
-        // Nobody wants a single ffmpeg to begin anew then.
-        let count = joined.map_err(|e| if self.control.is_cancelled() { Trouble::Failed(Error::Cancelled) } else { failed(e) })?;
+        tests::before_join(&paths, self.control);
+        let is_gif = self.plan.options.preset == Preset::Gif;
+        let joined = if is_gif { join_gifs(&paths, &mut target, self.control) } else { join_webps(&paths, &mut target, most_of_webp(), self.control) };
+        #[cfg(test)]
+        tests::after_join(&paths, self.control);
+        let count = joined.map_err(|e| if !is_gif && e.kind() == io::ErrorKind::FileTooLarge { webp_too_large().into() } else { failed(e) })?;
         // One more or less in each does not matter, because pictures may begin right where it was cut.
         let wanted = pieces.iter().map(|piece| piece.pictures).sum::<Option<usize>>();
         if wanted.is_some_and(|wanted| wanted.abs_diff(count) > pieces.len()) { Err(Trouble::Nothing) } else { Ok(()) }
@@ -2811,15 +2851,31 @@ pub mod tests {
         pub static JOINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Something was wrong with the pieces, so a single ffmpeg had to do it after all.
         pub static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// Somebody cancels it when all pieces are there, and nothing but joining them is left.
-        static CANCELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// What a WebP file may say about its size, instead of [`MOST_OF_WEBP`].
+        pub static MOST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        /// What somebody does once when all pieces are there, and nothing but joining them is left. And when that has been done as well.
+        static BEFORE: std::cell::Cell<Option<Meanwhile>> = const { std::cell::Cell::new(None) };
+        static AFTER: std::cell::Cell<Option<Meanwhile>> = const { std::cell::Cell::new(None) };
     }
 
-    pub fn before_join(count: usize, control: &Control) {
-        JOINED.set(count);
-        if CANCELS.take() {
-            control.cancel();
+    type Meanwhile = fn(&[PathBuf], &Control);
+
+    pub fn before_join(paths: &[PathBuf], control: &Control) {
+        JOINED.set(paths.len());
+        if let Some(act) = BEFORE.take() {
+            act(paths, control);
         }
+    }
+
+    pub fn after_join(paths: &[PathBuf], control: &Control) {
+        if let Some(act) = AFTER.take() {
+            act(paths, control);
+        }
+    }
+
+    /// One of the pieces is nothing that could be joined with the others.
+    fn spoil(paths: &[PathBuf], _: &Control) {
+        std::fs::write(&paths[1], b"x").unwrap();
     }
 
     #[test]
@@ -2950,14 +3006,22 @@ pub mod tests {
         assert!(join(&paths, size) == (Some(7), whole.clone()));
         let (count, written) = join(&paths, size - 1);
         assert!(count.is_none() && written.len() == whole.len() - 400_008 && written[12..] == whole[12..written.len()]);
+        let trouble = |paths: &[PathBuf], most: u32| join_webps(paths, &mut io::Cursor::new(Vec::new()), most, &control).unwrap_err().kind();
+        assert_eq!(trouble(&paths, size - 1), io::ErrorKind::FileTooLarge);
         assert_eq!((join(&paths, 20).0, join(&paths, 20).1.len()), (None, 12));
 
         // What breaks off, and what is not like the first one.
         let whole = webp(&head, &pictures[..2]);
         for (name, file) in [("short", whole[..whole.len() - 1].to_vec()), ("other", webp(&[2, 0, 0, 0, 8, 0, 0, 9, 0, 0], &pictures[..2])), ("empty", webp(&head, &[])), ("still", [&b"RIFF\x0C\0\0\0WEBPVP8 "[..], &[0; 4]].concat()), ("none", Vec::new())] {
             let path = folder.write(name, file);
-            assert!(join(&[paths[0].clone(), path], MOST_OF_WEBP).0.is_none(), "{name}");
+            assert!(![io::ErrorKind::FileTooLarge, stopped().kind()].contains(&trouble(&[paths[0].clone(), path], MOST_OF_WEBP)), "{name}");
         }
+        // What stands in front of the pictures is kept in memory, so there must not be much of it, not even in many small parts.
+        let heads = |count: usize| {
+            let all = [&b"ANIM\x40\x9C\0\0"[..], &[0; 40_000]].concat().repeat(count);
+            [&b"RIFF\0\0\0\0WEBP"[..], &all, b"ANMF\x02\0\0\0xx"].concat()
+        };
+        assert_eq!([1, 2].map(|count| join(&[folder.write("heads", heads(count))], MOST_OF_WEBP).0), [Some(1), None]);
         crate::gifjoin::tests::waits_and_ends(&|target, control| join_webps(&paths, target, MOST_OF_WEBP, control));
     }
 
@@ -2969,14 +3033,161 @@ pub mod tests {
         for preset in [Preset::Gif, Preset::AnimWebp] {
             JOINED.set(0);
             GAVE_UP.set(false);
-            CANCELS.set(true);
+            BEFORE.set(Some(|_, control| control.cancel()));
             let result = convert(&tool, &film, &EncodeOptions::new(preset));
             // A computer with very little to spare makes it in one go.
-            if CANCELS.take() {
+            if BEFORE.take().is_some() {
                 return;
             }
             assert!(result == Err(Error::Cancelled) && JOINED.get() > 1 && !GAVE_UP.get(), "{preset:?}: {result:?}");
-            assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1);
+            assert_eq!(names_in(&folder), ["a.mp4"]);
+        }
+    }
+
+    #[test]
+    fn nobody_finds_a_new_file_that_was_paused_at_the_very_end() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-join-pause");
+        let film = make(&tool, &folder, "a.mp4", "-f lavfi -i testsrc2=s=160x120:r=30:d=4 -c:v libx264 -preset ultrafast -pix_fmt yuv420p").unwrap();
+        for preset in [Preset::Gif, Preset::AnimWebp] {
+            // All of it is there but the name, or a single ffmpeg would have to do it after all.
+            for before in [None, Some(spoil as Meanwhile)] {
+                for goes_on in [true, false] {
+                    let (control, what) = (Control::default(), format!("{preset:?} {} {goes_on}", before.is_some()));
+                    let ended = std::thread::scope(|scope| {
+                        let worker = scope.spawn(|| {
+                            BEFORE.set(before);
+                            AFTER.set(Some(|_, control| control.set_paused(true)));
+                            let result = encode(&tool, &film, &EncodeOptions::new(preset), &control, &mut |_| {});
+                            (result, GAVE_UP.get())
+                        });
+                        while !control.is_paused() && !worker.is_finished() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        // A computer with very little to spare makes it in one go.
+                        if !control.is_paused() {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(300));
+                        let names = names_in(&folder);
+                        let is_waiting = !worker.is_finished() && names.len() == 2 && names.iter().any(|name| name.starts_with("~dz-"));
+                        if goes_on { control.set_paused(false) } else { control.cancel() }
+                        assert!(is_waiting, "{what}: {names:?}");
+                        Some(worker.join().unwrap())
+                    });
+                    let Some((result, gave_up)) = ended else { return };
+                    if goes_on {
+                        assert_eq!(gave_up, before.is_some(), "{what}");
+                        std::fs::remove_file(result.unwrap().path).unwrap();
+                    } else {
+                        assert!(result == Err(Error::Cancelled) && !gave_up, "{what}: {result:?}");
+                    }
+                    assert_eq!(names_in(&folder), ["a.mp4"], "{what}");
+                }
+            }
+        }
+        crate::gifjoin::tests::stops_within_a_picture(&|file, control| gif_seconds(&mut BufReader::with_capacity(BLOCK, file), control).map(|_| ()));
+    }
+
+    #[test]
+    fn a_webp_file_that_is_too_large_is_not_made_twice() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-webp-limit");
+        let film = make(&tool, &folder, "a.mp4", "-f lavfi -i testsrc2=s=160x120:r=30:d=4 -c:v libx264 -preset ultrafast -pix_fmt yuv420p").unwrap();
+        let run = |most: Option<u32>, before: Option<Meanwhile>| {
+            JOINED.set(0);
+            GAVE_UP.set(false);
+            MOST.set(most);
+            BEFORE.set(before);
+            let result = convert(&tool, &film, &EncodeOptions::new(Preset::AnimWebp)).map(|done| {
+                let file = std::fs::read(&done.path).unwrap();
+                std::fs::remove_file(&done.path).unwrap();
+                file
+            });
+            MOST.set(None);
+            BEFORE.set(None);
+            assert_eq!(names_in(&folder), ["a.mp4"]);
+            (result, JOINED.get() > 1, GAVE_UP.get())
+        };
+        let too_large = Err(webp_too_large());
+        for in_one_go in [false, true] {
+            IN_ONE_GO.set(in_one_go);
+            let (whole, was_joined, _) = run(None, None);
+            // A computer with very little to spare makes it in one go anyway.
+            let was_joined = was_joined && !in_one_go;
+            let size = whole.as_ref().unwrap().len() as u32 - 8;
+            assert!(run(Some(size), None) == (whole, was_joined, false), "{in_one_go}");
+            assert!(run(Some(size - 1), None) == (too_large.clone(), was_joined, false), "{in_one_go}");
+        }
+        let (one, ..) = run(None, None);
+        IN_ONE_GO.set(false);
+        // Pieces that do not belong together are another matter. Then a single ffmpeg does it, and what it makes may be too large as well.
+        let (all, was_joined, gave_up) = run(None, Some(spoil));
+        if was_joined {
+            assert!(gave_up && all == one);
+            assert!(run(Some(one.unwrap().len() as u32 - 9), Some(spoil)) == (too_large, true, true));
+        }
+
+        // It is enough if the file says so, or if it is so large without saying it.
+        let check = |said: u32, count: usize| is_too_large(&folder.write("b", [&b"RIFF"[..], &said.to_le_bytes(), &vec![0; count]].concat()), 100).unwrap();
+        assert_eq!([(100, 100), (101, 100), (100, 101), (0, 101)].map(|(said, count)| check(said, count)), [false, true, true, true]);
+    }
+
+    /// In the order in which they are unpacked, all pictures follow each other at the same distance. What counts is when they are shown.
+    #[test]
+    fn a_gap_that_only_shows_when_pictures_are_put_into_order_is_found() {
+        use crate::containers::tests::{film_of, listed, timed};
+        const ONE: i32 = 1 << 16;
+        let edit = |parts: &[i32]| Some(listed(b"elst", 0, parts.len() as u32 / 3, parts));
+        let film = |list: Option<Vec<u8>>, offsets: &[i32]| film_of(&[timed(b"vide", list, &[120, 4], offsets)]);
+        let is_steady = |film: &Vec<u8>| has_steady_pictures(film);
+        // The second one waits for the two after it, and so on.
+        let ordinary = [1, 4, 1, 12, 2, 0].repeat(30);
+        for list in [None, edit(&[0, 4, ONE]), edit(&[2000, 4, ONE]), edit(&[500, -1, ONE, 0, 4, ONE])] {
+            assert_eq!(is_steady(&film(list, &ordinary)), Some(true));
+        }
+        assert_eq!(is_steady(&film(edit(&[0, 0, ONE]), &[])), Some(true));
+        // One of them stays for nearly a second, and those after it make up for that little by little.
+        let held: Vec<i32> = [55, 0, 25, 80].into_iter().chain((0..40).rev().flat_map(|left| [1, left * 2])).collect();
+        assert_eq!(is_steady(&film(None, &held)), Some(false));
+        assert_eq!(is_steady(&film(edit(&[0, 0, ONE]), &held)), Some(false));
+        // Nobody sees any of that before it happens.
+        assert_eq!(is_steady(&film(edit(&[2000, 0, ONE]), &held)), Some(true));
+        // Two parts, between which something is left out.
+        assert_eq!(is_steady(&film(edit(&[1000, 4, ONE, 1000, 300, ONE]), &ordinary)), None);
+        // Tables that end too early, and one that does not have something for everybody.
+        for name in [b"stts", b"ctts"] {
+            let mut short = film(None, &ordinary);
+            let at = short.windows(4).position(|four| four == name).unwrap() + 8;
+            let count = u32::from_be_bytes(short[at..at + 4].try_into().unwrap()) + 1;
+            short[at..at + 4].copy_from_slice(&count.to_be_bytes());
+            assert_eq!(is_steady(&short), None);
+        }
+        assert_eq!(is_steady(&film(None, &[119, 0])), None);
+        assert_eq!(is_steady(&film_of(&[timed(b"vide", None, &[i32::MAX, 4], &[])])), None);
+
+        // The same with a real one: from the middle on, everything is shown two thirds of a second later.
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-gap");
+        let path = make(&tool, &folder, "a.mp4", "-f lavfi -i testsrc2=s=160x120:r=30:d=4 -c:v libx264 -bf 3 -pix_fmt yuv420p").unwrap();
+        let probe = |path: &Path| info(&tool, path);
+        let pieces = |info: &ProbeInfo| Plan::new(&EncodeOptions::new(Preset::Gif), info).unwrap().pieces(Way::default(), 4).map(|pieces| pieces.len());
+        assert!(probe(&path).has_no_holds && pieces(&probe(&path)) == Some(4));
+        let mut file = std::fs::read(&path).unwrap();
+        let at = file.windows(4).position(|four| four == b"ctts").unwrap() + 8;
+        let number = |file: &[u8], at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+        let ticks = number(&file, file.windows(4).position(|four| four == b"mdhd").unwrap() + 16);
+        let count = number(&file, at) as usize;
+        for run in count / 2..count {
+            let place = at + 4 + run * 8 + 4;
+            let later = number(&file, place) + ticks * 2 / 3;
+            file[place..place + 4].copy_from_slice(&later.to_be_bytes());
+        }
+        let gap = folder.write("gap.mp4", file);
+        assert!(!probe(&gap).has_no_holds && pieces(&probe(&gap)).is_none());
+        for preset in [Preset::Gif, Preset::AnimWebp] {
+            JOINED.set(0);
+            assert!(convert(&tool, &gap, &EncodeOptions::new(preset)).is_ok() && JOINED.get() == 0);
         }
     }
 

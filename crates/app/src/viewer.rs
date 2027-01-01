@@ -628,6 +628,8 @@ pub struct Show {
     /// What was on the screen last, shown until the next picture is ready.
     held: Vec<usize>,
     held_since: f64,
+    /// From when on that moves. Until other pages take its place, it does not begin anew, even if somebody has gone on already.
+    moves_since: f64,
     backwards: bool,
     changed_at: f64,
     opened_at: Option<f64>,
@@ -788,6 +790,7 @@ impl Show {
             strip,
             held: Vec::new(),
             held_since: 0.0,
+            moves_since: 0.0,
             backwards: begin == Begin::Last,
             changed_at: 0.0,
             opened_at: None,
@@ -1623,7 +1626,11 @@ impl Show {
         let urgent = sharp.iter().map(|id| (*id, Detail::Full)).chain(ids.iter().map(|id| (*id, fit))).collect();
         let near = near.into_iter().map(|p| self.id(p)).filter(|id| !self.album.store.is_in_cloud(*id)).map(|id| (id, fit)).collect();
         // Of all others the first moment is enough until somebody gets there. The old ones go on as long as they can still be seen.
-        let moving = if self.config.animate { shown.iter().chain(&current).map(|p| self.id(*p)).collect() } else { Vec::new() };
+        let moving = match self.config.animate {
+            true if shown == current => ids,
+            true => shown.iter().map(|p| self.id(*p)).chain(ids).collect(),
+            false => Vec::new(),
+        };
         self.pictures.want_near(urgent, near, moving);
 
         self.page_input(ui, view);
@@ -1852,7 +1859,7 @@ impl Show {
         let (turned, last, now) = (self.turned.take(), self.last.take(), ui.s.time);
         // Whoever browses quickly wants to see pages and not paper.
         let calm = now - self.held_since > 0.26 * self.config.flip_time() && !ui.s.resized;
-        self.held_since = now;
+        (self.held_since, self.moves_since) = (now, self.changed_at);
         self.flip = None;
         let level = self.camera.target / self.fitted.max(1e-6);
         if let (PageMode::Comic, Some(forward)) = (self.mode, turned) {
@@ -2026,7 +2033,7 @@ impl Show {
             let page = sheet.leaves.iter().find(|l| l.position == self.at);
             let page = page.map_or(placed, |l| Rect::new(placed.x + l.x * k, placed.y, l.w * k, placed.h));
             let (placed, cut) = flight.path(placed, page, view);
-            let time = ui.s.time - self.changed_at.min(ui.s.time);
+            let time = ui.s.time - self.moves_since.min(ui.s.time);
             let c = ui.c;
             let mut wait = f64::INFINITY;
             let is_mirrored = self.is_mirrored();
@@ -5161,6 +5168,80 @@ mod tests {
         fn selected(&self) -> (u32, u32) {
             self.show.crop.as_ref().unwrap().session.pixels()
         }
+    }
+
+    /// The first picture moves, and is too large to be unpacked at once. The second one takes as long as somebody wants.
+    struct Late {
+        moving: Vec<u8>,
+        is_there: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::loader::Source for Late {
+        fn load(&self, picture: u32, _: Detail, _: Reach, stop: &Control) -> Option<crate::decode::Decoded> {
+            if picture == 0 {
+                return crate::decode::tests::decode_animation(&self.moving, 4 * 2 * 4 * 8);
+            }
+            while !self.is_there.load(Ordering::SeqCst) {
+                if stop.is_cancelled() {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _thread = ImagingThread::new();
+            crate::decode::decode(&flag(4, 2), Detail::Full).ok()
+        }
+    }
+
+    #[test]
+    fn what_moves_goes_on_until_the_next_picture_is_there() {
+        let _imaging = ImagingThread::new();
+        let mut album = album("late");
+        album.entries.truncate(2);
+        let late = Arc::new(Late { moving: crate::decode::tests::long_gif(200), is_there: false.into() });
+        let mut table = Table::new(album, PageMode::Single);
+        table.show.pictures = Loader::new(late.clone(), 2, 64 << 20, Waker::none());
+        // It is red at first, and with every frame another eighth of it gets green.
+        let green = |table: &Table| {
+            let data = table.c.read_pixels().unwrap().data;
+            let count = |color: [u8; 3]| data.as_chunks::<4>().0.iter().filter(|pixel| pixel.iter().zip(color).all(|(own, color)| own.abs_diff(color) < 50)).count() as f64;
+            let (red, green) = (count([0, 0, 255]), count([0, 255, 0]));
+            green / (red + green).max(1.0)
+        };
+        let advance = |table: &mut Table| {
+            let began = std::time::Instant::now();
+            while green(table) < 0.3 {
+                assert!(began.elapsed().as_secs() < 60, "it does not move");
+                table.frame();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        advance(&mut table);
+
+        let mut before = green(&table);
+        let mut stays = |table: &mut Table, at: usize| {
+            let now = green(table);
+            assert!(table.show.at == at && table.show.held == [0] && now >= before, "{now} {before}");
+            before = now;
+        };
+        for (key, at) in [(VK_RIGHT, 1), (VK_LEFT, 0), (VK_RIGHT, 1)] {
+            table.press(key, false, false);
+            stays(&mut table, at);
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                table.frame();
+                stays(&mut table, at);
+            }
+        }
+        // It gives way to the next one, and begins anew for whoever comes back to it.
+        late.is_there.store(true, Ordering::SeqCst);
+        table.until(|show| show.held == [1] && show.drawn.as_ref().is_some_and(|drawn| drawn.id == 1));
+        assert_eq!((green(&table), table.show.moves_since), (0.0, table.show.changed_at));
+        table.press(VK_LEFT, false, false);
+        table.frame();
+        assert!(table.show.held == [0] && green(&table) < 0.2);
+        advance(&mut table);
+        drop(table);
+        crate::gfx::shutdown();
     }
 
     /// Red on the left, blue on the right.

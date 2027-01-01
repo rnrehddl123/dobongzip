@@ -272,6 +272,21 @@ fn pairs(table: &[u8]) -> impl Iterator<Item = (u32, i32)> + '_ {
     table.get(8..).unwrap_or_default().as_chunks::<8>().0.iter().take(count).map(pair)
 }
 
+/// For how many samples there is something in a table of pairs. `None` if it ends too early.
+fn samples_in(table: &[u8]) -> Option<u64> {
+    let count = number_in(table, 4)? as u64;
+    (8 + count * 8 <= table.len() as u64).then(|| pairs(table).map(|(count, _)| count as u64).sum())
+}
+
+/// How many seconds longer one picture of an MP4 file is there than another one, by when they are really shown and not by the order in which
+/// they are unpacked. Nothing comes after the last one, so its time says nothing. `track` is where it stands, and `clock` how many ticks the
+/// film has per second. `None` if the track is made up of several parts, if it has too many pictures, or if anything is missing in its tables.
+pub fn unevenness(source: &dyn Source, track: Place, clock: u32) -> Option<f64> {
+    let track = Timed::read(source, track, clock).filter(|track| track.is_whole && !track.is_cut)?;
+    let times = || track.ticks.windows(2).map(|pair| pair[1].saturating_sub(pair[0]));
+    Some((times().max()? - times().min()?) as f64 / track.scale)
+}
+
 /// One track of the film.
 #[derive(Default)]
 struct Timed {
@@ -291,6 +306,8 @@ struct Timed {
     rest: i64,
     /// There are more than [`Pictures::MOST`].
     is_cut: bool,
+    /// The tables have all that they say they have, and as much for every sample.
+    is_whole: bool,
     /// How much later than it is unpacked each sample is shown, as the file has it.
     offsets: Option<(u64, Vec<u8>)>,
 }
@@ -337,6 +354,7 @@ impl Timed {
             self.offsets = Some((place.0, table(source, place)?));
         }
         let offsets = self.offsets.as_ref().map_or(&[][..], |(_, data)| data);
+        self.is_whole = samples_in(&lengths).is_some_and(|count| self.offsets.is_none() || samples_in(offsets) == Some(count));
         let mut offsets = pairs(offsets).flat_map(|(count, offset)| std::iter::repeat_n(offset as i64, count as usize));
         let mut now = 0i64;
         'all: for (count, each) in pairs(&lengths) {
@@ -1109,13 +1127,13 @@ pub mod tests {
     }
 
     /// A list or a table: its version, how many there are, and their numbers.
-    fn listed(kind: &[u8; 4], version: u8, count: u32, numbers: &[i32]) -> Vec<u8> {
+    pub fn listed(kind: &[u8; 4], version: u8, count: u32, numbers: &[i32]) -> Vec<u8> {
         let numbers: Vec<u8> = numbers.iter().flat_map(|number| number.to_be_bytes()).collect();
         atom(kind, &[&[version, 0, 0, 0], &count.to_be_bytes(), &numbers])
     }
 
     /// The film has 1000 ticks per second and lasts for two of them, and its track has 100. Of its pictures, some need those after them.
-    fn timed(kind: &[u8; 4], list: Option<Vec<u8>>, lengths: &[i32], offsets: &[i32]) -> Vec<u8> {
+    pub fn timed(kind: &[u8; 4], list: Option<Vec<u8>>, lengths: &[i32], offsets: &[i32]) -> Vec<u8> {
         let mdhd = atom(b"mdhd", &[&[0; 12], &100u32.to_be_bytes(), &[0; 8]]);
         let hdlr = atom(b"hdlr", &[&[0; 8], kind, &[0; 13]]);
         let mut tables = listed(b"stts", 0, lengths.len() as u32 / 2, lengths);
@@ -1126,7 +1144,7 @@ pub mod tests {
         atom(b"trak", &[&edits, &atom(b"mdia", &[&mdhd, &hdlr, &atom(b"minf", &[&atom(b"stbl", &[&tables])])])])
     }
 
-    fn film_of(tracks: &[Vec<u8>]) -> Vec<u8> {
+    pub fn film_of(tracks: &[Vec<u8>]) -> Vec<u8> {
         let mvhd = atom(b"mvhd", &[&[0; 12], &1000u32.to_be_bytes(), &2000u32.to_be_bytes(), &[0; 80]]);
         [atom(b"ftyp", &[b"isom0000"]), atom(b"mdat", &[&[7; 50]]), atom(b"moov", &[&mvhd, &tracks.concat()])].concat()
     }
