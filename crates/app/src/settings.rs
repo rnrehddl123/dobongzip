@@ -583,12 +583,34 @@ fn videos(page: &mut Page, picked: &Picked) {
     page.switch(All, tr("반복해서 보기", "Repeat"), tr("끝까지 보면 처음부터 다시 재생합니다", "Starts over when the video ends"), |c| &mut c.video_loop);
     page.switch(All, tr("보던 곳 기억하기", "Remember where I stopped"), tr("다음에 열면 그곳부터 이어서 재생합니다 · 1분이 넘는 동영상만", "Continues from there next time · only for videos longer than a minute"), |c| &mut c.remember_video);
     let percent = |n| format!("{n}%");
-    page.number(All, tr("소리 크기", "Volume"), tr("보다가 휠을 굴리거나 ↑와 ↓를 눌러도 바뀝니다", "You can also turn the wheel or press ↑ and ↓ while watching"), &[20, 40, 60, 80, 100], percent, |c| &mut c.video_volume);
+    let detail = match page.config.video_wheel {
+        VideoWheel::Volume => tr("보다가 휠을 굴리거나 ↑와 ↓를 눌러도 바뀝니다", "You can also turn the wheel or press ↑ and ↓ while watching"),
+        VideoWheel::Seek => tr("보다가 ↑와 ↓를 눌러도 바뀝니다", "You can also press ↑ and ↓ while watching"),
+    };
+    page.number(All, tr("소리 크기", "Volume"), detail, &[20, 40, 60, 80, 100], percent, |c| &mut c.video_volume);
 
     page.heading(tr("화면", "Screen"));
     let detail = tr("가까이 가면: 위아래 끝에 가기 전에는 숨어 있습니다", "Near edges: only at top or bottom");
     page.choice_of(tr("도구가 나타날 때", "Show tools"), detail, &named(&CONTROLS)[..2], &named(&CONTROLS), |c| &mut c.video_controls);
     tab_key(page);
+
+    page.heading(tr("조작", "Controls"));
+    let wheels = [(tr("소리 크기", "Volume"), VideoWheel::Volume), (tr("5초 이동", "Skip 5 s"), VideoWheel::Seek)];
+    page.choice(All, tr("마우스 휠", "Mouse wheel"), tr("5초 이동: 위로 굴리면 앞으로, 아래로 굴리면 뒤로 갑니다", "Skip 5 s: up goes forward, down goes back"), &wheels, |c| &mut c.video_wheel);
+    let plays = tr("재생 / 일시정지", "Play / Pause");
+    let clicks = [(tr("안 함", "Nothing"), VideoClick::Nothing), (plays, VideoClick::PlayPause)];
+    page.choice(All, tr("한 번 누르기", "Click"), tr("두 번 누르기도 쓰면, 한 번인지 잠깐 기다렸다가 반응합니다", "Waits a moment if a double-click does something too"), &clicks, |c| &mut c.video_click);
+    let few = [(tr("전체 화면", "Full screen"), VideoDoubleClick::FullScreen), (plays, VideoDoubleClick::PlayPause)];
+    let all = [few[0], few[1], (tr("닫기", "Close"), VideoDoubleClick::Close), (tr("안 함", "Nothing"), VideoDoubleClick::Nothing)];
+    page.choice_of(tr("두 번 누르기", "Double-click"), tr("동영상을 빠르게 두 번 누르면", "When you click a video twice quickly"), &few, &all, |c| &mut c.video_double_click);
+    let middle = [
+        (tr("안 함", "Nothing"), VideoMiddleClick::Nothing),
+        (tr("전체 화면", "Full screen"), VideoMiddleClick::FullScreen),
+        (plays, VideoMiddleClick::PlayPause),
+        (tr("음소거", "Mute"), VideoMiddleClick::Mute),
+        (tr("닫기", "Close"), VideoMiddleClick::Close),
+    ];
+    page.choice(Experts, tr("휠 누르기", "Wheel click"), tr("마우스의 가운데 단추", "The middle button of the mouse"), &middle, |c| &mut c.video_middle_click);
 
     page.heading(tr("자막", "Subtitles"));
     page.switch(All, tr("자막 보기", "Show subtitles"), tr("이름이 비슷한 자막 파일을 알아서 찾습니다 · 보다가 C를 눌러도 바뀝니다", "Finds subtitle files with similar names · C switches them while watching"), |c| &mut c.video_subtitles);
