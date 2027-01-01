@@ -3283,7 +3283,7 @@ pub mod tests {
         let filter = |crop, preset, info: &ProbeInfo| {
             let options = of(preset, crop);
             let plan = Plan::new(&options, info).unwrap();
-            if preset.is_mp4() { plan.film_filter() } else { plan.moving(Way::default()).1 }
+            if preset.is_mp4() { plan.film_filter() } else { plan.moving(Way::default(), None).1 }
         };
         for (preset, least) in [(Preset::Mp4Compat, 16), (Preset::Mp4Small, 16), (Preset::Gif, 4), (Preset::AnimWebp, 4)] {
             for is_hdr in [false, true] {
