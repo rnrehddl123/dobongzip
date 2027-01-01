@@ -175,6 +175,15 @@ pub fn delete_same(files: &[(PathBuf, Option<Identity>)], for_good: bool, owner:
     Ok(())
 }
 
+/// The same for programs without anybody who could answer, and only by way of the recycle bin, see [`recycle::recycle_only`]. Whoever hears that an
+/// archive is in there wants to find all of it, so a volume that is gone already counts as a change here, and then nothing goes.
+pub fn recycle_same_only(files: &[(PathBuf, Option<Identity>)]) -> Result<()> {
+    let known: Option<Vec<_>> = files.iter().map(|(path, known)| Some((path.clone(), (*known)?))).collect();
+    let known = known.ok_or(Error::Changed)?;
+    let there = still_the_same(&known)?;
+    if there.is_empty() || there.len() != known.len() { Err(Error::Changed) } else { recycle::recycle_only(&there) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +258,33 @@ mod tests {
             assert_eq!(delete_same(&volumes, for_good, None), Ok(()));
         }
         fs::remove_dir(dir).unwrap();
+    }
+
+    /// Nobody should hear that an archive is in the bin if a part of it is somewhere else.
+    #[test]
+    fn a_volume_that_is_gone_keeps_the_others_out_of_the_bin() {
+        let dir = std::env::temp_dir().join(format!("dz-strict-volume-{}", util::unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let volumes: Vec<(PathBuf, Option<Identity>)> = (1..=3)
+            .map(|number| {
+                let path = dir.join(format!("a.zip.{number:03}"));
+                fs::write(&path, format!("volume {number}")).unwrap();
+                let identity = Identity::of(&path).ok();
+                (path, identity)
+            })
+            .collect();
+        // Nobody knows which one that was.
+        let unknown = [volumes[0].clone(), (volumes[2].0.clone(), None)];
+        assert_eq!(recycle_same_only(&unknown), Err(Error::Changed));
+        // Somebody has moved them elsewhere, one after the other.
+        for gone in [1, 0, 2] {
+            fs::rename(&volumes[gone].0, dir.join(format!("moved {gone}"))).unwrap();
+            assert_eq!(recycle_same_only(&volumes), Err(Error::Changed), "{gone}");
+            let mut there: Vec<String> = fs::read_dir(&dir).unwrap().map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap()).collect();
+            there.sort();
+            assert_eq!(there, ["volume 1", "volume 2", "volume 3"], "{gone}");
+        }
+        assert_eq!(recycle_same_only(&[]), Err(Error::Changed));
+        util::remove_tree(&dir).unwrap();
     }
 }

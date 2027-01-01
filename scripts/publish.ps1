@@ -1,4 +1,4 @@
-# Builds a new version, signs it and releases it on GitHub, from where installed programs fetch it.
+﻿# Builds a new version, signs it and releases it on GitHub, from where installed programs fetch it.
 # First raise the version in Cargo.toml, commit and push. Then: scripts\publish.ps1 -Notes 'what is new', 'something else'
 # Without the GitHub CLI (gh), it stops with the files in dist\release. Upload them by hand, then: scripts\publish.ps1 -Check
 # The key is in %USERPROFILE%\.dobongzip\update-key.pem. Without it nobody can ever send an update again, so keep a copy.
@@ -36,6 +36,7 @@ function Test-Exit([string]$What) { if ($LASTEXITCODE) { throw "$What failed ($L
 if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') { throw 'No version in Cargo.toml.' }
 $version = $Matches[1]
 $name = "DobongZip-$version.exe"
+$cliName = "dz-$version.exe"
 $package = "DobongZip-full-$version.zip"
 $portablePackage = "DobongZip-portable-$version.zip"
 # Programs look for it under this name (CODEC_FILE in update.rs).
@@ -81,7 +82,7 @@ function Assert-SameCodec([string]$Before, [string]$Codec) {
 # As everyone else gets it.
 function Test-Release {
     $hash = (Get-FileHash "$out\$name" -Algorithm SHA256).Hash.ToLower()
-    $files = @($name, $library)
+    $files = @($name, $cliName, $library)
     foreach ($zip in $package, $portablePackage | Where-Object { Test-Path "$out\$_" }) {
         Assert-Package "$out\$zip" $hash
         $files += $zip
@@ -177,6 +178,12 @@ if ($exe.VersionInfo.FileVersion -ne $version) { throw "dist has version $($exe.
 if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne (Get-FileHash target\release\DobongZip.exe -Algorithm SHA256).Hash) { throw 'The program in dist is not the one that was just built.' }
 $leaks = @(& "$PSScriptRoot\leaks.ps1" $exe)
 if ($leaks) { throw "The program contains '$($leaks -join "', '")'." }
+$cli = Get-Item dist\dz.exe
+$cliVer = (& $cli --version | Select-Object -First 1)
+if ($cliVer -ne "dz $version") { throw "dist\dz.exe says '$cliVer', not 'dz $version'." }
+if ((Get-FileHash $cli -Algorithm SHA256).Hash -ne (Get-FileHash target\release\dz.exe -Algorithm SHA256).Hash) { throw 'The CLI in dist is not the one that was just built.' }
+$leaksCli = @(& "$PSScriptRoot\leaks.ps1" $cli)
+if ($leaksCli) { throw "The CLI contains '$($leaksCli -join "', '")'." }
 $codec = "$PWD\target\codec\release\dz_codec.dll"
 if (-not (Test-Codec $exe.FullName $codec)) { throw 'The program does not load the codec that was built with it.' }
 if ($there -and -not $NewCodec) { Assert-SameCodec $there $codec }
@@ -184,9 +191,10 @@ if ($there -and -not $NewCodec) { Assert-SameCodec $there $codec }
 if (Test-Path $out) { Remove-Item -Recurse $out }
 New-Item -ItemType Directory $out | Out-Null
 Copy-Item $exe "$out\$name"
+Copy-Item $cli "$out\$cliName"
 Copy-Item $codec "$out\$library"
 $hash = (Get-FileHash "$out\$name" -Algorithm SHA256).Hash.ToLower()
-$files = @("$out\$name", "$out\$library", "$out\latest.txt")
+$files = @("$out\$name", "$out\$cliName", "$out\$library", "$out\latest.txt")
 $packages = @(if ($withFull) { $package }; if ($withPortable) { $portablePackage })
 foreach ($zip in $packages) {
     Copy-Item "dist\$zip" $out
@@ -203,6 +211,7 @@ $sums = $files | Where-Object { $_ -notlike '*.txt' } | ForEach-Object { "SHA-25
 $choices = @("- **Lite**: ``$name``")
 if ($withFull) { $choices += "- **Full**: ``$package`` (ZIP을 더 빠르게 다루는 부품과 글꼴이 함께 들어 있습니다)" }
 if ($withPortable) { $choices += "- **포터블**: ``$portablePackage`` (설치하지 않고 USB 등에 담아 쓰는 Full입니다)" }
+$choices += "- **명령줄(CLI)**: ``$cliName`` (설치 없이 쓰는 콘솔 프로그램, 고속 ZIP 코덱 내장)"
 $guide = @('**하나만 받으면 됩니다.**', '') + $choices + '' + "``$library``과 ``latest.txt``는 프로그램이 알아서 받는 파일이라 따로 받지 않아도 됩니다."
 [IO.File]::WriteAllText("$out\notes.md", (@($Notes | ForEach-Object { "- $_" }) + '' + $guide + '' + $sums + '') -join "`n")
 

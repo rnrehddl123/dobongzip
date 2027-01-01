@@ -1,0 +1,21 @@
+[package]
+name = "dz-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "dz"
+path = "src/main.rs"
+
+[dependencies]
+dz-engine = { path = "../engine" }
+# The fast Deflate is a part of this program, so that it is as fast as it can be without any other file.
+dz-codec-static = { path = "../codec-static" }
+
+# Only for Ctrl+C: the standard library cannot be told about it, and half an archive would stay behind.
+[dependencies.windows]
+workspace = true
+features = ["Win32_System_Console"]

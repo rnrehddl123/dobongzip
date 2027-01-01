@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/common", "crates/engine", "crates/app"]
+members = ["crates/common", "crates/engine", "crates/app", "crates/cli", "crates/codec-static"]
 # The only part that needs a library from somebody else. It is built on its own and only loaded at run time.
 exclude = ["crates/codec"]
 
 [workspace.package]
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/rnrehddl123/dobongzip"
@@ -25,4 +25,8 @@ strip = true
 
 # The last crate decides the level of the whole link-time optimization, so this holds for the engine there as well. Measured: no slower.
 [profile.release.package.dobongzip]
+opt-level = 2
+
+# Same for the CLI: saves ~134 KB with identical Silesia create/test speed (0.227s / 0.123s vs 0.229s / 0.125s).
+[profile.release.package.dz-cli]
 opt-level = 2

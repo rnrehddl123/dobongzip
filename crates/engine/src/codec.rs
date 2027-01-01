@@ -1,5 +1,6 @@
 //! A faster Deflate than that of 7z.dll, from a library of its own (`crates/codec`) that only comes with the full version of
-//! the program. Without it, or with one that is not what it should be, 7z.dll does everything.
+//! the program. Without it, or with one that is not what it should be, 7z.dll does everything. A program can also have the same functions
+//! built in and hand them over, see [`use_builtin`]. Nothing in here depends on that library.
 //!
 //! Loading it is the only thing that somebody else has to do. Whatever starts from then on uses it on its own account.
 
@@ -32,11 +33,30 @@ type InflateStepFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut us
 /// Length and SHA-256 that a library has to have.
 type Proof = (usize, [u8; 32]);
 
+/// Where the functions are.
+#[derive(Debug)]
+enum Source {
+    Builtin,
+    File(PathBuf, Option<Proof>),
+}
+
+/// The functions of `crates/codec` for [`use_builtin`], each without the "dz_" and "dz_codec_" that its name begins with.
+#[derive(Debug, Clone, Copy)]
+pub struct Functions {
+    pub version: VersionFn,
+    pub deflate_new: DeflateNewFn,
+    pub deflate_chunk: DeflateChunkFn,
+    pub deflate_free: FreeFn,
+    pub inflate_new: InflateNewFn,
+    pub inflate_reset: InflateResetFn,
+    pub inflate_step: InflateStepFn,
+    pub inflate_free: FreeFn,
+}
+
 /// The loaded library. It stays for as long as the program runs.
 #[derive(Debug)]
 pub(crate) struct Codec {
-    path: PathBuf,
-    proof: Option<Proof>,
+    source: Source,
     deflate_new: DeflateNewFn,
     deflate_chunk: DeflateChunkFn,
     deflate_free: FreeFn,
@@ -51,6 +71,15 @@ static LOADED: OnceLock<Codec> = OnceLock::new();
 /// Loads the codec from this file, whatever is in it. Only for files that nobody else can have changed.
 pub fn use_codec(path: &Path) -> Result<()> {
     set(path, None)
+}
+
+/// Takes functions that are a part of the program itself, so that no file is needed. Doing it again is no mistake, but there can only be
+/// one codec, whether it comes from a file or not.
+///
+/// # Safety
+/// The functions have to do what those in `crates/codec` do that have the same names. Only the version is checked here.
+pub unsafe fn use_builtin(functions: Functions) -> Result<()> {
+    set_once(|source| matches!(source, Source::Builtin), || unsafe { Codec::builtin(functions) })
 }
 
 /// Loads the codec if the file has exactly this length and SHA-256. From looking at it until it is loaded, nobody can change
@@ -68,13 +97,17 @@ pub fn is_loaded() -> bool {
 
 /// There can only be one. Asking for the same one again is no mistake.
 fn set(path: &Path, proof: Option<Proof>) -> Result<()> {
+    let is_same = |source: &Source| matches!(source, Source::File(loaded, known) if loaded == path && (proof.is_none() || proof == *known));
+    set_once(is_same, || Codec::load(path, proof))
+}
+
+fn set_once(is_same: impl Fn(&Source) -> bool, load: impl FnOnce() -> Result<Codec>) -> Result<()> {
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = lock(&TURN);
     if let Some(loaded) = LOADED.get() {
-        let is_same = loaded.path == path && (proof.is_none() || proof == loaded.proof);
-        return if is_same { Ok(()) } else { Err(Error::Other(tr("다른 압축 코덱을 이미 쓰고 있습니다.", "Another compression codec is in use already.").into())) };
+        return if is_same(&loaded.source) { Ok(()) } else { Err(Error::Other(tr("다른 압축 코덱을 이미 쓰고 있습니다.", "Another compression codec is in use already.").into())) };
     }
-    let _ = LOADED.set(Codec::load(path, proof)?);
+    let _ = LOADED.set(load()?);
     Ok(())
 }
 
@@ -100,19 +133,17 @@ impl Codec {
         let module = Module::load(&real_path).map_err(|e| cannot_load(&e))?;
         // From here on, Windows itself does not let anybody write to it.
         drop(file);
-        let wrong = || cannot_load(tr("형식이나 버전이 맞지 않음", "wrong kind or version"));
         macro_rules! find {
             ($name:literal as $kind:ty) => {
-                unsafe { std::mem::transmute::<NonNull<c_void>, $kind>(module.find($name).ok_or_else(wrong)?) }
+                unsafe { std::mem::transmute::<NonNull<c_void>, $kind>(module.find($name).ok_or_else(wrong_kind)?) }
             };
         }
         let version = find!(c"dz_codec_version" as VersionFn);
         if unsafe { version() } != VERSION {
-            return Err(wrong());
+            return Err(wrong_kind());
         }
         Ok(Codec {
-            path: path.to_path_buf(),
-            proof,
+            source: Source::File(path.to_path_buf(), proof),
             deflate_new: find!(c"dz_deflate_new" as DeflateNewFn),
             deflate_chunk: find!(c"dz_deflate_chunk" as DeflateChunkFn),
             deflate_free: find!(c"dz_deflate_free" as FreeFn),
@@ -121,6 +152,15 @@ impl Codec {
             inflate_step: find!(c"dz_inflate_step" as InflateStepFn),
             inflate_free: find!(c"dz_inflate_free" as FreeFn),
         })
+    }
+
+    /// See [`use_builtin`].
+    unsafe fn builtin(functions: Functions) -> Result<Codec> {
+        let Functions { version, deflate_new, deflate_chunk, deflate_free, inflate_new, inflate_reset, inflate_step, inflate_free } = functions;
+        if unsafe { version() } != VERSION {
+            return Err(wrong_kind());
+        }
+        Ok(Codec { source: Source::Builtin, deflate_new, deflate_chunk, deflate_free, inflate_new, inflate_reset, inflate_step, inflate_free })
     }
 
     /// Something that compresses one piece after the other, with a level from 1 to 9.
@@ -133,6 +173,10 @@ impl Codec {
         let context = NonNull::new(unsafe { (self.inflate_new)() }).ok_or(Error::OutOfMemory)?;
         Ok(Inflater { codec: self, context })
     }
+}
+
+fn wrong_kind() -> Error {
+    cannot_load(tr("형식이나 버전이 맞지 않음", "wrong kind or version"))
 }
 
 fn cannot_load(why: &str) -> Error {

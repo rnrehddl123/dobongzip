@@ -17,6 +17,8 @@ Set-Location $PSScriptRoot\..
 # font got in by mistake, this would notice. Raised from 10,000,000 for 2.0.0, which has 9.96 million. Work on 2.1.0 began with taking
 # 0.4 million off that, by sharing code between types, so there is room for what is new in it.
 $most = 11000000
+# Same safeguard for the standalone CLI (embeds 7z.dll and zlib-rs). Currently ~4.25 million.
+$mostCli = 6000000
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 # Messages about crashes contain names of source files. Folder names of this computer have no place in there.
 $flags = '-C', 'target-feature=+crt-static', '--remap-path-prefix', "$cargo=cargo", '--remap-path-prefix', "$PWD=dobongzip"
@@ -34,18 +36,25 @@ $known = @{ Size = $codec.Length; Hash = (Get-FileHash -LiteralPath $codec -Algo
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 $env:DZ_CODEC_SIZE = $known.Size
 $env:DZ_CODEC_SHA256 = $known.Hash
-cargo build --release --locked -p dobongzip --bin DobongZip
+cargo build --release --locked -p dobongzip --bin DobongZip -p dz-cli --bin dz
 $code = $LASTEXITCODE
 Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:DZ_CODEC_SIZE, Env:DZ_CODEC_SHA256
 if ($code) { exit $code }
 $leaks = @(& "$PSScriptRoot\leaks.ps1" target\release\DobongZip.exe)
 if ($leaks) { "The program contains '$($leaks -join "', '")'. It is not to be given to others."; exit 1 }
+$leaksCli = @(& "$PSScriptRoot\leaks.ps1" target\release\dz.exe)
+if ($leaksCli) { "The CLI contains '$($leaksCli -join "', '")'. It is not to be given to others."; exit 1 }
 $size = (Get-Item target\release\DobongZip.exe -ErrorAction Stop).Length
 if ($size -gt $most) { "The program has {0:n0} bytes, {1:n0} more than expected. If there is a good reason for that, raise `$most in release.ps1." -f $size, ($size - $most); exit 1 }
+$sizeCli = (Get-Item target\release\dz.exe -ErrorAction Stop).Length
+if ($sizeCli -gt $mostCli) { "The CLI has {0:n0} bytes, {1:n0} more than expected. If there is a good reason for that, raise `$mostCli in release.ps1." -f $sizeCli, ($sizeCli - $mostCli); exit 1 }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\DobongZip.exe dist\DobongZip.exe
+Copy-Item target\release\dz.exe dist\dz.exe
 $exe = Get-Item dist\DobongZip.exe
+$cli = Get-Item dist\dz.exe
 "dist\DobongZip.exe: {0:n1} MB, {1}" -f ($exe.Length / 1MB), $exe.VersionInfo.FileVersion
+"dist\dz.exe:        {0:n1} MB, $((& $cli --version | Select-Object -First 1))" -f ($cli.Length / 1MB)
 if (-not ($Full -or $Portable)) { return }
 
 $ProgressPreference = 'SilentlyContinue'

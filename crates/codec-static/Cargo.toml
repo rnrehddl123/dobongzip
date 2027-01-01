@@ -1,0 +1,20 @@
+# The same source as `crates\codec`, as a library that gets built into a program instead of a DLL. Only `dz.exe` has it.
+#
+# That one cannot simply be both: as soon as it is an "rlib" as well, Cargo leaves out its link-time optimization, and dz-codec.dll becomes
+# another file. DobongZip.exe only loads the one whose SHA-256 it knows, so everybody would have to download it again.
+[package]
+name = "dz-codec-static"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "dz_codec"
+path = "../codec/src/lib.rs"
+doctest = false
+
+[dependencies]
+# Has to be the same as in `crates\codec\Cargo.toml`. A test of `dz-cli` compares them.
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dobongzip"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "dz-engine",
  "windows",
@@ -14,12 +14,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "dz-cli"
+version = "2.2.0"
+dependencies = [
+ "dz-codec-static",
+ "dz-engine",
+ "windows",
+]
+
+[[package]]
+name = "dz-codec-static"
+version = "2.2.0"
+dependencies = [
+ "zlib-rs",
+]
+
+[[package]]
 name = "dz-common"
-version = "2.1.1"
+version = "2.2.0"
 
 [[package]]
 name = "dz-engine"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "dz-common",
  "windows",
@@ -205,3 +221,9 @@ checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
 dependencies = [
  "version_check",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"

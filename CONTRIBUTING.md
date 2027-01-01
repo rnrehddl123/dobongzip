@@ -8,14 +8,14 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 .\scripts\check.ps1 -Tests all                 # 빌드하고 모든 테스트를 돌림
 .\scripts\check.ps1 -Tests app -Filter 이름    # 이름에 맞는 앱 테스트만
 .\scripts\check.ps1 -Tests none comic:dark     # 화면을 그림으로 저장(target\shots)
-.\scripts\release.ps1                          # dist\DobongZip.exe
+.\scripts\release.ps1                          # dist\DobongZip.exe, dist\dz.exe
 .\scripts\release.ps1 -Portable                # dist\DobongZip-portable-<버전>.zip도 함께
 ```
 
 - 동영상 테스트의 일부는 FFmpeg로 견본을 만듭니다. 없으면 그 부분은 건너뛰고 통과합니다. `-Films`를 주면 건너뛰지 않고 실패합니다.
 - 제거할 때 실행 중이라 지울 수 없는 exe는 `%LOCALAPPDATA%\Temp`로 옮기고, 다음에 로그인할 때 지우도록 `HKCU`의 `RunOnce`에 적습니다. 제 exe를 임시 폴더에 복사해 실행하거나 숨긴 `cmd.exe`로 지우는 코드는 백신이 악성코드로 보므로, 테스트에도 넣지 않습니다.
 - 디버그 빌드는 설정을 `HKCU\Software\DobongZip-Trial`에, 배포 빌드는 `HKCU\Software\DobongZip`에 둡니다.
-- `main`에 푸시하거나 풀 리퀘스트를 열면 GitHub Actions(`.github\workflows\ci.yml`)가 `boundary.ps1`, clippy, 코덱·엔진·공용·번역 테스트를 돌립니다. 앱 테스트는 돌리지 않으므로 `check.ps1`로 직접 돌립니다.
+- `main`에 푸시하거나 풀 리퀘스트를 열면 GitHub Actions(`.github\workflows\ci.yml`)가 `boundary.ps1`, clippy, 코덱·엔진·CLI·공용·번역 테스트를 돌립니다. 앱 테스트는 돌리지 않으므로 `check.ps1`로 직접 돌립니다.
 - 실제 창은 `scripts\dev\hidden.ps1`로 보이지 않는 데스크톱에서 시험합니다. 쓰는 방법은 `scripts\dev`의 각 파일 맨 위에 있습니다.
 
 ## 구조
@@ -23,7 +23,9 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 - `crates\engine`: 내장한 `7z.dll`을 COM으로 부릅니다. 풀기, 만들기, 파일 이름 인코딩, 휴지통을 맡습니다. ZIP은 스스로도 만들고(`zipwrite.rs`, 암호는 `zipcrypt.rs`) 읽습니다(`spans.rs`).
   - Windows에 무엇을 묻는 코드는 `platform`에만 둡니다. 7-Zip과 이어지는 `sevenzip.rs`만 예외입니다. 다른 곳에서 쓰면 `check.ps1`이 부르는 `boundary.ps1`이 실패합니다.
 - `crates\common`: 엔진과 앱이 함께 쓰는 번역과 작은 함수입니다. 표준 라이브러리만 씁니다. 엔진이 같은 이름으로 다시 내보냅니다.
-- `crates\codec`: ZIP을 더 빠르게 압축하고 푸는 `dz-codec.dll`입니다. zlib-rs를 씁니다. 작업 공간(workspace)에 들어 있지 않아 `check.ps1 -Tests all`과 `release.ps1`이 따로 빌드합니다. exe는 함께 빌드한 것과 SHA-256이 같은 코덱만 씁니다.
+- `crates\codec`: ZIP을 더 빠르게 압축하고 푸는 `dz-codec.dll`입니다. zlib-rs를 씁니다. 작업 공간(workspace)에 들어 있지 않아 `check.ps1 -Tests all`과 `release.ps1`이 따로 빌드합니다. `DobongZip.exe`는 함께 빌드한 것과 SHA-256이 같은 코덱만 씁니다.
+- `crates\codec-static`: `crates\codec`의 같은 소스를 정적 라이브러리로 빌드해 `dz.exe`에 내장합니다(`dz-codec.dll`의 LTO와 SHA-256을 건드리지 않기 위해 분리했습니다).
+- `crates\cli`: 도봉집 엔진과 내장 고속 코덱을 묶은 단독 명령줄 프로그램(`dz.exe`)입니다. 스크립트와 AI 에이전트용으로 설계되었으며 `spec.rs` 한곳에서 인자 파서·도움말·`dz schema`를 생성합니다.
 - `crates\app`: Direct2D로 직접 그리는 UI입니다.
   - 바탕: `window.rs`, `gfx.rs`, `ui.rs`
   - 창과 목록: `app.rs`, `shelf.rs`. 폴더의 압축파일들 안에서 찾는 것은 `archivesearch.rs`
@@ -43,7 +45,7 @@ Windows 11(64비트), Rust(MSVC 툴체인), PowerShell 7이 필요합니다.
 - **고르는 옵션**은 순서가 레지스트리에 저장되므로 새 항목은 목록 끝에 더합니다. 파일 아이콘의 순서도 같습니다.
 - **테스트**에서 `Config::update`나 `save`를 부르지 않습니다. 개발하는 사람의 설정이 바뀝니다.
 - **외부 크레이트**는 되도록 더하지 않습니다.
-- **외부 프로그램**은 7-Zip(`7z.dll`)만 exe에 넣습니다. `dz-codec.dll`, FFmpeg, Pretendard처럼 다른 것은 따로 두고, 없어도 동작하게 합니다.
+- **외부 프로그램**은 `DobongZip.exe`에는 7-Zip(`7z.dll`)만 넣고 `dz-codec.dll`, FFmpeg, Pretendard는 따로 두어 없어도 동작하게 합니다. 단독 콘솔 프로그램 `dz.exe`에는 `7z.dll`과 `zlib-rs` 고속 코덱을 함께 내장합니다.
 - **exe의 크기**보다 성능이 먼저입니다. 그렇다고 까닭 없이 늘리지는 않습니다.
 - **아주 간헐적인 버그와 성능의 균형**: 극히 드물게만 생기는 문제를 막자고 성능을 희생하거나 코드를 지나치게 복잡하게 만들지 않습니다. 가벼운 절충안을 택하거나 일부러 고치지 않기로 정하고, 그 까닭을 남깁니다.
 

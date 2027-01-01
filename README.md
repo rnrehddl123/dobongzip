@@ -67,6 +67,7 @@
 
 ### 그 밖에
 
+- **명령줄 프로그램(`dz.exe`)**: 도봉집의 압축 엔진과 고속 ZIP 코덱을 파일 하나로 묶은 콘솔 프로그램입니다. 스크립트와 AI 에이전트가 쓰기 좋게 아무것도 묻지 않고, `--json`/`--ndjson` 구조화 출력과 의미 있는 종료 코드를 제공합니다. 압축파일을 풀지 않고 안의 파일을 바로 읽거나(`read`), 여러 압축파일을 한꺼번에 찾고(`search`), 쓰기 전에 결과를 미리 확인(`--dry-run`)할 수 있습니다(`dz schema`로 전체 명세 출력).
 - **탐색기 메뉴**: 파일을 오른쪽 클릭하면 "도봉집" 메뉴 하나에 풀기, "다른 곳에 풀기…", 압축하기가 모여 있습니다.
 - **기록 남기지 않기**: 설정에서 '기록 남기지 않기'를 켜면 최근에 연 것과 보던 곳을 적지 않습니다. 한 번만 필요하면 '기록 없이 새 창에서 열기'를 씁니다.
 - **자동 업데이트**: 만든 사람의 키로 서명된 새 버전만 설치합니다. 설치하지 않고 실행한 경우에도 새 버전이 나오면 알려 줍니다.
@@ -153,6 +154,7 @@ ZIP 압축은 B가 가장 빠르고 Full이 그다음입니다. Lite도 기본 �
 - **Lite** (`DobongZip-버전.exe`): 파일 하나입니다. 받아서 실행합니다.
 - **Full** (`DobongZip-full-버전.zip`): ZIP을 더 빠르게 다루는 부품과 Pretendard 글꼴이 함께 들어 있습니다. 압축을 모두 풀고 안의 `DobongZip.exe`를 실행합니다.
 - **포터블** (`DobongZip-portable-버전.zip`): 설치하지 않고 쓰는 Full입니다. 압축을 모두 풀어 USB 같은 곳에 두면, 설정과 기록, 임시 파일을 모두 그 폴더 안에만 두고 레지스트리에는 아무것도 쓰지 않습니다. 설치와 탐색기 메뉴, 기본 앱, 자동 업데이트는 쓸 수 없습니다. 새 버전이 나왔는지는 설정에서 켰을 때만 확인합니다. FFmpeg는 들어 있지 않고, 받겠다고 하면 같은 폴더의 `tools\ffmpeg`에 놓입니다.
+- **명령줄(CLI)** (`dz-버전.exe`): 설치 없이 파일 하나로 쓰는 콘솔 프로그램입니다. 고속 ZIP 코덱이 들어 있어 별도 DLL 없이 Full 속도로 동작합니다. `dz --help`나 `dz schema`로 명령과 옵션을 볼 수 있습니다.
 
 `dz-codec.dll`과 `latest.txt`는 프로그램이 알아서 받는 파일이라 따로 받지 않아도 됩니다.
 
@@ -171,7 +173,7 @@ Lite를 쓰다가도 업데이트할 때나 설정의 **일반 > 정보**에서 
 Rust(MSVC 툴체인)와 PowerShell 7이 필요합니다.
 
 ```powershell
-cargo build --release      # target\release\DobongZip.exe
+cargo build --release      # target\release\DobongZip.exe, target\release\dz.exe
 .\scripts\check.ps1 -Tests all
 ```
 
@@ -185,7 +187,7 @@ cargo build --release      # target\release\DobongZip.exe
 | --- | --- | --- |
 | [7-Zip](https://www.7-zip.org) 26.07의 `7z.dll` | [GNU LGPL, 일부 BSD, unRAR 제한](crates/engine/assets/7-Zip-License.txt) | 고치지 않고 exe에 넣음 |
 | [windows-rs](https://github.com/microsoft/windows-rs), Rust 표준 라이브러리 | [MIT](crates/app/assets/Rust-License.txt) | exe에 들어감 |
-| [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) | [Zlib](crates/app/assets/Zlib-rs-License.txt) | `dz-codec.dll`에 들어감. 이 파일은 Full에 들어 있거나, 사용자가 고르면 받음 |
+| [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) | [Zlib](crates/app/assets/Zlib-rs-License.txt) | `dz-codec.dll`(Full 또는 선택 시 받음)과 `dz.exe`에 들어감 |
 | [Pretendard](https://github.com/orioncactus/pretendard) | [SIL OFL 1.1](crates/app/assets/Pretendard-License.txt) | Full에 들어 있거나, 사용자가 고르면 받음 |
 | [FFmpeg](https://ffmpeg.org) | GNU GPL 3 | 사용자가 고르면 gyan.dev의 빌드를 받음 |
 | [libarchive](https://github.com/libarchive/libarchive)의 시험용 RAR 파일 | [BSD 2-Clause](crates/engine/tests/data/README.txt) | 테스트에만 씀 |
