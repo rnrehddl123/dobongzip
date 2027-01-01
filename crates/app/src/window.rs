@@ -629,6 +629,13 @@ fn under_mouse(kept: RECT, grip: POINT, mouse: POINT, monitor: RECT) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
+/// The same for a maximized window that was taken anywhere in its content, which is `size` large. It is also held as far down as before, so
+/// that its bar stays on the screen.
+fn under_mouse_inside(kept: RECT, grip: POINT, mouse: POINT, size: (u32, u32)) -> RECT {
+    let down = grip.y as f32 / size.1.max(1) as f32 * (kept.bottom - kept.top) as f32;
+    under_mouse(kept, POINT { y: down as i32, ..grip }, mouse, RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 })
+}
+
 /// Whether the left button is down right now, and not when the message that is being handled was sent.
 fn is_left_down() -> bool {
     let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
@@ -806,6 +813,7 @@ impl Window {
             let (close, close_clicked) = (std::mem::take(&mut core.state.close), std::mem::take(&mut core.state.close_clicked));
             let (lend, fullscreen, topmost) = (core.state.lend.take(), core.state.set_fullscreen.take(), core.state.set_topmost.take());
             let (grow, compact, stretch) = (std::mem::take(&mut core.state.grow), core.state.compact.take(), core.state.stretch.take());
+            let moves = std::mem::take(&mut core.state.move_window);
             drop(core);
             if grow {
                 self.grow();
@@ -833,6 +841,12 @@ impl Window {
                     return;
                 }
                 self.button_lost();
+            }
+            if moves {
+                self.move_along();
+                if self.gone.get() {
+                    return;
+                }
             }
             if close {
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -1037,11 +1051,55 @@ impl Window {
         self.lent.set(false);
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            // Otherwise the window would stick to the mouse until the next click.
-            if is_left_down() {
-                let at = (mouse.x as u16 as u32 | (mouse.y as u16 as u32) << 16) as i32 as isize;
-                SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(at)));
+        }
+        self.hand_over(mouse);
+    }
+
+    /// Windows moves the window from here on, as if somebody had taken it by its bar at `mouse`, which is a place on the screen. This only
+    /// returns when the button comes up, and the window goes on handling messages meanwhile. So nobody may hold on to its content.
+    fn hand_over(&self, mouse: POINT) {
+        // Otherwise the window would stick to the mouse until the next click.
+        if is_left_down() {
+            let at = (mouse.x as u16 as u32 | (mouse.y as u16 as u32) << 16) as i32 as isize;
+            unsafe { SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(at))) };
+        }
+    }
+
+    /// Somebody pulls at an empty place of the content, and the window comes along. See [`Ui::move_window_by`].
+    fn move_along(&self) {
+        // If the button has come up since then, that is the next thing the window hears about.
+        if self.before_fullscreen.get().is_some() || !is_left_down() {
+            return;
+        }
+        // Nobody will say when it comes up, and that is no click.
+        self.button_lost();
+        let mut mouse = POINT::default();
+        unsafe {
+            let _ = ReleaseCapture();
+            if GetCursorPos(&mut mouse).is_err() {
+                return;
             }
+            if IsZoomed(self.hwnd).as_bool() {
+                self.unzoom(mouse);
+            }
+        }
+        self.hand_over(mouse);
+    }
+
+    /// A maximized window gets the size back that it had before, and comes under the mouse.
+    fn unzoom(&self, mouse: POINT) {
+        let (Some(size), mut grip) = (self.pixels(), mouse) else { return };
+        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut grip);
+            if GetWindowPlacement(self.hwnd, &mut placement).is_err() {
+                return;
+            }
+            let info = monitor_info(self.hwnd);
+            let place = under_mouse_inside(placement.rcNormalPosition, grip, mouse, size);
+            placement.rcNormalPosition = as_kept(place, info.rcMonitor, info.rcWork);
+            placement.showCmd = SW_SHOWNORMAL.0 as u32;
+            let _ = SetWindowPlacement(self.hwnd, &placement);
         }
     }
 
@@ -1883,6 +1941,30 @@ mod tests {
         // Windows counts it from the corner beside the taskbar, wherever that is.
         for work in [rect(0, 0, 2000, 1152), rect(0, 48, 2000, 1200), rect(62, 0, 2000, 1200)] {
             assert_eq!(on_screen(as_kept(kept, monitor, work), monitor, work), kept);
+        }
+    }
+
+    #[test]
+    fn a_maximized_window_stays_in_the_hand_wherever_it_is_taken() {
+        let (at, size) = (|x, y| POINT { x, y }, (2000, 1152));
+        // From the middle it is held in the middle, and from a corner in that corner.
+        let kept = rect(700, 300, 1700, 900);
+        assert_eq!(under_mouse_inside(kept, at(1000, 576), at(1000, 576), size), rect(500, 276, 1500, 876));
+        assert_eq!(under_mouse_inside(kept, at(0, 0), at(0, 0), size), rect(0, 0, 1000, 600));
+        // All of it stays within the screen, and with that its bar. There may be a taskbar or another monitor beside it.
+        for (x, y) in [(0, 0), (3, 1151), (1999, 60), (1999, 1151), (700, 800)] {
+            for (kept, corner) in [(kept, (0, 0)), (kept, (-2000, 48)), (rect(5, 5, 485, 161), (62, 0)), (rect(0, 0, 2000, 1152), (0, 0))] {
+                let mouse = at(x + corner.0, y + corner.1);
+                let place = under_mouse_inside(kept, at(x, y), mouse, size);
+                assert!((place.left..place.right).contains(&mouse.x) && (place.top..place.bottom).contains(&mouse.y), "{place:?} for {mouse:?}");
+                assert!(place.left >= corner.0 && place.top >= corner.1 && place.right <= corner.0 + 2001 && place.bottom <= corner.1 + 1153, "{place:?} for {mouse:?}");
+                assert_eq!((place.right - place.left, place.bottom - place.top), (kept.right - kept.left, kept.bottom - kept.top));
+            }
+        }
+        // The mouse may be somewhere else by now, and a window without a size has no middle.
+        for (grip, size) in [(at(-50, 4000), size), (at(10, 10), (0, 0))] {
+            let place = under_mouse_inside(kept, grip, at(10, 10), size);
+            assert!((place.left..place.right).contains(&10) && (place.top..place.bottom).contains(&10), "{place:?}");
         }
     }
 

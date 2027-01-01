@@ -1980,7 +1980,12 @@ impl Player {
     // ---- mouse and keys ----
 
     fn mouse(&mut self, ui: &mut Ui, view: Rect) {
-        let (touch, bar, slider) = (ui.touch(id("film"), below_title(view)), self.bar.take(), self.slider.take());
+        // The name of a song begins right below the bar, which is not as high in a low window.
+        let top = self.edges(view).0;
+        let page = if self.is_song() { Rect { y: view.y + top, h: (view.h - top).max(0.0), ..view } } else { below_title(view) };
+        let (touch, bar, slider) = (ui.touch(id("film"), page), self.bar.take(), self.slider.take());
+        // Nothing else can be pulled there. Menus, questions and whoever chooses a part of the pictures block all of it.
+        ui.move_window_by(touch, true);
         if ui.is_blocked() {
             return self.forget_click();
         }
@@ -4789,6 +4794,104 @@ mod tests {
         stage.frame();
     }
 
+    /// Pulls at something, first as far as a hand trembles and then further. Says whether the window comes along.
+    #[track_caller]
+    fn moves_window(stage: &mut Stage, from: (f32, f32)) -> bool {
+        pull(stage, from, (from.0 + 5.0, from.1 - 5.0));
+        assert!(!std::mem::take(&mut stage.state.move_window), "a click at {from:?}");
+        pull(stage, from, (from.0 + 40.0, from.1 + 6.0));
+        std::mem::take(&mut stage.state.move_window)
+    }
+
+    #[test]
+    fn a_film_moves_its_window_where_nothing_else_can_be_pulled() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("film-pull");
+        let film = dir.write("1.mp4", TINY);
+        // The controls stay where they are.
+        let config = Config { video_controls: Controls::Always, ..quiet() };
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &config, no_tools());
+        stage.until(is_playing);
+        let (size, empty) = ((700.0, 500.0), (150.0, 150.0));
+        assert!(moves_window(&mut stage, empty));
+        // Neither a double click nor a full screen has anything to do with that.
+        stage.state.input.double = true;
+        pull(&mut stage, empty, empty);
+        assert!(!stage.state.move_window);
+        stage.state.set_fullscreen = None;
+        stage.state.fullscreen = true;
+        assert!(!moves_window(&mut stage, empty));
+        stage.state.fullscreen = false;
+
+        // The line goes to another place in the film, and the tools are tools, also between two of them.
+        stage.frame();
+        let bar = stage.player.bar.unwrap();
+        assert!(!moves_window(&mut stage, (bar.cx(), bar.cy())));
+        send(&mut stage, command::EDIT_TOOLS);
+        stage.frame();
+        let (x, y) = tool_at(&stage, size, command::MARK_START);
+        for x in [x, x - 16.0 - 5.0] {
+            assert!(!moves_window(&mut stage, (x, y)), "{x}");
+        }
+        send(&mut stage, command::EDIT_TOOLS);
+
+        // What is known about the film lies beside it.
+        stage.player.info.level = factsview::Level::Full;
+        for _ in 0..60 {
+            stage.frame();
+        }
+        let aside = stage.state.aside;
+        assert!(aside > 40.0 && !moves_window(&mut stage, (size.0 - aside + 20.0, 250.0)));
+        stage.player.info.level = factsview::Level::Off;
+        for _ in 0..60 {
+            stage.frame();
+        }
+
+        // Menus and questions come first. Pressing beside them only makes them go away, however far the mouse goes then.
+        stage.player.menu = Some(menu_of(&mut stage));
+        pull(&mut stage, (600.0, 400.0), (540.0, 380.0));
+        assert!(!stage.state.move_window);
+        stage.player.menu = None;
+        stage.press_ctrl(VK_G);
+        assert!(stage.player.jump.is_some());
+        pull(&mut stage, empty, (210.0, 170.0));
+        assert!(!stage.state.move_window);
+        stage.player.jump = None;
+        // Whoever chooses a part of the pictures pulls at that.
+        send(&mut stage, command::CROP);
+        assert!(stage.player.is_cropping() && !moves_window(&mut stage, empty));
+        stage.press(VK_ESCAPE);
+        stage.frame();
+        assert!(!stage.player.is_cropping() && moves_window(&mut stage, empty));
+        drop(stage);
+        end();
+    }
+
+    /// There is not much of it that could be taken, so that all of it between the bar and the tools counts.
+    #[test]
+    fn a_song_moves_its_little_window() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("song-pull");
+        let song = dir.write("노래.wav", tone(3));
+        let size = (480.0, 156.0);
+        let mut stage = Stage::sized(size, Films::around(&song).unwrap().0, 0, &quiet(), no_tools());
+        stage.until(is_playing);
+        for y in [Deck::HEAD + 2.0, 60.0, size.1 - Deck::FOOT - 2.0] {
+            assert!(moves_window(&mut stage, (200.0, y)), "{y}");
+        }
+        assert!(!stage.player.playback.is_paused() && stage.state.set_fullscreen.is_none());
+        // The bar belongs to Windows, and below the song there are its line and its tools.
+        let bar = stage.player.bar.unwrap();
+        for place in [(200.0, Deck::HEAD - 4.0), (bar.cx(), bar.cy()), (size.0 - 3.0, size.1 - 4.0)] {
+            assert!(!moves_window(&mut stage, place), "{place:?}");
+        }
+        drop(stage);
+        end();
+    }
     #[test]
     fn a_part_of_the_pictures_can_be_chosen() {
         if !ready() {

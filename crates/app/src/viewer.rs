@@ -1591,9 +1591,13 @@ impl Show {
 
         if broken && shown == current {
             self.placed = Rect::default();
+            let touch = ui.touch(id("sheet"), below_title(view));
+            ui.move_window_by(touch, true);
             self.draw_broken(ui, view, self.at);
         } else if shown.is_empty() || !shown.iter().all(|p| self.sizes.contains_key(&self.id(*p))) {
             self.placed = Rect::default();
+            let touch = ui.touch(id("sheet"), below_title(view));
+            ui.move_window_by(touch, true);
             if let Some(scene) = &self.last {
                 scene.draw(ui.c);
             }
@@ -1995,6 +1999,8 @@ impl Show {
             self.dragged = Some(mouse);
             ui.s.animating = true;
         }
+        // All of it can be seen, so there is nothing to look for by pulling at it.
+        ui.move_window_by(touch, !movable);
         if movable && touch.hovered {
             ui.s.cursor = if self.dragged.is_some() { Cursor::Grab } else { Cursor::Hand };
         }
@@ -2376,11 +2382,16 @@ impl Show {
         if !touch.held {
             self.dragged = None;
         }
+        // Unless all of it can be seen at once. Then the window comes along instead.
+        let fits = self.strip.at_start && self.strip.at_end;
         if let Some(from) = self.dragged {
-            self.strip.offset -= mouse.1 - from.1;
-            self.strip.rest = 0.0;
+            if !fits {
+                self.strip.offset -= mouse.1 - from.1;
+                self.strip.rest = 0.0;
+            }
             self.dragged = Some(mouse);
         }
+        ui.move_window_by(touch, fits);
 
         if self.strip.from_end {
             (self.at, self.strip.offset) = (last, height(self, last));
@@ -5208,6 +5219,122 @@ mod tests {
         assert_eq!(table.show.at, 1);
     }
 
+    /// Pulls at the middle of the page, or beside it. Says whether the window comes along.
+    #[track_caller]
+    fn moves_window(table: &mut Table, from: (f32, f32)) -> bool {
+        table.drag(from, (from.0 + 5.0, from.1 - 5.0));
+        assert!(!std::mem::take(&mut table.state.move_window), "a click at {from:?}");
+        table.drag(from, (from.0 - 40.0, from.1 - 30.0));
+        std::mem::take(&mut table.state.move_window)
+    }
+
+    #[test]
+    fn a_photo_moves_its_window_unless_it_can_be_moved_itself() {
+        let _imaging = ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-pull");
+        let files = vec![folder.write("1.png", flag(400, 200)), folder.write("2.png", flag(300, 300)), folder.write("3.png", "x")];
+        let mut table = Table::of_files(&folder, files, PageMode::Single);
+        let (middle, beside) = ((500.0, 350.0), (300.0, 120.0));
+        table.until(|show| show.crop_problem().is_none());
+        table.settle();
+        assert!(moves_window(&mut table, middle) && moves_window(&mut table, beside));
+        // A full screen stays where it is.
+        table.state.fullscreen = true;
+        assert!(!moves_window(&mut table, middle));
+        table.state.fullscreen = false;
+
+        // Larger than at first, but all of it can still be seen.
+        table.show.zoom = Some(Zoom::In);
+        table.settle();
+        assert!(!table.show.camera.fit && moves_window(&mut table, middle));
+        // From here on, the picture is what moves.
+        while table.show.placed.w <= 1001.0 {
+            table.show.zoom = Some(Zoom::In);
+            table.settle();
+        }
+        let before = table.show.placed;
+        assert!(!moves_window(&mut table, middle));
+        assert!(table.show.placed.x < before.x - 30.0, "{before:?} {:?}", table.show.placed);
+        table.show.zoom = Some(Zoom::Fit);
+        table.settle();
+        assert!(moves_window(&mut table, middle));
+
+        // Two clicks still enlarge it, and a click at the side still turns the page. Pulling there does not.
+        table.state.input.double = true;
+        table.drag(middle, middle);
+        assert!(!table.state.move_window);
+        table.show.config.click_sides = true;
+        table.show.zoom = Some(Zoom::Fit);
+        table.settle();
+        let side = (950.0, 350.0);
+        table.drag(side, (910.0, 350.0));
+        assert_eq!((std::mem::take(&mut table.state.move_window), table.show.at), (true, 0));
+        table.drag(side, (947.0, 352.0));
+        assert_eq!((table.state.move_window, table.show.at), (false, 1));
+        // The small pictures and the tools at the lower edge are in front of it.
+        table.until(|show| show.crop_problem().is_none() && show.film_shown);
+        assert!(!moves_window(&mut table, (500.0, 700.0 - 40.0)));
+        table.show.go(&mut Ui::begin(&table.c, DARK, &mut table.state), 1);
+
+        // Menus come first. Pressing beside one only makes it go away. Whoever cuts something out pulls at that.
+        table.show.open_menu(Rect::new(20.0, 80.0, 0.0, 0.0), false);
+        table.drag((800.0, 300.0), (740.0, 280.0));
+        assert!(!table.state.move_window);
+        table.show.menu = None;
+        table.until(|show| show.crop_problem().is_none());
+        table.press(VK_C, false, false);
+        table.settle();
+        assert!(table.show.crop.is_some() && !moves_window(&mut table, middle) && !moves_window(&mut table, beside));
+        table.press(VK_ESCAPE, false, false);
+        table.settle();
+        assert!(table.show.crop.is_none() && moves_window(&mut table, middle));
+
+        // There is nothing to be seen of the last one, but a window around it all the same.
+        table.show.go(&mut Ui::begin(&table.c, DARK, &mut table.state), 2);
+        table.until(|show| show.pictures.is_broken(2));
+        table.settle();
+        assert!(moves_window(&mut table, beside));
+    }
+
+    #[test]
+    fn a_book_moves_its_window_and_a_strip_only_if_nothing_is_left_to_scroll() {
+        let _imaging = ImagingThread::new();
+        let folder = crate::stream::tests::Folder::new("viewer-pull-book");
+        let middle = (500.0, 300.0);
+        let files = vec![folder.write("1.png", flag(200, 300)), folder.write("2.png", flag(200, 300)), folder.write("3.png", flag(200, 300))];
+        let mut table = Table::of_files(&folder, files.clone(), PageMode::Comic);
+        table.until(|show| show.placed.w > 0.0 && show.crop_problem() != Some(tr("사진을 아직 불러오는 중입니다", "The picture is still loading")));
+        table.settle();
+        // The first movement is so small that it turns the page.
+        assert!(moves_window(&mut table, middle));
+        assert_eq!(table.show.at, 1);
+        table.settle();
+        table.drag(middle, (540.0, 300.0));
+        assert_eq!((std::mem::take(&mut table.state.move_window), table.show.at), (true, 1));
+
+        // Strips are pulled along as on a phone.
+        let mut table = Table::of_files(&folder, files, PageMode::Strip);
+        table.until(|show| (0..3).all(|id| show.sizes.contains_key(&id)));
+        table.settle();
+        table.drag(middle, (500.0, 250.0));
+        assert_eq!((table.state.move_window, table.show.strip.offset), (false, 50.0));
+        // Also at their upper end, where they cannot go any further.
+        for _ in 0..2 {
+            table.drag(middle, (500.0, 400.0));
+            assert_eq!((table.state.move_window, table.show.strip.offset), (false, 0.0));
+        }
+
+        let low = vec![folder.write("low/1.png", flag(400, 100))];
+        let mut table = Table::of_files(&folder, low, PageMode::Strip);
+        table.until(|show| show.strip.at_start && show.strip.at_end);
+        for way in [60.0, -60.0] {
+            table.drag(middle, (500.0, 300.0 + way));
+            assert_eq!((std::mem::take(&mut table.state.move_window), table.show.strip.offset), (true, 0.0));
+        }
+        assert!(moves_window(&mut table, middle));
+        table.state.fullscreen = true;
+        assert!(!moves_window(&mut table, middle));
+    }
     #[test]
     fn escape_ends_only_the_cropping() {
         let _imaging = ImagingThread::new();

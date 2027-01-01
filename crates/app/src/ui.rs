@@ -31,6 +31,9 @@ pub struct Key {
 
 const OUTSIDE: (f32, f32) = (-1e4, -1e4);
 
+/// Whoever moves the mouse that far with its button down wants to move the window. Anything less is still a click.
+const PULL: f32 = 6.0;
+
 /// What happened since the last frame.
 pub struct Input {
     pub mouse: (f32, f32),
@@ -219,6 +222,10 @@ pub struct State {
     /// The topmost widget under the mouse. Only this one reacts.
     top: Option<Id>,
     captured: Option<Id>,
+    /// Where the button went down on something that the window can be moved by, for as long as that may still be a click.
+    grip: Option<(f32, f32)>,
+    /// Asks Windows to move the window along with the mouse after this frame, until the button comes up.
+    pub move_window: bool,
     clips: Vec<Rect>,
     blocked: bool,
     pub cursor: Cursor,
@@ -487,6 +494,21 @@ impl<'a> Ui<'a> {
             double: pressed && self.s.input.double,
             right: over && self.s.input.right,
             pressed,
+        }
+    }
+
+    /// Lets somebody move the window by the empty part of a page, which `touch` is about. Whatever lies on top of that has got the press
+    /// itself. `is_free` says that pulling there means nothing else. A full screen is only moved by its bar, and the second click of two
+    /// is not the beginning of anything.
+    pub fn move_window_by(&mut self, touch: Touch, is_free: bool) {
+        let is_free = is_free && !self.is_blocked() && !self.s.fullscreen;
+        let mouse = self.s.input.mouse;
+        if touch.pressed {
+            self.s.grip = (!touch.double).then_some(mouse);
+        }
+        self.s.grip = self.s.grip.filter(|_| is_free && touch.held);
+        if self.s.grip.is_some_and(|from| (mouse.0 - from.0).abs().max((mouse.1 - from.1).abs()) >= PULL) {
+            (self.s.grip, self.s.move_window) = (None, true);
         }
     }
 
@@ -1809,6 +1831,59 @@ mod tests {
         // The next click counts.
         assert_eq!(frame(true, false).0, None);
         assert!(matches!(frame(false, true), (Some(0..=3), true)));
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn a_window_is_only_moved_by_pulling_at_an_empty_place() {
+        let c = Canvas::offscreen(400.0, 300.0, 1.0).unwrap();
+        #[derive(Clone, Copy)]
+        struct Case {
+            from: (f32, f32),
+            double: bool,
+            is_free: bool,
+            fullscreen: bool,
+            blocked: bool,
+        }
+        // Says after which of these movements the window is moved.
+        let pull = |case: Case, way: &[(f32, f32)]| {
+            let mut state = State { fullscreen: case.fullscreen, ..State::default() };
+            state.input.mouse = case.from;
+            let mut frame = |mouse: (f32, f32), pressed: bool, down: bool| {
+                state.input.mouse = mouse;
+                (state.input.pressed, state.input.double, state.input.down, state.input.released) = (pressed, pressed && case.double, down, !down);
+                let mut ui = Ui::begin(&c, DARK, &mut state);
+                let touch = ui.touch(id("page"), Rect::new(0.0, 0.0, 400.0, 300.0));
+                ui.block(case.blocked);
+                ui.move_window_by(touch, case.is_free);
+                ui.block(false);
+                ui.touch(id("button"), Rect::new(300.0, 200.0, 50.0, 50.0));
+                ui.end();
+                std::mem::take(&mut state.move_window)
+            };
+            assert!(!frame(case.from, false, false) && !frame(case.from, true, true));
+            let moved: Vec<bool> = way.iter().map(|(x, y)| frame((case.from.0 + x, case.from.1 + y), false, true)).collect();
+            // Nothing is left of it when the button comes up.
+            assert!(!frame(OUTSIDE, false, false) && !frame(case.from, false, false));
+            moved
+        };
+        let empty = Case { from: (100.0, 100.0), double: false, is_free: true, fullscreen: false, blocked: false };
+        // A hand is never quite still during a click.
+        assert_eq!(pull(empty, &[(0.0, 0.0), (5.0, -5.0), (-5.9, 5.9), (0.0, 0.0)]), [false; 4]);
+        for far in [(6.0, 0.0), (-6.0, 0.0), (0.0, 6.0), (0.0, -6.0), (500.0, 90.0)] {
+            // Windows is told only once.
+            assert_eq!(pull(empty, &[(3.0, 3.0), far, (50.0, 50.0)]), [false, true, false], "{far:?}");
+        }
+        for other in [
+            Case { from: (320.0, 220.0), ..empty },
+            Case { double: true, ..empty },
+            Case { is_free: false, ..empty },
+            Case { fullscreen: true, ..empty },
+            Case { blocked: true, ..empty },
+        ] {
+            assert_eq!(pull(other, &[(3.0, 3.0), (40.0, 40.0), (-60.0, 0.0)]), [false; 3]);
+        }
         drop(c);
         crate::gfx::shutdown();
     }
