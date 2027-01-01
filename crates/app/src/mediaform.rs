@@ -929,7 +929,7 @@ impl MediaForm {
             mono: details.mono,
             sample_rate: details.sample_rate,
             trim,
-            fast_copy: self.is_fast() && trim.is_some(),
+            fast_copy: self.is_fast(),
             fps: details.fps,
             max_width: details.max_width,
             loop_once: details.loop_once,
@@ -2043,9 +2043,9 @@ mod tests {
         film_form.choose(Preset::Mp4);
         film_form.is_part = false;
         assert!(!film_form.offers_fast() && !film_form.request().unwrap().fast_copy);
-        // There is nothing to cut.
+        // Even when the chosen part covers the whole file, checking fast copy still keeps the original pictures.
         part(&mut film_form, "", "");
-        assert!(film_form.offers_fast() && !film_form.request().unwrap().fast_copy);
+        assert!(film_form.offers_fast() && film_form.request().unwrap().fast_copy);
 
         assert!(!form(MediaInput { can_fast_copy: false, ..film() }).offers_fast());
         assert!(!form(MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], ..film() }).offers_fast());

@@ -672,8 +672,8 @@ impl ProbeInfo {
         let colors = video.and_then(|track| track.colors.as_deref()).unwrap_or_default();
         let transfer = if colors.contains("PQ") { "smpte2084" } else { "arib-std-b67" };
         let is_plain = |track: &Track| track.codec == "H.264" && track.bits == Some(8) && track.chroma == "4:2:0";
-        // The fifth kind of Dolby Vision has colors that nobody understands who does not know it, and a new file does not say that it is one.
-        let is_fast = |track: &Track| is_plain(track) || track.codec == "AV1" || track.codec == "HEVC" && track.vision != "Dolby Vision 5";
+        // The fifth kind of Dolby Vision (and AV1 profile 10.0) has colors that nobody understands who does not know it, and a new file does not say that it is one.
+        let is_fast = |track: &Track| is_plain(track) || matches!(track.codec.as_str(), "HEVC" | "AV1") && !matches!(track.vision.as_str(), "Dolby Vision 5" | "Dolby Vision 10.0");
         // None of them gets lost, so all of them have to be like that.
         let is_heard = sounds.iter().all(|track| is_heard(track));
         let needs_coarse_seek = ["MPEG-TS", "M2TS", "MPEG-PS"].contains(&movie.format.as_str())
@@ -1189,6 +1189,9 @@ impl<'a> Plan<'a> {
                 options.fast_copy && can_copy
             }
             Preset::Mp4Compat => {
+                if options.fast_copy {
+                    return if options.mute { info.has_fast_pictures && !info.needs_coarse_seek } else { info.can_fast_copy };
+                }
                 let fits = options.most_lines().is_none_or(|most| info.size.is_some_and(|(width, height)| width.min(height) <= most));
                 // Of several tracks, those that do not play everywhere are made anew beside the pictures. Nobody knows how large they get.
                 let can_pack = self.keeps_all() && options.target_mb.is_none();
@@ -1351,6 +1354,9 @@ impl<'a> Plan<'a> {
             self.all_tracks(way, words);
         } else if has_sound {
             add(words, &["-map", &self.track()]);
+            if let Some(title) = self.info.audio_tracks.get(self.info.audio_at).map(|track| track.title.as_str()).filter(|title| !title.is_empty()) {
+                add(words, &["-metadata:s:a:0", &format!("title={title}")]);
+            }
         }
         if way.copies {
             if self.packs_only_sound(way) {
@@ -1364,7 +1370,8 @@ impl<'a> Plan<'a> {
                 add(words, &["-tag:v", "hvc1"]);
             }
             if self.span.is_cut() {
-                add(words, &["-avoid_negative_ts", "make_zero"]);
+                // Fast cuts begin at an earlier keyframe, while ffmpeg shifts chapters by the requested start time.
+                add(words, &["-map_chapters", "-1", "-avoid_negative_ts", "make_zero"]);
             }
         } else {
             let is_hevc = self.options.codec == VideoCodec::Hevc;
@@ -1963,19 +1970,20 @@ fn encode_source_with(tool: &Path, source: &MediaSource, options: &EncodeOptions
     }
     let plan = Plan::new(options, &info).map_err(Error::Other)?;
     let folder = options.output_dir.as_deref().or(source.folder()).unwrap_or(Path::new("."));
-    let work = Work { tool, original: &original, server: original.serve()?, plan: &plan, partial: Partial::new(folder)?, control };
+    let work = Work { tool, original: &original, server: original.serve()?, plan: &plan, partial: Partial::new(folder)?, control, dropped_sound: AtomicBool::new(false) };
     let may_copy = plan.may_copy();
     let result = match may_copy.then(|| work.make(Way { copies: true, ..Default::default() }, on_progress)) {
-        Some(Ok(made)) => Ok((made, !plan.packs_only_sound(Way { copies: true, ..Default::default() }))),
+        Some(Ok((made, way))) => Ok((made, !plan.packs_only_sound(way))),
         Some(Err(e)) if work.is_hopeless(&e) => Err(e),
         // Some old files cannot be copied into a new one, because their pictures have no times.
-        _ => work.anew(if plan.may_use_gpu() { gpu() } else { None }, on_progress).map(|made| (made, false)),
+        _ => work.anew(if plan.may_use_gpu() { gpu() } else { None }, on_progress).map(|(made, _)| (made, false)),
     };
     // ffmpeg takes what is missing for the end, or complains about something that only follows from it.
     if let Some(e) = original.trouble(false, control).filter(|_| !control.is_cancelled()) {
         return Err(e);
     }
     let (made, was_copied) = result?;
+    let dropped_sound = work.dropped_sound.load(Ordering::Relaxed);
     let Work { partial, server, .. } = work;
     drop(server);
     let bytes = partial.path.metadata().map_or(0, |about| about.len());
@@ -1983,6 +1991,8 @@ fn encode_source_with(tool: &Path, source: &MediaSource, options: &EncodeOptions
     // From here on there is no way back, and nobody hears that it was cancelled if it is there after all.
     let _sealed = control.seal().ok_or(Error::Cancelled)?;
     let path = partial.finish(folder, &output_name(&original.name, options.preset, span), original.date)?;
+    let skipped = dropped_sound.then(|| tr("FFmpeg가 지원하지 않는 오디오 트랙을 제외하고 변환했습니다.", "Skipped audio tracks that FFmpeg cannot decode.").to_string());
+    let notes: Vec<String> = [too_large(options, bytes), skipped].into_iter().flatten().collect();
     Ok(EncodeOutput {
         path,
         source_bytes: original.bytes,
@@ -1990,7 +2000,7 @@ fn encode_source_with(tool: &Path, source: &MediaSource, options: &EncodeOptions
         was_copied,
         keyframe_note: was_copied && options.preset.is_mp4() && plan.span.is_cut(),
         is_short: plan.span.length().is_some_and(|length| made.seconds() < length * 0.98 - 1.0),
-        note: too_large(options, bytes),
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
     })
 }
 
@@ -2019,6 +2029,8 @@ struct Work<'a> {
     plan: &'a Plan<'a>,
     partial: Partial,
     control: &'a Control,
+    /// At least one extra audio track had no decoder in ffmpeg and was skipped so the rest could succeed.
+    dropped_sound: AtomicBool,
 }
 
 /// Why nothing has come out of it that anybody could use.
@@ -2027,6 +2039,8 @@ enum Trouble {
     Nothing,
     /// Everything is fine, except that there is nothing on these tracks with sound in this piece of the film. As in [`Made::early`].
     NoSound(u64),
+    /// ffmpeg has no decoder for one of the tracks. Keeps the real error in case it is not an extra audio track.
+    BadSound(Error),
     Failed(Error),
 }
 
@@ -2043,7 +2057,7 @@ impl Work<'_> {
     }
 
     /// Packs everything anew. Whatever the graphics card has against it, the processor does it then.
-    fn anew(&self, gpu: Option<&'static str>, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
+    fn anew(&self, gpu: Option<&'static str>, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<(Made, Way)> {
         if gpu.is_some() {
             match self.make(Way { gpu, ..Default::default() }, on_progress) {
                 Err(e) if !self.is_hopeless(&e) => self.partial.clear(),
@@ -2054,7 +2068,7 @@ impl Work<'_> {
     }
 
     /// What has come out of it.
-    fn make(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
+    fn make(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<(Made, Way)> {
         match self.with_or_without_sound(way, on_progress) {
             // It has begun behind the picture that the first ones are drawn from. That takes longer, but then nothing is missing.
             Err(e) if self.plan.is_guess(way) && !self.is_hopeless(&e) => self.with_or_without_sound(Way { from_beginning: true, ..way }, on_progress),
@@ -2062,21 +2076,37 @@ impl Work<'_> {
         }
     }
 
-    fn with_or_without_sound(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<Made> {
+    fn with_or_without_sound(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> Result<(Made, Way)> {
+        self.dropped_sound.store(false, Ordering::Relaxed);
         let mut way = way;
         let made = loop {
             let made = self.once(way, on_progress);
-            let Err(Trouble::NoSound(empty)) = made else { break made };
-            // The others stay. Every time there are fewer of them, so this ends.
-            let sounds = self.plan.sounds(way).into_iter().enumerate();
-            let more = bits(sounds.filter(|(to, _)| *to < u64::BITS as usize && empty >> to & 1 == 1).map(|(_, at)| at));
+            let Err(trouble) = made else { break made };
+            let more = match &trouble {
+                Trouble::NoSound(empty) => {
+                    // The others stay. Every time there are fewer of them, so this ends.
+                    let sounds = self.plan.sounds(way).into_iter().enumerate();
+                    bits(sounds.filter(|(to, _)| *to < u64::BITS as usize && empty >> to & 1 == 1).map(|(_, at)| at))
+                }
+                Trouble::BadSound(_) if self.plan.keeps_all() => {
+                    let sounds = self.plan.sounds(way);
+                    // First drop non-copyable extra tracks (such as spatial audio APAC/AC-4), keeping the default track and all AAC/MP3 tracks.
+                    let extra = bits(sounds.iter().copied().filter(|&at| at != self.plan.info.audio_at && !is_heard(&self.plan.info.audio_tracks[at])));
+                    let dropped = if extra != 0 { extra } else { bits(sounds.into_iter().filter(|&at| at != self.plan.info.audio_at)) };
+                    if dropped != 0 {
+                        self.dropped_sound.store(true, Ordering::Relaxed);
+                    }
+                    dropped
+                }
+                _ => break Err(trouble),
+            };
             if more == 0 {
-                break made;
+                break Err(trouble);
             }
             way.left_out |= more;
         };
-        made.map_err(|trouble| match trouble {
-            Trouble::Failed(e) => e,
+        made.map(|made| (made, way)).map_err(|trouble| match trouble {
+            Trouble::Failed(e) | Trouble::BadSound(e) => e,
             Trouble::Nothing | Trouble::NoSound(_) => Error::Other(tr("고른 구간에 변환할 내용이 없습니다.", "There is nothing to convert in this piece.").into()),
         })
     }
@@ -2187,8 +2217,13 @@ impl Work<'_> {
         if ended.is_good {
             return Ok(());
         }
-        Err(what_is_empty(&ended.said).unwrap_or_else(|| Trouble::Failed(Error::Other(reason(&ended.said.replace(&self.server.address(), &self.original.name))))))
+        let failed = || Error::Other(reason(&ended.said.replace(&self.server.address(), &self.original.name)));
+        Err(what_is_empty(&ended.said).unwrap_or_else(|| if has_no_decoder(&ended.said) { Trouble::BadSound(failed()) } else { Trouble::Failed(failed()) }))
     }
+}
+
+fn has_no_decoder(said: &str) -> bool {
+    said.contains("no decoder found") || said.contains("Decoder (codec") && said.contains("not found")
 }
 
 /// Otherwise ffmpeg is content with a file that has nothing but a header, and with a film that has lost its pictures.
@@ -2662,16 +2697,17 @@ pub mod tests {
         let piece = options(Preset::Mp4Compat, cut(6.5, 9.5));
         assert_eq!(line(&piece, &plain), said(false, "-ss 6.500000", &format!("-t 3.000000 {anew}")));
         let fast = EncodeOptions { fast_copy: true, ..piece.clone() };
-        assert_eq!(line(&fast, &plain), said(true, "-ss 6.500000", "-t 3.000000 -map 0:V:0 -map 0:a:0 -c copy -avoid_negative_ts make_zero -movflags +faststart -f mp4"));
+        assert_eq!(line(&fast, &plain), said(true, "-ss 6.500000", "-t 3.000000 -map 0:V:0 -map 0:a:0 -c copy -map_chapters -1 -avoid_negative_ts make_zero -movflags +faststart -f mp4"));
         // HEVC and AV1 as well, but only then, and only if nobody has asked for anything else.
         let av1 = info("AV1", "AAC");
         for (info, tag) in [(&hevc, " -tag:v hvc1"), (&av1, "")] {
-            let copied = |sound: &str, end: &str| said(true, "-ss 6.500000", &format!("-t 3.000000 -map 0:V:0{sound} -c copy{tag} -avoid_negative_ts make_zero{end} -movflags +faststart -f mp4"));
+            let copied = |sound: &str, end: &str| said(true, "-ss 6.500000", &format!("-t 3.000000 -map 0:V:0{sound} -c copy{tag} -map_chapters -1 -avoid_negative_ts make_zero{end} -movflags +faststart -f mp4"));
             assert!(!info.can_remux_mp4 && info.can_fast_copy);
             assert_eq!(line(&fast, info), copied(" -map 0:a:0", ""));
             assert_eq!(line(&EncodeOptions { mute: true, ..fast.clone() }, info), copied("", " -an"));
             assert_eq!(line(&options(Preset::Mp4Compat, None), info), said(false, "", &anew));
-            assert_eq!(line(&EncodeOptions { fast_copy: true, ..options(Preset::Mp4Compat, None) }, info), said(false, "", &anew));
+            // When fast_copy was explicitly requested for a range that covers the whole file, still copy instead of re-encoding.
+            assert_eq!(line(&EncodeOptions { fast_copy: true, ..options(Preset::Mp4Compat, None) }, info), said(true, "", &format!("-map 0:V:0 -map 0:a:0 -c copy{tag} -movflags +faststart -f mp4")));
             assert_eq!(line(&piece, info), said(false, "-ss 6.500000", &format!("-t 3.000000 {anew}")));
         }
         let stream = ProbeInfo::of(&Movie { format: "MPEG-TS".into(), ..film("H.264", 8, "AAC") }, "a.ts");
@@ -2751,7 +2787,7 @@ pub mod tests {
         let mute = |options: &EncodeOptions| EncodeOptions { mute: true, ..options.clone() };
         let whole = options(Preset::Mp4Compat, None);
         assert_eq!(line(&mute(&whole), &odd), said(true, "", "-map 0:V:0 -c copy -an -movflags +faststart -f mp4"));
-        assert_eq!(line(&mute(&fast), &odd), said(true, "-ss 6.500000", "-t 3.000000 -map 0:V:0 -c copy -avoid_negative_ts make_zero -an -movflags +faststart -f mp4"));
+        assert_eq!(line(&mute(&fast), &odd), said(true, "-ss 6.500000", "-t 3.000000 -map 0:V:0 -c copy -map_chapters -1 -avoid_negative_ts make_zero -an -movflags +faststart -f mp4"));
         assert!(!line(&whole, &odd).0 && !line(&mute(&fast), &stream).0 && !line(&mute(&whole), &hevc).0);
         assert!(line(&mute(&whole), &hevc).2.contains(" -an ") && !line(&mute(&whole), &hevc).2.contains("aac"));
         // Whoever wants less sound does not lose anything of the pictures. The usual bitrate changes nothing.
@@ -2994,7 +3030,7 @@ pub mod tests {
         let whole = options(Preset::Mp4Compat, None);
         assert_eq!(line(&whole, &info).2, format!("{TRACKS} -c copy {END}"));
         let fast = EncodeOptions { fast_copy: true, ..options(Preset::Mp4Compat, cut(6.5, 9.5)) };
-        assert_eq!(line(&fast, &info).2, format!("-t 3.000000 {TRACKS} -c copy -avoid_negative_ts make_zero {END}"));
+        assert_eq!(line(&fast, &info).2, format!("-t 3.000000 {TRACKS} -c copy -map_chapters -1 -avoid_negative_ts make_zero {END}"));
         // Only what has too many channels or samples loses some of them.
         let packed = "-c:a:0 aac -b:a:0 128k -c:a:1 aac -b:a:1 128k -ac:a:1 2 -ar:a:1 48000 -c:a:2 aac -b:a:2 128k";
         let small = line(&options(Preset::Mp4Small, None), &info);
@@ -3526,7 +3562,7 @@ pub mod tests {
             let (held, about) = (Original::open(source).unwrap(), ProbeInfo { rate: None, ..info(&tool, source) });
             let plan = Plan::new(&options, &about).unwrap();
             assert!(!plan.may_copy());
-            let work = Work { tool: &tool, original: &held, server: held.serve().unwrap(), plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &Control::default() };
+            let work = Work { tool: &tool, original: &held, server: held.serve().unwrap(), plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &Control::default(), dropped_sound: AtomicBool::new(false) };
             work.make(Way::default(), &mut |_| {}).unwrap();
             let rate = info(&tool, &work.partial.path).rate.unwrap();
             assert!((rate - expected).abs() < 0.1, "{rate}");
@@ -3955,15 +3991,22 @@ pub mod tests {
         let wanted = [("Mix", 2, true), ("System", 2, false), ("Microphone", 1, false)].map(|(name, channels, is_default)| (name.to_string(), channels, is_default)).to_vec();
         assert_eq!(tracks_of(&film), (wanted.clone(), 2));
         let piece = cut(4.5, 8.5);
-        for (options, was_copied, seconds) in [
-            (EncodeOptions::new(Preset::Mp4Compat), true, 12.0),
-            (EncodeOptions { trim: piece, fast_copy: true, ..EncodeOptions::new(Preset::Mp4Compat) }, true, 4.5),
-            (EncodeOptions { trim: piece, ..EncodeOptions::new(Preset::Mp4Compat) }, false, 4.0),
-            (EncodeOptions::new(Preset::Mp4Small), false, 12.0),
+        for (options, was_copied, seconds, expected_chapters) in [
+            (EncodeOptions::new(Preset::Mp4Compat), true, 12.0, vec![0.0, 5.0]),
+            // Fast cuts drop chapters so markers never sit early by the keyframe lead-in.
+            (EncodeOptions { trim: piece, fast_copy: true, ..EncodeOptions::new(Preset::Mp4Compat) }, true, 4.5, vec![]),
+            (EncodeOptions { trim: piece, ..EncodeOptions::new(Preset::Mp4Compat) }, false, 4.0, vec![0.0, 0.5]),
+            (EncodeOptions::new(Preset::Mp4Small), false, 12.0, vec![0.0, 5.0]),
         ] {
             let done = convert(&tool, &film, &options).unwrap();
             assert_eq!((done.was_copied, done.is_short), (was_copied, false), "{options:?}");
-            assert_eq!(tracks_of(&done.path), (wanted.clone(), 2), "{options:?}");
+            assert_eq!(tracks_of(&done.path), (wanted.clone(), expected_chapters.len()), "{options:?}");
+            let movie = Movie::read(&Held::of(File::open(&done.path).unwrap()).unwrap(), u64::MAX).unwrap();
+            let starts: Vec<f64> = movie.chapter_list.iter().map(|ch| ch.start).collect();
+            assert_eq!(starts.len(), expected_chapters.len(), "{options:?}: {starts:?}");
+            for (got, want) in starts.iter().zip(&expected_chapters) {
+                assert!((got - want).abs() < 0.05, "{options:?}: got {got}, expected {want}");
+            }
             assert_eq!(handlers(&tool, &done.path), ["Mix", "System", "Microphone"], "{options:?}");
             lasts(&tool, &done.path, seconds, 0.15);
         }
@@ -4221,7 +4264,7 @@ pub mod tests {
         let (options, info) = (EncodeOptions::new(Preset::Mp4Compat), original.look(&|| Some(tool.clone())));
         let plan = Plan::new(&options, &info).unwrap();
         let server = Arc::new(Server::start(Arc::new(Torn(std::fs::read(&film).unwrap())), "a.mkv").unwrap());
-        let work = Work { tool: &tool, original: &original, server, plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &Control::default() };
+        let work = Work { tool: &tool, original: &original, server, plan: &plan, partial: Partial::new(&folder.0).unwrap(), control: &Control::default(), dropped_sound: AtomicBool::new(false) };
         assert!(work.make(Way::default(), &mut |_| {}).unwrap_err().to_string().contains("끝까지 읽지"));
         drop(work);
         assert_eq!(names_in(&folder), ["a.mkv"]);
@@ -4524,5 +4567,34 @@ pub mod tests {
         assert!(encode_pixels_webp(&tool, &pixels, 90, &stopped).is_err());
         let wrong = |width, height, data| encode_pixels_webp(&tool, &Pixels { width, height, data }, 90, &Control::default()).unwrap_err();
         assert!(wrong(16_384, 1, vec![0; 16_384 * 4]).contains("WebP") && !wrong(5, 5, vec![0; 4]).is_empty());
+    }
+
+    #[test]
+    fn undecodable_extra_audio_track_is_skipped() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-undecodable-audio");
+        let base = make(
+            &tool,
+            &folder,
+            "base.mp4",
+            "-f lavfi -i testsrc2=s=160x120:r=10:d=2 -f lavfi -i sine=frequency=440:duration=2 -f lavfi -i sine=frequency=880:duration=2 \
+             -map 0:v -map 1:a -map 2:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -ar 48000 -disposition:a 0 -disposition:a:0 default",
+        )
+        .unwrap();
+        // Relabel the second audio track's sample entry from `mp4a`+`esds` to `apac`+`apvs` (like iPhone Spatial Audio), which ffmpeg cannot decode.
+        let mut bytes = std::fs::read(&base).unwrap();
+        let places: Vec<usize> = bytes.windows(4).enumerate().filter_map(|(i, w)| (w == b"mp4a").then_some(i)).collect();
+        assert_eq!(places.len(), 2, "expected two mp4a sample entries");
+        bytes[places[1]..places[1] + 4].copy_from_slice(b"apac");
+        let esds = bytes[places[1]..].windows(4).position(|w| w == b"esds").expect("expected esds in second mp4a");
+        bytes[places[1] + esds..places[1] + esds + 4].copy_from_slice(b"apvs");
+        let spatial = folder.write("spatial.mp4", &bytes);
+
+        for (options, was_copied) in [(EncodeOptions::new(Preset::Mp4Compat), true), (EncodeOptions::new(Preset::Mp4Small), false)] {
+            let done = convert(&tool, &spatial, &options).unwrap();
+            assert_eq!((done.was_copied, sounds(&tool, &done.path)), (was_copied, 1), "{options:?}");
+            assert!(done.note.as_deref().is_some_and(|n| n.contains("오디오 트랙") || n.contains("audio tracks")), "{done:?}");
+            lasts(&tool, &done.path, 2.0, 0.2);
+        }
     }
 }
