@@ -335,8 +335,8 @@ impl Details {
             max_height,
             max_fps: None,
             mute: false,
-            // Nobody hears more than that in Opus.
-            audio_kbps: if preset.is_opus() { 128 } else { 192 },
+            // Nobody hears more than that in Opus. Films that are to be small have the same as those that are joined (see concatform.rs).
+            audio_kbps: if preset.is_opus() || preset == Preset::Mp4Small { 128 } else { 192 },
             mono: false,
             sample_rate: None,
             fps: 15,
@@ -2386,12 +2386,12 @@ mod tests {
         let mut form = form_with(input(FormKind::Video), true, EncoderSupport::ALL);
         let chosen = |form: &MediaForm| form.request().map(|r| (r.quality, r.max_height, r.audio_kbps, r.fps, r.max_width)).unwrap();
         form.choose(Preset::Mp4Small);
-        assert_eq!(chosen(&form), (Quality::Small, Some(1080), 192, 15, Some(480)));
+        assert_eq!(chosen(&form), (Quality::Small, Some(1080), 128, 15, Some(480)));
         form.details = Details { quality: Quality::Good, max_height: Some(720), audio_kbps: 320, fps: 20, max_width: None, ..form.details };
         assert_eq!(chosen(&form), (Quality::Good, Some(720), 320, 20, None));
         // They do not see any of that.
         form.config.expert = false;
-        assert_eq!(chosen(&form), (Quality::Small, Some(1080), 192, 15, Some(480)));
+        assert_eq!(chosen(&form), (Quality::Small, Some(1080), 128, 15, Some(480)));
         form.choose(Preset::Mp4);
         assert_eq!(chosen(&form), (Quality::Usual, None, 192, 15, Some(480)));
         // Sound has no height.
