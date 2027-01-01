@@ -3,6 +3,7 @@
 use dz_engine::lang::tr;
 use dz_engine::trf;
 
+use crate::config::Config;
 use crate::gfx::{Align, Rect};
 use crate::options::Page;
 use crate::shortcuts::{hear, Action, Bindings, Habit, Heard, KeyChord, PlayerAction, ViewerAction, ENTER};
@@ -30,18 +31,16 @@ struct Asked {
 pub struct KeyRows {
     is_viewer: bool,
     asked: Option<Asked>,
-    /// From before everything was reset.
-    undo: Option<String>,
 }
 
 impl KeyRows {
     pub fn new(is_viewer: bool) -> KeyRows {
-        KeyRows { is_viewer, asked: None, undo: None }
+        KeyRows { is_viewer, asked: None }
     }
 
     /// Nobody waits for a key any more.
     pub fn stop(&mut self) {
-        (self.asked, self.undo) = (None, None);
+        self.asked = None;
     }
 
     /// Before the dialog looks at the keys, so that Esc does not close it and Tab does not lead anywhere as long as a new key is awaited.
@@ -55,12 +54,47 @@ impl KeyRows {
         }
     }
 
-    pub fn rows(&mut self, page: &mut Page) {
-        page.heading(tr("단축키", "Keyboard shortcuts"));
+    pub fn is_viewer(&self) -> bool {
+        self.is_viewer
+    }
+
+    /// Films or pictures, for everything below. True if that is another one now.
+    pub fn choose_scope(&mut self, page: &mut Page) -> bool {
         let scopes = [(tr("동영상 · 음악", "Videos · Music"), false), (tr("사진 · 만화", "Photos · Comics"), true)];
-        if page.choose(tr("어디에서", "Where"), tr("키를 누른 다음 새 키를 누르면 바뀝니다", "Click a key, then press the new one"), &scopes, &mut self.is_viewer) {
+        let is_new = page.choose(tr("어디에서", "Where"), tr("마우스와 단축키를 따로 정합니다", "Each has its own mouse and keys"), &scopes, &mut self.is_viewer);
+        if is_new {
             self.stop();
         }
+        is_new
+    }
+
+    /// How many actions of the scope have another key than at first.
+    pub fn count_changes(&self, config: &Config) -> usize {
+        fn count<A: Action>(config: &Config) -> usize {
+            let bindings = Bindings::<A>::new(&config.shortcuts);
+            A::ALL.iter().filter(|action| bindings.is_changed(**action)).count()
+        }
+        if self.is_viewer { count::<ViewerAction>(config) } else { count::<PlayerAction>(config) }
+    }
+
+    /// Every action of the scope gets back the key that it had at first.
+    pub fn reset(&mut self, config: &mut Config) {
+        fn reset<A: Action>(config: &mut Config) {
+            let mut bindings = Bindings::<A>::new(&config.shortcuts);
+            bindings.reset();
+            config.shortcuts = bindings.write(&config.shortcuts);
+        }
+        self.stop();
+        if self.is_viewer { reset::<ViewerAction>(config) } else { reset::<PlayerAction>(config) }
+    }
+
+    pub fn rows(&mut self, page: &mut Page) {
+        // A list of alternatives has been opened above, and that wants to have the keys.
+        if page.ui.is_blocked() {
+            self.stop();
+        }
+        page.heading(tr("단축키", "Shortcuts"));
+        page.action(tr("단축키 바꾸기", "Changing a shortcut"), tr("오른쪽의 키를 누른 다음, 새 키를 누르세요", "Click a key on the right, then press the new one"), "", false);
         match self.is_viewer {
             false => self.scope::<PlayerAction>(page),
             true => self.scope::<ViewerAction>(page),
@@ -70,25 +104,6 @@ impl KeyRows {
     fn scope<A: Action>(&mut self, page: &mut Page) {
         let mut bindings = Bindings::<A>::new(&page.config.shortcuts);
         let mut is_changed = self.answer(&mut bindings);
-        let count = A::ALL.iter().filter(|action| bindings.is_changed(**action)).count();
-        if let Some(undo) = self.undo.clone().filter(|_| !is_changed) {
-            if page.action(tr("처음 키로 돌려놓았습니다", "All keys are back to their defaults"), "", tr("되돌리기", "Undo"), true) {
-                self.stop();
-                page.config.shortcuts = undo;
-                page.ui.s.animating = true;
-                return;
-            }
-        } else if count > 0 {
-            let detail = tr("지금 보이는 동작들만 돌려놓습니다", "Only resets what is listed here");
-            if page.action(&trf!("바꾼 단축키가 {count}개 있습니다", "Changed keys: {count}"), detail, tr("모두 기본값으로", "Reset all"), true) {
-                self.stop();
-                self.undo = Some(page.config.shortcuts.clone());
-                bindings.reset();
-                page.config.shortcuts = bindings.write(&page.config.shortcuts);
-                page.ui.s.animating = true;
-                return;
-            }
-        }
         let mut group = "";
         for action in A::ALL {
             let name = action.spec().group.get();
@@ -99,7 +114,6 @@ impl KeyRows {
         }
         // Whoever only looks at this changes nothing, not even entries that make no sense.
         if is_changed {
-            self.undo = None;
             page.config.shortcuts = bindings.write(&page.config.shortcuts);
             page.ui.s.animating = true;
         }
@@ -251,7 +265,6 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
     use super::*;
-    use crate::config::Config;
     use crate::gfx::Canvas;
     use crate::theme::{DARK, LIGHT};
     use crate::ui::State;
@@ -344,8 +357,8 @@ mod tests {
     fn the_mouse_gets_to_everything() {
         let mut table = Table::new(false, "player.play=K;player.mute=Space;viewer.keep=J");
         let row = table.state_row();
-        // Scope, reset all, heading, and then the first action. Its key is at the right, next to what resets it.
-        let first = table.head() + row * 2.5;
+        // Below two headings and what to do. The key is at the right, next to what resets it.
+        let first = table.head() + row * 1.5;
         table.click(520.0, first);
         assert!(table.rows.asked.as_ref().is_some_and(|asked| asked.at == 0));
         table.click(520.0, first);
@@ -354,12 +367,6 @@ mod tests {
         table.click(563.0, first);
         assert_eq!(table.rows.asked.as_ref().and_then(|asked| asked.wish).map(KeyChord::hint).as_deref(), Some("Space"));
         table.press(&[(VK_RETURN, false)]);
-        assert_eq!(table.config.shortcuts, "player.mute=K;viewer.keep=J");
-        // All of them at once, and back again.
-        let all = table.head() / 2.0 + row * 1.5;
-        table.click(540.0, all);
-        assert_eq!(table.config.shortcuts, "viewer.keep=J");
-        table.click(540.0, all);
         assert_eq!(table.config.shortcuts, "player.mute=K;viewer.keep=J");
         drop(table);
         crate::gfx::shutdown();

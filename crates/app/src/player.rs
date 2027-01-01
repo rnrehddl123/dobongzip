@@ -19,7 +19,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::app::BAR as HEAD;
 use crate::captions::{Captions, Which};
 use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watch, BAR, FOOT};
-use crate::config::{self, Config, Controls, MiddleClick};
+use crate::config::{self, Config, Controls, VideoClick, VideoDoubleClick, VideoMiddleClick, VideoWheel};
 use crate::decode::ImagingThread;
 use crate::edit::Edit;
 use crate::encode::{ArchiveSource, MediaSource};
@@ -37,7 +37,7 @@ use crate::shortcuts::{with_key, Bindings, Now, PlayerAction};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{kind_of, kind_of_file, Kind};
-use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Ui};
+use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Touch, Ui};
 use crate::update::{self, Progress};
 use crate::viewer::{title_of, Leave};
 use crate::window::Waker;
@@ -53,6 +53,8 @@ const USUAL_RATE: f64 = 30.0;
 /// Percent for one notch of the wheel.
 const LOUDER: i32 = 5;
 const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+/// Whoever moves the mouse that far with its button down, in pixels, does not mean a click.
+const STEADY: f32 = 6.0;
 /// Seconds that subtitles are moved at once.
 const NUDGE: f64 = 0.5;
 /// Whoever has read for so many seconds why ffmpeg did not come gets the film in another program.
@@ -255,6 +257,11 @@ fn write_down(change: impl FnOnce(&mut Config)) {
     if cfg!(not(test)) {
         Config::update(change);
     }
+}
+
+/// Seconds that Windows gives somebody for the second half of a double click.
+fn double_click_time() -> f64 {
+    unsafe { GetDoubleClickTime() as f64 / 1000.0 }
 }
 
 /// "1:02:03" if the `whole` film takes hours, otherwise "2:03".
@@ -589,6 +596,10 @@ pub struct Player {
     speed: f64,
     /// Parts of a notch that the wheel has turned.
     wheel: f32,
+    /// Where the button went down on the film, unless that was the second half of a double click.
+    press: Option<(f32, f32)>,
+    /// When a click counts, if no other one makes it a double click until then.
+    click_due: Option<f64>,
     /// Where the mouse has pulled the film to, from 0 to 1, as long as it holds on to it.
     pulled: Option<f32>,
     /// The part of this film that somebody wants to have, in seconds. Never written down. If both are there, the start comes first.
@@ -633,6 +644,8 @@ pub struct Player {
     meant: Option<Chapter>,
     /// Where the line was in the last frame that shows where the film is, if it was there.
     bar: Option<Rect>,
+    /// The same for how loud it is.
+    slider: Option<Rect>,
     /// Shows what is known about the film.
     info: FactsView,
     /// That, and what it was made from.
@@ -672,6 +685,8 @@ impl Player {
             is_muted: false,
             speed: 1.0,
             wheel: 0.0,
+            press: None,
+            click_due: None,
             pulled: None,
             trim_start: None,
             trim_end: None,
@@ -700,6 +715,7 @@ impl Player {
             listed_chapters: Vec::new(),
             meant: None,
             bar: None,
+            slider: None,
             info: FactsView::new(),
             facts: None,
             leave: None,
@@ -778,6 +794,7 @@ impl Player {
 
     /// The window goes on with something else.
     pub fn remember(&mut self) {
+        self.forget_click();
         self.write_volume();
         self.keep_place();
         self.playback.pause();
@@ -858,6 +875,7 @@ impl Player {
             return;
         }
         self.at = to;
+        self.forget_click();
         self.stop_bringing();
         let origin = self.entry().origin.clone();
         self.playback = Playback::open(origin.clone(), self.config.video_room(), self.tools.find.clone(), self.waker);
@@ -1787,18 +1805,21 @@ impl Player {
     // ---- mouse and keys ----
 
     fn mouse(&mut self, ui: &mut Ui, view: Rect) {
-        let (touch, bar) = (ui.touch(id("film"), below_title(view)), self.bar.take());
+        let (touch, bar, slider) = (ui.touch(id("film"), below_title(view)), self.bar.take(), self.slider.take());
         if ui.is_blocked() {
-            return;
+            return self.forget_click();
         }
-        if touch.double {
-            self.toggle_fullscreen(ui);
-        }
+        self.clicks(ui, touch);
+        // Up is louder, or forward.
         self.wheel -= std::mem::take(&mut ui.s.input.wheel);
         let notches = self.wheel.trunc();
         if notches != 0.0 {
             self.wheel -= notches;
-            self.change_volume(ui, notches as i32 * LOUDER);
+            match self.config.video_wheel {
+                // On its own line, it is always about how loud it is.
+                VideoWheel::Seek if !slider.is_some_and(|slider| slider.contains(ui.s.input.mouse)) => self.step(ui, notches as f64 * STEP),
+                _ => self.change_volume(ui, notches as i32 * LOUDER),
+            }
         }
         if std::mem::take(&mut ui.s.input.back) {
             self.go_by(ui, false);
@@ -1807,13 +1828,16 @@ impl Player {
             self.go_by(ui, true);
         }
         if std::mem::take(&mut ui.s.input.middle) {
-            match self.config.middle_click {
-                MiddleClick::FullScreen => self.toggle_fullscreen(ui),
-                MiddleClick::Close => self.leave = Some(Leave::Back),
-                MiddleClick::Nothing | MiddleClick::Actual => {}
+            match self.config.video_middle_click {
+                VideoMiddleClick::Nothing => {}
+                VideoMiddleClick::FullScreen => self.toggle_fullscreen(ui),
+                VideoMiddleClick::PlayPause => self.toggle(ui),
+                VideoMiddleClick::Mute => self.mute(ui),
+                VideoMiddleClick::Close => self.leave = Some(Leave::Back),
             }
         }
         if std::mem::take(&mut ui.s.input.right) {
+            self.forget_click();
             let at = ui.s.input.mouse;
             let anchor = Rect::new(at.0, at.1, 0.0, 0.0);
             match bar.filter(|bar| bar.contains(at)).and_then(|bar| self.pin_at(at.0, bar)) {
@@ -1827,6 +1851,59 @@ impl Player {
     fn pressed(&self, ui: &mut Ui, action: PlayerAction) -> bool {
         let now = Now { has_button: ui.s.focus.is_some(), ..Now::default() };
         self.shortcuts.take(ui, action, now)
+    }
+
+    /// Clicks on the film itself. If one click and two of them both mean something, the first one waits for the second one.
+    fn clicks(&mut self, ui: &mut Ui, touch: Touch) {
+        let (now, mouse) = (ui.s.time, ui.s.input.mouse);
+        let double = match self.config.video_double_click {
+            // There is no full screen for a song, so nobody has to wait for it.
+            VideoDoubleClick::FullScreen if self.is_song() && !ui.s.fullscreen => VideoDoubleClick::Nothing,
+            double => double,
+        };
+        if ui.s.input.pressed {
+            let is_second = touch.double && double != VideoDoubleClick::Nothing;
+            self.press = (touch.pressed && !is_second).then_some(mouse);
+            // One that comes too late, or too far away, leaves the last one as it was. Anything else takes its place.
+            if self.click_due.take().is_some() && self.press.is_some() {
+                self.click(ui);
+            }
+            if is_second {
+                match double {
+                    VideoDoubleClick::FullScreen => self.toggle_fullscreen(ui),
+                    VideoDoubleClick::PlayPause => self.toggle(ui),
+                    VideoDoubleClick::Close => self.leave = Some(Leave::Back),
+                    VideoDoubleClick::Nothing => {}
+                }
+            }
+        }
+        if touch.clicked {
+            let is_steady = |from: (f32, f32)| (mouse.0 - from.0).abs().max((mouse.1 - from.1).abs()) < STEADY;
+            if self.press.take().is_some_and(is_steady) && self.config.video_click != VideoClick::Nothing {
+                let wait = if double == VideoDoubleClick::Nothing { 0.0 } else { double_click_time() };
+                self.click_due = Some(now + wait);
+            }
+        }
+        match self.click_due {
+            Some(due) if due > now => ui.wake_in(due - now),
+            Some(_) => {
+                self.click_due = None;
+                self.click(ui);
+            }
+            None => {}
+        }
+    }
+
+    fn click(&mut self, ui: &mut Ui) {
+        match self.config.video_click {
+            VideoClick::Nothing => {}
+            VideoClick::PlayPause => self.toggle(ui),
+        }
+    }
+
+    /// Something else has come up since then, which that click was not meant for.
+    fn forget_click(&mut self) {
+        (self.press, self.click_due) = (None, None);
     }
 
     fn keys(&mut self, ui: &mut Ui) {
@@ -2633,6 +2710,7 @@ impl Player {
 
     fn volume_slider(&mut self, ui: &mut Ui, area: Rect) {
         let (c, t) = (ui.c, ui.t);
+        self.slider = Some(area);
         let touch = ui.touch(id("volume"), area);
         if touch.hovered || touch.held {
             ui.s.cursor = Cursor::Hand;
@@ -3213,6 +3291,199 @@ mod tests {
         stage.state.fullscreen = false;
         stage.press(VK_ESCAPE);
         assert_eq!(stage.left, Some(Leave::Back));
+        drop(stage);
+        end();
+    }
+
+    /// Somewhere on the film, where nothing else is.
+    const ON_FILM: (f32, f32) = (350.0, 150.0);
+
+    /// A film or a song that plays, and a mouse that does these things to it.
+    fn with_mouse(dir: &Folder, name: &str, config: Config) -> Stage {
+        let film = if name.ends_with(".wav") { dir.write(name, tone(3)) } else { dir.write(name, TINY) };
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &config, no_tools());
+        stage.until(is_playing);
+        stage
+    }
+
+    /// The second half of a double click. Returns whether the film stood still while the button was down.
+    fn click_again(stage: &mut Stage) -> bool {
+        (stage.state.input.down, stage.state.input.pressed, stage.state.input.double) = (true, true, true);
+        stage.frame();
+        let was_still = stage.player.playback.is_paused();
+        (stage.state.input.down, stage.state.input.released) = (false, true);
+        stage.frame();
+        was_still
+    }
+
+    /// As if nobody had done anything for so long.
+    fn wait(stage: &mut Stage, seconds: f64) {
+        stage.began -= Duration::from_secs_f64(seconds);
+        stage.frame();
+    }
+
+    #[test]
+    fn a_click_counts_at_once_if_two_of_them_mean_nothing() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("click-at-once");
+        let config = Config { video_click: VideoClick::PlayPause, video_double_click: VideoDoubleClick::Nothing, ..quiet() };
+        let mut stage = with_mouse(&dir, "1.mp4", config);
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(stage.player.playback.is_paused() && stage.player.click_due.is_none());
+        // However fast the next one comes, it is another one.
+        click_again(&mut stage);
+        assert!(!stage.player.playback.is_paused() && stage.state.set_fullscreen.is_none());
+
+        // Whoever pulls at the film does not click on it.
+        (stage.state.input.down, stage.state.input.pressed) = (true, true);
+        stage.frame();
+        stage.state.input.mouse.0 += 40.0;
+        stage.frame();
+        (stage.state.input.down, stage.state.input.released) = (false, true);
+        stage.frame();
+        assert!(!stage.player.playback.is_paused() && stage.player.click_due.is_none());
+
+        // At first, only two clicks mean something, and the second one does not even have to come up again.
+        let mut stage = with_mouse(&dir, "1.mp4", quiet());
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(!stage.player.playback.is_paused() && stage.player.click_due.is_none());
+        (stage.state.input.down, stage.state.input.pressed, stage.state.input.double) = (true, true, true);
+        stage.frame();
+        assert_eq!(stage.state.set_fullscreen, Some(true));
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn a_click_waits_for_the_second_one_if_both_mean_something() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("click-waits");
+        let config = |video_double_click| Config { video_click: VideoClick::PlayPause, video_double_click, ..quiet() };
+        let whole = double_click_time();
+        assert!(whole > 0.0);
+        let mut stage = with_mouse(&dir, "1.mp4", config(VideoDoubleClick::FullScreen));
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(!stage.player.playback.is_paused());
+        // The window wakes up for it, even if the mouse lies still.
+        let due = stage.player.click_due.unwrap();
+        assert!(due > stage.state.time && due <= stage.state.time + whole && stage.state.wake_at.is_some_and(|at| at <= due));
+        wait(&mut stage, whole);
+        assert!(stage.player.playback.is_paused() && stage.player.click_due.is_none());
+        wait(&mut stage, whole);
+        assert!(stage.player.playback.is_paused(), "only once");
+        stage.press(VK_SPACE);
+
+        // The second one comes in time, so neither of them is a single one.
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(!click_again(&mut stage));
+        assert_eq!((stage.state.set_fullscreen.take(), stage.player.click_due), (Some(true), None));
+        wait(&mut stage, whole);
+        assert!(!stage.player.playback.is_paused());
+
+        // Another one that is no double click leaves the first one alone, and both of them count.
+        stage.click(ON_FILM.0, ON_FILM.1);
+        (stage.state.input.down, stage.state.input.pressed) = (true, true);
+        stage.frame();
+        assert!(stage.player.playback.is_paused());
+        (stage.state.input.down, stage.state.input.released) = (false, true);
+        stage.frame();
+        wait(&mut stage, whole);
+        assert!(!stage.player.playback.is_paused());
+
+        // Whatever comes in between takes its place: a menu, the line below the film, and another page.
+        for what in ["menu", "line", "page"] {
+            stage.click(ON_FILM.0, ON_FILM.1);
+            assert!(stage.player.click_due.is_some(), "{what}");
+            match what {
+                "menu" => drop(menu_of(&mut stage)),
+                "line" => stage.click(20.0, 490.0),
+                _ => stage.player.remember(),
+            }
+            assert!(stage.player.click_due.is_none(), "{what}");
+            let was_still = stage.player.playback.is_paused();
+            wait(&mut stage, whole);
+            assert_eq!(stage.player.playback.is_paused(), was_still, "{what}");
+        }
+
+        for (double, still, left) in [(VideoDoubleClick::PlayPause, true, None), (VideoDoubleClick::Close, false, Some(Leave::Back))] {
+            let mut stage = with_mouse(&dir, "1.mp4", config(double));
+            stage.click(ON_FILM.0, ON_FILM.1);
+            assert_eq!((click_again(&mut stage), &stage.left, stage.state.set_fullscreen), (still, &left, None));
+            wait(&mut stage, whole);
+            assert_eq!(stage.player.playback.is_paused(), still);
+        }
+        drop(stage);
+        end();
+    }
+
+    /// There is no full screen for it, so there is nothing to wait for either.
+    #[test]
+    fn a_click_on_a_song_does_not_wait_for_the_full_screen() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("click-song");
+        let config = Config { video_click: VideoClick::PlayPause, video_middle_click: VideoMiddleClick::FullScreen, ..quiet() };
+        let mut stage = with_mouse(&dir, "1.wav", config);
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(stage.player.playback.is_paused());
+        click_again(&mut stage);
+        stage.state.input.middle = true;
+        stage.frame();
+        assert!(!stage.player.playback.is_paused() && stage.state.set_fullscreen.is_none());
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn the_wheel_and_its_button_do_what_is_set_for_films() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("film-wheel");
+        let mut stage = with_mouse(&dir, "1.mp4", Config { video_volume: 1, middle_click: config::MiddleClick::Close, ..quiet() });
+        stage.state.input.mouse = ON_FILM;
+        // Whether it stands still, is muted, is to fill the screen, or is left.
+        let press = |stage: &mut Stage, video_middle_click| {
+            stage.player.config.video_middle_click = video_middle_click;
+            stage.state.input.middle = true;
+            stage.frame();
+            (stage.player.playback.is_paused(), stage.player.is_muted, stage.state.set_fullscreen.take(), stage.left.take())
+        };
+        // What is set for pictures does not matter.
+        assert_eq!(press(&mut stage, VideoMiddleClick::Nothing), (false, false, None, None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::Mute), (false, true, None, None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::PlayPause), (true, true, None, None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::FullScreen), (true, true, Some(true), None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::Close), (true, true, None, Some(Leave::Back)));
+
+        // Positive is towards whoever turns it: quieter, or back.
+        let turn = |stage: &mut Stage, by: f32| {
+            stage.state.input.wheel = by;
+            stage.frame();
+        };
+        stage.player.playback.seek(0.0);
+        turn(&mut stage, -1.0);
+        assert_eq!((stage.player.volume, stage.time()), (6, 0.0));
+        turn(&mut stage, 1.0);
+        assert_eq!((stage.player.volume, stage.time()), (1, 0.0));
+        stage.player.config.video_wheel = VideoWheel::Seek;
+        turn(&mut stage, -1.0);
+        assert!((stage.time() - 2.8).abs() < 0.2 && stage.player.volume == 1, "{}", stage.time());
+        turn(&mut stage, 1.0);
+        assert_eq!((stage.time(), stage.player.volume), (0.0, 1));
+
+        // On the line that shows how loud it is, the wheel still changes that.
+        stage.player.config.video_controls = Controls::Always;
+        stage.frame();
+        let slider = stage.player.slider.unwrap();
+        stage.state.input.mouse = (slider.cx(), slider.cy());
+        turn(&mut stage, -1.0);
+        assert_eq!((stage.time(), stage.player.volume), (0.0, 6));
         drop(stage);
         end();
     }

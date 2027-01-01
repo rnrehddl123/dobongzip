@@ -231,6 +231,11 @@ impl<'a, 'c> Page<'a, 'c> {
         clicked
     }
 
+    /// Whoever calls this has a button of his own that brings everything back, so there is none below all options.
+    pub fn resets_itself(&mut self) {
+        self.changed = 0;
+    }
+
     /// Below all options: a way to those that are missing here, and back to how it was at first. Also returns where
     /// the page ends.
     pub fn finish(mut self, can_undo: bool) -> (Option<End>, f32) {
