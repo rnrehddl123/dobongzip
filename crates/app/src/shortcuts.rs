@@ -32,7 +32,13 @@ pub struct KeyChord {
 const ESCAPE: KeyChord = plain(VK_ESCAPE);
 pub const ENTER: KeyChord = plain(VK_RETURN);
 
-/// Keys with a name: how it is written down, and how people read it. Letters, digits and the other F keys are found out.
+/// Digits and letters have the code of their character, in the same order.
+const DIGITS: &str = "0123456789";
+const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+/// From [`VK_F8`] on. The ones before it stand in [`NAMES`].
+const F_KEYS: [&str; 17] = ["F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24"];
+
+/// All other keys with a name: how it is written down, and how people read it.
 const NAMES: [(VIRTUAL_KEY, &str, &str); 48] = [
     (VK_SPACE, "Space", "Space"),
     (VK_RETURN, "Enter", "Enter"),
@@ -103,13 +109,28 @@ const fn alt(key: VIRTUAL_KEY) -> KeyChord {
 
 /// The two names of a key. `None` for those that cannot be bound: what is only held down, what switches something on the keyboard or
 /// changes the language, and everything that Windows or another program is asked for.
-fn names(vk: u32) -> Option<(String, String)> {
-    let same = |name: String| Some((name.clone(), name));
-    let (letter, last, f8) = (vk as u8 as char, VK_F24.0 as u32, VK_F8.0 as u32);
-    match vk {
-        0x30..=0x39 | 0x41..=0x5A => same(letter.to_string()),
-        _ if (f8..=last).contains(&vk) => same(format!("F{}", vk - f8 + 8)),
-        _ => NAMES.iter().find(|(key, ..)| key.0 as u32 == vk).map(|(_, name, label)| (name.to_string(), label.to_string())),
+fn names(vk: u32) -> Option<(&'static str, &'static str)> {
+    const F8: u32 = VK_F8.0 as u32;
+    const F24: u32 = VK_F24.0 as u32;
+    let one_of = |all: &'static str, at: u32| &all[at as usize..=at as usize];
+    let name = match vk {
+        0x30..=0x39 => one_of(DIGITS, vk - 0x30),
+        0x41..=0x5A => one_of(LETTERS, vk - 0x41),
+        F8..=F24 => F_KEYS[(vk - F8) as usize],
+        _ => return NAMES.iter().find(|(key, ..)| key.0 as u32 == vk).map(|(_, name, label)| (*name, *label)),
+    };
+    Some((name, name))
+}
+
+/// The key that has one of these names, in capital letters or not.
+fn key_called(name: &str) -> Option<u32> {
+    let is_it = |its: &str| name.eq_ignore_ascii_case(its);
+    match name.as_bytes() {
+        [letter] if letter.is_ascii_alphanumeric() => Some(letter.to_ascii_uppercase() as u32),
+        _ => {
+            let named = NAMES.iter().find(|(_, name, label)| is_it(name) || is_it(label)).map(|(key, ..)| key.0 as u32);
+            named.or_else(|| F_KEYS.iter().position(|name| is_it(name)).map(|at| VK_F8.0 as u32 + at as u32))
+        }
     }
 }
 
@@ -137,8 +158,7 @@ impl KeyChord {
             *flag?.1 = true;
             rest = key.trim();
         }
-        let is_it = |vk: &u32| names(*vk).is_some_and(|(name, label)| rest.eq_ignore_ascii_case(&name) || rest.eq_ignore_ascii_case(&label));
-        chord.vk = (1..=0xFE).find(is_it)?;
+        chord.vk = key_called(rest)?;
         Some(chord)
     }
 
@@ -149,7 +169,7 @@ impl KeyChord {
 
     /// For menus, tooltips and the settings: "Ctrl+G", "←".
     pub fn hint(self) -> String {
-        names(self.vk).map_or(String::new(), |(_, label)| self.write(&label))
+        names(self.vk).map_or(String::new(), |(_, label)| self.write(label))
     }
 
     /// The same with the arrow that points the other way. All other keys stay what they are.
@@ -169,7 +189,8 @@ impl KeyChord {
             Some(tr("Windows가 쓰는 키입니다", "Windows uses this key"))
         } else if self.is(VK_TAB) && (self.ctrl || self.shift) {
             Some(tr("버튼 사이를 옮겨 다닐 때 쓰는 키입니다", "This key moves between buttons"))
-        } else if self == ctrl(VK_W) {
+        } else if self.is(VK_W) && self.ctrl && !self.alt {
+            // Whoever closes the window with it does not care about Shift.
             Some(tr("창을 닫는 키입니다", "This key closes the window"))
         } else {
             None
@@ -180,7 +201,7 @@ impl KeyChord {
 /// As it is written down.
 impl fmt::Display for KeyChord {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&names(self.vk).map_or(String::new(), |(name, _)| self.write(&name)))
+        f.write_str(&names(self.vk).map_or(String::new(), |(name, _)| self.write(name)))
     }
 }
 
@@ -391,6 +412,12 @@ impl<A> Default for Now<A> {
     }
 }
 
+/// Whether an action can have this key at all, whoever has it now. Esc is only for those that had it at first. What is read, and what is
+/// handed on when two actions change places, has to follow the same rule, or a key would be gone the next time.
+fn is_allowed_for(spec: &Spec, chord: KeyChord) -> bool {
+    chord.problem().is_none() && (chord != ESCAPE || spec.usual().contains(&chord))
+}
+
 /// An action that was left without any key on purpose.
 const NO_KEY: &str = "None";
 
@@ -419,9 +446,9 @@ impl Table {
         let mut own: Vec<(usize, Option<KeyChord>)> = Vec::new();
         for (name, key) in source.split(';').filter_map(read_entry) {
             let Some(at) = index_called(scope, name) else { continue };
-            let usual = scope.specs[at].keys;
-            let chord = KeyChord::parse(key).filter(|chord| chord.problem().is_none() && (*chord != ESCAPE || usual.contains(chord)));
-            if (chord.is_some() || key == NO_KEY) && chord != usual.first().copied() {
+            let spec = &scope.specs[at];
+            let chord = KeyChord::parse(key).filter(|chord| is_allowed_for(spec, *chord));
+            if (chord.is_some() || key == NO_KEY) && chord != spec.usual().first().copied() {
                 own.retain(|(other, _)| *other != at);
                 own.push((at, chord));
             }
@@ -485,6 +512,10 @@ impl Table {
     #[inline(never)]
     fn owner(&self, scope: Scope, key: &Key, is_reversed: bool, is_idle: impl Fn(usize) -> bool) -> Option<usize> {
         let pressed = KeyChord::of(key);
+        // Together with anything else, Tab leads from button to button, whoever has Tab by itself.
+        if pressed.is(VK_TAB) && pressed != plain(VK_TAB) {
+            return None;
+        }
         let has = |at: usize, needs_shift: bool| {
             let turns = is_reversed && scope.specs[at].habit == Habit::Turns;
             let chord = if turns { pressed.mirrored() } else { pressed };
@@ -533,7 +564,7 @@ impl Table {
         losers.sort_by_key(|other| self.keys[*other].first() != Some(&key));
         self.put(scope, at, Some(key));
         for other in losers {
-            let instead = free.take_if(|free| self.conflicts(scope, other, *free).is_empty());
+            let instead = free.take_if(|free| is_allowed_for(&scope.specs[other], *free) && self.conflicts(scope, other, *free).is_empty());
             // Whoever has nothing of his own gets back what was there at first as soon as that is free again.
             if instead.is_some() || self.is_changed(other) {
                 self.put(scope, other, instead);
@@ -698,7 +729,7 @@ pub fn hear<A: Action>(keys: &[Key], action: A) -> Option<Heard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::Canvas;
+    use crate::gfx::{Canvas, Rect};
     use crate::theme::DARK;
     use crate::ui::State;
     use PlayerAction as P;
@@ -749,12 +780,28 @@ mod tests {
             assert!(KeyChord::parse(text).is_none_or(|chord| text == "+" && chord == plain(VK_OEM_PLUS)), "{text}");
         }
         // No two keys are written in the same way, and nothing in a name ends an entry.
-        let mut all: Vec<String> = (0..=0xFF).filter_map(names).map(|(name, _)| name).collect();
+        let mut all: Vec<&str> = (0..=0xFF).filter_map(names).map(|(name, _)| name).collect();
         assert!(all.iter().all(|name| !name.contains([';', '=', '+', ' '])));
         let count = all.len();
         all.sort();
         all.dedup();
         assert!(all.len() == count && count > 90, "{count}");
+    }
+
+    /// Every name is found again without trying all keys, and nothing else is taken for one.
+    #[test]
+    fn names_are_read_as_they_are_written() {
+        for (vk, (name, label)) in (0..=0xFF).filter_map(|vk| Some((vk, names(vk)?))) {
+            for text in [name.to_string(), label.to_string(), name.to_lowercase(), name.to_uppercase()] {
+                for (held, ctrl, shift, alt) in [("", false, false, false), ("Shift+", false, true, false), ("ctrl + ALT + ", true, false, true)] {
+                    assert_eq!(KeyChord::parse(&format!(" {held}{text} ")), Some(KeyChord { vk, ctrl, shift, alt }), "{held}{text}");
+                }
+            }
+        }
+        assert_eq!(["a", "Z", "0", "9", "F1", "f7", "F8", "f10", "F24"].map(|text| chord(text).vk), [0x41, 0x5A, 0x30, 0x39, 0x70, 0x76, 0x77, 0x79, 0x87]);
+        for text in ["F0", "F00", "F08", "F 8", "F8 8", "F25", "F100", "AB", "10", "é", "-", "Num", "Num10", "Ctrl+F08", "Ctrl+é", "+K"] {
+            assert_eq!(KeyChord::parse(text), None, "{text}");
+        }
     }
 
     /// Nothing may be lost that worked before keys could be chosen.
@@ -1070,6 +1117,57 @@ mod tests {
         }
     }
 
+    /// What closes the window does not care about Shift, so a key that has both would close it instead of doing its work.
+    #[test]
+    fn what_closes_the_window_cannot_be_chosen() {
+        for text in ["Ctrl+W", "Ctrl+Shift+W"] {
+            assert!(chord(text).problem().is_some(), "{text}");
+            assert!(matches!(hear(&[key(chord(text))], V::Copy), Some(Heard::Refused(_))), "{text}");
+            // Nor does it count if somebody has it already.
+            let viewer = Bindings::<V>::new(&format!("viewer.copy={text}"));
+            assert!(!viewer.is_any_changed() && viewer.keys(V::Copy) == V::Copy.usual(), "{text}");
+            assert_eq!((who(&viewer, text, Now::default()), who(&Bindings::<P>::new(&format!("player.copy={text}")), text, Now::default())), (None, None));
+        }
+        for text in ["W", "Shift+W", "Alt+W", "Ctrl+Alt+W"] {
+            let viewer = Bindings::<V>::new(&format!("viewer.copy={text}"));
+            assert!(chord(text).problem().is_none() && viewer.keys(V::Copy) == [chord(text)], "{text}");
+        }
+    }
+
+    /// The preview in the settings is made by `assign`, so that must not promise what is gone after reading it again.
+    #[test]
+    fn what_is_promised_is_still_there_after_reading_it_again() {
+        let mut player = Bindings::<P>::new("");
+        player.assign(P::Close, chord("M"));
+        assert_eq!((hints(&player, P::Close), hints(&player, P::Mute)), (vec!["M".to_string()], vec![]));
+        assert_eq!(player.write(""), "player.close=M");
+        // Close itself can have Esc again, and then the other one gets back what it had.
+        player.assign(P::Close, ESCAPE);
+        assert!(!player.is_any_changed() && hints(&player, P::Mute) == ["M"]);
+
+        /// Gives every key of the scope to every action.
+        fn check<A: Action>(start: &str) {
+            let before = Bindings::<A>::new(start);
+            let all = || A::ALL.iter().flat_map(|action| before.keys(*action).iter().chain(action.usual()));
+            for action in A::ALL {
+                for key in all().filter(|key| is_allowed_for(action.spec(), **key)) {
+                    let mut after = before.clone();
+                    after.assign(*action, *key);
+                    let line = after.write("");
+                    let again = Bindings::<A>::new(&line);
+                    assert_eq!(after.keys(*action).first(), Some(key), "{start} {action:?} {key}");
+                    for other in A::ALL {
+                        assert_eq!(after.keys(*other), again.keys(*other), "{start} {action:?} {key} {line} {other:?}");
+                    }
+                }
+            }
+        }
+        check::<P>("");
+        check::<P>("player.close=M;player.mute=K;player.info=None;player.fullscreen=Z");
+        check::<V>("");
+        check::<V>("viewer.close=Delete;viewer.delete=Tab;viewer.info=J;viewer.next=D");
+    }
+
     #[test]
     fn a_new_key_is_heard() {
         let press = |texts: &[&str], action| hear(&texts.iter().map(|text| key(chord(text))).collect::<Vec<_>>(), action);
@@ -1114,6 +1212,38 @@ mod tests {
         // A syllable is unfinished, and the keys belong to that. What the input method has taken has no name at all.
         assert_eq!(press(&[key(chord("K"))], P::PlayPause, Now::default(), &|state| state.input.composing = "ㅏ".into()), (false, 1));
         assert!(P::ALL.iter().all(|action| !press(&[key(plain(VK_PROCESSKEY))], *action, Now::default(), none).0));
+        drop(canvas);
+        crate::gfx::shutdown();
+    }
+
+    /// Whoever has Tab, Shift+Tab leads back to the button before this one. Otherwise that would send a picture to the Recycle Bin.
+    #[test]
+    fn only_tab_by_itself_can_mean_something() {
+        let canvas = Canvas::offscreen(16.0, 16.0, 1.0).unwrap();
+        let mut viewer = Bindings::<V>::new("");
+        viewer.assign(V::Delete, chord("Tab"));
+        assert_eq!((hints(&viewer, V::Delete), hints(&viewer, V::Info)), (vec!["Tab".to_string()], vec!["Del".to_string()]));
+        // What happens, as the viewer asks for it, how many keys are left, and which button has the keyboard afterwards.
+        let press = |text: &str, again: bool| {
+            let mut state = State::default();
+            state.input.keys = vec![Key { again, ..key(chord(text)) }];
+            let mut ui = Ui::begin(&canvas, DARK, &mut state);
+            for button in [1, 2, 3] {
+                ui.register_focus(button, Rect::new(0.0, 0.0, 8.0, 8.0));
+            }
+            let meant: Vec<V> = V::ALL.iter().copied().filter(|action| viewer.take(&mut ui, *action, Now::default())).collect();
+            let left = ui.s.input.keys.len();
+            ui.end();
+            (meant, left, state.focus)
+        };
+        assert_eq!(press("Tab", false), (vec![V::Delete], 0, None));
+        assert_eq!(press("Tab", true), (vec![], 0, None));
+        for again in [false, true] {
+            assert_eq!(press("Shift+Tab", again), (vec![], 1, Some(3)));
+            assert_eq!(press("Ctrl+Tab", again), (vec![], 1, None));
+        }
+        // All other keys still do not care about Shift.
+        assert_eq!(press("Shift+Home", false), (vec![V::First], 0, None));
         drop(canvas);
         crate::gfx::shutdown();
     }

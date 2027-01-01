@@ -72,41 +72,39 @@ impl KeyRows {
         if self.is_viewer { ViewerAction::INFO } else { PlayerAction::INFO }
     }
 
-    /// How many actions of the scope have another key than at first.
-    pub fn count_changes(&self, config: &Config) -> usize {
-        Table::new(self.active_scope(), &config.shortcuts).count_changed()
+    /// Who has which key in the scope. It is read once in a frame, after the scope has been chosen, and everything below shares it.
+    pub fn table(&self, config: &Config) -> Table {
+        Table::new(self.active_scope(), &config.shortcuts)
     }
 
     /// Every action of the scope gets back the key that it had at first.
-    pub fn reset(&mut self, config: &mut Config) {
+    pub fn reset(&mut self, config: &mut Config, table: &mut Table) {
         self.stop();
         let scope = self.active_scope();
-        let mut table = Table::new(scope, &config.shortcuts);
         table.reset(scope);
         config.shortcuts = table.write(scope, &config.shortcuts);
     }
 
-    pub fn rows(&mut self, page: &mut Page) {
+    pub fn rows(&mut self, page: &mut Page, table: &mut Table) {
         // A list of alternatives has been opened above, and that wants to have the keys.
         if page.ui.is_blocked() {
             self.stop();
         }
         page.heading(tr("단축키", "Shortcuts"));
         page.action(tr("단축키 바꾸기", "Changing a shortcut"), tr("오른쪽의 키를 누른 다음, 새 키를 누르세요", "Click a key on the right, then press the new one"), "", false);
-        self.scope(self.active_scope(), page);
+        self.scope(self.active_scope(), page, table);
     }
 
     #[inline(never)]
-    fn scope(&mut self, scope: Scope, page: &mut Page) {
-        let mut table = Table::new(scope, &page.config.shortcuts);
-        let mut is_changed = self.answer(scope, &mut table);
+    fn scope(&mut self, scope: Scope, page: &mut Page, table: &mut Table) {
+        let mut is_changed = self.answer(scope, table);
         let mut group = "";
         for (at, spec) in scope.specs.iter().enumerate() {
             let name = spec.group.get();
             if name != std::mem::replace(&mut group, name) {
                 page.heading(name);
             }
-            is_changed |= self.row(scope, page, &mut table, at);
+            is_changed |= self.row(scope, page, table, at);
         }
         // Whoever only looks at this changes nothing, not even entries that make no sense.
         if is_changed {
@@ -289,7 +287,11 @@ mod tests {
             self.rows.listen(&mut ui);
             let left = ui.s.input.keys.len();
             let mut page = Page::new(&mut ui, &mut self.config, Rect::new(0.0, 0.0, 580.0, 10_000.0), "test", false);
-            self.rows.rows(&mut page);
+            let mut table = self.rows.table(page.config);
+            self.rows.rows(&mut page, &mut table);
+            // What the next frame reads is what this one has shown.
+            let again = self.rows.table(page.config);
+            assert!((0..self.rows.active_scope().specs.len()).all(|at| table.keys(at) == again.keys(at)), "{}", page.config.shortcuts);
             let bottom = page.bottom();
             ui.end();
             (left, bottom)
@@ -345,6 +347,19 @@ mod tests {
         table.state.active_window = false;
         assert_eq!(table.press(&[(VK_RETURN, false)]).0, 1);
         assert!(table.rows.asked.is_none());
+        drop(table);
+        crate::gfx::shutdown();
+    }
+
+    /// Esc only belongs to what closes the window, so whoever had the key before has none.
+    #[test]
+    fn nobody_is_promised_a_key_that_is_gone_afterwards() {
+        let mut table = TableView::new(false, "");
+        table.choose(PlayerAction::Close as usize, VK_M, false);
+        assert!(table.config.shortcuts.is_empty() && table.rows.asked.as_ref().is_some_and(|asked| asked.wish.is_some()));
+        table.press(&[(VK_RETURN, false)]);
+        assert_eq!(table.config.shortcuts, "player.close=M");
+        assert!(table.rows.table(&table.config).keys(PlayerAction::Mute as usize).is_empty());
         drop(table);
         crate::gfx::shutdown();
     }

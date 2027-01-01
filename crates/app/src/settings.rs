@@ -299,18 +299,19 @@ impl Settings {
         (next, bottom)
     }
 
-    /// What the mouse and the keys do, for films or for pictures. Everything that is shown there is reset together, because it is a long
-    /// way down to the end. Returns what was clicked for that.
+    /// What the mouse and the keys do, for films or for pictures. All of it is reset together, also what only experts see, because it is a
+    /// long way down to the end. Returns what was clicked for that.
     fn controls(&mut self, page: &mut Page, reset: bool) -> Option<End> {
         page.heading(tr("조작", "Controls"));
         if self.keys.choose_scope(page) {
             self.undo = None;
         }
         let (is_viewer, mut end) = (self.keys.is_viewer(), None);
-        let count = changes_of_mouse(page.config, is_viewer) + self.keys.count_changes(page.config);
+        let mut table = self.keys.table(page.config);
+        let count = changes_of_mouse(page.config, is_viewer) + table.count_changed();
         if reset {
             reset_mouse(page.config, is_viewer);
-            self.keys.reset(page.config);
+            self.keys.reset(page.config, &mut table);
         }
         if self.undo.is_some() || reset && count > 0 {
             if page.action(tr("처음 값으로 돌려놓았습니다", "Everything is back to its defaults"), "", tr("되돌리기", "Undo"), true) {
@@ -318,7 +319,7 @@ impl Settings {
                 end = Some(End::Undo);
             }
         } else if count > 0 {
-            let detail = tr("지금 보이는 마우스와 단축키를 돌려놓습니다", "Resets the mouse and the shortcuts shown here");
+            let detail = RESET_CONTROLS.get();
             if page.action(&trf!("바꾼 조작이 {count}개 있습니다", "Changed controls: {count}"), detail, tr("모두 기본값으로", "Reset all"), true) {
                 end = Some(End::Reset);
             }
@@ -327,7 +328,7 @@ impl Settings {
             true => photo_mouse(page),
             false => film_mouse(page),
         }
-        self.keys.rows(page);
+        self.keys.rows(page, &mut table);
         page.resets_itself();
         end
     }
@@ -488,10 +489,15 @@ fn seconds(n: u32) -> String {
     if n >= 60 && n.is_multiple_of(60) { trf!("{}분", "{} min", n / 60) } else { trf!("{n}초", "{n} s") }
 }
 
+// Every key can be changed, and in films it may be another one than in pictures. So these say what it does and not which one it is.
+const INFO_KEY: Text = Text("‘정보 보기’를 누르면", "‘Show information’ key");
+const VOLUME_BY_WHEEL: Text = Text("보다가 마우스 휠을 굴려도 바뀝니다", "You can also turn the mouse wheel while watching");
+const RESET_CONTROLS: Text = Text("이쪽의 마우스와 단축키를 숨은 전문가용까지 모두 돌려놓습니다", "Resets all mouse and keyboard controls here, even hidden ones");
+
 /// Pictures and films have this one together.
 fn tab_key(page: &mut Page) {
     let ways = [(tr("두 번: 간단히 → 자세히", "Twice: brief, then all"), TabKey::Both), (tr("한 번: 바로 자세히", "Once: all details"), TabKey::Full), (tr("한 번: 간단히만", "Once: brief only"), TabKey::Brief)];
-    page.choice(Experts, tr("Tab을 누르면", "Tab key"), tr("사진과 동영상의 정보를 보여 줍니다", "Shows information about pictures and videos"), &ways, |c| &mut c.tab_key);
+    page.choice(Experts, INFO_KEY.get(), tr("사진과 동영상의 정보를 보여 줍니다", "Shows information about pictures and videos"), &ways, |c| &mut c.tab_key);
 }
 
 fn viewer(page: &mut Page, picked: &Picked) {
@@ -631,8 +637,8 @@ fn videos(page: &mut Page, picked: &Picked) {
     page.switch(All, tr("보던 곳 기억하기", "Remember where I stopped"), tr("다음에 열면 그곳부터 이어서 재생합니다 · 1분이 넘는 동영상만", "Continues from there next time · only for videos longer than a minute"), |c| &mut c.remember_video);
     let percent = |n| format!("{n}%");
     let detail = match page.config.video_wheel {
-        VideoWheel::Volume => tr("보다가 휠을 굴리거나 ↑와 ↓를 눌러도 바뀝니다", "You can also turn the wheel or press ↑ and ↓ while watching"),
-        VideoWheel::Seek => tr("보다가 ↑와 ↓를 눌러도 바뀝니다", "You can also press ↑ and ↓ while watching"),
+        VideoWheel::Volume => VOLUME_BY_WHEEL.get(),
+        VideoWheel::Seek => "",
     };
     page.number(All, tr("소리 크기", "Volume"), detail, &[20, 40, 60, 80, 100], percent, |c| &mut c.video_volume);
 
@@ -791,6 +797,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::shortcuts::{Action, PlayerAction, ViewerAction};
 
     /// A window behind another one is drawn again and again, too, for example while the mouse moves over it.
     #[test]
@@ -873,6 +880,25 @@ mod tests {
             // The way back is where the button was, and the page has not become longer or shorter.
             assert_eq!(click(&mut settings, &mut config), high);
             assert!(config == changed && settings.undo.is_none(), "{from:?}");
+        }
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    #[test]
+    fn help_does_not_name_keys_that_can_be_changed() {
+        for Text(korean, english) in [INFO_KEY, VOLUME_BY_WHEEL, RESET_CONTROLS] {
+            assert!([korean, english].iter().all(|text| !["Tab", "↑", "↓"].iter().any(|key| text.contains(key))), "{korean}");
+        }
+        // Whoever looks for the key finds it under this name in both lists.
+        assert!([PlayerAction::Info.spec(), ViewerAction::Info.spec()].iter().all(|spec| INFO_KEY.get().contains(spec.label())));
+        // A reset takes back what beginners do not see, and says so.
+        assert!(RESET_CONTROLS.0.contains("숨은") && RESET_CONTROLS.1.contains("hidden"));
+        // It can be read without the mouse: 620 of the dialog, without its margins and the button.
+        let c = Canvas::offscreen(16.0, 16.0, 1.0).unwrap();
+        for (detail, button) in [(RESET_CONTROLS.0, "모두 기본값으로"), (RESET_CONTROLS.1, "Reset all")] {
+            let (wide, room) = (c.text_width(detail, crate::theme::SMALL), 572.0 - c.text_width(button, STRONG) - 60.0);
+            assert!(wide <= room, "{detail} {wide} {room}");
         }
         drop(c);
         crate::gfx::shutdown();
