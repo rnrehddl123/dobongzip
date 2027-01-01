@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use dz_engine::lang::{tr, Text};
 use dz_engine::trf;
 use dz_engine::util::format_count;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
 
 use crate::app::BAR as HEAD;
 use crate::chrome::{Toast, BAR};
@@ -15,6 +14,7 @@ use crate::config::TabKey;
 use crate::edit;
 use crate::facts::{Fact, Facts, Section};
 use crate::gfx::{Align, Color, Rect};
+use crate::shortcuts::with_key;
 use crate::theme::{icon, SMALL, SMALL_STRONG, STRONG};
 use crate::ui::{id, Cursor, MenuItem, Ui};
 
@@ -56,6 +56,8 @@ pub fn copy(text: &str) -> bool {
 
 pub struct FactsView {
     pub level: Level,
+    /// The key that does [`FactsView::next`], for menus and tooltips.
+    pub key: String,
     /// How far the column has come out, from 0 to 1.
     shown: f32,
     /// How much room it had in the last frame.
@@ -84,17 +86,6 @@ const PATIENCE: Duration = Duration::from_millis(40);
 /// No other names are looked at to find out how wide they are.
 const MOST_NAMES: usize = 200;
 
-/// Tab by itself. Together with Shift it goes on leading the keyboard from one button to the next.
-pub fn is_wanted(ui: &mut Ui) -> bool {
-    if ui.s.input.shift {
-        return false;
-    }
-    let is_pressed = ui.key_once(VK_TAB);
-    // Also while it is held down, or the keyboard would wander off.
-    while ui.key(VK_TAB) {}
-    is_pressed
-}
-
 /// The beginning of a text, and how long it really is.
 pub fn beginning(text: &str, longest: usize) -> String {
     match text.char_indices().nth(longest) {
@@ -112,7 +103,7 @@ impl FactsView {
             2 => Level::Full,
             _ => Level::Off,
         };
-        FactsView { level, shown: 0.0, aside: 0.0, height: 0.0, wheel: 0.0, patience: PATIENCE }
+        FactsView { level, key: "Tab".into(), shown: 0.0, aside: 0.0, height: 0.0, wheel: 0.0, patience: PATIENCE }
     }
 
     pub fn set(&mut self, ui: &mut Ui, level: Level) {
@@ -132,8 +123,8 @@ impl FactsView {
             (TabKey::Full, _) => Level::Full,
         };
         self.set(ui, next);
-        // Tests do not wait for each other.
-        let is_new = way == TabKey::Both && next == Level::Brief && (cfg!(test) || !IS_EXPLAINED.swap(true, Ordering::Relaxed));
+        // What it says is about Tab. Tests do not wait for each other.
+        let is_new = way == TabKey::Both && next == Level::Brief && self.key == "Tab" && (cfg!(test) || !IS_EXPLAINED.swap(true, Ordering::Relaxed));
         is_new.then(|| MORE.get())
     }
 
@@ -147,7 +138,7 @@ impl FactsView {
     /// What stands in the menu. It leads to everything, even where Tab does not.
     pub fn entry(&self, command: u32, way: TabKey) -> MenuItem {
         let item = MenuItem::new(command, Some(icon::INFO), tr("자세한 정보", "All details")).checked(self.level == Level::Full);
-        if way == TabKey::Brief { item } else { item.hint("Tab") }
+        if way == TabKey::Brief { item } else { item.hint(&self.key) }
     }
 
     /// For the menu: everything or nothing.
@@ -213,7 +204,7 @@ impl FactsView {
         let mut row = Rect::new(head.x + 8.0, head.y + 6.0, head.w - 16.0, 34.0);
         let close = row.cut_left(34.0, 4.0);
         ui.no_drag(close);
-        if ui.icon_button("facts-close", close, icon::CHEVRON, tr("정보 닫기 (Tab)", "Close (Tab)"), true) {
+        if ui.icon_button("facts-close", close, icon::CHEVRON, &with_key(tr("정보 닫기", "Close"), &self.key), true) {
             self.set(ui, Level::Off);
         }
         let title = tr("정보", "Info");
@@ -425,7 +416,7 @@ mod tests {
     use crate::imageinfo::tests::png;
     use crate::recipe::tests::WEBUI;
     use crate::theme::DARK;
-    use crate::ui::{Key, State};
+    use crate::ui::State;
 
     fn facts() -> Facts {
         let known = Known::read(&png(&[(b"tEXt", &[b"parameters\0", WEBUI.as_bytes()].concat())]), None, "2026-12-28 10:00".into());
@@ -533,25 +524,6 @@ mod tests {
         assert_eq!(stays(MORE.get()), [false, true, false]);
         // Everything else can be read for as long as that takes.
         assert_eq!(stays("복사했습니다"), [true; 3]);
-        crate::gfx::shutdown();
-    }
-
-    #[test]
-    fn only_tab_by_itself_is_taken() {
-        let canvas = Canvas::offscreen(16.0, 16.0, 1.0).unwrap();
-        let tab = Key { code: VK_TAB.0, ctrl: false, shift: false, alt: false, again: false };
-        let press = |keys: &[Key], shift: bool| {
-            let mut state = State::default();
-            state.input.keys = keys.to_vec();
-            state.input.shift = shift;
-            let mut ui = Ui::begin(&canvas, DARK, &mut state);
-            (is_wanted(&mut ui), state.input.keys.len())
-        };
-        assert_eq!(press(&[tab], false), (true, 0));
-        // Whoever holds it down does not want to see everything flicker, nor lose the keyboard.
-        assert_eq!(press(&[Key { again: true, ..tab }; 3], false), (false, 0));
-        assert_eq!(press(&[Key { shift: true, ..tab }], true), (false, 1));
-        assert_eq!(press(&[Key { ctrl: true, ..tab }], false), (false, 1));
         crate::gfx::shutdown();
     }
 

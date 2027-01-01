@@ -14,7 +14,8 @@ use crate::config::{self, *};
 use crate::edit::Edit;
 use crate::explorer;
 use crate::forms::Dialog;
-use crate::gfx::{Align, Rect};
+use crate::gfx::{Align, Canvas, Rect};
+use crate::keyrows::KeyRows;
 use crate::licenses::Licenses;
 use crate::options::{
     self, End, Field,
@@ -43,22 +44,34 @@ pub enum Tab {
     Comics,
     Books,
     Videos,
+    Controls,
     Extracting,
     Compressing,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [Tab::General, Tab::Viewer, Tab::Comics, Tab::Books, Tab::Videos, Tab::Extracting, Tab::Compressing];
+    pub const ALL: [Tab; 8] = [Tab::General, Tab::Viewer, Tab::Comics, Tab::Books, Tab::Videos, Tab::Controls, Tab::Extracting, Tab::Compressing];
 
     fn name(self) -> &'static str {
+        self.label().get()
+    }
+
+    /// How much wider a tab is than its name, in a row that is so wide. They move together in a language with long words.
+    fn padding(c: &Canvas, names: [&str; Tab::ALL.len()], wide: f32) -> f32 {
+        let letters: f32 = names.iter().map(|name| c.text_width(name, STRONG) + 2.0).sum();
+        ((wide - letters) / names.len() as f32).min(24.0)
+    }
+
+    fn label(self) -> Text {
         match self {
-            Tab::General => tr("일반", "General"),
-            Tab::Viewer => tr("뷰어", "Viewer"),
-            Tab::Comics => tr("만화책", "Comics"),
-            Tab::Books => tr("전자책", "Books"),
-            Tab::Videos => tr("동영상", "Videos"),
-            Tab::Extracting => tr("풀기", "Extract"),
-            Tab::Compressing => tr("압축", "Compress"),
+            Tab::General => Text("일반", "General"),
+            Tab::Viewer => Text("뷰어", "Viewer"),
+            Tab::Comics => Text("만화책", "Comics"),
+            Tab::Books => Text("전자책", "Books"),
+            Tab::Videos => Text("동영상", "Videos"),
+            Tab::Controls => Text("조작", "Controls"),
+            Tab::Extracting => Text("풀기", "Extract"),
+            Tab::Compressing => Text("압축", "Compress"),
         }
     }
 }
@@ -110,6 +123,7 @@ pub struct Settings {
     was_active: bool,
     leave_out: Edit,
     picked: Picked,
+    keys: KeyRows,
     /// All options of the tab become what they were at first.
     reset: bool,
     /// From before that.
@@ -128,6 +142,8 @@ impl Settings {
             was_active: false,
             leave_out: Edit::default(),
             picked: Picked::default(),
+            // Whoever comes from pictures wants to see their keys.
+            keys: KeyRows::new(matches!(tab, Tab::Viewer | Tab::Comics)),
             reset: false,
             undo: None,
             content: Default::default(),
@@ -168,6 +184,7 @@ impl Settings {
         if let Some((field, folder)) = self.picked.take() {
             *field(&mut common.config) = Some(folder);
         }
+        self.keys.listen(ui);
         let mut close = false;
         let mut next = None;
         ui.dialog("settings", 620.0, 640.0, |ui, card| {
@@ -205,9 +222,10 @@ impl Settings {
         let mut row = Rect::new(card.x + 12.0, line - 38.0, card.w - 24.0, 35.0);
         let mut mark = row;
         let mut chosen = self.tab;
+        let padding = Tab::padding(c, Tab::ALL.map(Tab::name), row.w);
         for tab in Tab::ALL {
             let on = self.tab == tab;
-            let rect = row.cut_left(c.text_width(tab.name(), STRONG) + 24.0, 2.0);
+            let rect = row.cut_left(c.text_width(tab.name(), STRONG) + padding, 2.0);
             let id = id(("settings-tab", tab as u8));
             let touch = ui.touch(id, rect);
             let (_, by_key) = ui.focusable(id, rect, ui.style.tool);
@@ -221,7 +239,7 @@ impl Settings {
             c.fill(rect, ui.style.tool, t.hover.fade(hover));
             c.text(rect, tab.name(), if on { STRONG } else { BODY }, Align::Center, if on { t.text } else { t.dim.mix(t.text, hover) });
             if on {
-                mark = rect.inset_xy(12.0, 0.0);
+                mark = rect.inset_xy(padding / 2.0, 0.0);
             }
         }
         if ui.key_with(VK_TAB, true, false) {
@@ -234,6 +252,7 @@ impl Settings {
         if chosen != self.tab {
             self.tab = chosen;
             self.undo = None;
+            self.keys.stop();
             ui.s.animating = true;
         }
         close
@@ -243,7 +262,7 @@ impl Settings {
     fn rows(&mut self, ui: &mut Ui, rows: Rect, config: &mut Config) -> (Option<Dialog>, f32) {
         let before = config.clone();
         let reset = std::mem::take(&mut self.reset);
-        let mut next = None;
+        let (mut next, mut own_end) = (None, None);
         let mut page = Page::new(ui, config, rows, self.tab.name(), reset);
         match self.tab {
             Tab::General => next = self.general(&mut page),
@@ -251,12 +270,15 @@ impl Settings {
             Tab::Comics => comics(&mut page),
             Tab::Books => reader(&mut page),
             Tab::Videos => videos(&mut page, &self.picked),
+            Tab::Controls => own_end = self.controls(&mut page, reset),
             Tab::Extracting => extracting(&mut page, &self.picked),
             Tab::Compressing => compressing(&mut page, &self.picked, &mut self.leave_out),
         }
         // The way back is there from the first moment on.
         let was_reset = reset && *page.config != before;
-        let (end, bottom) = page.finish(self.undo.is_some() || was_reset);
+        // The controls have their way back above everything.
+        let (end, bottom) = page.finish(self.tab != Tab::Controls && (self.undo.is_some() || was_reset));
+        let end = end.or(own_end);
         if was_reset {
             self.undo = Some(before);
         } else if *config != before {
@@ -275,6 +297,39 @@ impl Settings {
         }
         ui.s.animating |= end.is_some();
         (next, bottom)
+    }
+
+    /// What the mouse and the keys do, for films or for pictures. Everything that is shown there is reset together, because it is a long
+    /// way down to the end. Returns what was clicked for that.
+    fn controls(&mut self, page: &mut Page, reset: bool) -> Option<End> {
+        page.heading(tr("조작", "Controls"));
+        if self.keys.choose_scope(page) {
+            self.undo = None;
+        }
+        let (is_viewer, mut end) = (self.keys.is_viewer(), None);
+        let count = changes_of_mouse(page.config, is_viewer) + self.keys.count_changes(page.config);
+        if reset {
+            reset_mouse(page.config, is_viewer);
+            self.keys.reset(page.config);
+        }
+        if self.undo.is_some() || reset && count > 0 {
+            if page.action(tr("처음 값으로 돌려놓았습니다", "Everything is back to its defaults"), "", tr("되돌리기", "Undo"), true) {
+                self.keys.stop();
+                end = Some(End::Undo);
+            }
+        } else if count > 0 {
+            let detail = tr("지금 보이는 마우스와 단축키를 돌려놓습니다", "Resets the mouse and the shortcuts shown here");
+            if page.action(&trf!("바꾼 조작이 {count}개 있습니다", "Changed controls: {count}"), detail, tr("모두 기본값으로", "Reset all"), true) {
+                end = Some(End::Reset);
+            }
+        }
+        match is_viewer {
+            true => photo_mouse(page),
+            false => film_mouse(page),
+        }
+        self.keys.rows(page);
+        page.resets_itself();
+        end
     }
 
     fn general(&mut self, page: &mut Page) -> Option<Dialog> {
@@ -469,15 +524,7 @@ fn viewer(page: &mut Page, picked: &Picked) {
     page.choice(Experts, tr("확대한 모습", "Enlarged pictures"), tr("알아서: 3배부터 픽셀 그대로", "Automatic: sharp pixels from 3x"), &enlarged, |c| &mut c.enlarged);
     page.switch(Experts, tr("움직이는 그림 재생", "Play animated pictures"), tr("끄면 GIF와 WebP의 첫 장면만 보여 줍니다", "If off, only the first frame of GIF and WebP files is shown"), |c| &mut c.animate);
 
-    page.heading(tr("조작", "Controls"));
-    let wheels = [(tr("사진 넘기기", "Next picture"), Wheel::Pages), (tr("확대·축소", "Zoom"), Wheel::Zoom)];
-    page.choice(All, tr("마우스 휠", "Mouse wheel"), tr("Ctrl을 누르고 굴리면 반대로 합니다", "Hold Ctrl to do the opposite"), &wheels, |c| &mut c.wheel);
-    let few = [(tr("확대", "Zoom"), DoubleClick::Zoom), (tr("전체 화면", "Full screen"), DoubleClick::FullScreen)];
-    let all = [few[0], few[1], (tr("닫기", "Close"), DoubleClick::Close), (tr("안 함", "Nothing"), DoubleClick::Nothing)];
-    page.choice_of(tr("두 번 누르기", "Double-click"), tr("사진을 빠르게 두 번 누르면", "When you click a picture twice quickly"), &few, &all, |c| &mut c.double_click);
-    let middle = [(tr("안 함", "Nothing"), MiddleClick::Nothing), (tr("전체 화면", "Full screen"), MiddleClick::FullScreen), (tr("실제 크기", "Actual size"), MiddleClick::Actual), (tr("닫기", "Close"), MiddleClick::Close)];
-    page.choice(Experts, tr("휠 누르기", "Wheel click"), tr("마우스의 가운데 단추", "The middle button of the mouse"), &middle, |c| &mut c.middle_click);
-    page.switch(Experts, tr("양옆을 눌러 넘기기", "Click the sides to turn"), tr("사진의 왼쪽이나 오른쪽 끝을 누르면 넘어갑니다", "A click at the left or right edge of a picture moves on"), |c| &mut c.click_sides);
+    page.heading(tr("동작", "Behavior"));
     page.switch(All, tr("닫기(✕)로 목록으로 돌아가기", "Close button returns to list"), tr("목록에서 연 사진·동영상·음악·책은 ✕나 Ctrl+W로 뷰어만 닫습니다", "✕ and Ctrl+W close only a viewer opened from a list, not the window"), |c| &mut c.close_viewer_only);
     tab_key(page);
     page.choice(Experts, tr("확대하는 폭", "Zoom step"), tr("한 번에 얼마나 커지고 작아질지", "How much it changes each time"), &named(&AMOUNTS), |c| &mut c.zoom_step);
@@ -583,7 +630,11 @@ fn videos(page: &mut Page, picked: &Picked) {
     page.switch(All, tr("반복해서 보기", "Repeat"), tr("끝까지 보면 처음부터 다시 재생합니다", "Starts over when the video ends"), |c| &mut c.video_loop);
     page.switch(All, tr("보던 곳 기억하기", "Remember where I stopped"), tr("다음에 열면 그곳부터 이어서 재생합니다 · 1분이 넘는 동영상만", "Continues from there next time · only for videos longer than a minute"), |c| &mut c.remember_video);
     let percent = |n| format!("{n}%");
-    page.number(All, tr("소리 크기", "Volume"), tr("보다가 휠을 굴리거나 ↑와 ↓를 눌러도 바뀝니다", "You can also turn the wheel or press ↑ and ↓ while watching"), &[20, 40, 60, 80, 100], percent, |c| &mut c.video_volume);
+    let detail = match page.config.video_wheel {
+        VideoWheel::Volume => tr("보다가 휠을 굴리거나 ↑와 ↓를 눌러도 바뀝니다", "You can also turn the wheel or press ↑ and ↓ while watching"),
+        VideoWheel::Seek => tr("보다가 ↑와 ↓를 눌러도 바뀝니다", "You can also press ↑ and ↓ while watching"),
+    };
+    page.number(All, tr("소리 크기", "Volume"), detail, &[20, 40, 60, 80, 100], percent, |c| &mut c.video_volume);
 
     page.heading(tr("화면", "Screen"));
     let detail = tr("가까이 가면: 위아래 끝에 가기 전에는 숨어 있습니다", "Near edges: only at top or bottom");
@@ -609,6 +660,60 @@ fn videos(page: &mut Page, picked: &Picked) {
         page.ui.later(|_| shell::open_address(update::FFMPEG_PAGE));
     }
     page.folder(Experts, tr("FFmpeg가 있는 폴더", "FFmpeg folder"), tr("이 컴퓨터에 있으면 알아서 찾습니다", "Found by itself if it is on this computer"), tr("ffmpeg.exe가 있는 폴더", "Folder with ffmpeg.exe"), picked, |c| &mut c.ffmpeg_path);
+}
+
+/// What the mouse does while films and music are played.
+fn film_mouse(page: &mut Page) {
+    page.heading(tr("마우스", "Mouse"));
+    let wheels = [(tr("소리 크기", "Volume"), VideoWheel::Volume), (tr("5초 이동", "Skip 5 s"), VideoWheel::Seek)];
+    page.choice(All, tr("마우스 휠", "Mouse wheel"), tr("5초 이동: 위로 굴리면 앞으로, 아래로 굴리면 뒤로 갑니다", "Skip 5 s: up goes forward, down goes back"), &wheels, |c| &mut c.video_wheel);
+    let plays = tr("재생 / 일시정지", "Play / Pause");
+    let clicks = [(tr("안 함", "Nothing"), VideoClick::Nothing), (plays, VideoClick::PlayPause)];
+    page.choice(All, tr("한 번 누르기", "Click"), tr("두 번 누르기도 쓰면, 한 번인지 잠깐 기다렸다가 반응합니다", "Waits a moment if a double-click does something too"), &clicks, |c| &mut c.video_click);
+    let few = [(tr("전체 화면", "Full screen"), VideoDoubleClick::FullScreen), (plays, VideoDoubleClick::PlayPause)];
+    let all = [few[0], few[1], (tr("닫기", "Close"), VideoDoubleClick::Close), (tr("안 함", "Nothing"), VideoDoubleClick::Nothing)];
+    page.choice_of(tr("두 번 누르기", "Double-click"), tr("동영상을 빠르게 두 번 누르면", "When you click a video twice quickly"), &few, &all, |c| &mut c.video_double_click);
+    let middle = [
+        (tr("안 함", "Nothing"), VideoMiddleClick::Nothing),
+        (tr("전체 화면", "Full screen"), VideoMiddleClick::FullScreen),
+        (plays, VideoMiddleClick::PlayPause),
+        (tr("음소거", "Mute"), VideoMiddleClick::Mute),
+        (tr("닫기", "Close"), VideoMiddleClick::Close),
+    ];
+    page.choice(Experts, tr("휠 누르기", "Wheel click"), tr("마우스의 가운데 단추", "The middle button of the mouse"), &middle, |c| &mut c.video_middle_click);
+}
+
+/// The same for photos, comics and PDF files.
+fn photo_mouse(page: &mut Page) {
+    page.heading(tr("마우스", "Mouse"));
+    let wheels = [(tr("사진 넘기기", "Next picture"), Wheel::Pages), (tr("확대·축소", "Zoom"), Wheel::Zoom)];
+    page.choice(All, tr("마우스 휠", "Mouse wheel"), tr("Ctrl을 누르고 굴리면 반대로 합니다", "Hold Ctrl to do the opposite"), &wheels, |c| &mut c.wheel);
+    let few = [(tr("확대", "Zoom"), DoubleClick::Zoom), (tr("전체 화면", "Full screen"), DoubleClick::FullScreen)];
+    let all = [few[0], few[1], (tr("닫기", "Close"), DoubleClick::Close), (tr("안 함", "Nothing"), DoubleClick::Nothing)];
+    page.choice_of(tr("두 번 누르기", "Double-click"), tr("사진을 빠르게 두 번 누르면", "When you click a picture twice quickly"), &few, &all, |c| &mut c.double_click);
+    let middle = [(tr("안 함", "Nothing"), MiddleClick::Nothing), (tr("전체 화면", "Full screen"), MiddleClick::FullScreen), (tr("실제 크기", "Actual size"), MiddleClick::Actual), (tr("닫기", "Close"), MiddleClick::Close)];
+    page.choice(Experts, tr("휠 누르기", "Wheel click"), tr("마우스의 가운데 단추", "The middle button of the mouse"), &middle, |c| &mut c.middle_click);
+    page.switch(Experts, tr("양옆을 눌러 넘기기", "Click the sides to turn"), tr("사진의 왼쪽이나 오른쪽 끝을 누르면 넘어갑니다", "A click at the left or right edge of a picture moves on"), |c| &mut c.click_sides);
+}
+
+/// How many of these rows are not what they were at first, whether they are shown or not.
+fn changes_of_mouse(config: &Config, is_viewer: bool) -> usize {
+    let usual = Config::usual();
+    let changes = if is_viewer {
+        [config.wheel != usual.wheel, config.double_click != usual.double_click, config.middle_click != usual.middle_click, config.click_sides != usual.click_sides]
+    } else {
+        [config.video_wheel != usual.video_wheel, config.video_click != usual.video_click, config.video_double_click != usual.video_double_click, config.video_middle_click != usual.video_middle_click]
+    };
+    changes.into_iter().filter(|is_changed| *is_changed).count()
+}
+
+fn reset_mouse(config: &mut Config, is_viewer: bool) {
+    let usual = Config::usual();
+    if is_viewer {
+        (config.wheel, config.double_click, config.middle_click, config.click_sides) = (usual.wheel, usual.double_click, usual.middle_click, usual.click_sides);
+    } else {
+        (config.video_wheel, config.video_click, config.video_double_click, config.video_middle_click) = (usual.video_wheel, usual.video_click, usual.video_double_click, usual.video_middle_click);
+    }
 }
 
 pub const SAME_NAMES: [(Text, SameNames); 5] = [
@@ -721,5 +826,71 @@ mod tests {
     fn times_are_easy_to_read() {
         assert_eq!([10, 17, 24, 100, 600].map(tenths), ["1초", "1.7초", "2.4초", "10초", "1분"]);
         assert_eq!([4, 60, 90, 600].map(seconds), ["4초", "1분", "90초", "10분"]);
+    }
+
+    /// Everything of the tab that is shown, and nothing else, can be reset and brought back.
+    #[test]
+    fn keyrows_and_mouse_are_reset_together() {
+        let c = Canvas::offscreen(580.0, 600.0, 1.0).unwrap();
+        let mut state = crate::ui::State::default();
+        let mut config = Config {
+            wheel: Wheel::Zoom,
+            click_sides: !Config::default().click_sides,
+            video_wheel: VideoWheel::Seek,
+            video_middle_click: VideoMiddleClick::Mute,
+            shortcuts: "player.play=K;viewer.keep=J".into(),
+            ..Config::default()
+        };
+        let before = config.clone();
+        // The row below the one that says what all of this is for.
+        let style = Ui::begin(&c, crate::theme::DARK, &mut state).style;
+        let button = (540.0, style.option_head + style.option_row * 1.5);
+        // Comes from a film, or from pictures. Whoever sees less does not keep what is hidden.
+        for (from, is_viewer, expert) in [(Tab::Videos, false, false), (Tab::Comics, true, false), (Tab::Viewer, true, true)] {
+            let mut settings = Settings::new(from);
+            settings.tab = Tab::Controls;
+            config = Config { expert, ..before.clone() };
+            let mut frame = |settings: &mut Settings, config: &mut Config, pressed, released| {
+                (state.input.mouse, state.input.pressed, state.input.down, state.input.released) = (button, pressed, pressed, released);
+                let mut ui = Ui::begin(&c, crate::theme::DARK, &mut state);
+                let bottom = settings.rows(&mut ui, Rect::new(0.0, 0.0, 580.0, 10_000.0), config).1;
+                ui.end();
+                bottom
+            };
+            let mut click = |settings: &mut Settings, config: &mut Config| {
+                for (pressed, released) in [(false, false), (true, false), (false, true), (false, false)] {
+                    frame(settings, config, pressed, released);
+                }
+                frame(settings, config, false, false)
+            };
+            let wanted = match is_viewer {
+                false => Config { video_wheel: VideoWheel::Volume, video_middle_click: VideoMiddleClick::Nothing, shortcuts: "viewer.keep=J".into(), ..config.clone() },
+                true => Config { wheel: Wheel::Pages, click_sides: Config::default().click_sides, shortcuts: "player.play=K".into(), ..config.clone() },
+            };
+            let changed = config.clone();
+            let high = click(&mut settings, &mut config);
+            assert!(config == wanted && settings.undo.is_some(), "{from:?}");
+            // The way back is where the button was, and the page has not become longer or shorter.
+            assert_eq!(click(&mut settings, &mut config), high);
+            assert!(config == changed && settings.undo.is_none(), "{from:?}");
+        }
+        drop(c);
+        crate::gfx::shutdown();
+    }
+
+    /// The dialog is as wide as it is for everybody, and nobody can scroll to a tab.
+    #[test]
+    fn there_is_room_for_every_tab() {
+        let c = Canvas::offscreen(16.0, 16.0, 1.0).unwrap();
+        let row = 620.0 - 24.0;
+        for names in [Tab::ALL.map(|tab| tab.label().0), Tab::ALL.map(|tab| tab.label().1)] {
+            let padding = Tab::padding(&c, names, row);
+            let wide: f32 = names.iter().map(|name| c.text_width(name, STRONG) + padding + 2.0).sum();
+            // Closer than that, it is hard to tell where one of them ends.
+            assert!(wide <= row + 0.1 && padding >= 14.0, "{wide} {padding} {names:?}");
+        }
+        assert!(Tab::ALL.iter().enumerate().all(|(at, tab)| *tab as usize == at));
+        drop(c);
+        crate::gfx::shutdown();
     }
 }

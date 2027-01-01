@@ -216,6 +216,19 @@ alternatives! {
 
     MiddleClick { Nothing, FullScreen, Actual, Close }
 
+    /// What the mouse does to films and music. Pictures have their own.
+    VideoClick { Nothing, PlayPause }
+
+    VideoDoubleClick { FullScreen, PlayPause, Close, Nothing }
+
+    VideoMiddleClick { Nothing, FullScreen, PlayPause, Mute, Close }
+
+    VideoWheel {
+        Volume,
+        /// As far as the arrow keys go.
+        Seek,
+    }
+
     /// How much Tab shows about a picture or a film.
     TabKey {
         /// A few lines, and everything if it is pressed once more.
@@ -340,6 +353,14 @@ macro_rules! settings {
                 if config.comics == PageMode::Single {
                     config.comics = PageMode::Comic;
                 }
+                // Until 2.2.0, films went by what was set for pictures.
+                if get("VideoMiddleClick", false).is_none() {
+                    config.video_middle_click = match config.middle_click {
+                        MiddleClick::FullScreen => VideoMiddleClick::FullScreen,
+                        MiddleClick::Close => VideoMiddleClick::Close,
+                        MiddleClick::Nothing | MiddleClick::Actual => VideoMiddleClick::Nothing,
+                    };
+                }
                 config
             }
 
@@ -349,6 +370,10 @@ macro_rules! settings {
                 $(if self.$field != before.$field {
                     set($name, self.$field.store());
                 })+
+                // Films may still go by the old one, see above. Now that it changes, they keep what they have.
+                if self.middle_click != before.middle_click && self.video_middle_click == before.video_middle_click {
+                    set("VideoMiddleClick", self.video_middle_click.store());
+                }
             }
         }
     };
@@ -488,6 +513,14 @@ settings! {
     ffmpeg_path: Option<PathBuf> = None, "FfmpegPath";
     /// Films go on where somebody has stopped watching them.
     remember_video: bool = true, "RememberVideo";
+    /// If this one and the next one both do something, a click has to wait until it is clear that it stays alone.
+    video_click: VideoClick = VideoClick::Nothing, "VideoClick";
+    video_double_click: VideoDoubleClick = VideoDoubleClick::FullScreen, "VideoDoubleClick";
+    video_middle_click: VideoMiddleClick = VideoMiddleClick::Nothing, "VideoMiddleClick";
+    video_wheel: VideoWheel = VideoWheel::Volume, "VideoWheel";
+
+    /// Keys that somebody has chosen for the viewer and the player, see [crate::shortcuts].
+    shortcuts: String = String::new(), "Shortcuts";
 
     // ---- extracting ----
     after: After = After::Close, "After";
@@ -1366,6 +1399,11 @@ pub(crate) mod tests {
             video_memory: 4096,
             ffmpeg_path: Some(r"D:\도구\ffmpeg".into()),
             remember_video: false,
+            shortcuts: r"player.mark-clear=\;player.play=K;viewer.keep=Ctrl+[".into(),
+            video_click: VideoClick::PlayPause,
+            video_double_click: VideoDoubleClick::Nothing,
+            video_middle_click: VideoMiddleClick::Mute,
+            video_wheel: VideoWheel::Seek,
             after: After::Stay,
             after_time: 100,
             delete_for_good: true,
@@ -1427,6 +1465,42 @@ pub(crate) mod tests {
         assert_eq!(read(&odd), Config { tile: 88, flip: false, after: After::Stay, ..usual });
         // More than fits into 32 bits.
         assert_eq!([Config::default().video_room(), changed.video_room()], [1 << 30, 4 << 30]);
+    }
+
+    /// The numbers must never change, and at first everything is as it was before there was a choice.
+    #[test]
+    fn the_mouse_does_to_films_what_it_always_did() {
+        let usual = Config::default();
+        let mouse = |c: &Config| (c.video_click, c.video_double_click, c.video_middle_click, c.video_wheel);
+        assert_eq!(mouse(&usual), (VideoClick::Nothing, VideoDoubleClick::FullScreen, VideoMiddleClick::Nothing, VideoWheel::Volume));
+        let config = |name: &'static str, number| Config::read(&move |n, _| (n == name).then_some(Value::Number(number)));
+        assert_eq!([0, 1, 2].map(|n| config("VideoClick", n).video_click), [VideoClick::Nothing, VideoClick::PlayPause, VideoClick::Nothing]);
+        let doubles = [VideoDoubleClick::FullScreen, VideoDoubleClick::PlayPause, VideoDoubleClick::Close, VideoDoubleClick::Nothing];
+        assert_eq!([0, 1, 2, 3].map(|n| config("VideoDoubleClick", n).video_double_click), doubles);
+        let middles = [VideoMiddleClick::Nothing, VideoMiddleClick::FullScreen, VideoMiddleClick::PlayPause, VideoMiddleClick::Mute, VideoMiddleClick::Close];
+        assert_eq!([0, 1, 2, 3, 4].map(|n| config("VideoMiddleClick", n).video_middle_click), middles);
+        assert_eq!([0, 1].map(|n| config("VideoWheel", n).video_wheel), [VideoWheel::Volume, VideoWheel::Seek]);
+    }
+
+    /// Older versions had one setting for the wheel button, which counted for both of them.
+    #[test]
+    fn films_keep_the_middle_click_that_they_had_from_pictures() {
+        let read = |stored: &HashMap<String, Value>| Config::read(&|name, _| stored.get(name).cloned());
+        let old = [0, 1, 2, 3].map(|n| read(&HashMap::from([("MiddleClick".to_string(), Value::Number(n))])).video_middle_click);
+        assert_eq!(old, [VideoMiddleClick::Nothing, VideoMiddleClick::FullScreen, VideoMiddleClick::Nothing, VideoMiddleClick::Close]);
+
+        // From the first change on, neither of them follows the other.
+        for (stored, middle_click, kept) in [(None, MiddleClick::Close, VideoMiddleClick::Nothing), (Some(1), MiddleClick::Nothing, VideoMiddleClick::FullScreen)] {
+            let mut stored: HashMap<String, Value> = stored.map(|n| ("MiddleClick".to_string(), Value::Number(n))).into_iter().collect();
+            let before = read(&stored);
+            let wanted = Config { middle_click, ..before.clone() };
+            wanted.write(&before, &mut |name, value| drop(stored.insert(name.to_string(), value)));
+            assert_eq!((&read(&stored), read(&stored).video_middle_click), (&wanted, kept));
+            // Nothing is an answer as well.
+            let none = Config { video_middle_click: VideoMiddleClick::Nothing, middle_click: MiddleClick::FullScreen, ..wanted.clone() };
+            none.write(&wanted, &mut |name, value| drop(stored.insert(name.to_string(), value)));
+            assert_eq!(read(&stored), none);
+        }
     }
 
     #[test]

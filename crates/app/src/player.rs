@@ -20,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::app::BAR as HEAD;
 use crate::captions::{Captions, Which};
 use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watch, BAR, FOOT};
-use crate::config::{self, Config, Controls, MiddleClick};
+use crate::config::{self, Config, Controls, VideoClick, VideoDoubleClick, VideoMiddleClick, VideoWheel};
 use crate::crop::{self, CropFormat, CropSession, FilmCrop, Target};
 use crate::decode::ImagingThread;
 use crate::edit::Edit;
@@ -35,6 +35,7 @@ use crate::playback::{Finder, Need, News, Origin, Playback, Status};
 use crate::prompts::HEADING;
 use crate::session::{StayAlive, WindowSession};
 use crate::shell::{self, ScreenOn};
+use crate::shortcuts::{with_key, Bindings, Now, PlayerAction};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{kind_of, kind_of_file, Kind};
@@ -54,6 +55,8 @@ const USUAL_RATE: f64 = 30.0;
 /// Percent for one notch of the wheel.
 const LOUDER: i32 = 5;
 const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+/// Whoever moves the mouse that far with its button down, in pixels, does not mean a click.
+const STEADY: f32 = 6.0;
 /// Seconds that subtitles are moved at once.
 const NUDGE: f64 = 0.5;
 /// Whoever has read for so many seconds why ffmpeg did not come gets the film in another program.
@@ -283,6 +286,11 @@ fn write_down(change: impl FnOnce(&mut Config)) {
 fn is_same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
     let (one, other) = (a.0 as f64 * b.1 as f64, a.1 as f64 * b.0 as f64);
     (one - other).abs() <= one.max(other) * 0.01
+}
+
+/// Seconds that Windows gives somebody for the second half of a double click.
+fn double_click_time() -> f64 {
+    unsafe { GetDoubleClickTime() as f64 / 1000.0 }
 }
 
 /// "1:02:03" if the `whole` film takes hours, otherwise "2:03".
@@ -580,7 +588,7 @@ struct EditTool {
     sign: Sign,
     label: &'static str,
     /// The keys that do the same.
-    keys: &'static str,
+    keys: String,
     is_enabled: bool,
 }
 
@@ -594,6 +602,8 @@ pub struct Player {
     tools: Tools,
     waker: Waker,
     config: Config,
+    /// What the keys mean.
+    shortcuts: Bindings<PlayerAction>,
     /// In percent, and since when it has been something else than what is written down.
     volume: u32,
     volume_since: Option<f64>,
@@ -610,6 +620,10 @@ pub struct Player {
     speed: f64,
     /// Parts of a notch that the wheel has turned.
     wheel: f32,
+    /// Where the button went down on the film, unless that was the second half of a double click.
+    press: Option<(f32, f32)>,
+    /// When a click counts, if no other one makes it a double click until then.
+    click_due: Option<f64>,
     /// Where the mouse has pulled the film to, from 0 to 1, as long as it holds on to it.
     pulled: Option<f32>,
     /// The part of this film that somebody wants to have, in seconds. Never written down. If both are there, the start comes first.
@@ -656,6 +670,8 @@ pub struct Player {
     meant: Option<Chapter>,
     /// Where the line was in the last frame that shows where the film is, if it was there.
     bar: Option<Rect>,
+    /// The same for how loud it is.
+    slider: Option<Rect>,
     /// Shows what is known about the film.
     info: FactsView,
     /// That, and what it was made from.
@@ -684,6 +700,7 @@ impl Player {
             tools,
             waker,
             config: config.clone(),
+            shortcuts: Bindings::new(&config.shortcuts),
             volume: config.video_volume,
             volume_since: None,
             number: 0,
@@ -694,6 +711,8 @@ impl Player {
             is_muted: false,
             speed: 1.0,
             wheel: 0.0,
+            press: None,
+            click_due: None,
             pulled: None,
             trim_start: None,
             trim_end: None,
@@ -723,10 +742,12 @@ impl Player {
             listed_chapters: Vec::new(),
             meant: None,
             bar: None,
+            slider: None,
             info: FactsView::new(),
             facts: None,
             leave: None,
         };
+        player.info.key = player.shortcuts.hint(PlayerAction::Info);
         player.arrive();
         player
     }
@@ -793,11 +814,14 @@ impl Player {
             self.apply_volume();
         }
         self.config = config.clone();
+        self.shortcuts = Bindings::new(&config.shortcuts);
+        self.info.key = self.shortcuts.hint(PlayerAction::Info);
         ui.s.animating = true;
     }
 
     /// The window goes on with something else.
     pub fn remember(&mut self) {
+        self.forget_click();
         self.write_volume();
         self.keep_place();
         self.playback.pause();
@@ -878,6 +902,7 @@ impl Player {
             return;
         }
         self.at = to;
+        self.forget_click();
         self.stop_bringing();
         let origin = self.entry().origin.clone();
         self.playback = Playback::open(origin.clone(), self.config.video_room(), self.tools.find.clone(), self.waker);
@@ -1955,18 +1980,21 @@ impl Player {
     // ---- mouse and keys ----
 
     fn mouse(&mut self, ui: &mut Ui, view: Rect) {
-        let (touch, bar) = (ui.touch(id("film"), below_title(view)), self.bar.take());
+        let (touch, bar, slider) = (ui.touch(id("film"), below_title(view)), self.bar.take(), self.slider.take());
         if ui.is_blocked() {
-            return;
+            return self.forget_click();
         }
-        if touch.double {
-            self.toggle_fullscreen(ui);
-        }
+        self.clicks(ui, touch);
+        // Up is louder, or forward.
         self.wheel -= std::mem::take(&mut ui.s.input.wheel);
         let notches = self.wheel.trunc();
         if notches != 0.0 {
             self.wheel -= notches;
-            self.change_volume(ui, notches as i32 * LOUDER);
+            match self.config.video_wheel {
+                // On its own line, it is always about how loud it is.
+                VideoWheel::Seek if !slider.is_some_and(|slider| slider.contains(ui.s.input.mouse)) => self.step(ui, notches as f64 * STEP),
+                _ => self.change_volume(ui, notches as i32 * LOUDER),
+            }
         }
         if std::mem::take(&mut ui.s.input.back) {
             self.go_by(ui, false);
@@ -1975,13 +2003,16 @@ impl Player {
             self.go_by(ui, true);
         }
         if std::mem::take(&mut ui.s.input.middle) {
-            match self.config.middle_click {
-                MiddleClick::FullScreen => self.toggle_fullscreen(ui),
-                MiddleClick::Close => self.leave = Some(Leave::Back),
-                MiddleClick::Nothing | MiddleClick::Actual => {}
+            match self.config.video_middle_click {
+                VideoMiddleClick::Nothing => {}
+                VideoMiddleClick::FullScreen => self.toggle_fullscreen(ui),
+                VideoMiddleClick::PlayPause => self.toggle(ui),
+                VideoMiddleClick::Mute => self.mute(ui),
+                VideoMiddleClick::Close => self.leave = Some(Leave::Back),
             }
         }
         if std::mem::take(&mut ui.s.input.right) {
+            self.forget_click();
             let at = ui.s.input.mouse;
             let anchor = Rect::new(at.0, at.1, 0.0, 0.0);
             match bar.filter(|bar| bar.contains(at)).and_then(|bar| self.pin_at(at.0, bar)) {
@@ -1991,34 +2022,88 @@ impl Player {
         }
     }
 
+    /// Whether a key has been pressed that means this. The button that has the keyboard needs Space and Enter itself.
+    fn pressed(&self, ui: &mut Ui, action: PlayerAction) -> bool {
+        let now = Now { has_button: ui.s.focus.is_some(), ..Now::default() };
+        self.shortcuts.take(ui, action, now)
+    }
+
+    /// Clicks on the film itself. If one click and two of them both mean something, the first one waits for the second one.
+    fn clicks(&mut self, ui: &mut Ui, touch: Touch) {
+        let (now, mouse) = (ui.s.time, ui.s.input.mouse);
+        let double = match self.config.video_double_click {
+            // There is no full screen for a song, so nobody has to wait for it.
+            VideoDoubleClick::FullScreen if self.is_song() && !ui.s.fullscreen => VideoDoubleClick::Nothing,
+            double => double,
+        };
+        if ui.s.input.pressed {
+            let is_second = touch.double && double != VideoDoubleClick::Nothing;
+            self.press = (touch.pressed && !is_second).then_some(mouse);
+            // One that comes too late, or too far away, leaves the last one as it was. Anything else takes its place.
+            if self.click_due.take().is_some() && self.press.is_some() {
+                self.click(ui);
+            }
+            if is_second {
+                match double {
+                    VideoDoubleClick::FullScreen => self.toggle_fullscreen(ui),
+                    VideoDoubleClick::PlayPause => self.toggle(ui),
+                    VideoDoubleClick::Close => self.leave = Some(Leave::Back),
+                    VideoDoubleClick::Nothing => {}
+                }
+            }
+        }
+        if touch.clicked {
+            let is_steady = |from: (f32, f32)| (mouse.0 - from.0).abs().max((mouse.1 - from.1).abs()) < STEADY;
+            if self.press.take().is_some_and(is_steady) && self.config.video_click != VideoClick::Nothing {
+                let wait = if double == VideoDoubleClick::Nothing { 0.0 } else { double_click_time() };
+                self.click_due = Some(now + wait);
+            }
+        }
+        match self.click_due {
+            Some(due) if due > now => ui.wake_in(due - now),
+            Some(_) => {
+                self.click_due = None;
+                self.click(ui);
+            }
+            None => {}
+        }
+    }
+
+    fn click(&mut self, ui: &mut Ui) {
+        match self.config.video_click {
+            VideoClick::Nothing => {}
+            VideoClick::PlayPause => self.toggle(ui),
+        }
+    }
+
+    /// Something else has come up since then, which that click was not meant for.
+    fn forget_click(&mut self) {
+        (self.press, self.click_due) = (None, None);
+    }
+
     fn keys(&mut self, ui: &mut Ui) {
+        use PlayerAction as Do;
         if ui.is_blocked() {
             return;
         }
-        // The button that has the keyboard needs these itself.
-        let is_free = ui.s.focus.is_none();
-        if is_free && ui.key_once(VK_SPACE) {
+        if self.pressed(ui, Do::PlayPause) {
             self.toggle(ui);
         }
-        if ui.key_once(VK_F) || ui.key_once(VK_F11) || is_free && ui.key_once(VK_RETURN) {
+        if self.pressed(ui, Do::FullScreen) {
             self.toggle_fullscreen(ui);
         }
-        for (key, by) in [(VK_LEFT, -1.0), (VK_RIGHT, 1.0)] {
-            if ui.key_with(key, true, false) {
-                self.step_little(ui, by > 0.0);
-            } else if ui.key_shift(key) {
-                self.step(ui, by * LEAP);
-            } else if ui.key(key) {
-                self.step(ui, by * STEP);
+        for (action, by) in [(Do::SeekBack, -STEP), (Do::SeekForward, STEP), (Do::LeapBack, -LEAP), (Do::LeapForward, LEAP)] {
+            if self.pressed(ui, action) {
+                self.step(ui, by);
             }
         }
-        for (key, by) in [(VK_UP, LOUDER), (VK_DOWN, -LOUDER)] {
-            if ui.key(key) {
+        for (action, by) in [(Do::VolumeUp, LOUDER), (Do::VolumeDown, -LOUDER)] {
+            if self.pressed(ui, action) {
                 self.change_volume(ui, by);
             }
         }
-        // The keyboard needs it to get to the buttons of a question.
-        if self.card().is_none() && factsview::is_wanted(ui) {
+        // The keyboard needs Tab to get to the buttons of a question.
+        if self.card().is_none() && self.pressed(ui, Do::Info) {
             if self.is_song() {
                 // The most important of it is always there.
                 self.info.toggle(ui);
@@ -2026,20 +2111,18 @@ impl Player {
                 self.say(ui, hint);
             }
         }
-        if ui.key_once(VK_M) {
+        if self.pressed(ui, Do::Mute) {
             self.mute(ui);
         }
-        if ui.key(VK_HOME) {
+        if self.pressed(ui, Do::GoToStart) {
             self.seek(ui, 0.0);
         }
-        for (key, forward) in [(VK_PRIOR, false), (VK_NEXT, true)] {
-            if ui.key_with(key, true, false) {
-                self.go_by_chapter(ui, forward);
-            } else if ui.key_once(key) {
+        for (action, forward) in [(Do::PreviousFile, false), (Do::NextFile, true)] {
+            if self.pressed(ui, action) {
                 self.go_by(ui, forward);
             }
         }
-        if ui.key_shift(VK_C) {
+        if self.pressed(ui, Do::NextSubtitle) {
             self.captions.choose_next();
             if self.captions.choices().is_empty() {
                 self.say(ui, tr("찾은 자막이 없습니다", "No subtitles found"));
@@ -2048,37 +2131,32 @@ impl Player {
                 self.tell_subtitles(ui);
             }
         }
-        for (key, by) in [(VK_OEM_COMMA, NUDGE), (VK_OEM_PERIOD, -NUDGE)] {
-            if ui.key(key) {
-                self.move_subtitles(ui, self.captions.delay + by);
-            }
-        }
-        if ui.key_once(VK_A) {
+        if self.pressed(ui, Do::AudioTrack) {
             self.next_sound(ui);
         }
-        // [ and ], and \ for neither of them.
-        for (key, is_start) in [(VK_OEM_4, true), (VK_OEM_6, false)] {
-            if ui.key_once(key) {
-                self.mark(ui, is_start);
-            }
-        }
-        if ui.key_once(VK_OEM_5) {
-            self.clear_trim(ui);
-        }
-        for (key, command) in [(VK_C, command::SUBTITLES), (VK_H, command::NEAR), (VK_R, command::REPEAT), (VK_L, command::KEEP)] {
-            if ui.key_once(key) {
+        for (action, command) in [
+            (Do::FrameBack, command::FRAME_BACK),
+            (Do::FrameNext, command::FRAME_NEXT),
+            (Do::PreviousChapter, command::CHAPTER_BACK),
+            (Do::NextChapter, command::CHAPTER_NEXT),
+            (Do::SubtitleLater, command::LATER),
+            (Do::SubtitleSooner, command::SOONER),
+            (Do::MarkStart, command::MARK_START),
+            (Do::MarkEnd, command::MARK_END),
+            (Do::ClearMarks, command::CLEAR_TRIM),
+            (Do::Subtitles, command::SUBTITLES),
+            (Do::Controls, command::NEAR),
+            (Do::Loop, command::REPEAT),
+            (Do::CopyFrame, command::COPY),
+            (Do::SaveFrame, command::SAVE),
+            (Do::Keep, command::KEEP),
+            (Do::Pin, command::PIN),
+        ] {
+            if self.pressed(ui, action) {
                 self.command(ui, command);
             }
         }
-        // Whoever is still writing a letter does not mean the film.
-        if ui.s.input.composing.is_empty() {
-            for (key, command) in [(VK_C, command::COPY), (VK_S, command::SAVE)] {
-                if ui.key_ctrl_once(key) {
-                    self.command(ui, command);
-                }
-            }
-        }
-        if ui.key_once(VK_ESCAPE) {
+        if self.pressed(ui, Do::Close) {
             if self.ending.is_some() {
                 self.ending = None;
             } else if self.bringing.is_some() || self.regret.is_some() {
@@ -2089,20 +2167,18 @@ impl Player {
                 self.leave = Some(Leave::Back);
             }
         }
-        if ui.key_with(VK_LEFT, false, true) {
+        if self.pressed(ui, Do::Back) {
             self.leave = Some(Leave::Back);
         }
-        if ui.key_with(VK_G, true, false) {
+        if self.pressed(ui, Do::GoToTime) {
             self.ask_time(ui);
         }
-        if ui.key(VK_G) {
+        if self.pressed(ui, Do::FileList) {
             self.leave = Some(Leave::Overview);
         }
+        // This one closes every window, so it is always the same.
         if ui.key_with(VK_W, true, false) {
             self.leave = Some(Leave::Window);
-        }
-        if chrome::wants_pin(ui) {
-            self.command(ui, command::PIN);
         }
         ui.s.input.text.clear();
     }
@@ -2118,7 +2194,7 @@ impl Player {
             MenuItem::submenu(command::CAPTIONS, Some(icon::SUBTITLES), tr("자막", "Subtitles"), self.subtitle_entries(ui)),
         ];
         if self.playback.sounds().len() > 1 {
-            items.push(MenuItem::submenu(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙", "Audio track"), self.sound_entries(ui)).hint("A"));
+            items.push(MenuItem::submenu(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙", "Audio track"), self.sound_entries(ui)).hint(&self.shortcuts.hint(PlayerAction::AudioTrack)));
         }
         items.push(MenuItem::separator());
         if !is_song {
@@ -2149,9 +2225,9 @@ impl Player {
         let is_open = self.is_open();
         let [back, next] = self.little_labels();
         let mut items = vec![
-            MenuItem::new(command::GO_TIME, None, tr("시간으로 이동…", "Go to time…")).hint("Ctrl+G").enabled(is_open),
-            MenuItem::new(command::FRAME_BACK, None, back).hint("Ctrl+←").enabled(is_open),
-            MenuItem::new(command::FRAME_NEXT, None, next).hint("Ctrl+→").enabled(is_open),
+            MenuItem::new(command::GO_TIME, None, tr("시간으로 이동…", "Go to time…")).hint(&self.shortcuts.hint(PlayerAction::GoToTime)).enabled(is_open),
+            MenuItem::new(command::FRAME_BACK, None, back).hint(&self.shortcuts.hint(PlayerAction::FrameBack)).enabled(is_open),
+            MenuItem::new(command::FRAME_NEXT, None, next).hint(&self.shortcuts.hint(PlayerAction::FrameNext)).enabled(is_open),
         ];
         if !self.chapters().is_empty() {
             items.push(MenuItem::separator());
@@ -2175,9 +2251,9 @@ impl Player {
     fn capture_entries(&self) -> Vec<MenuItem> {
         let has_picture = self.is_open() && self.playback.has_pictures();
         [
-            MenuItem::new(command::COPY, Some(icon::COPY), tr("현재 화면 복사", "Copy this frame")).hint("Ctrl+C"),
-            MenuItem::new(command::SAVE, Some(icon::SAVE), tr("현재 화면 다른 이름으로 저장…", "Save this frame as…")).hint("Ctrl+S"),
-            MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L"),
+            MenuItem::new(command::COPY, Some(icon::COPY), tr("현재 화면 복사", "Copy this frame")).hint(&self.shortcuts.hint(PlayerAction::CopyFrame)),
+            MenuItem::new(command::SAVE, Some(icon::SAVE), tr("현재 화면 다른 이름으로 저장…", "Save this frame as…")).hint(&self.shortcuts.hint(PlayerAction::SaveFrame)),
+            MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint(&self.shortcuts.hint(PlayerAction::Keep)),
         ]
         .into_iter()
         .map(|item| item.enabled(has_picture))
@@ -2202,10 +2278,15 @@ impl Player {
     fn view_entries(&self, is_pinned: bool) -> Vec<MenuItem> {
         let is_near = self.config.video_controls == Controls::Near;
         vec![
-            MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint("R").checked(self.config.video_loop),
-            MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near),
-            chrome::pin_entry(command::PIN, is_pinned),
+            MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint(&self.shortcuts.hint(PlayerAction::Loop)).checked(self.config.video_loop),
+            MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint(&self.shortcuts.hint(PlayerAction::Controls)).checked(is_near),
+            chrome::pin_entry(command::PIN, is_pinned).hint(&self.shortcuts.hint(PlayerAction::Pin)),
         ]
+    }
+
+    /// Two keys that belong together, as far as they are there.
+    fn keys_for(&self, between: &str, actions: [PlayerAction; 2]) -> String {
+        actions.map(|action| self.shortcuts.hint(action)).into_iter().filter(|key| !key.is_empty()).collect::<Vec<_>>().join(between)
     }
 
     fn open_speeds(&mut self, anchor: Rect) {
@@ -2241,8 +2322,8 @@ impl Player {
         let now = self.chapter_at(self.playback.time());
         let whole = self.playback.duration().unwrap_or(0.0);
         let mut items = vec![
-            MenuItem::new(command::CHAPTER_BACK, None, tr("이전 챕터", "Previous chapter")).hint("Ctrl+PageUp"),
-            MenuItem::new(command::CHAPTER_NEXT, None, tr("다음 챕터", "Next chapter")).hint("Ctrl+PageDown"),
+            MenuItem::new(command::CHAPTER_BACK, None, tr("이전 챕터", "Previous chapter")).hint(&self.shortcuts.hint(PlayerAction::PreviousChapter)),
+            MenuItem::new(command::CHAPTER_NEXT, None, tr("다음 챕터", "Next chapter")).hint(&self.shortcuts.hint(PlayerAction::NextChapter)),
             MenuItem::separator(),
         ];
         self.listed_chapters = (0..self.chapters().len()).map(|at| self.named_chapter(at)).collect();
@@ -2261,7 +2342,7 @@ impl Player {
 
     fn subtitle_entries(&mut self, ui: &Ui) -> Vec<MenuItem> {
         let choices = self.captions.choices();
-        let mut items = vec![MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles), MenuItem::separator()];
+        let mut items = vec![MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint(&self.shortcuts.hint(PlayerAction::Subtitles)).checked(self.config.video_subtitles), MenuItem::separator()];
         if choices.is_empty() {
             items.push(MenuItem::new(0, None, tr("찾은 자막이 없습니다", "No subtitles found")).enabled(false));
         }
@@ -2273,8 +2354,8 @@ impl Player {
             items.push(item.hint(&shorten(&choice.detail, 28)).checked(choice.is_chosen));
         }
         items.push(MenuItem::separator());
-        items.push(MenuItem::new(command::LATER, None, tr("0.5초 느리게", "0.5 s later")).hint(",").enabled(!choices.is_empty()));
-        items.push(MenuItem::new(command::SOONER, None, tr("0.5초 빠르게", "0.5 s earlier")).hint(".").enabled(!choices.is_empty()));
+        items.push(MenuItem::new(command::LATER, None, tr("0.5초 느리게", "0.5 s later")).hint(&self.shortcuts.hint(PlayerAction::SubtitleLater)).enabled(!choices.is_empty()));
+        items.push(MenuItem::new(command::SOONER, None, tr("0.5초 빠르게", "0.5 s earlier")).hint(&self.shortcuts.hint(PlayerAction::SubtitleSooner)).enabled(!choices.is_empty()));
         if self.captions.delay != 0.0 {
             items.push(MenuItem::new(command::IN_TIME, None, tr("싱크 되돌리기", "Reset timing")).hint(&trf!("{:+}초", "{:+} s", self.captions.delay)));
         }
@@ -2668,14 +2749,14 @@ impl Player {
             // Exactly where the listing has its arrow, unless the window is too low for a listing.
             let back = Rect::new(10.0, (high - 34.0) / 2.0, 34.0, 34.0);
             ui.no_drag(back);
-            let (glyph, tip) = if below { (icon::BACK, tr("목록으로 (Esc)", "Back to list (Esc)")) } else { (icon::FOLDER, tr("폴더에서 보기 (G)", "Show in folder (G)")) };
-            if ui.icon_button("leave", back, glyph, tip, true) {
+            let (glyph, tip) = if below { (icon::BACK, self.shortcuts.tip(PlayerAction::Close, tr("목록으로", "Back to list"))) } else { (icon::FOLDER, self.shortcuts.tip(PlayerAction::FileList, tr("폴더에서 보기", "Show in folder"))) };
+            if ui.icon_button("leave", back, glyph, &tip, true) {
                 self.leave = Some(if below { Leave::Back } else { Leave::Overview });
             }
             let taken = if ui.s.fullscreen {
                 let exit = Rect::new(window.right() - 92.0, 0.0, 46.0, high);
-                let tip = if self.came_full { tr("전체 화면 끝내기 (F)", "Exit full screen (F)") } else { tr("전체 화면 끝내기 (Esc)", "Exit full screen (Esc)") };
-                if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, tip, true) {
+                let tip = self.shortcuts.tip(if self.came_full { PlayerAction::FullScreen } else { PlayerAction::Close }, tr("전체 화면 끝내기", "Exit full screen"));
+                if ui.icon_button("exit-fullscreen", exit, icon::TO_WINDOW, &tip, true) {
                     self.toggle_fullscreen(ui);
                 }
                 ui.no_drag(exit);
@@ -2683,7 +2764,7 @@ impl Player {
             } else {
                 ui.caption_buttons(high, true, !self.is_song())
             };
-            let (is_pressed, taken) = chrome::pin_button_in(ui, taken, high);
+            let (is_pressed, taken) = chrome::pin_button_in(ui, taken, high, &self.shortcuts.hint(PlayerAction::Pin));
             if is_pressed {
                 self.command(ui, command::PIN);
             }
@@ -2778,19 +2859,19 @@ impl Player {
         self.speed_and_repeat(ui, &mut row, S, SPEED);
         let place = row.cut_left(S, 0.0);
         let is_read = self.config.video_subtitles && self.captions.choices().iter().any(|choice| choice.is_chosen);
-        if ui.toggle_button("subtitles", place, icon::SUBTITLES, tr("자막 (C)", "Subtitles (C)"), true, is_read) {
+        if ui.toggle_button("subtitles", place, icon::SUBTITLES, &self.shortcuts.tip(PlayerAction::Subtitles, tr("자막", "Subtitles")), true, is_read) {
             self.open_subtitles(ui, place);
         }
         if has_sounds {
             let place = row.cut_left(S, 0.0);
-            if ui.icon_button("sounds", place, icon::MUSIC, tr("오디오 트랙 (A)", "Audio track (A)"), true) {
+            if ui.icon_button("sounds", place, icon::MUSIC, &self.shortcuts.tip(PlayerAction::AudioTrack, tr("오디오 트랙", "Audio track")), true) {
                 self.open_sounds(ui, place);
             }
         }
         chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
 
-        let (glyph, tip) = if ui.s.fullscreen { (icon::TO_WINDOW, tr("전체 화면 끝내기 (F)", "Exit full screen (F)")) } else { (icon::FULLSCREEN, tr("전체 화면 (F)", "Full screen (F)")) };
-        if ui.icon_button("fullscreen", row.cut_left(S, 0.0), glyph, tip, true) {
+        let (glyph, tip) = if ui.s.fullscreen { (icon::TO_WINDOW, tr("전체 화면 끝내기", "Exit full screen")) } else { (icon::FULLSCREEN, tr("전체 화면", "Full screen")) };
+        if ui.icon_button("fullscreen", row.cut_left(S, 0.0), glyph, &self.shortcuts.tip(PlayerAction::FullScreen, tip), true) {
             self.toggle_fullscreen(ui);
         }
         self.more(ui, &mut row, S);
@@ -2800,17 +2881,21 @@ impl Player {
     fn edit_entries(&self) -> Vec<Vec<EditTool>> {
         let (is_open, is_marked) = (self.is_open(), self.is_marked());
         let [back, next] = self.little_labels();
-        let tool = |command, sign, label, keys: &'static str, is_enabled| EditTool { command, sign, label, keys, is_enabled };
-        let mut last = vec![tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), "", self.can_convert())];
+        let key = |action| self.shortcuts.hint(action);
+        let tool = |command, sign, label, keys: String, is_enabled| EditTool { command, sign, label, keys, is_enabled };
+        let mut last = vec![tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), String::new(), self.can_convert())];
         if !self.is_song() {
-            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), "", self.can_crop()));
+            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), String::new(), self.can_crop()));
         }
         vec![
-            vec![tool(command::FRAME_BACK, icon::CHEVRON_LEFT.into(), back, "Ctrl+←", is_open), tool(command::FRAME_NEXT, icon::CHEVRON.into(), next, "Ctrl+→", is_open)],
             vec![
-                tool(command::MARK_START, Sign::Text("["), tr("구간 시작", "Start"), "[", is_open),
-                tool(command::MARK_END, Sign::Text("]"), tr("구간 끝", "End"), "]", is_open),
-                tool(command::CLEAR_TRIM, icon::REMOVE.into(), tr("구간 지우기", "Clear"), "\\", is_marked),
+                tool(command::FRAME_BACK, icon::CHEVRON_LEFT.into(), back, key(PlayerAction::FrameBack), is_open),
+                tool(command::FRAME_NEXT, icon::CHEVRON.into(), next, key(PlayerAction::FrameNext), is_open),
+            ],
+            vec![
+                tool(command::MARK_START, Sign::Text("["), tr("구간 시작", "Start"), key(PlayerAction::MarkStart), is_open),
+                tool(command::MARK_END, Sign::Text("]"), tr("구간 끝", "End"), key(PlayerAction::MarkEnd), is_open),
+                tool(command::CLEAR_TRIM, icon::REMOVE.into(), tr("구간 지우기", "Clear"), key(PlayerAction::ClearMarks), is_marked),
             ],
             last,
         ]
@@ -2882,7 +2967,7 @@ impl Player {
         self.loudness(ui, &mut row, TOOL, spare.slider);
         row.cut_left(GAP, 0.0);
         self.speed_and_repeat(ui, &mut row, TOOL, SPEED);
-        if spare.has_info && ui.toggle_button("info", row.cut_left(TOOL, 0.0), icon::INFO, tr("자세한 정보 (Tab)", "All details (Tab)"), true, self.info.level == factsview::Level::Full) {
+        if spare.has_info && ui.toggle_button("info", row.cut_left(TOOL, 0.0), icon::INFO, &self.shortcuts.tip(PlayerAction::Info, tr("자세한 정보", "All details")), true, self.info.level == factsview::Level::Full) {
             self.command(ui, command::FACTS);
         }
         self.more(ui, &mut row, TOOL);
@@ -2921,23 +3006,24 @@ impl Player {
     fn steps(&mut self, ui: &mut Ui, row: &mut Rect, side: f32) {
         let (is_open, has_more) = (self.is_open(), self.films.entries.len() > 1);
         let (previous, next) = match self.is_music() {
-            false => (tr("이전 동영상 (PageUp)", "Previous video (PageUp)"), tr("다음 동영상 (PageDown)", "Next video (PageDown)")),
-            true => (tr("이전 곡 (PageUp)", "Previous track (PageUp)"), tr("다음 곡 (PageDown)", "Next track (PageDown)")),
+            false => (tr("이전 동영상", "Previous video"), tr("다음 동영상", "Next video")),
+            true => (tr("이전 곡", "Previous track"), tr("다음 곡", "Next track")),
         };
-        if has_more && ui.icon_button("previous", row.cut_left(side, 0.0), icon::LAST_TRACK, previous, self.at > 0) {
+        let (previous, next) = (self.shortcuts.tip(PlayerAction::PreviousFile, previous), self.shortcuts.tip(PlayerAction::NextFile, next));
+        if has_more && ui.icon_button("previous", row.cut_left(side, 0.0), icon::LAST_TRACK, &previous, self.at > 0) {
             self.go_by(ui, false);
         }
         let (glyph, tip) = match (self.playback.is_over(), self.playback.is_paused()) {
-            (true, _) => (icon::RETURN, tr("처음부터 다시 (Space)", "Play again (Space)")),
-            (false, true) => (icon::PLAY, tr("재생 (Space)", "Play (Space)")),
-            (false, false) => (icon::PAUSE, tr("잠깐 멈추기 (Space)", "Pause (Space)")),
+            (true, _) => (icon::RETURN, tr("처음부터 다시", "Play again")),
+            (false, true) => (icon::PLAY, tr("재생", "Play")),
+            (false, false) => (icon::PAUSE, tr("잠깐 멈추기", "Pause")),
         };
-        if ui.icon_button("play", row.cut_left(side, 0.0), glyph, tip, is_open) {
+        if ui.icon_button("play", row.cut_left(side, 0.0), glyph, &self.shortcuts.tip(PlayerAction::PlayPause, tip), is_open) {
             self.toggle(ui);
         }
         if has_more {
             let is_last = self.at + 1 == self.films.entries.len();
-            if ui.icon_button("next", row.cut_left(side, 0.0), icon::NEXT_TRACK, next, !is_last) {
+            if ui.icon_button("next", row.cut_left(side, 0.0), icon::NEXT_TRACK, &next, !is_last) {
                 self.go_by(ui, true);
             }
         }
@@ -2945,8 +3031,8 @@ impl Player {
 
     fn loudness(&mut self, ui: &mut Ui, row: &mut Rect, side: f32, slider: f32) {
         let is_silent = self.is_muted || self.volume == 0;
-        let (glyph, tip) = if is_silent { (icon::MUTED, tr("소리 켜기 (M)", "Unmute (M)")) } else { (icon::VOLUME, tr("소리 끄기 (M)", "Mute (M)")) };
-        if ui.icon_button("mute", row.cut_left(side, 0.0), glyph, tip, true) {
+        let (glyph, tip) = if is_silent { (icon::MUTED, tr("소리 켜기", "Unmute")) } else { (icon::VOLUME, tr("소리 끄기", "Mute")) };
+        if ui.icon_button("mute", row.cut_left(side, 0.0), glyph, &self.shortcuts.tip(PlayerAction::Mute, tip), true) {
             self.mute(ui);
         }
         if slider > 0.0 {
@@ -2965,7 +3051,7 @@ impl Player {
         if touch.clicked {
             self.open_speeds(place);
         }
-        if ui.toggle_button("repeat", row.cut_left(side, 0.0), icon::REPEAT, tr("반복 재생 (R)", "Repeat (R)"), true, self.config.video_loop) {
+        if ui.toggle_button("repeat", row.cut_left(side, 0.0), icon::REPEAT, &self.shortcuts.tip(PlayerAction::Loop, tr("반복 재생", "Repeat")), true, self.config.video_loop) {
             self.command(ui, command::REPEAT);
         }
     }
@@ -2979,6 +3065,7 @@ impl Player {
 
     fn volume_slider(&mut self, ui: &mut Ui, area: Rect) {
         let (c, t) = (ui.c, ui.t);
+        self.slider = Some(area);
         let touch = ui.touch(id("volume"), area);
         if touch.hovered || touch.held {
             ui.s.cursor = Cursor::Hand;
@@ -2988,7 +3075,9 @@ impl Player {
             let part = ((ui.s.input.mouse.0 - line.x) / line.w).clamp(0.0, 1.0);
             self.set_volume(ui, (part * 100.0).round() as i32);
         }
-        ui.tip(id("volume"), area, touch.hovered, &trf!("소리 {}% (↑↓)", "Volume {}% (↑↓)", self.volume));
+        let arrows = self.keys_for("", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]);
+        let keys = if arrows == "↑↓" { arrows } else { self.keys_for(" · ", [PlayerAction::VolumeUp, PlayerAction::VolumeDown]) };
+        ui.tip(id("volume"), area, touch.hovered, &with_key(&trf!("소리 {}%", "Volume {}%", self.volume), &keys));
         let wide = ui.glide(id("volume"), (touch.hovered || touch.held) as u8 as f32, 0.16);
         let (at, ink) = if self.is_muted { (0.0, t.dim) } else { (self.volume as f32 / 100.0, t.accent) };
         let track = Rect { y: line.cy() - 1.5, h: 3.0, ..line };
@@ -3225,6 +3314,34 @@ mod tests {
         assert_eq!((around("2.mp4"), around("4.mkv")), ((films.clone(), 0), (films, 1)));
         // Something that nobody knows is taken for a film, as ever.
         assert!(!around("이름 없음").0.iter().any(|name| songs.contains(name)));
+    }
+
+    /// Also when they change while a film is open. What was chosen for the viewer does not matter here.
+    #[test]
+    fn chosen_shortcuts_count_in_the_player() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("chosen-keys");
+        for name in ["1.mp4", "2.mp4"] {
+            dir.write(name, "x");
+        }
+        let films = Films::around(&dir.0.join("1.mp4")).unwrap().0;
+        let mut stage = Stage::new(films, 0, &quiet(), no_tools());
+        let press = |stage: &mut Stage, code: VIRTUAL_KEY| {
+            stage.state.input.keys = vec![Key { code: code.0, ctrl: false, shift: false, alt: false, again: false }];
+            stage.player.keys(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state));
+            (stage.player.at, stage.player.leave.take())
+        };
+        assert!(press(&mut stage, VK_Q) == (0, None) && press(&mut stage, VK_G) == (0, Some(Leave::Overview)));
+        let chosen = Config { shortcuts: "player.list=Q;player.next=N;player.close=X;player.info=None;viewer.keep=G".into(), ..quiet() };
+        stage.player.adopt(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state), &chosen);
+        assert_eq!((stage.player.info.key.as_str(), stage.player.shortcuts.hint(PlayerAction::FileList).as_str()), ("", "Q"));
+        assert!(press(&mut stage, VK_G) == (0, None) && press(&mut stage, VK_Q) == (0, Some(Leave::Overview)));
+        assert!(press(&mut stage, VK_ESCAPE) == (0, None) && press(&mut stage, VK_X) == (0, Some(Leave::Back)));
+        assert!(press(&mut stage, VK_NEXT) == (0, None) && press(&mut stage, VK_N) == (1, None));
+        drop(stage);
+        end();
     }
 
     #[test]
@@ -3531,6 +3648,199 @@ mod tests {
         stage.state.fullscreen = false;
         stage.press(VK_ESCAPE);
         assert_eq!(stage.left, Some(Leave::Back));
+        drop(stage);
+        end();
+    }
+
+    /// Somewhere on the film, where nothing else is.
+    const ON_FILM: (f32, f32) = (350.0, 150.0);
+
+    /// A film or a song that plays, and a mouse that does these things to it.
+    fn with_mouse(dir: &Folder, name: &str, config: Config) -> Stage {
+        let film = if name.ends_with(".wav") { dir.write(name, tone(3)) } else { dir.write(name, TINY) };
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &config, no_tools());
+        stage.until(is_playing);
+        stage
+    }
+
+    /// The second half of a double click. Returns whether the film stood still while the button was down.
+    fn click_again(stage: &mut Stage) -> bool {
+        (stage.state.input.down, stage.state.input.pressed, stage.state.input.double) = (true, true, true);
+        stage.frame();
+        let was_still = stage.player.playback.is_paused();
+        (stage.state.input.down, stage.state.input.released) = (false, true);
+        stage.frame();
+        was_still
+    }
+
+    /// As if nobody had done anything for so long.
+    fn wait(stage: &mut Stage, seconds: f64) {
+        stage.began -= Duration::from_secs_f64(seconds);
+        stage.frame();
+    }
+
+    #[test]
+    fn a_click_counts_at_once_if_two_of_them_mean_nothing() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("click-at-once");
+        let config = Config { video_click: VideoClick::PlayPause, video_double_click: VideoDoubleClick::Nothing, ..quiet() };
+        let mut stage = with_mouse(&dir, "1.mp4", config);
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(stage.player.playback.is_paused() && stage.player.click_due.is_none());
+        // However fast the next one comes, it is another one.
+        click_again(&mut stage);
+        assert!(!stage.player.playback.is_paused() && stage.state.set_fullscreen.is_none());
+
+        // Whoever pulls at the film does not click on it.
+        (stage.state.input.down, stage.state.input.pressed) = (true, true);
+        stage.frame();
+        stage.state.input.mouse.0 += 40.0;
+        stage.frame();
+        (stage.state.input.down, stage.state.input.released) = (false, true);
+        stage.frame();
+        assert!(!stage.player.playback.is_paused() && stage.player.click_due.is_none());
+
+        // At first, only two clicks mean something, and the second one does not even have to come up again.
+        let mut stage = with_mouse(&dir, "1.mp4", quiet());
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(!stage.player.playback.is_paused() && stage.player.click_due.is_none());
+        (stage.state.input.down, stage.state.input.pressed, stage.state.input.double) = (true, true, true);
+        stage.frame();
+        assert_eq!(stage.state.set_fullscreen, Some(true));
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn a_click_waits_for_the_second_one_if_both_mean_something() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("click-waits");
+        let config = |video_double_click| Config { video_click: VideoClick::PlayPause, video_double_click, ..quiet() };
+        let whole = double_click_time();
+        assert!(whole > 0.0);
+        let mut stage = with_mouse(&dir, "1.mp4", config(VideoDoubleClick::FullScreen));
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(!stage.player.playback.is_paused());
+        // The window wakes up for it, even if the mouse lies still.
+        let due = stage.player.click_due.unwrap();
+        assert!(due > stage.state.time && due <= stage.state.time + whole && stage.state.wake_at.is_some_and(|at| at <= due));
+        wait(&mut stage, whole);
+        assert!(stage.player.playback.is_paused() && stage.player.click_due.is_none());
+        wait(&mut stage, whole);
+        assert!(stage.player.playback.is_paused(), "only once");
+        stage.press(VK_SPACE);
+
+        // The second one comes in time, so neither of them is a single one.
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(!click_again(&mut stage));
+        assert_eq!((stage.state.set_fullscreen.take(), stage.player.click_due), (Some(true), None));
+        wait(&mut stage, whole);
+        assert!(!stage.player.playback.is_paused());
+
+        // Another one that is no double click leaves the first one alone, and both of them count.
+        stage.click(ON_FILM.0, ON_FILM.1);
+        (stage.state.input.down, stage.state.input.pressed) = (true, true);
+        stage.frame();
+        assert!(stage.player.playback.is_paused());
+        (stage.state.input.down, stage.state.input.released) = (false, true);
+        stage.frame();
+        wait(&mut stage, whole);
+        assert!(!stage.player.playback.is_paused());
+
+        // Whatever comes in between takes its place: a menu, the line below the film, and another page.
+        for what in ["menu", "line", "page"] {
+            stage.click(ON_FILM.0, ON_FILM.1);
+            assert!(stage.player.click_due.is_some(), "{what}");
+            match what {
+                "menu" => drop(menu_of(&mut stage)),
+                "line" => stage.click(20.0, 490.0),
+                _ => stage.player.remember(),
+            }
+            assert!(stage.player.click_due.is_none(), "{what}");
+            let was_still = stage.player.playback.is_paused();
+            wait(&mut stage, whole);
+            assert_eq!(stage.player.playback.is_paused(), was_still, "{what}");
+        }
+
+        for (double, still, left) in [(VideoDoubleClick::PlayPause, true, None), (VideoDoubleClick::Close, false, Some(Leave::Back))] {
+            let mut stage = with_mouse(&dir, "1.mp4", config(double));
+            stage.click(ON_FILM.0, ON_FILM.1);
+            assert_eq!((click_again(&mut stage), &stage.left, stage.state.set_fullscreen), (still, &left, None));
+            wait(&mut stage, whole);
+            assert_eq!(stage.player.playback.is_paused(), still);
+        }
+        drop(stage);
+        end();
+    }
+
+    /// There is no full screen for it, so there is nothing to wait for either.
+    #[test]
+    fn a_click_on_a_song_does_not_wait_for_the_full_screen() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("click-song");
+        let config = Config { video_click: VideoClick::PlayPause, video_middle_click: VideoMiddleClick::FullScreen, ..quiet() };
+        let mut stage = with_mouse(&dir, "1.wav", config);
+        stage.click(ON_FILM.0, ON_FILM.1);
+        assert!(stage.player.playback.is_paused());
+        click_again(&mut stage);
+        stage.state.input.middle = true;
+        stage.frame();
+        assert!(!stage.player.playback.is_paused() && stage.state.set_fullscreen.is_none());
+        drop(stage);
+        end();
+    }
+
+    #[test]
+    fn the_wheel_and_its_button_do_what_is_set_for_films() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("film-wheel");
+        let mut stage = with_mouse(&dir, "1.mp4", Config { video_volume: 1, middle_click: config::MiddleClick::Close, ..quiet() });
+        stage.state.input.mouse = ON_FILM;
+        // Whether it stands still, is muted, is to fill the screen, or is left.
+        let press = |stage: &mut Stage, video_middle_click| {
+            stage.player.config.video_middle_click = video_middle_click;
+            stage.state.input.middle = true;
+            stage.frame();
+            (stage.player.playback.is_paused(), stage.player.is_muted, stage.state.set_fullscreen.take(), stage.left.take())
+        };
+        // What is set for pictures does not matter.
+        assert_eq!(press(&mut stage, VideoMiddleClick::Nothing), (false, false, None, None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::Mute), (false, true, None, None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::PlayPause), (true, true, None, None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::FullScreen), (true, true, Some(true), None));
+        assert_eq!(press(&mut stage, VideoMiddleClick::Close), (true, true, None, Some(Leave::Back)));
+
+        // Positive is towards whoever turns it: quieter, or back.
+        let turn = |stage: &mut Stage, by: f32| {
+            stage.state.input.wheel = by;
+            stage.frame();
+        };
+        stage.player.playback.seek(0.0);
+        turn(&mut stage, -1.0);
+        assert_eq!((stage.player.volume, stage.time()), (6, 0.0));
+        turn(&mut stage, 1.0);
+        assert_eq!((stage.player.volume, stage.time()), (1, 0.0));
+        stage.player.config.video_wheel = VideoWheel::Seek;
+        turn(&mut stage, -1.0);
+        assert!((stage.time() - 2.8).abs() < 0.2 && stage.player.volume == 1, "{}", stage.time());
+        turn(&mut stage, 1.0);
+        assert_eq!((stage.time(), stage.player.volume), (0.0, 1));
+
+        // On the line that shows how loud it is, the wheel still changes that.
+        stage.player.config.video_controls = Controls::Always;
+        stage.frame();
+        let slider = stage.player.slider.unwrap();
+        stage.state.input.mouse = (slider.cx(), slider.cy());
+        turn(&mut stage, -1.0);
+        assert_eq!((stage.time(), stage.player.volume), (0.0, 6));
         drop(stage);
         end();
     }

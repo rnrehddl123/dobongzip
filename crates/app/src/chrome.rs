@@ -7,6 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_T;
 
 use crate::config::Controls;
 use crate::gfx::{Align, Color, Rect};
+use crate::shortcuts::with_key;
 use crate::theme::{icon, Theme, SMALL, SMALL_STRONG, STRONG};
 use crate::ui::{id, Cursor, Look, MenuItem, Ui};
 
@@ -181,19 +182,20 @@ pub fn pin_entry(command: u32, is_pinned: bool) -> MenuItem {
     MenuItem::new(command, Some(icon::PIN), tr("항상 위에 고정", "Always on top")).hint("Ctrl+T").checked(is_pinned)
 }
 
-/// The same next to the buttons of the window, which are `taken` wide. Returns whether it was pressed, and how wide all of them are.
-pub fn pin_button(ui: &mut Ui, taken: f32) -> (bool, f32) {
-    pin_button_in(ui, taken, 46.0)
+/// The same next to the buttons of the window, which are `taken` wide, with the key for it. Returns whether it was pressed, and how wide
+/// all of them are.
+pub fn pin_button(ui: &mut Ui, taken: f32, key: &str) -> (bool, f32) {
+    pin_button_in(ui, taken, 46.0, key)
 }
 
 /// The same inside a top bar of height `high`.
-pub fn pin_button_in(ui: &mut Ui, taken: f32, high: f32) -> (bool, f32) {
+pub fn pin_button_in(ui: &mut Ui, taken: f32, high: f32, key: &str) -> (bool, f32) {
     let side = 34.0_f32.min(high);
     let place = Rect::new(ui.window().right() - taken - 40.0, (high - side) / 2.0, 34.0, side);
     ui.no_drag(place);
     let is_pinned = ui.s.topmost;
-    let (glyph, tip) = if is_pinned { (icon::PINNED, tr("고정 해제 (Ctrl+T)", "Unpin (Ctrl+T)")) } else { (icon::PIN, tr("항상 위에 고정 (Ctrl+T)", "Always on top (Ctrl+T)")) };
-    (ui.toggle_button("pin", place, glyph, tip, true, is_pinned), taken + 40.0)
+    let (glyph, tip) = if is_pinned { (icon::PINNED, tr("고정 해제", "Unpin")) } else { (icon::PIN, tr("항상 위에 고정", "Always on top")) };
+    (ui.toggle_button("pin", place, glyph, &with_key(tip, key), true, is_pinned), taken + 40.0)
 }
 
 /// How much of a picture is hidden by the words in front of it. Letters would shine through too clearly.
