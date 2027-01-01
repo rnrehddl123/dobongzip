@@ -60,6 +60,8 @@ pub struct MediaInput {
     pub can_fast_copy: bool,
     /// What was marked in the player.
     pub initial_trim: Option<Trim>,
+    /// What is chosen at first, if there is such a thing for this kind. Without it, that is the usual one.
+    pub initial_preset: Option<Preset>,
     /// "mp3". Without it, the name of the file has to tell.
     pub original_audio_ext: Option<String>,
 }
@@ -428,11 +430,36 @@ fn time_for_field(seconds: Option<f64>) -> String {
     seconds.map_or(String::new(), |s| write_time(s, 3).trim_end_matches('0').trim_end_matches('.').to_string())
 }
 
+/// The shortest part, in seconds.
+const SHORTEST: f64 = 0.1;
+
 /// Whether a part is shorter than a tenth of a second, in which there may not be a single picture. Counted in whole milliseconds, because
 /// 0.3 - 0.2 is not quite 0.1.
 pub fn is_too_short(start: f64, end: f64) -> bool {
     let milliseconds = ((end - start) * 1000.0).round() as i64;
     milliseconds < 100
+}
+
+/// Nobody means a part that ends before it begins.
+fn in_order(trim: Trim) -> Trim {
+    match trim {
+        (Some(start), Some(end)) if start > end => (Some(end), Some(start)),
+        trim => trim,
+    }
+}
+
+/// What of a part lies within a file of this length, and always something that can be cut. Whoever has marked it may not have known how long
+/// the file is, such as another program for a mark near the end. What reaches the end, or nearly does, has none of its own.
+fn within(trim: Trim, duration: f64) -> Trim {
+    let end_of = |end: f64| Some(end.max(0.0)).filter(|end| *end < duration - 0.001);
+    let (start, end) = (trim.0.map(|start| start.clamp(0.0, duration)), trim.1.and_then(end_of));
+    let stop = end.unwrap_or(duration);
+    if !is_too_short(start.unwrap_or(0.0), stop) {
+        return (start, end);
+    }
+    // The last tenth of a second before that, or the first one if there is no room in front of it.
+    let start = (stop - SHORTEST).max(0.0);
+    (Some(start), end.and_then(|end| end_of(end.max(start + SHORTEST))))
 }
 
 // ---- the form ----
@@ -591,13 +618,14 @@ impl MediaForm {
     }
 
     fn with(input: MediaInput, config: Config, tools: Tools) -> MediaForm {
-        let input = MediaInput { duration: input.duration.filter(|d| d.is_finite() && *d > 0.0), ..input };
+        let input = MediaInput { duration: input.duration.filter(|d| d.is_finite() && *d > 0.0), initial_trim: input.initial_trim.map(in_order), ..input };
         let own_ending = || input.sources.first().map(|source| names::extension(&source.name()));
-        let preset = match input.kind {
+        let wanted = input.initial_preset.filter(|preset| Preset::all(input.kind).contains(preset));
+        let preset = wanted.unwrap_or_else(|| match input.kind {
             // A part of a song is most likely wanted as what the song is.
             FormKind::Audio if input.initial_trim.is_some() => Preset::like(&input.original_audio_ext.clone().or_else(own_ending).unwrap_or_default()),
             kind => Preset::all(kind)[0],
-        };
+        });
         let (start, end) = input.initial_trim.unwrap_or_default();
         let marked = [start, end].map(|time| (time, time_for_field(time)));
         MediaForm {
@@ -669,6 +697,7 @@ impl MediaForm {
             if let Ok(info) = info {
                 if self.input.duration.is_none() {
                     self.input.duration = info.duration.filter(|d| d.is_finite() && *d > 0.0);
+                    self.keep_marks_within();
                 }
                 self.input.can_fast_copy = info.can_fast_copy;
                 changed = true;
@@ -715,6 +744,23 @@ impl MediaForm {
             _ => {}
         }
         changed
+    }
+
+    /// What was marked before anybody knew how long the file is may be beyond its end. Nobody has to put that right by hand, but what somebody
+    /// has written here in the meantime stays as it is. Also done while all of the file is chosen, because that may change.
+    fn keep_marks_within(&mut self) {
+        let [(start, shown_start), (end, shown_end)] = &self.marked;
+        let Some(duration) = self.input.duration else { return };
+        if self.start.text() != *shown_start || self.end.text() != *shown_end {
+            return;
+        }
+        let trim = (*start, *end);
+        let (start, end) = within(trim, duration);
+        if (start, end) != trim {
+            self.marked = [start, end].map(|time| (time, time_for_field(time)));
+            self.start.set(&self.marked[0].1);
+            self.end.set(&self.marked[1].1);
+        }
     }
 
     fn choose(&mut self, preset: Preset) {
@@ -1416,14 +1462,22 @@ impl ConvertWindow {
 /// Opens the convert window for these files and starts a progress window as soon as the user confirms.
 /// Probes single-file metadata in the background so calling this never blocks the UI thread. `notify` hears of every file that is done.
 pub fn launch<S: Into<MediaSource>>(sources: Vec<S>, kind: FormKind, initial_trim: Option<Trim>, duration: Option<f64>, over: Option<isize>, notify: Option<Notify>, config: &Config) {
-    let sources: Vec<MediaSource> = sources.into_iter().map(Into::into).collect();
-    if sources.is_empty() {
+    let sources = sources.into_iter().map(Into::into).collect();
+    launch_input(MediaInput { sources, kind, duration, can_fast_copy: false, initial_trim, initial_preset: None, original_audio_ext: None }, over, notify, config);
+}
+
+/// The same for a single file from the command line, where a format may be chosen already. One that this kind cannot become is left out.
+pub fn launch_preset(source: MediaSource, kind: FormKind, initial_preset: Option<Preset>, initial_trim: Option<Trim>, config: &Config) {
+    launch_input(MediaInput { sources: vec![source], kind, duration: None, can_fast_copy: false, initial_trim, initial_preset, original_audio_ext: None }, None, None, config);
+}
+
+fn launch_input(mut input: MediaInput, over: Option<isize>, notify: Option<Notify>, config: &Config) {
+    if input.sources.is_empty() {
         return;
     }
-    let original_audio_ext = (kind == FormKind::Audio && sources.len() == 1)
-        .then(|| names::extension(&sources[0].name()))
+    input.original_audio_ext = (input.kind == FormKind::Audio && input.sources.len() == 1)
+        .then(|| names::extension(&input.sources[0].name()))
         .filter(|ext| !ext.is_empty());
-    let input = MediaInput { sources, kind, duration, can_fast_copy: false, initial_trim, original_audio_ext };
     let on_start = starter(notify, move |requests, notify| jobview::open(requests, over, notify));
     open_with_probe(input, config.clone(), over, true, on_start);
 }
@@ -1602,7 +1656,7 @@ mod tests {
             FormKind::Audio => "노래.flac",
             FormKind::AnimatedGif => "고양이.gif",
         };
-        MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name).into()], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, original_audio_ext: None }
+        MediaInput { sources: vec![PathBuf::from(r"C:\없는 폴더").join(name).into()], kind, duration: Some(200.0), can_fast_copy: false, initial_trim: None, initial_preset: None, original_audio_ext: None }
     }
 
     /// There is no graphics card that could do it.
@@ -1639,6 +1693,17 @@ mod tests {
             form.update(Waker::none());
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// As if somebody had looked into the file in the background.
+    fn learn_length(form: &mut MediaForm, duration: f64) {
+        let look = move || {
+            let mut info = ProbeInfo::default();
+            info.duration = Some(duration);
+            info
+        };
+        form.probe = Some(Task::start(Waker::none(), look));
+        until(form, |form| form.probe.is_none());
     }
 
     fn part(form: &mut MediaForm, start: &str, end: &str) {
@@ -1800,6 +1865,76 @@ mod tests {
         assert!(!marked((Some(1.0), None), FormKind::AnimatedGif).is_part);
         let several = MediaInput { sources: vec!["a.mp4".into(), "b.mp4".into()], initial_trim: Some((Some(1.0), None)), ..input(FormKind::Video) };
         assert!(!super::tests::form(several).is_part);
+    }
+
+    #[test]
+    fn a_format_can_be_chosen_from_outside() {
+        use Preset::*;
+        let chosen = |preset, kind| form(MediaInput { initial_preset: Some(preset), ..input(kind) });
+        for preset in [Gif, Mp4Small, SoundM4a, SoundMp3] {
+            let form = chosen(preset, FormKind::Video);
+            assert_eq!((form.preset, form.details), (preset, Details::of(preset)));
+        }
+        // Music cannot move, and a GIF does already.
+        assert_eq!((chosen(Gif, FormKind::Audio).preset, chosen(Gif, FormKind::AnimatedGif).preset), (Mp3, Mp4));
+        // It counts more than what the song is.
+        let song = || MediaInput { initial_trim: Some((Some(1.0), None)), original_audio_ext: Some("flac".into()), ..input(FormKind::Audio) };
+        assert_eq!(form(MediaInput { initial_preset: Some(Opus), ..song() }).preset, Opus);
+        assert_eq!(form(MediaInput { initial_preset: Some(Gif), ..song() }).preset, Flac);
+    }
+
+    #[test]
+    fn a_part_from_the_very_beginning_is_shown() {
+        let marked = |trim| form(MediaInput { initial_trim: Some(trim), ..input(FormKind::Video) });
+        let form = marked((Some(0.0), Some(15.0)));
+        assert_eq!((form.is_part, form.start.text(), form.end.text()), (true, "0:00".into(), "0:15".into()));
+        assert_eq!(form.request().unwrap().trim, Some((None, Some(15.0))));
+        // The wrong way round.
+        let form = marked((Some(20.0), Some(10.0)));
+        assert_eq!((form.start.text(), form.end.text()), ("0:10".into(), "0:20".into()));
+        assert_eq!(form.request().unwrap().trim, Some((Some(10.0), Some(20.0))));
+    }
+
+    /// Everything that comes back can be cut, or is all of the file.
+    #[test]
+    fn marks_beyond_the_end_are_brought_back() {
+        let near = |a: Option<f64>, b: Option<f64>| a.is_some() == b.is_some() && a.zip(b).is_none_or(|(a, b)| (a - b).abs() < 1e-9);
+        let cases = [
+            // The length, what was marked, what is left of it, and what is cut in the end.
+            (20.0, (Some(5.0), Some(10.0)), (Some(5.0), Some(10.0)), Some((Some(5.0), Some(10.0)))),
+            (20.0, (Some(5.0), None), (Some(5.0), None), Some((Some(5.0), None))),
+            (20.0, (Some(5.0), Some(35.0)), (Some(5.0), None), Some((Some(5.0), None))),
+            (20.0, (Some(5.0), Some(20.0)), (Some(5.0), None), Some((Some(5.0), None))),
+            (20.0, (Some(5.0), Some(19.9995)), (Some(5.0), None), Some((Some(5.0), None))),
+            (20.0, (None, Some(35.0)), (None, None), None),
+            (20.0, (Some(0.0), Some(35.0)), (Some(0.0), None), None),
+            (20.0, (Some(30.0), Some(60.0)), (Some(19.9), None), Some((Some(19.9), None))),
+            (20.0, (Some(20.0), Some(20.0)), (Some(19.9), None), Some((Some(19.9), None))),
+            (20.0, (Some(19.95), Some(50.0)), (Some(19.9), None), Some((Some(19.9), None))),
+            (20.0, (Some(5.0), Some(5.0)), (Some(4.9), Some(5.0)), Some((Some(4.9), Some(5.0)))),
+            (20.0, (Some(0.0), Some(0.0)), (Some(0.0), Some(0.1)), Some((None, Some(0.1)))),
+            (20.0, (None, Some(0.05)), (Some(0.0), Some(0.1)), Some((None, Some(0.1)))),
+            // There is no tenth of a second in it.
+            (0.05, (Some(0.0), Some(15.0)), (Some(0.0), None), None),
+            (0.05, (Some(3.0), Some(4.0)), (Some(0.0), None), None),
+        ];
+        for (duration, marked, left, cut) in cases {
+            let mut form = form(MediaInput { duration: None, initial_trim: Some(marked), ..input(FormKind::Video) });
+            learn_length(&mut form, duration);
+            let now = (form.marked[0].0, form.marked[1].0);
+            assert!(form.is_part && near(now.0, left.0) && near(now.1, left.1), "{duration} {marked:?}: {now:?}");
+            assert_eq!((form.start.text(), form.end.text()), (time_for_field(left.0), time_for_field(left.1)), "{duration} {marked:?}");
+            let trim = form.request().unwrap().trim;
+            assert!(trim.is_some() == cut.is_some() && trim.zip(cut).is_none_or(|(a, b)| near(a.0, b.0) && near(a.1, b.1)), "{duration} {marked:?}: {trim:?}");
+        }
+    }
+
+    #[test]
+    fn what_somebody_has_written_is_not_brought_back() {
+        let mut form = form(MediaInput { duration: None, initial_trim: Some((Some(30.0), Some(60.0))), ..input(FormKind::Video) });
+        form.end.set("0:45");
+        learn_length(&mut form, 20.0);
+        assert_eq!((form.start.text(), form.end.text(), form.problem()), ("0:30".into(), "0:45".into(), Some(Problem::Beyond)));
     }
 
     #[test]
@@ -2406,7 +2541,9 @@ mod tests {
         desk.go_on();
         assert!(desk.state.close && desk.started.lock().unwrap().is_empty());
 
-        let mut desk = Desk::new(form(MediaInput { initial_trim: Some((Some(20.0), Some(10.0))), ..film }), Design::Default, LIGHT, 1.0);
+        let mut wrong = form(film);
+        part(&mut wrong, "0:20", "0:10");
+        let mut desk = Desk::new(wrong, Design::Default, LIGHT, 1.0);
         desk.frame();
         desk.press(VK_RETURN);
         assert!(!desk.state.close && desk.state.later.is_empty());

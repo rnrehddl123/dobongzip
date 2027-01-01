@@ -108,18 +108,22 @@ mod window;
 
 fn main() {
     crash::watch();
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let order = start::Order::parse(&arguments);
+    // Another program is waiting for the answer, and nothing else may come of that: no window, no settings and no files.
+    if order == start::Order::Capabilities {
+        return start::tell_capabilities(&mut std::io::stdout());
+    }
     if let Err(error) = portable::start() {
         config::Language::System.apply();
         crash::give_up(&portable::undecided(&error));
     }
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     unsafe { windows::Win32::System::Ole::OleInitialize(None).unwrap() };
     #[cfg(debug_assertions)]
     if draw_samples(&arguments) {
         media::shutdown();
         return gfx::shutdown();
     }
-    let order = start::Order::parse(&arguments);
     // The folder with the file that was double-clicked is the current one, and could be neither renamed nor deleted
     // while this program runs.
     if let Some(folder) = shell::known_folder(&windows::Win32::UI::Shell::FOLDERID_System) {
