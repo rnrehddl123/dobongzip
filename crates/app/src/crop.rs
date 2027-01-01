@@ -39,6 +39,25 @@ pub struct CropRect {
     pub bottom: f32,
 }
 
+impl CropRect {
+    /// What of it lies within the picture. `None` if that is nothing, or all of it, so that there is nothing to cut.
+    pub fn inside(self) -> Option<CropRect> {
+        /// Less than a tenth of a pixel, however large the picture is.
+        const NOTHING: f32 = 1e-5;
+        let [left, top, right, bottom] = [self.left, self.top, self.right, self.bottom].map(|part| part.clamp(0.0, 1.0));
+        let is_whole = left < NOTHING && top < NOTHING && right > 1.0 - NOTHING && bottom > 1.0 - NOTHING;
+        (right > left && bottom > top && !is_whole).then_some(CropRect { left, top, right, bottom })
+    }
+}
+
+/// A part of the pictures of a film.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmCrop {
+    pub rect: CropRect,
+    /// How large all of a picture is as it is seen: upright, and with square pixels.
+    pub shown: (u32, u32),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CropFormat {
     Jpg,
@@ -431,6 +450,7 @@ impl CropSession {
         let part = |at: i64, size: i64| (at as f64 / size as f64) as f32;
         CropRect { left: part(left, self.size.0), top: part(top, self.size.1), right: part(right, self.size.0), bottom: part(bottom, self.size.1) }
     }
+
 
     /// How many pixels are selected.
     pub fn pixels(&self) -> (u32, u32) {

@@ -494,10 +494,6 @@ impl Track {
         if self.profile.contains(&self.codec) { self.profile.clone() } else { format!("{} {}", self.codec, self.profile).trim().to_string() }
     }
 
-    /// As somebody sees it.
-    fn upright(&self) -> Option<(u32, u32)> {
-        self.shown.or(self.size).map(|(w, h)| if self.turn.is_multiple_of(180) { (w, h) } else { (h, w) })
-    }
 
     fn flags(&self, has_others: bool) -> String {
         let all = [(self.is_default && has_others, tr("기본", "Default")), (self.is_forced, tr("강제", "Forced"))];

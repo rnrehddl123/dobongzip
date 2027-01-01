@@ -21,7 +21,7 @@ use crate::app::BAR as HEAD;
 use crate::captions::{Captions, Which};
 use crate::chrome::{self, below_title, pill, shorten, Ending, Offer, Toast, Watch, BAR, FOOT};
 use crate::config::{self, Config, Controls, MiddleClick};
-use crate::crop::{self, CropFormat, Target};
+use crate::crop::{self, CropFormat, CropSession, FilmCrop, Target};
 use crate::decode::ImagingThread;
 use crate::edit::Edit;
 use crate::encode::{ArchiveSource, MediaSource};
@@ -40,7 +40,7 @@ use crate::theme::{icon, BODY, DARK, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{kind_of, kind_of_file, Kind};
 use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Touch, Ui};
 use crate::update::{self, Progress};
-use crate::viewer::{title_of, Leave};
+use crate::viewer::{self, title_of, Leave};
 use crate::window::Waker;
 use crate::{comic, ffmpeg, keep, media, subtitle};
 
@@ -225,6 +225,8 @@ pub struct ConvertLaunch {
     pub duration: Option<f64>,
     pub start: Option<f64>,
     pub end: Option<f64>,
+    /// Only this part of the pictures.
+    pub crop: Option<FilmCrop>,
 }
 
 /// What reaches out of this window. Tests bring something else.
@@ -262,7 +264,7 @@ impl Tools {
             convert: Arc::new(|launch, over| {
                 let kind = if launch.is_music { crate::mediaform::FormKind::Audio } else { crate::mediaform::FormKind::Video };
                 let trim = (launch.start.is_some() || launch.end.is_some()).then_some((launch.start, launch.end));
-                crate::mediaform::launch(vec![launch.source], kind, trim, launch.duration, over, None, &Config::load());
+                crate::mediaform::launch_played(launch.source, kind, trim, launch.crop, launch.duration, over, &Config::load());
             }),
             copy: Arc::new(|owner, data, name| shell::copy_picture(owner, data, None, name).map_err(|e| e.message())),
             pick: Arc::new(|hwnd, name| shell::pick_new_file(hwnd, tr("현재 화면 저장", "Save this frame"), name)),
@@ -275,6 +277,12 @@ fn write_down(change: impl FnOnce(&mut Config)) {
     if cfg!(not(test)) {
         Config::update(change);
     }
+}
+
+/// Whether one of them is only larger than the other. Whole numbers of pixels are never quite right.
+fn is_same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
+    let (one, other) = (a.0 as f64 * b.1 as f64, a.1 as f64 * b.0 as f64);
+    (one - other).abs() <= one.max(other) * 0.01
 }
 
 /// "1:02:03" if the `whole` film takes hours, otherwise "2:03".
@@ -607,6 +615,8 @@ pub struct Player {
     /// The part of this film that somebody wants to have, in seconds. Never written down. If both are there, the start comes first.
     trim_start: Option<f64>,
     trim_end: Option<f64>,
+    /// Somebody is choosing a part of the pictures. The film stands still meanwhile, and all that they do belongs to that.
+    crop: Option<CropSession>,
     /// Since when nothing goes on.
     waits_since: Option<f64>,
     /// What a key has changed, and since when that can be read.
@@ -687,6 +697,7 @@ impl Player {
             pulled: None,
             trim_start: None,
             trim_end: None,
+            crop: None,
             waits_since: None,
             note: None,
             is_told: false,
@@ -875,7 +886,7 @@ impl Player {
         // Whatever was asked for the last one and only comes now has nothing to do with this one.
         (self.is_told, self.looking, self.opening, self.picked, self.coming) = (false, None, None, channel(), None);
         (self.menu, self.facts, self.trim_start, self.trim_end) = (None, None, None, None);
-        (self.jump, self.meant, self.bar) = (None, None, None);
+        (self.jump, self.meant, self.bar, self.crop) = (None, None, None, None);
         self.listed.clear();
         self.listed_chapters.clear();
         self.arrive();
@@ -935,7 +946,7 @@ impl Player {
 
     /// Height of the tools for cutting, which is nothing as long as they are not there.
     fn edit_height(&self, stage: Rect) -> f32 {
-        if self.edits && self.is_open() && stage.h >= ROOM_TO_EDIT { EDIT } else { 0.0 }
+        if self.edits && self.is_open() && !self.is_cropping() && stage.h >= ROOM_TO_EDIT { EDIT } else { 0.0 }
     }
 
     fn toggle(&mut self, ui: &mut Ui) {
@@ -1285,17 +1296,132 @@ impl Player {
     }
 
     fn convert(&mut self, ui: &mut Ui) {
+        self.convert_part(ui, None);
+    }
+
+    /// Together with what is marked in its time, only this part of its pictures.
+    fn convert_part(&mut self, ui: &mut Ui, crop: Option<FilmCrop>) {
         let Some(source) = self.source() else { return };
         self.playback.pause();
-        let launch = ConvertLaunch { source, is_music: self.is_song(), duration: self.playback.duration(), start: self.trim_start, end: self.trim_end };
+        let launch = ConvertLaunch { source, is_music: self.is_song(), duration: self.playback.duration(), start: self.trim_start, end: self.trim_end, crop };
         let open = self.tools.convert.clone();
         ui.later(move |hwnd| open(launch, (!hwnd.0.is_null()).then_some(hwnd.0 as isize)));
     }
 
-    /// Lets somebody choose which part of the picture is to be left.
-    // Hook for video crop (Feature 1): begins it here, and the button in `edit_tools` stays as it is.
-    fn start_crop_placeholder(&mut self, ui: &mut Ui) {
-        self.say(ui, tr("화면 자르기는 아직 준비 중입니다", "Cropping the picture is not available yet"));
+    // ---- a part of its pictures ----
+
+    /// Whether there is a picture of which somebody can choose a part.
+    fn can_crop(&self) -> bool {
+        self.is_open() && self.card().is_none() && self.can_convert() && self.playback.has_pictures() && self.playback.picture_size().is_some()
+    }
+
+    /// Lets somebody choose a part of the pictures, which then goes to the window that converts the film. The film stands still for that.
+    pub(crate) fn start_crop(&mut self, ui: &mut Ui) {
+        if self.is_cropping() {
+            return;
+        }
+        let Some((w, h)) = self.shown_size().filter(|_| self.can_crop()) else {
+            return self.say(ui, tr("자를 화면이 없습니다", "There is no picture to crop"));
+        };
+        self.playback.pause();
+        if self.pulled.take().is_some() {
+            self.playback.hold(false);
+        }
+        (self.ending, self.menu, self.jump, self.note) = (None, None, None, None);
+        // No picture is made of it here, so its format means nothing.
+        self.crop = Some(CropSession::new(w, h, CropFormat::Png));
+        ui.s.animating = true;
+    }
+
+    pub(crate) fn is_cropping(&self) -> bool {
+        self.crop.is_some()
+    }
+
+    /// How large the pictures are as they are seen. Those of ffmpeg may be smaller here than in the file, which knows better then.
+    fn shown_size(&mut self) -> Option<(u32, u32)> {
+        let (w, h) = self.playback.picture_size()?;
+        let movie = self.playback.study();
+        let own = movie.as_ref().and_then(|movie| movie.of(crate::filminfo::Kind::Video).next()).and_then(Track::upright);
+        Some(own.filter(|own| is_same_shape(*own, (w, h))).unwrap_or((w, h)))
+    }
+
+    /// The selection and its tools, like those for a picture.
+    fn crop_frame(&mut self, ui: &mut Ui, area: Rect) {
+        let Some(mut session) = self.crop.take() else { return };
+        let Some((w, h)) = self.playback.picture_size().filter(|_| self.is_open() && self.card().is_none()) else {
+            // There is something else to be told.
+            ui.s.animating = true;
+            return;
+        };
+        let zoom = (area.w / w as f32).min(area.h / h as f32);
+        let (picture, stage, mouse) = (area.center(w as f32 * zoom, h as f32 * zoom), ui.stage(), ui.s.input.mouse);
+        let is_blocked = ui.is_blocked();
+        if !is_blocked {
+            ui.s.cursor = Cursor::Arrow;
+        }
+        let touch = ui.touch(id("crop"), Rect { y: stage.y + HEAD, h: (stage.h - HEAD).max(0.0), ..stage });
+        if touch.pressed {
+            session.press(mouse, picture);
+        }
+        // The mouse may have gone on until the button was let go.
+        if touch.held || touch.clicked {
+            session.drag(mouse, picture, ui.s.input.shift);
+        }
+        if !touch.held {
+            session.release();
+        }
+        if touch.hovered || session.is_held() {
+            ui.s.cursor = session.cursor(mouse, picture);
+        }
+        viewer::draw_selection(ui, &session, picture);
+        let (mut converts, mut cancels) = self.crop_tools(ui, &mut session);
+        cancels |= ui.key_once(VK_ESCAPE);
+        converts |= ui.key_once(VK_RETURN);
+        if !is_blocked {
+            let input = &mut ui.s.input;
+            (input.wheel, input.right, input.middle, input.back, input.forward) = (0.0, false, false, false, false);
+            // The frame itself still has to hear of Tab, which goes from one of the tools to the next.
+            input.keys.retain(|key| key.code == VK_TAB.0);
+            input.text.clear();
+        }
+        if !cancels && !converts {
+            self.crop = Some(session);
+            return;
+        }
+        ui.s.animating = true;
+        if !cancels {
+            // All of it is no part.
+            let crop = session.rect().inside().and_then(|rect| Some(FilmCrop { rect, shown: self.shown_size()? }));
+            self.convert_part(ui, crop);
+        }
+    }
+
+    /// The shape of the selection, and below that what becomes of it: whether it is to be converted, and whether that is over.
+    fn crop_tools(&self, ui: &mut Ui, session: &mut CropSession) -> (bool, bool) {
+        const ASPECT: f32 = 62.0;
+        const GAP: f32 = 8.0;
+        let stage = ui.stage();
+        let (label, cancel) = (tr("변환 저장…", "Convert…"), tr("취소", "Cancel"));
+        let (convert_width, cancel_width) = (ui.button_width(label, true), ui.button_width(cancel, false));
+        let (aspects, lower) = (ASPECT * crate::crop::Aspect::ALL.len() as f32, convert_width + GAP + cancel_width);
+        // In a narrow window, there is one button for all shapes.
+        let is_narrow = aspects > stage.w - 30.0;
+        let aspects = if is_narrow { ASPECT * 1.5 } else { aspects };
+        let width = aspects.max(lower) + 14.0;
+        let bar = ui.c.snapped(Rect::new(stage.cx() - width / 2.0, stage.bottom() - viewer::CROP_BAR - 14.0, width, viewer::CROP_BAR));
+        chrome::tool_card(ui, bar);
+        let mut rows = bar.inset(7.0);
+        let upper = rows.cut_top(viewer::CROP_ROW, viewer::CROP_GAP).center(aspects, viewer::CROP_ROW);
+        viewer::crop_shapes(ui, session, upper, is_narrow);
+        let mut row = rows.center(lower, viewer::CROP_ROW);
+        let place = row.cut_left(convert_width, GAP);
+        let converts = ui.button("crop-convert", place, Some(icon::SAVE), label, Look::Primary);
+        let is_over = ui.is_over(place);
+        ui.tip(id("crop-convert"), place, is_over, tr("고른 부분만 변환하기 (Enter)", "Convert only the selection (Enter)"));
+        let cancels = ui.button("crop-cancel", row, None, cancel, Look::Quiet);
+        let is_over = ui.is_over(row);
+        ui.tip(id("crop-cancel"), row, is_over, tr("자르기 끝내기 (Esc)", "Stop cropping (Esc)"));
+        (converts, cancels)
     }
 
     /// Lies on the line that shows where the film is, and is higher than that, so that it can be told from what has been played.
@@ -1645,7 +1771,7 @@ impl Player {
     fn draw(&mut self, ui: &mut Ui, flight: f32, below: bool) {
         self.update(ui);
         let blocked = ui.is_blocked();
-        ui.block(blocked || self.menu.is_some() || self.jump.is_some() || flight < 1.0);
+        ui.block(blocked || self.menu.is_some() || self.jump.is_some() || self.is_cropping() || flight < 1.0);
         self.info.begin(ui, flight);
         let (c, view, area) = (ui.c, ui.stage(), self.film_area(ui));
         let is_song = self.is_song();
@@ -1661,20 +1787,26 @@ impl Player {
         } else if flight >= 1.0 && self.playback.show(c, area) {
             c.fill(Rect { h: area.y - view.y, ..view }, 0.0, Color::BLACK);
             c.fill(Rect { y: area.bottom(), h: view.bottom() - area.bottom(), ..view }, 0.0, Color::BLACK);
+            if self.is_cropping() {
+                c.fill(Rect { w: area.x - view.x, ..view }, 0.0, Color::BLACK);
+                c.fill(Rect { x: area.right(), w: view.right() - area.right(), ..view }, 0.0, Color::BLACK);
+            }
         } else {
             c.fill(ui.window(), 0.0, Color::BLACK.fade(flight));
         }
         self.mouse(ui, view);
         self.keys(ui);
 
+        let is_cropping = self.is_cropping();
         let (when, seconds) = (self.controls(), self.config.controls_time as f64 / 10.0);
         // They stay as long as the mouse holds on to one of them.
         // Nobody can cut a film with tools that go away meanwhile. What is marked can be seen on the line below them.
         let edit = self.edit_height(view);
         self.watch.keeps_foot = edit > 0.0;
-        let shown = self.watch.follow(ui, when, seconds, FOOT + edit, self.menu.is_some() || self.jump.is_some() || self.pulled.is_some());
-        let (head, foot, out) = (shown.head * flight, shown.foot * flight, self.watch.out);
-        if flight >= 1.0 {
+        let shown = self.watch.follow(ui, when, seconds, FOOT + edit, is_cropping || self.menu.is_some() || self.jump.is_some() || self.pulled.is_some());
+        // Whoever chooses a part of the pictures has other tools there.
+        let (head, foot, out) = (shown.head * flight, if is_cropping { 0.0 } else { shown.foot * flight }, self.watch.out);
+        if flight >= 1.0 && !is_cropping {
             // A song says them itself where they have no room.
             let has_room = !is_song || view.h >= Deck::LOW;
             if let Some(text) = self.captions.at(self.playback.time()).filter(|_| self.config.video_subtitles && self.is_open() && has_room) {
@@ -1691,9 +1823,11 @@ impl Player {
         } else if self.card().is_none() {
             self.deck(ui, view, flight);
         }
-        self.show_facts(ui, flight);
+        if !is_cropping {
+            self.show_facts(ui, flight);
+        }
         // Neither of them is clickable while it fades out.
-        let is_blocked = ui.is_blocked();
+        let is_blocked = if is_cropping { blocked || self.menu.is_some() || flight < 1.0 } else { ui.is_blocked() };
         if head >= 0.01 {
             ui.block(is_blocked || !out.head);
             self.head(ui, view, head, below);
@@ -1705,6 +1839,8 @@ impl Player {
             self.playback.hold(false);
         }
         ui.block(is_blocked);
+        // Only now, because Enter belongs to the button that has the keyboard.
+        self.crop_frame(ui, area);
         match self.card().filter(|_| flight >= 1.0) {
             Some(card) => {
                 if let Some(answer) = card.frame(ui, area) {
@@ -1741,7 +1877,14 @@ impl Player {
     /// Where the film is. Controls that never go away do not cover it.
     fn film_area(&self, ui: &Ui) -> Rect {
         let mut area = ui.stage();
-        if self.controls() == Controls::Always && area.h > 320.0 {
+        if self.is_cropping() {
+            // Whoever wants to take hold of its edges has to see them.
+            if area.h > 280.0 && area.w > 160.0 {
+                area.cut_top(HEAD + 12.0, 0.0);
+                area.cut_bottom(viewer::CROP_BAR + 32.0, 0.0);
+                area = area.inset_xy(20.0, 0.0);
+            }
+        } else if self.controls() == Controls::Always && area.h > 320.0 {
             let (head, foot) = self.edges(area);
             area.cut_top(head, 0.0);
             area.cut_bottom(foot, 0.0);
@@ -1985,6 +2128,9 @@ impl Player {
         if can_convert {
             items.push(MenuItem::new(command::EDIT_TOOLS, Some(CROP), tr("자르기 · 변환 도구", "Trim and convert tools")).checked(self.edits).enabled(self.is_open()));
         }
+        if !is_song {
+            items.push(MenuItem::new(command::CROP, Some(viewer::CROP), tr("화면 자르기…", "Crop…")).enabled(self.can_crop()));
+        }
         let hint = if self.is_marked() { self.marked_part() } else { String::new() };
         items.push(MenuItem::new(command::CONVERT, Some(icon::SAVE), tr("변환·구간 저장…", "Convert / Trim…")).hint(&hint).enabled(can_convert));
         items.push(MenuItem::separator());
@@ -2158,12 +2304,12 @@ impl Player {
             command::SAVE => self.save_picture(ui),
             command::KEEP => self.keep_picture(ui),
             command::CONVERT => self.convert(ui),
+            command::CROP => self.start_crop(ui),
             command::CLEAR_TRIM => self.clear_trim(ui),
             command::MARK_START | command::MARK_END => self.mark(ui, command == command::MARK_START),
             command::GO_TIME => self.ask_time(ui),
             command::FRAME_BACK | command::FRAME_NEXT => self.step_little(ui, command == command::FRAME_NEXT),
             command::EDIT_TOOLS => self.edits = !self.edits,
-            command::CROP => self.start_crop_placeholder(ui),
             command::FACTS => self.info.toggle(ui),
             command::PIN => {
                 let text = chrome::toggle_pin(ui);
@@ -2657,7 +2803,7 @@ impl Player {
         let tool = |command, sign, label, keys: &'static str, is_enabled| EditTool { command, sign, label, keys, is_enabled };
         let mut last = vec![tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), "", self.can_convert())];
         if !self.is_song() {
-            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), "", is_open && self.playback.has_pictures()));
+            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), "", self.can_crop()));
         }
         vec![
             vec![tool(command::FRAME_BACK, icon::CHEVRON_LEFT.into(), back, "Ctrl+←", is_open), tool(command::FRAME_NEXT, icon::CHEVRON.into(), next, "Ctrl+→", is_open)],
@@ -4087,18 +4233,18 @@ mod tests {
                 let menu = menu_of(&mut stage);
                 let rows = menu.rows();
                 let expected = match is_song {
-                    false => vec![command::GO, command::CAPTIONS, command::CAPTURE, command::EDIT_TOOLS, command::CONVERT, command::OPEN_WITH, command::VIEW, command::FACTS, command::SETTINGS],
+                    false => vec![command::GO, command::CAPTIONS, command::CAPTURE, command::EDIT_TOOLS, command::CROP, command::CONVERT, command::OPEN_WITH, command::VIEW, command::FACTS, command::SETTINGS],
                     true => vec![command::GO, command::CAPTIONS, command::EDIT_TOOLS, command::CONVERT, command::OPEN_WITH, command::FACTS, command::SETTINGS],
                 };
                 // With another audio track, there is one more.
-                assert!(rows == expected && rows.len() < 10, "{size:?} {rows:?}");
+                assert!(rows == expected && rows.len() <= 10, "{size:?} {rows:?}");
                 assert_eq!(menu.rows_of(command::OPEN_WITH), [command::HELP, command::ELSEWHERE, command::REVEAL]);
                 let captions = [command::SUBTITLES, command::TRACK, command::LATER, command::SOONER, command::IN_TIME, command::SUBTITLE_BOX, command::OPEN];
                 assert_eq!(menu.rows_of(command::CAPTIONS), captions);
                 assert_eq!(menu.rows_of(command::GO)[..3], [command::GO_TIME, command::FRAME_BACK, command::FRAME_NEXT]);
                 assert_eq!(menu.rows_of(command::GO).contains(&(command::CHAPTER + 2)), !is_song);
                 if !is_song {
-                    assert_eq!(menu.rows_of(command::CAPTURE), [command::KEEP]);
+                    assert_eq!(menu.rows_of(command::CAPTURE), [command::COPY, command::SAVE, command::KEEP]);
                     assert_eq!(menu.rows_of(command::VIEW), [command::REPEAT, command::NEAR, command::PIN]);
                 }
                 // These are among the tools for cutting, and the last one only belongs to a pin.
@@ -4196,7 +4342,9 @@ mod tests {
             assert_eq!(stage.player.edit_entries().iter().flatten().any(|tool| tool.command == command::CROP), !is_song);
             if !is_song {
                 click(&mut stage, command::CROP);
-                assert!(stage.toast().starts_with("화면 자르기"));
+                assert!(stage.player.is_cropping());
+                stage.press(VK_ESCAPE);
+                assert!(!stage.player.is_cropping());
             }
             assert!(stage.player.playback.is_paused());
         }
@@ -4307,6 +4455,150 @@ mod tests {
             let (_, first, last) = marked(&stage);
             assert_eq!((first, last), (Some(start), is_long_enough.then_some(end)), "{start} {end}");
         }
+        drop(stage);
+        end();
+    }
+
+    /// Where the picture is while somebody chooses a part of it.
+    fn cropped_picture(stage: &mut Stage) -> Rect {
+        let (w, h) = stage.player.playback.picture_size().unwrap();
+        let ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+        let area = stage.player.film_area(&ui);
+        let zoom = (area.w / w as f32).min(area.h / h as f32);
+        area.center(w as f32 * zoom, h as f32 * zoom)
+    }
+
+    fn pull(stage: &mut Stage, from: (f32, f32), to: (f32, f32)) {
+        stage.state.input.mouse = from;
+        stage.frame();
+        (stage.state.input.down, stage.state.input.pressed) = (true, true);
+        stage.frame();
+        stage.state.input.mouse = to;
+        stage.frame();
+        (stage.state.input.down, stage.state.input.released) = (false, true);
+        stage.frame();
+    }
+
+    #[test]
+    fn a_part_of_the_pictures_can_be_chosen() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("film-crop");
+        let film = dir.write("모음/1.mp4", TINY);
+        let launched = Arc::<Mutex<Vec<ConvertLaunch>>>::default();
+        let own = launched.clone();
+        let tools = Tools { convert: Arc::new(move |launch, _| own.lock().unwrap().push(launch)), ..no_tools() };
+        let take = |stage: &mut Stage| {
+            for action in std::mem::take(&mut stage.state.later) {
+                action(Default::default());
+            }
+            std::mem::take(&mut *launched.lock().unwrap())
+        };
+        let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &quiet(), tools.clone());
+        stage.until(is_playing);
+        assert!(menu_of(&mut stage).has(command::CROP));
+        let whole = stage.player.playback.picture_size().unwrap();
+        send(&mut stage, command::CROP);
+        assert!(stage.player.is_cropping() && stage.player.playback.is_paused());
+        // It takes a moment until it stands still.
+        for _ in 0..20 {
+            stage.frame();
+        }
+        // Everything that somebody does belongs to that now.
+        let (time, volume) = (stage.time(), stage.player.volume);
+        stage.state.input.wheel = 1.0;
+        (stage.state.input.right, stage.state.input.forward) = (true, true);
+        for key in [VK_SPACE, VK_C, VK_RIGHT, VK_F, VK_OEM_4] {
+            stage.press(key);
+        }
+        assert!(stage.player.is_cropping() && stage.player.menu.is_none() && stage.player.playback.is_paused());
+        assert_eq!((stage.time(), stage.player.volume, stage.player.trim_start, stage.state.set_fullscreen), (time, volume, None, None));
+        // Esc ends nothing else than that.
+        stage.press(VK_ESCAPE);
+        assert!(!stage.player.is_cropping() && stage.left.is_none() && take(&mut stage).is_empty());
+
+        // From the upper left corner of the selection to the middle of the picture.
+        mark_at(&mut stage, 0.5, VK_OEM_4);
+        let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+        stage.player.start_crop(&mut ui);
+        drop(ui);
+        stage.frame();
+        let picture = cropped_picture(&mut stage);
+        let at = |x: f32, y: f32| (picture.x + picture.w * x, picture.y + picture.h * y);
+        let first = stage.player.crop.as_ref().unwrap().rect();
+        pull(&mut stage, at(first.left, first.top), at(0.5, 0.5));
+        stage.press(VK_RETURN);
+        assert!(!stage.player.is_cropping() && stage.left.is_none());
+        let done = take(&mut stage);
+        let [ConvertLaunch { crop: Some(FilmCrop { rect, shown }), start, end: last, is_music, .. }] = done.as_slice() else { panic!("{done:?}") };
+        assert_eq!((*shown, *start, *last, *is_music), (whole, stage.player.trim_start, None, false));
+        assert!(start.is_some() && (rect.left - 0.5).abs() < 0.02 && (rect.top - 0.5).abs() < 0.02, "{rect:?}");
+        assert_eq!((rect.right, rect.bottom), (first.right, first.bottom));
+
+        // All of it is no part.
+        send(&mut stage, command::CROP);
+        stage.frame();
+        pull(&mut stage, at(first.left, first.top), at(-0.5, -0.5));
+        pull(&mut stage, at(first.right, first.bottom), at(1.5, 1.5));
+        stage.press(VK_RETURN);
+        let done = take(&mut stage);
+        assert!(matches!(done.as_slice(), [ConvertLaunch { crop: None, .. }]), "{done:?}");
+        // The other way to convert it knows nothing of a part.
+        send(&mut stage, command::CONVERT);
+        assert_eq!(take(&mut stage)[0].crop, None);
+
+        // Another film has another picture.
+        send(&mut stage, command::CROP);
+        stage.frame();
+        let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+        stage.player.open_at(&mut ui, 0);
+        drop(ui);
+        assert!(!stage.player.is_cropping());
+        stage.until(is_playing);
+        drop(stage);
+
+        // There is nothing to be seen of a song, and hardly any room in a low window.
+        let song = dir.write("노래/1.wav", tone(2));
+        let mut stage = Stage::new(Films::around(&song).unwrap().0, 0, &quiet(), tools.clone());
+        stage.until(is_playing);
+        assert!(!menu_of(&mut stage).has(command::CROP));
+        send(&mut stage, command::CROP);
+        assert!(!stage.player.is_cropping() && stage.toast().contains("자를 화면이 없습니다"));
+        drop(stage);
+        let mut stage = Stage::sized((300.0, 200.0), Films::around(&film).unwrap().0, 0, &quiet(), tools);
+        stage.until(is_playing);
+        send(&mut stage, command::CROP);
+        stage.frame();
+        assert!(stage.player.is_cropping());
+        stage.press(VK_ESCAPE);
+        drop(stage);
+        end();
+    }
+
+    /// Windows shows a film of a phone upright, just as ffmpeg makes it: what somebody chooses here is what they get.
+    #[test]
+    fn films_that_lie_on_their_side_are_cropped_as_they_are_seen() {
+        let (true, Some(tool)) = (ready(), ffmpeg::find(None)) else { return };
+        let dir = Folder::new("film-crop-turned");
+        let phone = crate::encode::tests::four_colors(&tool, &dir);
+        let (films, at) = Films::around(&phone).unwrap();
+        let mut stage = Stage::new(films, at, &quiet(), no_tools());
+        // It is already known when somebody can choose something for the first time.
+        stage.until(Player::can_crop);
+        let (w, h) = stage.player.playback.picture_size().unwrap();
+        assert!(is_same_shape((w, h), (120, 240)), "{w}×{h}");
+        send(&mut stage, command::CROP);
+        stage.until(|player| player.playback.is_studied() && !player.playback.is_waiting() && player.playback.picture().is_some());
+        assert_eq!(stage.player.shown_size(), Some((120, 240)));
+        let pixels = stage.player.playback.picture().unwrap();
+        let color = |x: f32, y: f32| {
+            let at = ((pixels.height as f32 * y) as usize * pixels.width as usize + (pixels.width as f32 * x) as usize) * 4;
+            // Blue comes first.
+            let [b, g, r] = [0, 1, 2].map(|i| pixels.data[at + i] > 128);
+            (r, g, b)
+        };
+        assert_eq!([color(0.25, 0.25), color(0.75, 0.25), color(0.25, 0.75), color(0.75, 0.75)], [(false, true, false), (true, true, true), (true, false, false), (false, false, true)], "{w}×{h}");
         drop(stage);
         end();
     }

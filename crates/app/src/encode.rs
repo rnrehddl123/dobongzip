@@ -21,6 +21,7 @@ use dz_engine::{names, trf, util, ArchiveInfo, Control, Error, Result};
 
 use crate::config::Config;
 use crate::containers::{boxes, bytes};
+use crate::crop::CropRect;
 use crate::ffmpeg::{self, Input, Inquiry, Worker, FILMS};
 use crate::filminfo::{self, Kind, Movie, Track};
 #[cfg(test)]
@@ -343,6 +344,8 @@ pub struct EncodeOptions {
     /// Opus knows nothing but 48000, whatever stands here.
     pub sample_rate: SampleRate,
     pub trim: Option<Trim>,
+    /// Only this part of the pictures, as they are seen: upright, and with square pixels. They are always made anew then. Means nothing for sound.
+    pub crop: Option<CropRect>,
     /// Cuts without making the pictures anew, so that a few seconds more may stand at the beginning. Only counts for
     /// [`Preset::Mp4Compat`], and only if [`ProbeInfo::can_fast_copy`] says so. Otherwise the piece is cut exactly.
     pub fast_copy: bool,
@@ -376,6 +379,7 @@ impl EncodeOptions {
             channels: AudioChannels::Original,
             sample_rate: SampleRate::Original,
             trim: None,
+            crop: None,
             fast_copy: false,
             gif_fps: 15,
             gif_width: 480,
@@ -391,6 +395,35 @@ impl EncodeOptions {
         let own = self.max_height.pixels();
         if self.preset == Preset::Mp4Small { Some(own.unwrap_or(1080)) } else { own }
     }
+}
+
+// ---- a part of the pictures ----
+
+/// The shortest side that a part of the pictures can have. Encoders for films do not take less.
+fn shortest_side(is_mp4: bool) -> u32 {
+    if is_mp4 { 16 } else { 4 }
+}
+
+/// How large a part of the pictures becomes that are seen with this size. Only every second line has colors, so both sides are even.
+/// [`crop_filter`] tells ffmpeg the same.
+pub fn cropped_size((width, height): (u32, u32), rect: CropRect, is_mp4: bool) -> (u32, u32) {
+    let side = |size: u32, from: f32, to: f32| {
+        // To the nearest pixel, and then down to an even one.
+        let wanted = ((to as f64 - from as f64) * size as f64 / 2.0 + 0.25).floor().max(0.0) as u32 * 2;
+        wanted.max(shortest_side(is_mp4)).min(size / 2 * 2)
+    };
+    (side(width, rect.left, rect.right), side(height, rect.top, rect.bottom))
+}
+
+/// Cuts out that part. ffmpeg has put the pictures upright before that, and only ffmpeg knows for certain how large they are then. So it gets
+/// parts of that and no pixels. What is stored narrower than it is seen becomes as wide as somebody saw it, or as high if it lay on its side.
+fn crop_filter(rect: CropRect, is_mp4: bool, lies: bool) -> String {
+    let least = shortest_side(is_mp4);
+    let side = |whole: &str, from: f32, to: f32| format!("'min(max(floor({whole}*{:.8}/2+0.25)*2,{least}),floor({whole}/2)*2)'", to as f64 - from as f64);
+    let place = |whole: &str, own: &str, from: f32| format!("'min(floor({whole}*{from:.8}/2+0.25)*2,{whole}-{own})'");
+    let (width, height) = (side("iw", rect.left, rect.right), side("ih", rect.top, rect.bottom));
+    let square = if lies { "iw:'max(1,round(ih/sar))'" } else { "'max(1,round(iw*sar))':ih" };
+    format!("scale={square},setsar=1,crop={width}:{height}:{}:{}", place("iw", "ow", rect.left), place("ih", "oh", rect.top))
 }
 
 // ---- times ----
@@ -613,6 +646,10 @@ pub struct ProbeInfo {
     pub video_codec: Option<String>,
     /// As it is stored, which may be lying on its side.
     pub size: Option<(u32, u32)>,
+    /// As it is seen: upright, and with square pixels.
+    upright: Option<(u32, u32)>,
+    /// It is stored on its side.
+    lies: bool,
     /// Pictures per second, over the whole film.
     pub rate: Option<f64>,
     /// It is certain that all pictures are there for the same time. Otherwise there may be far more of them in some places than
@@ -684,6 +721,8 @@ impl ProbeInfo {
             duration: movie.duration,
             video_codec: video.map(|track| track.codec.clone()),
             size: video.and_then(|track| track.size),
+            upright: video.and_then(Track::upright),
+            lies: video.is_some_and(Track::lies),
             rate: video.and_then(|track| track.rate),
             bits: video.and_then(|track| track.bits),
             chroma: video.map_or("", |track| track.chroma),
@@ -714,6 +753,7 @@ impl ProbeInfo {
             duration: Some(seconds).filter(|seconds| *seconds > 0.0),
             video_codec: Some("GIF".into()),
             size: found.size(),
+            upright: found.size(),
             rate: Some(frames as f64 / seconds).filter(|rate| rate.is_finite()),
             is_animated_gif: true,
             ..Default::default()
@@ -986,6 +1026,9 @@ impl Original {
         }
         movie.duration = movie.duration.or(about.duration);
         if !tracks.is_empty() {
+            // Nothing in those lines says how the pictures lie.
+            let turn = movie.of(Kind::Video).next().map_or(0, |video| video.turn);
+            tracks.iter_mut().filter(|track| track.kind == Kind::Video).take(1).for_each(|track| track.turn = turn);
             movie.tracks = tracks;
         }
         floats
@@ -1172,9 +1215,21 @@ impl<'a> Plan<'a> {
         by_size.min(if self.info.bytes > 0 { by_original } else { f64::MAX }).max(LEAST) as u32
     }
 
+    /// The part of the pictures that is wanted, if that is not all of them.
+    fn crop(&self) -> Option<CropRect> {
+        self.options.crop.filter(|_| !self.options.preset.is_sound())?.inside()
+    }
+
+    fn crop_filter(&self) -> Option<String> {
+        self.crop().map(|rect| crop_filter(rect, self.options.preset.is_mp4(), self.info.lies))
+    }
+
     /// About how large the pictures of a film become.
     fn made_size(&self) -> Option<(u32, u32)> {
-        let (width, height) = self.info.size?;
+        let (width, height) = match self.crop() {
+            Some(rect) => cropped_size(self.info.upright?, rect, self.options.preset.is_mp4()),
+            None => self.info.size?,
+        };
         let most = self.options.most_lines().unwrap_or(u32::MAX).min(width.min(height));
         let scaled = |side: u32| (side as u64 * most as u64 / width.min(height).max(1) as u64) as u32;
         Some((scaled(width), scaled(height)))
@@ -1190,6 +1245,8 @@ impl<'a> Plan<'a> {
     fn may_copy(&self) -> bool {
         let (options, info, is_cut) = (self.options, self.info, self.span.is_cut());
         match options.preset {
+            // No part of a picture can be taken out without making it anew.
+            _ if self.crop().is_some() => false,
             Preset::Mp4Compat if options.codec == VideoCodec::Hevc => false,
             // What is small enough already does not get any better. Nobody knows how large a piece of it would be.
             Preset::Mp4Compat if options.target_mb.is_some_and(|most| is_cut || info.bytes as f64 > megabytes(most) as f64 * PACKED_PART) => false,
@@ -1495,7 +1552,7 @@ impl<'a> Plan<'a> {
             Some(most) => format!("scale='if(gte(iw,ih),-2,trunc(min(iw,{most})/2)*2)':'if(gte(iw,ih),trunc(min(ih,{most})/2)*2,-2)'"),
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
         };
-        [self.film_pictures(), Some(scale), self.to_usual_light()].into_iter().flatten().collect::<Vec<_>>().join(",")
+        [self.film_pictures(), self.crop_filter(), Some(scale), self.to_usual_light()].into_iter().flatten().collect::<Vec<_>>().join(",")
     }
 
     /// Makes the brightness of HDR films into what every screen can show. They must not go on saying that they are something else.
@@ -1585,6 +1642,7 @@ impl<'a> Plan<'a> {
             (rest > 0.0).then(|| format!("trim=start={rest:.6}{end},setpts=PTS-STARTPTS")),
             // More pictures than there are would only take up room. Those of a piece are counted from where it begins, whenever its first one comes.
             self.fewer_pictures(Some(fps)).map(|filter| if piece.is_some() { format!("{filter}:start_time=0") } else { filter }),
+            self.crop_filter(),
             scale,
             self.to_usual_light(),
         ];
@@ -3182,6 +3240,148 @@ pub mod tests {
         assert_eq!([size_of(MaxHeight::Original, (1920, 1080)), size_of(MaxHeight::P720, (1080, 1920)), size_of(MaxHeight::P1080, (640, 360))], [Some((1920, 1080)), Some((720, 1280)), Some((640, 360))]);
         assert!(!may(EncodeOptions { hw_encode: false, ..wanted.clone() }, None) && !may(EncodeOptions { target_mb: Some(100), ..wanted.clone() }, None));
         assert!(!may(EncodeOptions { preset: Preset::Gif, trim: cut(1.0, 2.0), ..wanted }, None));
+    }
+
+    const fn part(left: f32, top: f32, right: f32, bottom: f32) -> CropRect {
+        CropRect { left, top, right, bottom }
+    }
+
+    #[test]
+    fn a_part_of_the_pictures_has_sides_that_films_can_have() {
+        for (size, rect, film, animation) in [
+            ((1920, 1080), part(0.25, 0.25, 0.75, 0.75), (960, 540), (960, 540)),
+            // To the nearest pixel, and then down to an even one.
+            ((321, 241), part(0.1, 0.1, 0.9, 0.9), (256, 192), (256, 192)),
+            ((1000, 1000), part(0.0, 0.0, 0.1009, 0.1011), (100, 100), (100, 100)),
+            ((321, 241), part(0.0, 0.0, 1.0, 1.0), (320, 240), (320, 240)),
+            // Encoders need more than what somebody can choose.
+            ((1920, 1080), part(0.5, 0.5, 0.5005, 0.501), (16, 16), (4, 4)),
+            ((1920, 1080), part(0.999, 0.0, 1.0, 1.0), (16, 1080), (4, 1080)),
+            // There is no more than that.
+            ((10, 7), part(0.2, 0.2, 0.3, 0.9), (10, 6), (4, 4)),
+        ] {
+            assert_eq!((cropped_size(size, rect, true), cropped_size(size, rect, false)), (film, animation), "{size:?} {rect:?}");
+        }
+        // Nothing is cut out where nothing is left, and all of it is no part.
+        assert_eq!([part(0.0, 0.0, 1.0, 1.0), part(-1.0, -0.5, 2.0, 1.5), part(0.5, 0.0, 0.5, 1.0), part(1.5, 0.0, 2.0, 1.0)].map(CropRect::inside), [None; 4]);
+        assert_eq!(part(-1.0, 0.5, 0.5, 2.0).inside(), Some(part(0.0, 0.5, 0.5, 1.0)));
+    }
+
+    #[test]
+    fn a_part_of_the_pictures_is_always_made_anew() {
+        let info = ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mkv");
+        let middle = Some(part(0.25, 0.25, 0.75, 0.75));
+        // Without its sound, a piece takes only one step.
+        let of = |preset, crop| EncodeOptions { crop, trim: cut(1.0, 3.0), mute: true, ..EncodeOptions::new(preset) };
+        // All of it would be copied otherwise, and so would a piece that is to be cut fast.
+        assert!(line(&EncodeOptions { trim: None, ..of(Preset::Mp4Compat, None) }, &info).0 && line(&EncodeOptions { fast_copy: true, ..of(Preset::Mp4Compat, None) }, &info).0);
+        for options in [EncodeOptions { trim: None, ..of(Preset::Mp4Compat, middle) }, EncodeOptions { fast_copy: true, ..of(Preset::Mp4Compat, middle) }, EncodeOptions { fast_copy: true, mute: true, ..of(Preset::Mp4Small, middle) }] {
+            assert!(!line(&options, &info).0, "{options:?}");
+        }
+        // It is cut out after the pictures were chosen, and before they get smaller or lose their light.
+        let cuts = |least| format!("scale='max(1,round(iw*sar))':ih,setsar=1,crop='min(max(floor(iw*0.50000000/2+0.25)*2,{least}),floor(iw/2)*2)':'min(max(floor(ih*0.50000000/2+0.25)*2,{least}),floor(ih/2)*2)':'min(floor(iw*0.25000000/2+0.25)*2,iw-ow)':'min(floor(ih*0.25000000/2+0.25)*2,ih-oh)'");
+        let filter = |crop, preset, info: &ProbeInfo| {
+            let options = of(preset, crop);
+            let plan = Plan::new(&options, info).unwrap();
+            if preset.is_mp4() { plan.film_filter() } else { plan.moving(Way::default()).1 }
+        };
+        for (preset, least) in [(Preset::Mp4Compat, 16), (Preset::Mp4Small, 16), (Preset::Gif, 4), (Preset::AnimWebp, 4)] {
+            for is_hdr in [false, true] {
+                let info = ProbeInfo { is_hdr, ..info.clone() };
+                let lying = filter(middle, preset, &ProbeInfo { lies: true, ..info.clone() });
+                let [with, without] = [middle, None].map(|crop| filter(crop, preset, &info));
+                let at = with.find(&cuts(least)).unwrap_or_else(|| panic!("{with}"));
+                let rest = with.replacen(&format!("{},", cuts(least)), "", 1);
+                assert_eq!(rest, without, "{preset:?}");
+                assert_eq!(lying, with.replace("scale='max(1,round(iw*sar))':ih,", "scale=iw:'max(1,round(ih/sar))',"));
+                assert!(with[at..].contains(",scale=") && !with[..at].contains("tonemap") && (preset.is_mp4() || with[..at].contains("fps=")), "{with}");
+            }
+        }
+        // All of it is no part, and nobody sees a part of the sound.
+        for (preset, crop) in [(Preset::Mp4Compat, Some(part(0.0, 0.0, 1.0, 1.0))), (Preset::AudioMp3, middle), (Preset::AudioM4a, middle)] {
+            let all = EncodeOptions { trim: None, ..of(preset, crop) };
+            assert_eq!(line(&all, &info), line(&EncodeOptions { crop: None, ..all.clone() }, &info), "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_pictures_is_measured_as_it_is_seen() {
+        let of = |turn, shown, options: EncodeOptions| {
+            let mut movie = film("H.264", 8, "AAC");
+            (movie.tracks[0].turn, movie.tracks[0].shown) = (turn, shown);
+            let info = ProbeInfo::of(&movie, "a.mkv");
+            let plan = Plan::new(&options, &info).unwrap();
+            (plan.made_size().unwrap(), plan.may_use_gpu())
+        };
+        let options = |rect, max_height| EncodeOptions { crop: Some(rect), max_height, hw_encode: true, ..EncodeOptions::new(Preset::Mp4Compat) };
+        let upper = part(0.0, 0.0, 1.0, 0.5);
+        assert_eq!(of(0, None, options(upper, MaxHeight::Original)).0, (1920, 540));
+        // A phone that was held upright, and pictures that are stored narrower than they are.
+        for turn in [90, 270] {
+            assert_eq!(of(turn, None, options(upper, MaxHeight::Original)).0, (1080, 960));
+        }
+        assert_eq!(of(180, None, options(upper, MaxHeight::Original)).0, (1920, 540));
+        assert_eq!(of(0, Some((2560, 1080)), options(upper, MaxHeight::Original)).0, (2560, 540));
+        assert_eq!(of(90, Some((2560, 1080)), options(upper, MaxHeight::Original)).0, (1080, 1280));
+        // The limit counts for what is left.
+        assert_eq!(of(0, None, options(upper, MaxHeight::P720)).0, (1920, 540));
+        assert_eq!(of(0, None, options(part(0.0, 0.0, 0.5, 1.0), MaxHeight::P720)).0, (720, 810));
+        // So does the least that graphics cards take.
+        for (side, expected) in [(0.12, true), (0.11, false)] {
+            assert_eq!(of(0, None, options(part(0.0, 0.0, 1.0, side), MaxHeight::Original)).1, expected, "{side}");
+        }
+    }
+
+    /// Lime, white, red and blue from the upper left to the lower right, for whoever sees it: 120×240. It is stored on its side, and narrower.
+    pub fn four_colors(tool: &Path, folder: &Folder) -> PathBuf {
+        let boxes = [(90, 0, "lime"), (0, 60, "blue"), (90, 60, "white")].map(|(x, y, color)| format!("drawbox=x={x}:y={y}:w=90:h=60:c={color}:t=fill")).join(",");
+
+        let lying = make(tool, folder, "lying.mp4", &format!("-f lavfi -i color=c=red:s=180x120:r=10:d=1,{boxes},setsar=4/3 -c:v libx264 -preset ultrafast -pix_fmt yuv420p")).unwrap();
+        make(tool, folder, "phone.mp4", &format!("-display_rotation 90 -i {} -c copy", lying.display())).unwrap()
+    }
+
+    /// What is seen in the middle of the picture, and close to two of its corners: all of it has this color.
+    #[track_caller]
+    fn is_all(tool: &Path, path: &Path, color: [u8; 3]) {
+        let picture = picture(tool, path, 0.0);
+        for (x, y) in [(80, 60), (6, 6), (153, 113)] {
+            let found = &picture[(y * 160 + x) * 3..][..3];
+            assert!(found.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 40), "{found:?} instead of {color:?} at {x} {y} in {}", path.display());
+        }
+    }
+
+    /// Everything that can go wrong at once: it lies on its side, its pixels are no squares, and only a part of its time is wanted.
+    #[test]
+    fn a_part_of_a_phone_film_is_what_somebody_saw() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-crop");
+        let phone = four_colors(&tool, &folder);
+        let about = info(&tool, &phone);
+        assert_eq!(about.upright, Some((120, 240)));
+        let quarters = [(part(0.0, 0.0, 0.5, 0.5), [0, 255, 0]), (part(0.5, 0.0, 1.0, 0.5), [255; 3]), (part(0.0, 0.5, 0.5, 1.0), [255, 0, 0]), (part(0.5, 0.5, 1.0, 1.0), [0, 0, 255])];
+        for (crop, color) in quarters {
+            let options = EncodeOptions { crop: Some(crop), trim: cut(0.2, 0.6), fast_copy: true, ..EncodeOptions::new(Preset::Mp4Compat) };
+            let done = convert(&tool, &phone, &options).unwrap();
+            let made = info(&tool, &done.path);
+            assert_eq!((done.was_copied, made.size, made.upright), (false, Some((60, 120)), Some((60, 120))));
+            assert_eq!(Plan::new(&options, &about).unwrap().made_size(), made.size);
+            assert!((made.duration.unwrap() - 0.4).abs() < 0.11, "{:?}", made.duration);
+            is_all(&tool, &done.path, color);
+        }
+        let (crop, color) = quarters[3];
+        let gif = convert(&tool, &phone, &EncodeOptions { crop: Some(crop), ..EncodeOptions::new(Preset::Gif) }).unwrap();
+        let file = std::fs::read(&gif.path).unwrap();
+        assert_eq!((&file[..4], &file[6..10]), (&b"GIF8"[..], &[60, 0, 120, 0][..]));
+        is_all(&tool, &gif.path, color);
+        let webp = convert(&tool, &phone, &EncodeOptions { crop: Some(crop), ..EncodeOptions::new(Preset::AnimWebp) }).unwrap();
+        let file = std::fs::read(&webp.path).unwrap();
+        assert_eq!((&file[12..16], &file[24..30]), (&b"VP8X"[..], &[59, 0, 0, 119, 0, 0][..]));
+        // The smallest part that there is, in both codecs, and one that has to fit into a limit.
+        for (codec, target_mb) in [(VideoCodec::H264, None), (VideoCodec::Hevc, None), (VideoCodec::H264, Some(1))] {
+            let done = convert(&tool, &phone, &EncodeOptions { crop: Some(part(0.99, 0.99, 1.0, 1.0)), codec, target_mb, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();
+            assert_eq!(info(&tool, &done.path).size, Some((16, 16)), "{codec:?}");
+            is_all(&tool, &done.path, color);
+        }
     }
 
     #[test]
