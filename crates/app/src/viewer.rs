@@ -696,6 +696,8 @@ mod command {
     pub const PIN: u32 = 22;
     pub const CROP: u32 = 23;
     pub const CONVERT: u32 = 24;
+    /// Only leads to others beside it.
+    pub const COMIC: u32 = 40;
 }
 
 impl Show {
@@ -2700,16 +2702,9 @@ impl Show {
         if in_folder {
             items.push(MenuItem::new(command::DELETE, Some(icon::TRASH), tr("휴지통으로 보내기", "Move to Recycle Bin")).hint("Del"));
         }
+        items.push(MenuItem::separator());
         if self.mode == PageMode::Comic {
-            items.push(MenuItem::separator());
-            items.push(MenuItem::new(command::RIGHT_TO_LEFT, None, tr("오른쪽부터 읽기 (일본 만화)", "Read from the right (Japanese comics)")).checked(self.right_to_left));
-            if self.pairs {
-                items.push(MenuItem::new(command::SHIFT, None, tr("한 쪽 밀어 짝 맞추기", "Shift by one page to match pairs")).hint(if self.is_reversed() { "Shift+←" } else { "Shift+→" }));
-                items.push(MenuItem::new(command::COVER, None, tr("표지는 혼자 두기", "Keep the cover on its own")).checked(self.alone.contains(&0)));
-            }
-            items.push(MenuItem::new(command::TRIM, None, tr("흰 여백 자르기", "Trim white margins")).hint("T").checked(self.config.trim));
-            items.push(MenuItem::new(command::ONE_PAGE, None, tr("한 쪽씩만 보기", "Single pages only")).checked(self.config.one_page));
-            items.push(MenuItem::new(command::FLIP, None, tr("책장 넘기는 효과", "Page-turning effect")).checked(self.config.flip));
+            items.push(MenuItem::submenu(command::COMIC, Some(icon::BOOK), tr("만화", "Comic"), self.comic_entries()));
         }
         let volumes = [(true, command::NEXT_VOLUME, tr("다음", "Next")), (false, command::LAST_VOLUME, tr("이전", "Previous"))];
         let volumes = volumes.iter().filter_map(|(forward, command, label)| {
@@ -2717,12 +2712,11 @@ impl Show {
             let hint = if *forward != self.is_reversed() { "Ctrl+→" } else { "Ctrl+←" };
             Some(MenuItem::new(*command, None, format!("{label}: {title}")).hint(hint))
         });
-        let volumes: Vec<_> = volumes.collect();
-        if !volumes.is_empty() {
+        items.extend(volumes);
+        // Nothing may have come since the last line.
+        if items.last().is_some_and(|item| item.id != u32::MAX) {
             items.push(MenuItem::separator());
-            items.extend(volumes);
         }
-        items.push(MenuItem::separator());
         if self.album.entries.len() > 1 {
             items.push(MenuItem::new(command::SLIDES, Some(icon::PLAY), tr("슬라이드쇼", "Slideshow")).hint("F5").checked(self.slides.is_some()));
             if self.mode == PageMode::Single {
@@ -2735,6 +2729,19 @@ impl Show {
         items.push(chrome::pin_entry(command::PIN, is_pinned));
         items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
         self.menu = Some(Menu::below(anchor, items));
+    }
+
+    /// How the pages of a comic lie, and what happens to them.
+    fn comic_entries(&self) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::new(command::RIGHT_TO_LEFT, None, tr("오른쪽부터 읽기 (일본 만화)", "Read from the right (Japanese comics)")).checked(self.right_to_left)];
+        if self.pairs {
+            items.push(MenuItem::new(command::SHIFT, None, tr("한 쪽 밀어 짝 맞추기", "Shift by one page to match pairs")).hint(if self.is_reversed() { "Shift+←" } else { "Shift+→" }));
+            items.push(MenuItem::new(command::COVER, None, tr("표지는 혼자 두기", "Keep the cover on its own")).checked(self.alone.contains(&0)));
+        }
+        items.push(MenuItem::new(command::TRIM, None, tr("흰 여백 자르기", "Trim white margins")).hint("T").checked(self.config.trim));
+        items.push(MenuItem::new(command::ONE_PAGE, None, tr("한 쪽씩만 보기", "Single pages only")).checked(self.config.one_page));
+        items.push(MenuItem::new(command::FLIP, None, tr("책장 넘기는 효과", "Page-turning effect")).checked(self.config.flip));
+        items
     }
 
     fn volume_title(&self, forward: bool) -> Option<String> {
@@ -3886,6 +3893,24 @@ mod tests {
             assert!(show.leave == leave, "{}", code.0);
         }
         assert!(!crate::comic::is_comic(&Origin::Dropped("3권.cbz".into()), true));
+    }
+
+    /// What belongs to comics lies behind one item, and nowhere else.
+    #[test]
+    fn comics_have_a_menu_of_their_own() {
+        let menu = |mode: PageMode, pairs: bool| {
+            let mut show = comic();
+            (show.mode, show.pairs) = (mode, pairs);
+            show.open_menu(Rect::default(), false);
+            show.menu.take().unwrap()
+        };
+        let all = [command::RIGHT_TO_LEFT, command::SHIFT, command::COVER, command::TRIM, command::ONE_PAGE, command::FLIP];
+        let paired = menu(PageMode::Comic, true);
+        assert_eq!(paired.rows_of(command::COMIC), all);
+        assert!(!paired.rows().iter().any(|id| all.contains(id)));
+        assert_eq!(menu(PageMode::Comic, false).rows_of(command::COMIC), [command::RIGHT_TO_LEFT, command::TRIM, command::ONE_PAGE, command::FLIP]);
+        let single = menu(PageMode::Single, false);
+        assert!(!single.has(command::COMIC) && !all.iter().any(|id| single.has(*id)) && single.has(command::CLEAR));
     }
 
     /// Nine pages, of which the sixth is a double page.

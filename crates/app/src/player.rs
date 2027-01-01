@@ -36,7 +36,7 @@ use crate::shell::{self, ScreenOn};
 use crate::task::Task;
 use crate::theme::{icon, BODY, DARK, SMALL, SMALL_STRONG, STRONG};
 use crate::tree::{kind_of, kind_of_file, Kind};
-use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Ui};
+use crate::ui::{id, Cursor, Look, Menu, MenuItem, MenuResult, Touch, Ui};
 use crate::update::{self, Progress};
 use crate::viewer::{title_of, Leave};
 use crate::window::Waker;
@@ -72,6 +72,12 @@ const BESIDE: f64 = 0.05;
 pub const DECK: Color = Color::hex(0x0E1110);
 /// Width of a button among the tools of a song.
 const TOOL: f32 = 34.0;
+/// Height of the tools for cutting, with the space between them and what lies below. A window that is lower than `ROOM_TO_EDIT` has no
+/// room for them.
+const EDIT: f32 = 46.0;
+const ROOM_TO_EDIT: f32 = 190.0;
+/// The sign for cutting a part out of the picture, as in the viewer.
+const CROP: char = '\u{E7A8}';
 /// Most of the time it is over before anybody has noticed that nothing goes on.
 const PATIENCE: f64 = 0.4;
 const CRASHED: Text = Text("예상하지 못한 오류가 발생했습니다.", "An unexpected error occurred.");
@@ -99,13 +105,18 @@ mod command {
     pub const GO_TIME: u32 = 20;
     pub const FRAME_BACK: u32 = 21;
     pub const FRAME_NEXT: u32 = 22;
-    /// What had no room in the menu of a low window.
-    pub const MORE: u32 = 23;
     pub const SUBTITLE_BOX: u32 = 24;
-    pub const CHAPTERS: u32 = 25;
     pub const AROUND_CHAPTER: u32 = 26;
     pub const CHAPTER_BACK: u32 = 27;
     pub const CHAPTER_NEXT: u32 = 28;
+    pub const EDIT_TOOLS: u32 = 40;
+    pub const CROP: u32 = 41;
+    /// These only lead to others beside them, as [`SOUNDS`] does.
+    pub const GO: u32 = 50;
+    pub const CAPTIONS: u32 = 51;
+    pub const CAPTURE: u32 = 52;
+    pub const OPEN_WITH: u32 = 53;
+    pub const VIEW: u32 = 54;
     /// From here on they are counted.
     pub const SPEED: u32 = 100;
     pub const SOUND: u32 = 500;
@@ -360,35 +371,6 @@ fn tell_delay(delay: f64) -> String {
 
 // ---- menus and cards ----
 
-/// Takes out of a menu what has no room in a window that is so high, and returns it. Lines between the items go first, and then
-/// what is in `spare`, one after the other. The last item stays the last one, right behind the one that leads to the rest.
-fn take_spare(items: &mut Vec<MenuItem>, high: f32, spare: &[u32]) -> Vec<MenuItem> {
-    const LINE: u32 = u32::MAX;
-    let has_room = |items: &[MenuItem], more: usize| {
-        let lines = items.iter().filter(|item| item.id == LINE).count();
-        // As the menu itself counts, with rows that can still be read.
-        22.0 + lines as f32 * 9.0 + (items.len() - lines + more) as f32 * 18.0 <= high
-    };
-    if !has_room(items, 0) {
-        items.retain(|item| item.id != LINE);
-    }
-    if has_room(items, 0) {
-        return Vec::new();
-    }
-    let mut chosen = Vec::new();
-    for id in spare {
-        let kept = items.iter().filter(|item| !chosen.contains(&item.id)).count();
-        if 22.0 + (kept + 1) as f32 * 18.0 <= high {
-            break;
-        }
-        chosen.push(*id);
-    }
-    let (rest, mut kept): (Vec<MenuItem>, Vec<MenuItem>) = std::mem::take(items).into_iter().partition(|item| chosen.contains(&item.id));
-    kept.insert(kept.len().saturating_sub(1), MenuItem::new(command::MORE, Some(icon::MORE), tr("더 보기…", "More…")));
-    *items = kept;
-    rest
-}
-
 /// Asks for the time to go to.
 struct Jump {
     edit: Edit,
@@ -560,6 +542,30 @@ impl Spare {
     }
 }
 
+// ---- tools for cutting ----
+
+#[derive(Clone, Copy)]
+enum Sign {
+    Icon(char),
+    Text(&'static str),
+}
+
+impl From<char> for Sign {
+    fn from(glyph: char) -> Sign {
+        Sign::Icon(glyph)
+    }
+}
+
+/// One of the tools that a film is cut with.
+struct EditTool {
+    command: u32,
+    sign: Sign,
+    label: &'static str,
+    /// The keys that do the same.
+    keys: &'static str,
+    is_enabled: bool,
+}
+
 // ---- the page ----
 
 pub struct Player {
@@ -620,8 +626,8 @@ pub struct Player {
     ending: Option<Ending>,
     toast: Toast,
     menu: Option<Menu>,
-    /// What had no room there.
-    spare: Vec<MenuItem>,
+    /// The tools for cutting are there. They stay until somebody puts them away, also for the next film.
+    edits: bool,
     jump: Option<Jump>,
     /// The subtitles in the menu as it was opened. More of them may have been found since then.
     listed: Vec<Which>,
@@ -690,7 +696,7 @@ impl Player {
             ending: None,
             toast: Toast::default(),
             menu: None,
-            spare: Vec::new(),
+            edits: false,
             jump: None,
             listed: Vec::new(),
             listed_chapters: Vec::new(),
@@ -909,11 +915,17 @@ impl Player {
 
     /// Height of the bar at the top and of the tools.
     fn edges(&self, stage: Rect) -> (f32, f32) {
+        let edit = self.edit_height(stage);
         match self.is_song() {
-            false => (HEAD, FOOT - 18.0),
-            true if stage.h < Deck::LOW => (Deck::HEAD, Deck::FOOT),
-            true => (HEAD, Deck::FOOT),
+            false => (HEAD, FOOT - 18.0 + edit),
+            true if stage.h < Deck::LOW => (Deck::HEAD, Deck::FOOT + edit),
+            true => (HEAD, Deck::FOOT + edit),
         }
+    }
+
+    /// Height of the tools for cutting, which is nothing as long as they are not there.
+    fn edit_height(&self, stage: Rect) -> f32 {
+        if self.edits && self.is_open() && stage.h >= ROOM_TO_EDIT { EDIT } else { 0.0 }
     }
 
     fn toggle(&mut self, ui: &mut Ui) {
@@ -1207,9 +1219,8 @@ impl Player {
         self.say(ui, &trf!("구간 {} · {}", "Part {} · {}", self.marked_part(), shorten(&chapter.title, 30)));
     }
 
-    /// What the menu says about that. It means the chapter `at`, or the one that the film is in, or else the first one.
-    fn around_entry(&mut self, at: Option<usize>) -> Option<MenuItem> {
-        let at = at.or(self.chapter_at(self.playback.time())).unwrap_or(0);
+    /// What the menu of the chapter `at` says about that.
+    fn around_entry(&mut self, at: usize) -> Option<MenuItem> {
         let (whole, _) = (self.playback.duration()?, self.chapters().get(at)?);
         let chapter = self.named_chapter(at);
         let (start, end) = around(&chapter, whole);
@@ -1269,6 +1280,12 @@ impl Player {
         let launch = ConvertLaunch { source, is_music: self.is_song(), duration: self.playback.duration(), start: self.trim_start, end: self.trim_end };
         let open = self.tools.convert.clone();
         ui.later(move |hwnd| open(launch, (!hwnd.0.is_null()).then_some(hwnd.0 as isize)));
+    }
+
+    /// Lets somebody choose which part of the picture is to be left.
+    // Hook for video crop (Feature 1): begins it here, and the button in `edit_tools` stays as it is.
+    fn start_crop_placeholder(&mut self, ui: &mut Ui) {
+        self.say(ui, tr("화면 자르기는 아직 준비 중입니다", "Cropping the picture is not available yet"));
     }
 
     /// Lies on the line that shows where the film is, and is higher than that, so that it can be told from what has been played.
@@ -1625,7 +1642,8 @@ impl Player {
         // Neither of them has room in a window that was opened for a song.
         ui.s.stretch = match self.info.level {
             factsview::Level::Full => Some((700.0, 400.0)),
-            _ => self.card().map(|_| (560.0, 310.0)),
+            _ if self.card().is_some() => Some((560.0, 310.0)),
+            _ => (is_song && self.edits).then_some((480.0, 156.0 + EDIT)),
         };
         if is_song {
             c.fill(ui.window(), 0.0, DECK.fade(flight));
@@ -1641,17 +1659,21 @@ impl Player {
 
         let (when, seconds) = (self.controls(), self.config.controls_time as f64 / 10.0);
         // They stay as long as the mouse holds on to one of them.
-        let shown = self.watch.follow(ui, when, seconds, FOOT, self.menu.is_some() || self.jump.is_some() || self.pulled.is_some());
+        // Nobody can cut a film with tools that go away meanwhile. What is marked can be seen on the line below them.
+        let edit = self.edit_height(view);
+        self.watch.keeps_foot = edit > 0.0;
+        let shown = self.watch.follow(ui, when, seconds, FOOT + edit, self.menu.is_some() || self.jump.is_some() || self.pulled.is_some());
         let (head, foot, out) = (shown.head * flight, shown.foot * flight, self.watch.out);
         if flight >= 1.0 {
             // A song says them itself where they have no room.
             let has_room = !is_song || view.h >= Deck::LOW;
             if let Some(text) = self.captions.at(self.playback.time()).filter(|_| self.config.video_subtitles && self.is_open() && has_room) {
-                let lift = if when == Controls::Always { 0.0 } else { (FOOT - 22.0) * foot };
+                let lift = if when == Controls::Always { 0.0 } else { (FOOT - 22.0 + edit) * foot };
                 subtitle::draw(c, area, lift, &text, self.config.subtitle_size, self.config.subtitle_background);
             }
             if !is_song {
-                self.middle(ui, area, if when == Controls::Near { out.foot } else { !shown.at_rest });
+                // Whoever cuts a film looks at its pictures, and the button would lie in front of them.
+                self.middle(ui, area, edit == 0.0 && if when == Controls::Near { out.foot } else { !shown.at_rest });
             }
         }
         if !is_song {
@@ -1810,7 +1832,7 @@ impl Player {
             let at = ui.s.input.mouse;
             let anchor = Rect::new(at.0, at.1, 0.0, 0.0);
             match bar.filter(|bar| bar.contains(at)).and_then(|bar| self.pin_at(at.0, bar)) {
-                Some(pin) => self.open_chapters(ui, anchor, Some(pin)),
+                Some(pin) => self.open_chapters(ui, anchor, pin),
                 None => self.open_menu(ui, anchor),
             }
         }
@@ -1926,73 +1948,93 @@ impl Player {
 
     // ---- menus ----
 
+    /// As few rows as possible, with everything that belongs together behind one of them. What is done again and again to cut a film
+    /// has tools of its own, see [`Player::edit_tools`].
     fn open_menu(&mut self, ui: &Ui, anchor: Rect) {
-        let (is_open, is_helped) = (self.is_open(), self.playback.is_helped());
-        let can_change = is_open && (!is_helped || matches!(self.playback.need(), Need::Wish | Need::Speed));
         let is_song = self.is_song();
-        let mut items = vec![MenuItem::new(command::GO_TIME, None, tr("시간으로 이동…", "Go to time…")).hint("Ctrl+G").enabled(is_open)];
-        if !is_song {
-            let (back, next) = if !is_open || self.playback.knows_pictures() {
-                (tr("이전 프레임", "Previous frame"), tr("다음 프레임", "Next frame"))
-            } else {
-                (tr("조금 뒤로", "Back a little"), tr("조금 앞으로", "Forward a little"))
-            };
-            items.push(MenuItem::new(command::FRAME_BACK, None, back).hint("Ctrl+←").enabled(is_open));
-            items.push(MenuItem::new(command::FRAME_NEXT, None, next).hint("Ctrl+→").enabled(is_open));
-        }
-        let has_chapters = !self.chapters().is_empty();
-        if has_chapters {
-            items.push(MenuItem::new(command::CHAPTERS, None, tr("챕터 / 마커…", "Chapters / markers…")).hint(&self.chapters().len().to_string()));
+        let mut items = vec![
+            MenuItem::submenu(command::GO, Some(icon::FORWARD), tr("이동", "Go to"), self.go_entries(ui)),
+            MenuItem::submenu(command::CAPTIONS, Some(icon::SUBTITLES), tr("자막", "Subtitles"), self.subtitle_entries(ui)),
+        ];
+        if self.playback.sounds().len() > 1 {
+            items.push(MenuItem::submenu(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙", "Audio track"), self.sound_entries(ui)).hint("A"));
         }
         items.push(MenuItem::separator());
+        if !is_song {
+            items.push(MenuItem::submenu(command::CAPTURE, Some(icon::PICTURE), tr("캡처", "Capture"), self.capture_entries()));
+        }
         let can_convert = self.can_convert();
         if can_convert {
-            items.push(MenuItem::new(command::MARK_START, None, tr("구간 시작 지정", "Set trim start")).hint("[").enabled(is_open));
-            items.push(MenuItem::new(command::MARK_END, None, tr("구간 끝 지정", "Set trim end")).hint("]").enabled(is_open));
-            items.extend(self.around_entry(None));
+            items.push(MenuItem::new(command::EDIT_TOOLS, Some(CROP), tr("자르기 · 변환 도구", "Trim and convert tools")).checked(self.edits).enabled(self.is_open()));
         }
-        let hint = if self.is_marked() { self.marked_part() } else { "[ · ]".to_string() };
+        let hint = if self.is_marked() { self.marked_part() } else { String::new() };
         items.push(MenuItem::new(command::CONVERT, Some(icon::SAVE), tr("변환·구간 저장…", "Convert / Trim…")).hint(&hint).enabled(can_convert));
-        if self.is_marked() {
-            items.push(MenuItem::new(command::CLEAR_TRIM, None, tr("구간 표시 지우기", "Clear trim marks")).hint("\\"));
+        items.push(MenuItem::separator());
+        items.push(MenuItem::submenu(command::OPEN_WITH, Some(icon::EXPORT), tr("열기", "Open"), self.open_entries()));
+        if !is_song {
+            // A song has a button for each of them, and its window hardly has room for another row.
+            items.push(MenuItem::submenu(command::VIEW, Some(icon::EYE), tr("보기", "View"), self.view_entries(ui.s.topmost)));
         }
-        items.extend([
-            MenuItem::separator(),
+        items.push(self.info.entry(command::FACTS, self.config.tab_key).enabled(self.card().is_none()));
+        items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
+        self.menu = Some(Menu::below(anchor, items));
+    }
+
+    /// Everything that leads to another place in the film.
+    fn go_entries(&mut self, ui: &Ui) -> Vec<MenuItem> {
+        let is_open = self.is_open();
+        let [back, next] = self.little_labels();
+        let mut items = vec![
+            MenuItem::new(command::GO_TIME, None, tr("시간으로 이동…", "Go to time…")).hint("Ctrl+G").enabled(is_open),
+            MenuItem::new(command::FRAME_BACK, None, back).hint("Ctrl+←").enabled(is_open),
+            MenuItem::new(command::FRAME_NEXT, None, next).hint("Ctrl+→").enabled(is_open),
+        ];
+        if !self.chapters().is_empty() {
+            items.push(MenuItem::separator());
+            items.extend(self.chapter_entries(ui, None));
+        }
+        items
+    }
+
+    /// What the smallest steps are called, back and forward.
+    fn little_labels(&self) -> [&'static str; 2] {
+        if self.is_song() {
+            [tr("0.1초 뒤로", "Back 0.1 s"), tr("0.1초 앞으로", "Forward 0.1 s")]
+        } else if !self.is_open() || self.playback.knows_pictures() {
+            [tr("이전 프레임", "Previous frame"), tr("다음 프레임", "Next frame")]
+        } else {
+            [tr("조금 뒤로", "Back a little"), tr("조금 앞으로", "Forward a little")]
+        }
+    }
+
+    /// What can be done with the picture that is there right now.
+    fn capture_entries(&self) -> Vec<MenuItem> {
+        let has_picture = self.is_open() && self.playback.has_pictures();
+        vec![MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L").enabled(has_picture)]
+    }
+
+    /// Other ways to open the film, and where it is.
+    fn open_entries(&self) -> Vec<MenuItem> {
+        let (is_open, is_helped) = (self.is_open(), self.playback.is_helped());
+        let can_change = is_open && (!is_helped || matches!(self.playback.need(), Need::Wish | Need::Speed));
+        let mut items = vec![
             MenuItem::new(command::HELP, Some(icon::REFRESH), tr("FFmpeg로 다시 열기", "Open again with FFmpeg")).checked(is_helped).enabled(can_change),
             MenuItem::new(command::ELSEWHERE, Some(icon::EXPORT), tr("기본 앱으로 열기", "Open in default app")),
-        ]);
-        if !is_song {
-            items.push(MenuItem::new(command::KEEP, Some(icon::HEART), tr("현재 화면 찜하기", "Add this frame to favorites")).hint("L").enabled(is_open && self.playback.has_pictures()));
-        }
+        ];
         if !self.films.is_inside {
             let label = if self.films.archive.is_some() { tr("압축파일 위치 열기", "Show archive in Explorer") } else { tr("파일 위치 열기", "Show file in Explorer") };
             items.push(MenuItem::new(command::REVEAL, Some(icon::FOLDER_OPEN), label));
         }
-        items.push(self.info.entry(command::FACTS, self.config.tab_key).enabled(self.card().is_none()));
-        items.push(MenuItem::separator());
-        if is_song {
-            // As few as possible, because the window may be very low. A button is there for everything else.
-            items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
-            if !self.captions.choices().is_empty() {
-                items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
-            }
-            items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
-            // The last one must not end up below a low window. Chapters, subtitles and facts have a key as well.
-            let spare = [command::AROUND_CHAPTER, command::CHAPTERS, command::SUBTITLES, command::FACTS, command::OPEN, command::REVEAL, command::ELSEWHERE, command::HELP];
-            self.spare = take_spare(&mut items, ui.window().h, &spare);
-            return self.menu = Some(Menu::below(anchor, items));
-        }
-        if self.playback.sounds().len() > 1 {
-            items.push(MenuItem::new(command::SOUNDS, Some(icon::MUSIC), tr("오디오 트랙…", "Audio track…")).hint("A"));
-        }
-        items.push(MenuItem::new(command::OPEN, Some(icon::SUBTITLES), tr("자막 열기…", "Open subtitles…")));
-        items.push(MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles));
-        items.push(MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint("R").checked(self.config.video_loop));
+        items
+    }
+
+    fn view_entries(&self, is_pinned: bool) -> Vec<MenuItem> {
         let is_near = self.config.video_controls == Controls::Near;
-        items.push(MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near));
-        items.push(chrome::pin_entry(command::PIN, ui.s.topmost));
-        items.push(MenuItem::new(command::SETTINGS, Some(icon::SETTINGS), tr("설정…", "Settings…")));
-        self.menu = Some(Menu::below(anchor, items));
+        vec![
+            MenuItem::new(command::REPEAT, None, tr("반복 재생", "Repeat")).hint("R").checked(self.config.video_loop),
+            MenuItem::new(command::NEAR, None, tr("가까이 가면 도구 보이기", "Show tools near the edges")).hint("H").checked(is_near),
+            chrome::pin_entry(command::PIN, is_pinned),
+        ]
     }
 
     fn open_speeds(&mut self, anchor: Rect) {
@@ -2001,6 +2043,10 @@ impl Player {
     }
 
     fn open_sounds(&mut self, ui: &Ui, anchor: Rect) {
+        self.menu = Some(Menu::below(anchor, self.sound_entries(ui)));
+    }
+
+    fn sound_entries(&mut self, ui: &Ui) -> Vec<MenuItem> {
         let (sounds, chosen) = (self.playback.sounds(), self.playback.sound());
         // A gets to those that have no room here.
         let room = ((ui.window().h - 60.0) / 21.0) as usize;
@@ -2009,28 +2055,40 @@ impl Player {
             let title = if track.language.is_empty() { String::new() } else { shorten(&track.title, 28) };
             MenuItem::new(command::SOUND + at as u32, None, name_of_sound(at, track)).hint(&title).checked(chosen == Some(at))
         };
-        self.menu = Some(Menu::below(anchor, sounds.iter().enumerate().take(room.max(4)).map(item).collect()));
+        sounds.iter().enumerate().take(room.max(4)).map(item).collect()
     }
 
-    /// All chapters, as far as there is room, and what can be done with the chapter `at`. Without one, it is that of the film now.
-    fn open_chapters(&mut self, ui: &Ui, anchor: Rect, at: Option<usize>) {
+    /// What can be done with the chapter `at`, whose pin was clicked, and all others.
+    fn open_chapters(&mut self, ui: &Ui, anchor: Rect, at: usize) {
+        let mut items: Vec<MenuItem> = self.around_entry(at).filter(|_| self.can_convert()).into_iter().collect();
+        items.extend(self.chapter_entries(ui, Some(at)));
+        self.menu = Some(Menu::below(anchor, items));
+    }
+
+    /// All chapters, as far as there is room around the one `at`. Without one, it is that of the film now.
+    fn chapter_entries(&mut self, ui: &Ui, at: Option<usize>) -> Vec<MenuItem> {
         let now = self.chapter_at(self.playback.time());
         let whole = self.playback.duration().unwrap_or(0.0);
-        let mut items: Vec<MenuItem> = self.around_entry(at).filter(|_| self.can_convert()).into_iter().collect();
-        items.push(MenuItem::new(command::CHAPTER_BACK, None, tr("이전 챕터", "Previous chapter")).hint("Ctrl+PageUp"));
-        items.push(MenuItem::new(command::CHAPTER_NEXT, None, tr("다음 챕터", "Next chapter")).hint("Ctrl+PageDown"));
-        items.push(MenuItem::separator());
+        let mut items = vec![
+            MenuItem::new(command::CHAPTER_BACK, None, tr("이전 챕터", "Previous chapter")).hint("Ctrl+PageUp"),
+            MenuItem::new(command::CHAPTER_NEXT, None, tr("다음 챕터", "Next chapter")).hint("Ctrl+PageDown"),
+            MenuItem::separator(),
+        ];
         self.listed_chapters = (0..self.chapters().len()).map(|at| self.named_chapter(at)).collect();
         // The keys still get to those that have no room here, and so does the line.
-        let room = (((ui.window().h - 60.0) / 21.0) as usize).saturating_sub(4).max(3);
+        let room = (((ui.window().h - 60.0) / 21.0) as usize).saturating_sub(6).max(3);
         let first = at.or(now).unwrap_or(0).saturating_sub(room / 2).min(self.listed_chapters.len().saturating_sub(room));
         for (i, chapter) in self.listed_chapters.iter().enumerate().skip(first).take(room) {
             items.push(MenuItem::new(command::CHAPTER + i as u32, None, shorten(&chapter.title, 30)).hint(&clock(chapter.start, whole)).checked(now == Some(i)));
         }
-        self.menu = Some(Menu::below(anchor, items));
+        items
     }
 
     fn open_subtitles(&mut self, ui: &Ui, anchor: Rect) {
+        self.menu = Some(Menu::below(anchor, self.subtitle_entries(ui)));
+    }
+
+    fn subtitle_entries(&mut self, ui: &Ui) -> Vec<MenuItem> {
         let choices = self.captions.choices();
         let mut items = vec![MenuItem::new(command::SUBTITLES, None, tr("자막 보기", "Show subtitles")).hint("C").checked(self.config.video_subtitles), MenuItem::separator()];
         if choices.is_empty() {
@@ -2052,7 +2110,7 @@ impl Player {
         items.push(MenuItem::separator());
         items.push(MenuItem::new(command::SUBTITLE_BOX, None, tr("자막 배경", "Subtitle background")).checked(self.config.subtitle_background));
         items.push(MenuItem::new(command::OPEN, Some(icon::FOLDER_OPEN), tr("자막 열기…", "Open subtitles…")));
-        self.menu = Some(Menu::below(anchor, items));
+        items
     }
 
     fn command(&mut self, ui: &mut Ui, command: u32) {
@@ -2075,22 +2133,12 @@ impl Player {
             command::MARK_START | command::MARK_END => self.mark(ui, command == command::MARK_START),
             command::GO_TIME => self.ask_time(ui),
             command::FRAME_BACK | command::FRAME_NEXT => self.step_little(ui, command == command::FRAME_NEXT),
-            command::MORE => {
-                let at = ui.s.input.mouse;
-                self.menu = Some(Menu::at(at, std::mem::take(&mut self.spare)));
-            }
+            command::EDIT_TOOLS => self.edits = !self.edits,
+            command::CROP => self.start_crop_placeholder(ui),
             command::FACTS => self.info.toggle(ui),
             command::PIN => {
                 let text = chrome::toggle_pin(ui);
                 self.say(ui, text);
-            }
-            command::SOUNDS => {
-                let at = ui.s.input.mouse;
-                self.open_sounds(ui, Rect::new(at.0, at.1, 0.0, 0.0));
-            }
-            command::CHAPTERS => {
-                let at = ui.s.input.mouse;
-                self.open_chapters(ui, Rect::new(at.0, at.1, 0.0, 0.0), None);
             }
             command::AROUND_CHAPTER => self.mark_around(ui),
             command::CHAPTER_BACK | command::CHAPTER_NEXT => self.go_by_chapter(ui, command == command::CHAPTER_NEXT),
@@ -2336,9 +2384,10 @@ impl Player {
 
     fn overlays(&mut self, ui: &mut Ui) {
         let was_blocked = ui.block(ui.is_blocked() || self.jump.is_some());
+        let edit = self.edit_height(ui.stage());
         if let (Some(ending), Some(next)) = (&mut self.ending, self.films.entries.get(self.at + 1)) {
             let offer = Offer { glyph: icon::FILM, label: tr("이어 보기", "Continue"), title: &next.name, detail: tr("다음 동영상입니다", "Next video") };
-            match ending.frame(ui, ui.window().bottom() - FOOT, 0.97, &offer) {
+            match ending.frame(ui, ui.window().bottom() - FOOT - edit, 0.97, &offer) {
                 Some(true) => self.go(ui, self.at + 1),
                 Some(false) => self.ending = None,
                 None => {}
@@ -2443,19 +2492,29 @@ impl Player {
 
     /// Tools, and below them the whole film as a line.
     fn lower_controls(&mut self, ui: &mut Ui, view: Rect, shown: f32) {
+        let edit = self.edit_height(view);
         if self.is_song() {
             let area = Rect::new(view.x, view.bottom() - Deck::FOOT, view.w, Deck::FOOT);
             // Clicks between them do not reach the page.
             ui.touch(id("tools"), area);
-            return ui.c.layer(Rect { y: area.y - 40.0, h: area.h + 40.0, ..area }, 0.0, shown, || self.deck_tools(ui, area));
+            return ui.c.layer(Rect { y: area.y - 40.0 - edit, h: area.h + 40.0 + edit, ..area }, 0.0, shown, || {
+                if edit > 0.0 {
+                    self.edit_tools(ui, Rect { y: area.y - edit, h: edit - 6.0, ..area });
+                }
+                self.deck_tools(ui, area);
+            });
         }
-        let area = Rect::new(view.x, view.bottom() - FOOT, view.w, FOOT).moved(0.0, (1.0 - shown) * 18.0);
+        let high = FOOT + edit;
+        let area = Rect::new(view.x, view.bottom() - high, view.w, high).moved(0.0, (1.0 - shown) * 18.0);
         let is_always = self.config.video_controls == Controls::Always;
-        self.shade(ui, if is_always { Rect { y: area.y + 18.0, h: FOOT - 18.0, ..area } } else { area }, false, shown);
+        self.shade(ui, if is_always { Rect { y: area.y + 18.0, h: high - 18.0, ..area } } else { area }, false, shown);
         ui.c.layer(Rect { h: area.h + 20.0, ..area }, 0.0, shown, || {
             let mut rows = area;
             rows.cut_bottom(22.0, 0.0);
-            self.tools(ui, rows.cut_bottom(44.0, 0.0));
+            self.tools(ui, rows.cut_bottom(44.0, 6.0));
+            if edit > 0.0 {
+                self.edit_tools(ui, rows.cut_bottom(edit - 6.0, 0.0));
+            }
             // Its time may lie on top of the tools.
             self.seek_bar(ui, Rect::new(area.x + 12.0, area.bottom() - 17.0, area.w - 24.0, 14.0));
         });
@@ -2503,6 +2562,74 @@ impl Player {
             self.toggle_fullscreen(ui);
         }
         self.more(ui, &mut row, S);
+    }
+
+    /// What there is to cut a film with, in groups.
+    fn edit_entries(&self) -> Vec<Vec<EditTool>> {
+        let (is_open, is_marked) = (self.is_open(), self.is_marked());
+        let [back, next] = self.little_labels();
+        let tool = |command, sign, label, keys: &'static str, is_enabled| EditTool { command, sign, label, keys, is_enabled };
+        let mut last = vec![tool(command::CONVERT, icon::SAVE.into(), tr("변환 저장…", "Convert…"), "", self.can_convert())];
+        if !self.is_song() {
+            last.insert(0, tool(command::CROP, CROP.into(), tr("화면 자르기", "Crop picture"), "", is_open && self.playback.has_pictures()));
+        }
+        vec![
+            vec![tool(command::FRAME_BACK, icon::CHEVRON_LEFT.into(), back, "Ctrl+←", is_open), tool(command::FRAME_NEXT, icon::CHEVRON.into(), next, "Ctrl+→", is_open)],
+            vec![
+                tool(command::MARK_START, Sign::Text("["), tr("구간 시작", "Start"), "[", is_open),
+                tool(command::MARK_END, Sign::Text("]"), tr("구간 끝", "End"), "]", is_open),
+                tool(command::CLEAR_TRIM, icon::REMOVE.into(), tr("구간 지우기", "Clear"), "\\", is_marked),
+            ],
+            last,
+        ]
+    }
+
+    /// They stay while somebody clicks on one after the other, which a menu would not. Without enough room, there are only signs.
+    fn edit_tools(&mut self, ui: &mut Ui, area: Rect) {
+        const S: f32 = 32.0;
+        const GAP: f32 = 11.0;
+        let (c, t) = (ui.c, ui.t);
+        let groups = self.edit_entries();
+        let count: usize = groups.iter().map(Vec::len).sum();
+        let around = 8.0 + GAP * (groups.len() - 1) as f32;
+        let labels: f32 = groups.iter().flatten().map(|tool| (c.text_width(tool.label, SMALL) + 12.0).ceil()).sum();
+        let small = S * count as f32 + around;
+        let has_labels = small + labels <= area.w - 24.0;
+        let bar = area.center(if has_labels { small + labels } else { small }, area.h);
+        chrome::tool_card(ui, bar);
+        let mut row = bar.inset(4.0);
+        let mut chosen = None;
+        for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                chrome::tool_gap(ui, row.cut_left(GAP, 0.0));
+            }
+            for tool in group {
+                let label = if has_labels { (c.text_width(tool.label, SMALL) + 12.0).ceil() } else { 0.0 };
+                let mut place = row.cut_left(S + label, 0.0);
+                let id = id(("edit", tool.command));
+                let touch = if tool.is_enabled { ui.touch(id, place) } else { Touch::default() };
+                let by_key = tool.is_enabled && ui.focusable(id, place, ui.style.tool).1;
+                let hover = ui.glide(id, touch.hovered as u8 as f32, 0.16);
+                c.fill(place, ui.style.tool, t.hover.fade(hover).mix(t.press, (touch.held && touch.hovered) as u8 as f32));
+                let tip = if tool.keys.is_empty() { tool.label.to_string() } else { format!("{} ({})", tool.label, tool.keys) };
+                ui.tip(id, place, touch.hovered, &tip);
+                let color = if tool.is_enabled { t.text.fade(0.8 + 0.2 * hover) } else { t.faint.fade(0.7) };
+                let sign = place.cut_left(S, 0.0);
+                match tool.sign {
+                    Sign::Icon(glyph) => c.icon(sign, glyph, 14.0, color),
+                    Sign::Text(text) => {
+                        c.text(sign, text, STRONG, Align::Center, color);
+                    }
+                }
+                c.text(place, tool.label, SMALL, Align::Left, color);
+                if touch.clicked || by_key {
+                    chosen = Some(tool.command);
+                }
+            }
+        }
+        if let Some(command) = chosen {
+            self.command(ui, command);
+        }
     }
 
     /// The whole song as a line from one side to the other, and its tools below that. They end where the lines above them do.
@@ -3214,6 +3341,13 @@ mod tests {
         stage.player.menu.take().unwrap()
     }
 
+    /// What the right button opens on the pin of a chapter.
+    fn chapter_menu(stage: &mut Stage, at: usize) -> Menu {
+        let ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+        stage.player.open_chapters(&ui, Rect::new(10.0, 10.0, 0.0, 0.0), at);
+        stage.player.menu.take().unwrap()
+    }
+
     fn send(stage: &mut Stage, command: u32) {
         let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
         stage.player.command(&mut ui, command);
@@ -3819,104 +3953,246 @@ mod tests {
         end();
     }
 
-    #[test]
-    fn what_has_no_room_in_a_menu_is_one_step_away() {
-        let all = || {
-            let mut items: Vec<MenuItem> = (1..=9).map(|id| MenuItem::new(id, None, "항목")).collect();
-            items.insert(3, MenuItem::separator());
-            items
-        };
-        let ids = |items: &[MenuItem]| items.iter().map(|item| item.id).collect::<Vec<_>>();
-        let spare = [8, 4, 5, 6];
-        for (high, kept, rest) in [
-            (300.0, vec![1, 2, 3, u32::MAX, 4, 5, 6, 7, 8, 9], vec![]),
-            (184.0, (1..=9).collect(), vec![]),
-            (166.0, vec![1, 2, 3, 5, 6, 7, command::MORE, 9], vec![4, 8]),
-            (148.0, vec![1, 2, 3, 6, 7, command::MORE, 9], vec![4, 5, 8]),
-        ] {
-            let mut items = all();
-            let left = take_spare(&mut items, high, &spare);
-            assert_eq!((ids(&items), ids(&left)), (kept, rest), "{high}");
+    /// Where one of the tools for cutting is, which are all as wide as their signs in a window like these.
+    fn tool_at(stage: &Stage, size: (f32, f32), command: u32) -> (f32, f32) {
+        let groups = stage.player.edit_entries();
+        let count: usize = groups.iter().map(Vec::len).sum();
+        let mut x = (size.0 - 32.0 * count as f32 - 8.0 - 11.0 * (groups.len() - 1) as f32) / 2.0 + 4.0;
+        let foot = if stage.player.is_song() { Deck::FOOT } else { 22.0 + 44.0 };
+        for group in &groups {
+            for tool in group {
+                if tool.command == command {
+                    return (x + 16.0, size.1 - foot - 6.0 - 20.0);
+                }
+                x += 32.0;
+            }
+            x += 11.0;
         }
+        panic!("there is no tool {command}");
     }
 
     /// Whoever does not know the keys finds all of it with the right button, also in the window of a song.
     #[test]
-    fn a_part_can_be_marked_with_the_mouse() {
+    fn the_menu_is_short_and_nothing_is_lost() {
         if !ready() {
             return;
         }
-        let dir = Folder::new("menu-marks");
-        let mut all = vec![(dir.write("모음/1.mp4", TINY), (700.0, 500.0)), (dir.write("모음/1.mp4", TINY), (640.0, 470.0))];
+        let dir = Folder::new("short-menu");
+        let film = dir.write("1.mp4", crate::filminfo::tests::with_chapters(&CHAPTERS));
+        dir.write("1.srt", "1\n00:00:00,000 --> 00:00:03,000\n안녕\n");
+        let mut all = vec![(film.clone(), (700.0, 500.0)), (film, (640.0, 470.0))];
         if media::has_speakers() {
             let song = dir.write("노래/노래.wav", tone(3));
             dir.write("노래/노래.srt", "1\n00:00:00,000 --> 00:00:03,000\n가사\n");
             all.extend([(480.0, 156.0), (380.0, 148.0), (1040.0, 700.0)].map(|size| (song.clone(), size)));
         }
         for (path, size) in all {
-            let mut stage = Stage::sized(size, Films::around(&path).unwrap().0, 0, &quiet(), no_tools());
-            stage.until(is_playing);
-            stage.press(VK_SPACE);
-            let is_song = stage.player.is_song();
-            stage.until(|p| !is_song || !p.captions.choices().is_empty());
-            let open = |stage: &mut Stage| {
-                (stage.state.input.mouse, stage.state.input.right) = ((60.0, 80.0), true);
-                stage.frame();
-            };
-            // With the keyboard, from the top.
-            let choose = |stage: &mut Stage, down: usize| {
-                open(stage);
-                (0..down).for_each(|_| stage.press(VK_DOWN));
-                stage.press(VK_RETURN);
-            };
-            let first = if is_song { 2 } else { 4 };
-            stage.player.playback.seek(0.5);
-            choose(&mut stage, first);
-            assert_eq!((stage.toast(), stage.player.trim_start), ("시작 0:00.5", Some(0.5)), "{size:?}");
-            stage.player.playback.seek(1.5);
-            choose(&mut stage, first + 1);
-            assert_eq!((stage.toast(), stage.player.trim_end), ("끝 0:01.5", Some(1.5)), "{size:?}");
-            assert_eq!(stage.player.marked_part(), "0:00~0:01");
-            let menu = menu_of(&mut stage);
-            let own = [command::GO_TIME, command::MARK_START, command::MARK_END, command::CONVERT, command::CLEAR_TRIM, command::SETTINGS];
-            assert!(own.iter().all(|id| menu.has(*id)), "{size:?}");
-            assert_eq!([command::FRAME_BACK, command::FRAME_NEXT].map(|id| menu.has(id)), [!is_song; 2]);
-            // Nothing is lost in a low window.
-            let is_low = size.1 < Deck::LOW;
-            assert_eq!((menu.has(command::MORE), stage.player.spare.is_empty()), (is_low, !is_low), "{size:?}");
-            for id in [command::HELP, command::ELSEWHERE, command::REVEAL, command::FACTS, command::OPEN, command::SUBTITLES] {
-                assert!(menu.has(id) != stage.player.spare.iter().any(|item| item.id == id), "{size:?} {id}");
+            for style in [&crate::style::UiStyle::DEFAULT, &crate::style::UiStyle::CLASSIC] {
+                let mut stage = Stage::sized(size, Films::around(&path).unwrap().0, 0, &quiet(), no_tools());
+                stage.state.style = style;
+                stage.until(|p| is_playing(p) && p.playback.is_studied() && !p.captions.choices().is_empty());
+                stage.press(VK_SPACE);
+                let is_song = stage.player.is_song();
+                // All that there can ever be.
+                stage.player.trim_start = Some(1.0);
+                stage.player.captions.delay = 0.5;
+                let menu = menu_of(&mut stage);
+                let rows = menu.rows();
+                let expected = match is_song {
+                    false => vec![command::GO, command::CAPTIONS, command::CAPTURE, command::EDIT_TOOLS, command::CONVERT, command::OPEN_WITH, command::VIEW, command::FACTS, command::SETTINGS],
+                    true => vec![command::GO, command::CAPTIONS, command::EDIT_TOOLS, command::CONVERT, command::OPEN_WITH, command::FACTS, command::SETTINGS],
+                };
+                // With another audio track, there is one more.
+                assert!(rows == expected && rows.len() < 10, "{size:?} {rows:?}");
+                assert_eq!(menu.rows_of(command::OPEN_WITH), [command::HELP, command::ELSEWHERE, command::REVEAL]);
+                let captions = [command::SUBTITLES, command::TRACK, command::LATER, command::SOONER, command::IN_TIME, command::SUBTITLE_BOX, command::OPEN];
+                assert_eq!(menu.rows_of(command::CAPTIONS), captions);
+                assert_eq!(menu.rows_of(command::GO)[..3], [command::GO_TIME, command::FRAME_BACK, command::FRAME_NEXT]);
+                assert_eq!(menu.rows_of(command::GO).contains(&(command::CHAPTER + 2)), !is_song);
+                if !is_song {
+                    assert_eq!(menu.rows_of(command::CAPTURE), [command::KEEP]);
+                    assert_eq!(menu.rows_of(command::VIEW), [command::REPEAT, command::NEAR, command::PIN]);
+                }
+                // These are among the tools for cutting, and the last one only belongs to a pin.
+                assert!(![command::MARK_START, command::MARK_END, command::CLEAR_TRIM, command::AROUND_CHAPTER].iter().any(|id| menu.has(*id)));
+
+                // With the keyboard, from the top: to the last item, and to one of the next step.
+                let choose = |stage: &mut Stage, keys: &[VIRTUAL_KEY]| {
+                    (stage.state.input.mouse, stage.state.input.right) = ((60.0, 80.0), true);
+                    stage.frame();
+                    keys.iter().for_each(|key| stage.press(*key));
+                };
+                choose(&mut stage, &[VK_UP, VK_RETURN]);
+                assert_eq!(stage.left.take(), Some(Leave::Settings), "{size:?}");
+                choose(&mut stage, &[VK_DOWN, VK_DOWN, VK_RIGHT, VK_UP, VK_UP, VK_RETURN]);
+                assert!(stage.player.config.subtitle_background && stage.player.menu.is_none());
+                choose(&mut stage, &[VK_DOWN, VK_RIGHT, VK_LEFT, VK_ESCAPE]);
+                assert!(stage.player.menu.is_none() && stage.left.is_none());
+
+                // All of the question for a time lies inside the window as well.
+                stage.player.playback.seek(1.5);
+                choose(&mut stage, &[VK_DOWN, VK_RIGHT, VK_RETURN]);
+                assert!(stage.player.jump.is_some());
+                (0..30).for_each(|_| stage.frame());
+                let wide = 350.0_f32.min(size.0 - 24.0);
+                let (right, top) = ((size.0 + wide) / 2.0, (size.1 - 114.0) / 2.0);
+                assert!(top >= 12.0);
+                stage.write("1");
+                stage.click(right - 40.0, top + 12.0 + 28.0 + 17.0);
+                assert!(stage.player.jump.is_none() && stage.time() == 1.5, "{size:?}");
             }
-            if is_low {
-                send(&mut stage, command::MORE);
-                assert!(stage.player.menu.as_ref().unwrap().has(command::OPEN));
-                stage.frame();
-                stage.press(VK_ESCAPE);
-            }
-            choose(&mut stage, first + 3);
-            assert!(!stage.player.is_marked(), "{size:?}");
-            // The last item lies inside the window, so it can be clicked.
-            open(&mut stage);
-            stage.press(VK_UP);
-            stage.press(VK_RETURN);
-            assert_eq!(stage.left.take(), Some(Leave::Settings), "{size:?}");
-            // So does all of the question for a time.
-            choose(&mut stage, 1);
-            assert!(stage.player.jump.is_some());
-            (0..30).for_each(|_| stage.frame());
-            let wide = 350.0_f32.min(size.0 - 24.0);
-            let (right, top) = ((size.0 + wide) / 2.0, (size.1 - 114.0) / 2.0);
-            assert!(top >= 12.0);
-            stage.write("1");
-            stage.click(right - 40.0, top + 12.0 + 28.0 + 17.0);
-            assert!(stage.player.jump.is_none() && stage.time() == 1.5, "{size:?}");
         }
         // What is still packed has the same.
+        dir.write("모음/1.mp4", TINY);
         let mut stage = Stage::new(packed(&dir, "모음"), 0, &quiet(), no_tools());
         stage.until(is_playing);
         let menu = menu_of(&mut stage);
-        assert_eq!([command::GO_TIME, command::CONVERT, command::MARK_START, command::MARK_END].map(|id| menu.has(id)), [true; 4]);
+        assert_eq!([command::GO_TIME, command::CONVERT, command::EDIT_TOOLS].map(|id| menu.has(id)), [true; 3]);
         drop(stage);
+        end();
+    }
+
+    /// A menu would close after every click.
+    #[test]
+    fn a_part_can_be_marked_with_the_mouse() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("edit-tools");
+        let mut all = vec![(dir.write("모음/1.mp4", TINY), (700.0, 500.0))];
+        if media::has_speakers() {
+            let song = dir.write("노래/노래.wav", tone(3));
+            all.extend([(480.0, 202.0), (400.0, 400.0)].map(|size| (song.clone(), size)));
+        }
+        let launched = Arc::<Mutex<Vec<ConvertLaunch>>>::default();
+        for (path, size) in all {
+            let own = launched.clone();
+            let tools = Tools { convert: Arc::new(move |launch, _| own.lock().unwrap().push(launch)), ..no_tools() };
+            let mut stage = Stage::sized(size, Films::around(&path).unwrap().0, 0, &quiet(), tools);
+            stage.until(is_playing);
+            stage.press(VK_SPACE);
+            let is_song = stage.player.is_song();
+            send(&mut stage, command::EDIT_TOOLS);
+            (0..30).for_each(|_| stage.frame());
+            let click = |stage: &mut Stage, command: u32| {
+                let (x, y) = tool_at(stage, size, command);
+                stage.click(x, y);
+                assert!(stage.player.edits && stage.player.menu.is_none() && stage.state.set_fullscreen.is_none());
+            };
+            stage.player.playback.seek(0.5);
+            click(&mut stage, command::MARK_START);
+            assert_eq!((stage.toast(), stage.player.trim_start), ("시작 0:00.5", Some(0.5)), "{size:?}");
+            // One click after the other, each of which counts.
+            for _ in 0..3 {
+                click(&mut stage, command::FRAME_NEXT);
+            }
+            let forward = stage.time();
+            assert!((forward - 0.8).abs() < 0.02, "{size:?} {forward}");
+            click(&mut stage, command::FRAME_BACK);
+            assert!((stage.time() - 0.7).abs() < 0.02, "{size:?} {}", stage.time());
+            stage.player.playback.seek(1.5);
+            click(&mut stage, command::MARK_END);
+            assert_eq!((stage.toast(), stage.player.trim_end), ("끝 0:01.5", Some(1.5)), "{size:?}");
+            click(&mut stage, command::CONVERT);
+            for action in std::mem::take(&mut stage.state.later) {
+                action(Default::default());
+            }
+            let launch = launched.lock().unwrap().pop().unwrap();
+            assert_eq!((launch.is_music, launch.start, launch.end), (is_song, Some(0.5), Some(1.5)));
+            click(&mut stage, command::CLEAR_TRIM);
+            assert!(!stage.player.is_marked());
+            // Nothing is left to clear, and a click there does not reach what lies below.
+            let said = stage.toast().to_string();
+            click(&mut stage, command::CLEAR_TRIM);
+            assert_eq!(stage.toast(), said);
+            assert_eq!(stage.player.edit_entries().iter().flatten().any(|tool| tool.command == command::CROP), !is_song);
+            if !is_song {
+                click(&mut stage, command::CROP);
+                assert!(stage.toast().starts_with("화면 자르기"));
+            }
+            assert!(stage.player.playback.is_paused());
+        }
+        end();
+    }
+
+    /// Whoever cuts a film must not have to look for the tools again and again.
+    #[test]
+    fn the_tools_for_cutting_stay_while_others_go_away() {
+        if !ready() {
+            return;
+        }
+        let dir = Folder::new("edit-near");
+        let film = dir.write("1.mp4", TINY);
+        dir.write("2.mp4", TINY);
+        for (when, style) in [(Controls::Near, &crate::style::UiStyle::DEFAULT), (Controls::Near, &crate::style::UiStyle::CLASSIC), (Controls::Moving, &crate::style::UiStyle::CLASSIC), (Controls::Always, &crate::style::UiStyle::DEFAULT)] {
+            let config = Config { video_controls: when, controls_time: 1, ..quiet() };
+            let mut stage = Stage::new(Films::around(&film).unwrap().0, 0, &config, no_tools());
+            stage.state.style = style;
+            stage.until(is_playing);
+            stage.press(VK_SPACE);
+            // Far away from either edge, and for longer than the tools stay.
+            stage.state.input.mouse = (350.0, 200.0);
+            let rest = |stage: &mut Stage| {
+                let until = Instant::now() + Duration::from_millis(1100);
+                while Instant::now() < until {
+                    stage.frame();
+                }
+            };
+            rest(&mut stage);
+            let is_always = when == Controls::Always;
+            assert_eq!((stage.player.watch.out.head, stage.player.watch.out.foot), (is_always, is_always), "{when:?}");
+            let high = {
+                let ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+                stage.player.film_area(&ui).h
+            };
+            send(&mut stage, command::EDIT_TOOLS);
+            rest(&mut stage);
+            assert_eq!((stage.player.watch.out.head, stage.player.watch.out.foot), (is_always, true), "{when:?}");
+            // They still do something there, and the line that shows the marks is there as well.
+            let (x, y) = tool_at(&stage, (700.0, 500.0), command::MARK_START);
+            stage.player.playback.seek(1.0);
+            stage.click(x, y);
+            assert!(stage.player.trim_start == Some(1.0) && stage.player.bar.is_some(), "{when:?}");
+            // They do not cover a film that always makes room for them.
+            let ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
+            assert_eq!(high - stage.player.film_area(&ui).h, if is_always { EDIT } else { 0.0 });
+            // The next film has them too, until nobody wants them any more.
+            stage.state.input.mouse = (350.0, 200.0);
+            stage.press(VK_NEXT);
+            stage.until(is_playing);
+            rest(&mut stage);
+            assert!(stage.player.edits && stage.player.watch.out.foot);
+            send(&mut stage, command::EDIT_TOOLS);
+            rest(&mut stage);
+            assert_eq!(stage.player.watch.out.foot, is_always, "{when:?}");
+        }
+        end();
+    }
+
+    /// The window of a song grows for them, and goes without as long as it is too low.
+    #[test]
+    fn the_window_of_a_song_makes_room_for_the_tools_for_cutting() {
+        if !ready() || !media::has_speakers() {
+            return;
+        }
+        let dir = Folder::new("edit-song");
+        let song = dir.write("노래.wav", tone(3));
+        let view = |size: (f32, f32)| Rect::new(0.0, 0.0, size.0, size.1);
+        for (size, has_room) in [((480.0, 156.0), false), ((480.0, 202.0), true), ((380.0, 202.0), true)] {
+            let mut stage = Stage::sized(size, Films::around(&song).unwrap().0, 0, &quiet(), no_tools());
+            stage.until(is_playing);
+            assert_eq!((stage.state.stretch, stage.player.edit_height(view(size))), (None, 0.0));
+            send(&mut stage, command::EDIT_TOOLS);
+            stage.frame();
+            assert_eq!(stage.state.stretch, Some((480.0, 202.0)));
+            assert_eq!(stage.player.edit_height(view(size)) > 0.0, has_room, "{size:?}");
+            // Its name and the time still have their two lines.
+            let (head, foot) = stage.player.edges(view(size));
+            assert!(size.1 - head - foot >= Deck::LINES.0 + Deck::LINES.1, "{size:?}");
+            send(&mut stage, command::EDIT_TOOLS);
+            stage.frame();
+            assert_eq!(stage.state.stretch, None);
+        }
         end();
     }
 
@@ -3979,7 +4255,7 @@ mod tests {
             let mut stage = Stage::new(films, 0, &quiet(), tools.clone());
             stage.until(is_playing);
             let menu = menu_of(&mut stage);
-            assert_eq!([command::CONVERT, command::MARK_START, command::MARK_END, command::CLEAR_TRIM].map(|id| menu.has(id)), [true, true, true, false]);
+            assert_eq!([command::CONVERT, command::EDIT_TOOLS].map(|id| menu.has(id)), [true; 2]);
             assert!(stage.player.can_convert());
             send(&mut stage, command::CONVERT);
             assert!(stage.player.playback.is_paused());
@@ -3999,7 +4275,7 @@ mod tests {
             }
             mark_at(&mut stage, 0.5, VK_OEM_4);
             mark_at(&mut stage, 1.5, VK_OEM_6);
-            assert!(menu_of(&mut stage).has(command::CLEAR_TRIM));
+            assert!(stage.player.edit_entries().iter().flatten().any(|tool| tool.command == command::CLEAR_TRIM && tool.is_enabled));
             // It does not go on because of that if it stands still already.
             send(&mut stage, command::CONVERT);
             assert!(stage.player.playback.is_paused());
@@ -4130,11 +4406,10 @@ mod tests {
                 (stage.player.trim_start, stage.player.trim_end) = (start, end);
                 stage.frame();
             }
-            // All of a menu can be seen in a low window as well. What has no room there has a key.
+            // All of a menu is there in a low window as well.
             stage.until(|p| !p.is_song() || !p.captions.choices().is_empty());
             let menu = menu_of(&mut stage);
-            assert!([command::CONVERT, command::CLEAR_TRIM, command::SETTINGS].iter().all(|id| menu.has(*id)));
-            assert_eq!([command::SUBTITLES, command::FACTS].map(|id| menu.has(id)), [size.1 >= Deck::LOW; 2], "{size:?}");
+            assert!([command::CONVERT, command::SUBTITLES, command::FACTS, command::SETTINGS].iter().all(|id| menu.has(*id)), "{size:?}");
         }
         end();
     }
@@ -4220,7 +4495,7 @@ mod tests {
                 (stage.state.input.mouse, stage.state.input.right) = (at, true);
                 stage.frame();
                 let menu = stage.player.menu.take().unwrap();
-                assert!(menu.has(command::GO_TIME) && !menu.has(command::CHAPTER), "{at:?}");
+                assert!(menu.has(command::GO_TIME) && !menu.has(command::AROUND_CHAPTER) && !menu.rows().contains(&command::CHAPTER), "{at:?}");
             }
             drop(stage);
         }
@@ -4253,14 +4528,15 @@ mod tests {
         assert_eq!(stage.player.title(), "1.mp4");
 
         let menu = menu_of(&mut stage);
-        assert!(menu.has(command::CHAPTERS) && menu.has(command::AROUND_CHAPTER));
-        send(&mut stage, command::CHAPTERS);
-        assert!(stage.player.menu.take().unwrap().has(command::CHAPTER + 2));
+        let chapters = [command::CHAPTER_BACK, command::CHAPTER_NEXT, command::CHAPTER, command::CHAPTER + 1, command::CHAPTER + 2];
+        assert_eq!(menu.rows_of(command::GO)[3..], chapters);
+        // What lies around one of them is only chosen at its pin.
+        assert!(!menu.has(command::AROUND_CHAPTER) && stage.player.meant.is_none());
         send(&mut stage, command::CHAPTER + 1);
         assert_eq!(stage.time(), 1.5);
         // The film is shorter than that. What was marked before does not matter.
         stage.player.trim_start = Some(1.0);
-        drop(menu_of(&mut stage));
+        chapter_menu(&mut stage, 1);
         send(&mut stage, command::AROUND_CHAPTER);
         let whole = stage.player.playback.duration();
         assert_eq!(marked(&stage), (Some("구간 0:00~0:03 · 하이라이트 2"), Some(0.0), whole));
@@ -4272,7 +4548,7 @@ mod tests {
         assert!(stage.player.title() == "2.mp4" && stage.player.meant.is_none() && stage.player.listed_chapters.is_empty());
         stage.until(|p| is_playing(p) && p.playback.is_studied());
         let menu = menu_of(&mut stage);
-        assert!(!menu.has(command::CHAPTERS) && !menu.has(command::AROUND_CHAPTER));
+        assert_eq!(menu.rows_of(command::GO), [command::GO_TIME, command::FRAME_BACK, command::FRAME_NEXT]);
         stage.press_ctrl(VK_NEXT);
         assert_eq!((stage.toast(), stage.player.title().as_str()), ("챕터가 없습니다", "2.mp4"));
         send(&mut stage, command::AROUND_CHAPTER);
@@ -4284,10 +4560,7 @@ mod tests {
         let film = dir.write("많음/1.mp4", crate::filminfo::tests::with_chapters(&many.iter().map(|(start, title)| (*start, title.as_str())).collect::<Vec<_>>()));
         let mut stage = with_chapters(&film, (700.0, 500.0), &quiet());
         for (at, own, other) in [(0, 0, 100), (120, 120, 0), (249, 249, 120)] {
-            let canvas = &stage.canvas;
-            let ui = Ui::begin(canvas, DARK, &mut stage.state);
-            stage.player.open_chapters(&ui, Rect::new(10.0, 10.0, 0.0, 0.0), Some(at));
-            let menu = stage.player.menu.take().unwrap();
+            let menu = chapter_menu(&mut stage, at);
             assert!(menu.has(command::CHAPTER + own) && !menu.has(command::CHAPTER + other), "{at}");
         }
         drop(stage);
@@ -4314,14 +4587,13 @@ mod tests {
             stage.click(x, y);
             assert_eq!(stage.time(), 1.5, "{size:?}");
             let menu = menu_of(&mut stage);
-            let is_low = size.1 < Deck::LOW;
-            for id in [command::CHAPTERS, command::AROUND_CHAPTER] {
-                assert!(menu.has(id) != is_low && stage.player.spare.iter().any(|item| item.id == id) == is_low, "{size:?} {id}");
-            }
-            send(&mut stage, command::CHAPTERS);
-            (0..3).for_each(|_| stage.frame());
-            stage.press(VK_ESCAPE);
-            send(&mut stage, command::AROUND_CHAPTER);
+            assert!(menu.rows_of(command::GO).contains(&(command::CHAPTER + 2)) && !menu.has(command::AROUND_CHAPTER), "{size:?}");
+            // Its pin has the same menu as that of a film, all of which can be reached there.
+            (stage.state.input.mouse, stage.state.input.right) = ((x, y), true);
+            stage.frame();
+            assert!(stage.player.menu.as_ref().unwrap().has(command::AROUND_CHAPTER));
+            stage.press(VK_DOWN);
+            stage.press(VK_RETURN);
             assert_eq!(stage.player.trim_start, Some(0.0));
         }
         end();
@@ -4458,8 +4730,8 @@ mod tests {
             let mut ui = Ui::begin(&stage.canvas, DARK, &mut stage.state);
             stage.player.command(&mut ui, command);
         };
-        send(&mut stage, command::SOUNDS);
-        assert!(stage.player.menu.take().is_some());
+        let menu = menu_of(&mut stage);
+        assert!(menu.rows().len() == 10 && menu.rows_of(command::SOUNDS) == [command::SOUND, command::SOUND + 1]);
         send(&mut stage, command::SOUND + 1);
         assert_eq!((stage.player.playback.sound(), said(&stage).as_deref()), (Some(1), Some("오디오 · 트랙 2 · 영어 (AAC 모노)")));
         assert!(!stage.player.playback.is_helped() && stage.player.speed == 1.0);
