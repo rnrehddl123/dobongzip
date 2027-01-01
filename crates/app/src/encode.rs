@@ -26,7 +26,7 @@ use crate::ffmpeg::{self, Input, Inquiry, Worker, FILMS};
 use crate::filminfo::{self, Kind, Movie, Track};
 #[cfg(test)]
 use crate::gfx::Pixels;
-use crate::gifjoin::join_gifs;
+use crate::gifjoin::{copy, join_gifs, proceed, BLOCK};
 use crate::imageinfo::Found;
 use crate::loopback::Server;
 use crate::session::{Session, WindowSession};
@@ -655,6 +655,8 @@ pub struct ProbeInfo {
     /// It is certain that all pictures are there for the same time. Otherwise there may be far more of them in some places than
     /// [`ProbeInfo::rate`] says.
     is_steady: bool,
+    /// The file also says for each single picture how long it is there, and none of them stays longer than the others.
+    has_no_holds: bool,
     /// For every color of a pixel.
     pub bits: Option<u32>,
     /// "4:2:0"
@@ -998,8 +1000,9 @@ impl Original {
             let floats = if tells_enough(&movie) { Vec::new() } else { self.ask(&mut movie, find, stop) };
             let info = ProbeInfo::of(&movie, &self.name);
             // There is only one number for all pictures of an AVI file. That of a Matroska file may be nothing but the average.
-            let is_steady = movie.format == "AVI" || has_steady_pictures(source).unwrap_or(false);
-            ProbeInfo { is_float: floats.get(info.audio_at) == Some(&true), is_steady, ..info }
+            // But in an AVI file, some of them may be left out, and then the one before stays for longer.
+            let has_no_holds = has_steady_pictures(source).unwrap_or(false);
+            ProbeInfo { is_float: floats.get(info.audio_at) == Some(&true), is_steady: movie.format == "AVI" || has_no_holds, has_no_holds, ..info }
         };
         (info.bytes, info.is_wav) = (self.bytes, is_wave(&start));
         // It says so itself, and ffmpeg does not say everything.
@@ -1662,8 +1665,8 @@ impl<'a> Plan<'a> {
         let fps = self.options.gif_fps.clamp(1, 50);
         let rate = info.rate.filter(|rate| *rate > 0.0)?;
         let is_thinned = self.fewer_pictures(Some(fps)).is_some();
-        // The last picture of a piece does not say how long it is there.
-        if !is_thinned && !info.is_steady {
+        // Whoever begins while a picture is held does not get to see it, and the filter would fill the gap with the one that only comes after it.
+        if !info.has_no_holds {
             return None;
         }
         let pace = if is_thinned { fps as f64 } else { rate };
@@ -2015,43 +2018,64 @@ fn is_different() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-/// The same as [`join_gifs`] for WebP files with moving pictures, in which each picture is complete.
-fn join_webps(paths: &[PathBuf], target: &mut File) -> io::Result<usize> {
-    let (mut head, mut count, mut size) = (Vec::new(), 0, 4u64);
+/// What a WebP file says about its size does not get larger than that, and nobody reads one that says so.
+const MOST_OF_WEBP: u32 = u32::MAX - 9;
+
+/// The same as [`join_gifs`] for WebP files with moving pictures, in which each picture is complete. Nothing is written that would make it say
+/// that it has more than `most` bytes.
+fn join_webps(paths: &[PathBuf], target: &mut (impl Write + Seek), most: u32, control: &Control) -> io::Result<usize> {
+    proceed(control)?;
+    let (mut head, mut count, mut size) = (Vec::new(), 0, 4u32);
+    let mut grow = |more: u64| {
+        size = u32::try_from(size as u64 + more).ok().filter(|size| *size <= most).ok_or_else(is_different)?;
+        io::Result::Ok(size)
+    };
     target.write_all(b"RIFF\0\0\0\0WEBP")?;
-    for path in paths {
-        let file = std::fs::read(path)?;
-        if !file.starts_with(b"RIFF") || file.get(8..12) != Some(b"WEBP") {
+    for (at, path) in paths.iter().enumerate() {
+        let file = File::open(path)?;
+        let (mut left, mut file) = (file.metadata()?.len(), BufReader::with_capacity(BLOCK, file));
+        let mut start = [0; 12];
+        file.read_exact(&mut start)?;
+        if !start.starts_with(b"RIFF") || !start.ends_with(b"WEBP") {
             return Err(is_different());
         }
-        let (mut own, mut pictures, mut at) = (Vec::new(), Vec::new(), 12);
-        while let Some((name, length)) = file.get(at..at + 8).map(|start| start.split_at(4)) {
-            let length = length.try_into().map_or(0, u32::from_le_bytes) as usize;
-            let chunk = file.get(at..at + 8 + length.next_multiple_of(2)).ok_or_else(is_different)?;
-            match name {
-                b"VP8X" | b"ANIM" => own.extend_from_slice(chunk),
+        left -= start.len() as u64;
+        let (mut own, mut has_pictures) = (Vec::new(), false);
+        while left >= 8 {
+            proceed(control)?;
+            let mut start = [0; 8];
+            file.read_exact(&mut start)?;
+            let [a, b, c, d, length @ ..] = start;
+            let length = 8 + (u32::from_le_bytes(length) as u64).next_multiple_of(2);
+            left = left.checked_sub(length).ok_or_else(is_different)?;
+            file.seek_relative(-8)?;
+            match &[a, b, c, d] {
+                b"VP8X" | b"ANIM" if !has_pictures && length <= BLOCK as u64 => _ = (&mut file).take(length).read_to_end(&mut own)?,
                 b"ANMF" => {
+                    // By now everything is known that has to be the same in all of them.
+                    if !std::mem::replace(&mut has_pictures, true) {
+                        if at == 0 {
+                            grow(own.len() as u64)?;
+                            target.write_all(&own)?;
+                            head = std::mem::take(&mut own);
+                        } else if head != own {
+                            return Err(is_different());
+                        }
+                    }
+                    grow(length)?;
+                    copy(&mut file, length, target, control)?;
                     count += 1;
-                    pictures.push(chunk);
                 }
                 _ => return Err(is_different()),
             }
-            at += chunk.len();
         }
-        if head.is_empty() {
-            target.write_all(&own)?;
-            size += own.len() as u64;
-            head = own;
-        } else if head != own {
+        if !has_pictures {
             return Err(is_different());
         }
-        for chunk in pictures {
-            target.write_all(chunk)?;
-            size += chunk.len() as u64;
-        }
     }
+    let size = grow(0)?;
     target.seek(io::SeekFrom::Start(4))?;
-    target.write_all(&u32::try_from(size).map_err(|_| is_different())?.to_le_bytes())?;
+    target.write_all(&size.to_le_bytes())?;
     Ok(count)
 }
 
@@ -2352,7 +2376,11 @@ impl Work<'_> {
             match self.in_pieces(way, &pieces, &palette, clock, on_progress) {
                 Err(Trouble::Failed(e)) if self.is_hopeless(&e) => return Err(e.into()),
                 // Whatever is wrong with that, a single ffmpeg may still be able to do it.
-                Err(_) => self.partial.clear(),
+                Err(_) => {
+                    #[cfg(test)]
+                    tests::GAVE_UP.set(true);
+                    self.partial.clear();
+                }
                 Ok(()) => return Ok(()),
             }
         }
@@ -2420,9 +2448,10 @@ impl Work<'_> {
         let failed = |e: io::Error| Trouble::Failed(Error::io(tr("새 파일을 쓰지", "write the new file"), &self.partial.path, &e));
         let mut target = File::create(&self.partial.path).map_err(failed)?;
         #[cfg(test)]
-        tests::JOINED.set(pieces.len());
-        let join = if self.plan.options.preset == Preset::Gif { join_gifs } else { join_webps };
-        let count = join(&paths, &mut target).map_err(failed)?;
+        tests::before_join(pieces.len(), self.control);
+        let joined = if self.plan.options.preset == Preset::Gif { join_gifs(&paths, &mut target, self.control) } else { join_webps(&paths, &mut target, MOST_OF_WEBP, self.control) };
+        // Nobody wants a single ffmpeg to begin anew then.
+        let count = joined.map_err(|e| if self.control.is_cancelled() { Trouble::Failed(Error::Cancelled) } else { failed(e) })?;
         // One more or less in each does not matter, because pictures may begin right where it was cut.
         let wanted = pieces.iter().map(|piece| piece.pictures).sum::<Option<usize>>();
         if wanted.is_some_and(|wanted| wanted.abs_diff(count) > pieces.len()) { Err(Trouble::Nothing) } else { Ok(()) }
@@ -2780,11 +2809,22 @@ pub mod tests {
         pub static IN_ONE_GO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Of how many pieces the last one consists.
         pub static JOINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Something was wrong with the pieces, so a single ffmpeg had to do it after all.
+        pub static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Somebody cancels it when all pieces are there, and nothing but joining them is left.
+        static CANCELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub fn before_join(count: usize, control: &Control) {
+        JOINED.set(count);
+        if CANCELS.take() {
+            control.cancel();
+        }
     }
 
     #[test]
     fn long_moving_pictures_are_cut_into_pieces() {
-        let info = ProbeInfo { rate: Some(30.0), is_steady: true, ..ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mkv") };
+        let info = ProbeInfo { rate: Some(30.0), is_steady: true, has_no_holds: true, ..ProbeInfo::of(&film("H.264", 8, "AAC"), "a.mp4") };
         let of = |trim, gif_fps, info: &ProbeInfo, most| Plan::new(&EncodeOptions { trim, gif_fps, ..EncodeOptions::new(Preset::Gif) }, info).unwrap().pieces(Way::default(), most);
         let pieces = of(cut(10.0, 20.0), 15, &info, 4).unwrap();
         // Nothing is missing in between, and nothing is there twice.
@@ -2792,9 +2832,11 @@ pub mod tests {
         assert_eq!(pieces.iter().map(|piece| piece.pictures.unwrap()).collect::<Vec<_>>(), [38, 38, 38, 36]);
         // None of them is left out, so nobody counts them.
         assert!(of(cut(10.0, 20.0), 30, &info, 4).unwrap().iter().all(|piece| piece.pictures.is_none()));
-        // With times that nobody can foresee, only the filter says how long each of them is there.
-        let unsteady = ProbeInfo { is_steady: false, ..info.clone() };
-        assert!(of(cut(10.0, 20.0), 15, &unsteady, 4).is_some() && of(cut(10.0, 20.0), 30, &unsteady, 4).is_none());
+        // A picture may be held right where it would be cut, whether or not some of them are left out. An AVI file is steady and does not say so.
+        for is_steady in [false, true] {
+            let unsure = ProbeInfo { is_steady, has_no_holds: false, ..info.clone() };
+            assert!([15, 30].iter().all(|fps| of(cut(10.0, 20.0), *fps, &unsure, 4).is_none()));
+        }
         assert_eq!((of(cut(0.0, 1.0), 15, &info, 8), of(cut(0.0, 10.0), 15, &info, 1)), (None, None));
         assert!(of(cut(10.0, 20.0), 15, &ProbeInfo { needs_coarse_seek: true, ..info.clone() }, 4).is_none());
 
@@ -2818,7 +2860,7 @@ pub mod tests {
         let Some(tool) = ffmpeg::find(None) else { return };
         let folder = Folder::new("encode-pieces");
         let of = |name: &str, rate: &str| make(&tool, &folder, name, &format!("-f lavfi -i testsrc2=s=320x180:r={rate}:d=6 -c:v libx264 -preset ultrafast -g 50 -pix_fmt yuv420p")).unwrap();
-        let films = [(of("a.mp4", "30"), None, 15, 90), (of("b.mp4", "30000/1001"), cut(1.37, 5.37), 30, 120), (of("c.mkv", "60"), cut(0.5, 5.5), 24, 120)];
+        let films = [(of("a.mp4", "30"), None, 15, 90), (of("b.mp4", "30000/1001"), cut(1.37, 5.37), 30, 120), (of("c.mp4", "60"), cut(0.5, 5.5), 24, 120)];
         for (film, trim, gif_fps, count) in films {
             for (preset, loop_once) in [(Preset::Gif, false), (Preset::Gif, true), (Preset::AnimWebp, false)] {
                 let options = EncodeOptions { trim, gif_fps, loop_once, gif_width: 160, ..EncodeOptions::new(preset) };
@@ -2835,6 +2877,7 @@ pub mod tests {
                 if JOINED.get() == 0 {
                     return;
                 }
+                assert!(!GAVE_UP.get());
                 assert!(seen.is_sorted() && seen.last() == Some(&1.0), "{seen:?}");
                 let (one, all) = (pictures_of(&one, preset), pictures_of(&all, preset));
                 assert!(one.0.len().abs_diff(count) <= 1 && all.0.len().abs_diff(one.0.len()) <= 1 && (one.1 - all.1).abs() < 0.1, "{} {} {} {}", one.0.len(), all.0.len(), one.1, all.1);
@@ -2842,6 +2885,98 @@ pub mod tests {
                 // Here and there it may be the picture next to it.
                 assert!(apart.iter().all(|apart| *apart < 8.0), "{} {preset:?}: {apart:?}", film.display());
             }
+        }
+    }
+
+    /// Every picture is a little brighter than the one before, and one of them is held for two thirds of a second in the middle of it all.
+    #[test]
+    fn what_comes_after_a_held_picture_does_not_come_too_early() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-held");
+        const HELD: &str = "-f lavfi -i nullsrc=s=32x32:r=30:d=4,geq=lum='N+16':cb=128:cr=128,select='not(between(n,55,74))' -fps_mode vfr";
+        let films = [("a.mkv", "-c:v ffv1"), ("b.avi", "-c:v ffv1"), ("c.mp4", "-c:v libx264 -qp 0 -pix_fmt yuv420p")].map(|(name, how)| make(&tool, &folder, name, &format!("{HELD} {how}")).unwrap());
+        // It would be long enough for several pieces.
+        let steady = ProbeInfo { is_steady: true, has_no_holds: true, ..info(&tool, &films[0]) };
+        assert_eq!(Plan::new(&EncodeOptions::new(Preset::Gif), &steady).unwrap().pieces(Way::default(), 4).map(|pieces| pieces.len()), Some(4));
+        for film in &films {
+            for (preset, crop) in [(Preset::Gif, None), (Preset::Gif, Some(part(0.25, 0.25, 0.75, 0.75))), (Preset::AnimWebp, None), (Preset::AnimWebp, Some(part(0.25, 0.25, 0.75, 0.75)))] {
+                let options = EncodeOptions { crop, gif_fps: 15, ..EncodeOptions::new(preset) };
+                // When each of them is there, in hundredths of a second, and how bright it is.
+                let shades = |path: &Path| {
+                    let _thread = crate::decode::ImagingThread::new();
+                    let (decoded, mut time) = (crate::decode::decode(&std::fs::read(path).unwrap(), crate::loader::Detail::Full).unwrap(), 0.0);
+                    let all = decoded.frames.iter().map(|(pixels, seconds)| {
+                        time += seconds;
+                        ((time * 100.0).round() as u32, pixels.data[(pixels.height / 2 * pixels.width + pixels.width / 2) as usize * 4])
+                    });
+                    all.collect::<Vec<_>>()
+                };
+                IN_ONE_GO.set(true);
+                let one = convert(&tool, film, &options);
+                IN_ONE_GO.set(false);
+                let (one, all) = (shades(&one.unwrap().path), shades(&convert(&tool, film, &options).unwrap().path));
+                let what = format!("{} {preset:?} {crop:?}: {one:?} {all:?}", film.display());
+                assert!(one == all, "{what}");
+                // The next scene is much brighter, and begins two and a half seconds after the first picture.
+                let (jump, _) = all.windows(2).map(|pair| (pair[0].0, pair[1].1.saturating_sub(pair[0].1))).max_by_key(|(_, more)| *more).unwrap();
+                assert!(jump.abs_diff(253) <= 3, "{jump} {what}");
+            }
+        }
+    }
+
+    /// Everything until the pictures, and then these. Each has as many bytes as it says, and one more if that number is odd.
+    fn webp(head: &[u8], pictures: &[Vec<u8>]) -> Vec<u8> {
+        let chunk = |name: &[u8], data: &[u8]| [name, &(data.len() as u32).to_le_bytes(), data, &[0][..data.len() % 2]].concat();
+        let all = [chunk(b"VP8X", head), chunk(b"ANIM", &[0; 6]), pictures.iter().flat_map(|picture| chunk(b"ANMF", picture)).collect()].concat();
+        [&b"RIFF"[..], &(all.len() as u32 + 4).to_le_bytes(), b"WEBP", &all].concat()
+    }
+
+    #[test]
+    fn webp_pieces_are_copied_bit_by_bit() {
+        let folder = Folder::new("encode-webp");
+        // Some are much larger than what is copied at a time, and some end right there.
+        let picture = |length: usize| (0..length).map(|at| (at * 7 + at / 251 + length) as u8).collect::<Vec<u8>>();
+        let pictures = [16, 17, 200_001, BLOCK, BLOCK - 8, 30, 400_000].map(picture);
+        let (head, control) = ([2, 0, 0, 0, 9, 0, 0, 9, 0, 0], Control::default());
+        let paths = [folder.write("0", webp(&head, &pictures[..3])), folder.write("1", webp(&head, &pictures[3..5])), folder.write("2", webp(&head, &pictures[5..]))];
+        let whole = webp(&head, &pictures);
+        let join = |paths: &[PathBuf], most: u32| {
+            let mut target = io::Cursor::new(Vec::new());
+            (join_webps(paths, &mut target, most, &control).ok(), target.into_inner())
+        };
+        assert!(join(&paths, MOST_OF_WEBP) == (Some(7), whole.clone()));
+        // It may have exactly as many bytes as that. With one less, the picture that does not fit is not even begun.
+        let size = whole.len() as u32 - 8;
+        assert!(join(&paths, size) == (Some(7), whole.clone()));
+        let (count, written) = join(&paths, size - 1);
+        assert!(count.is_none() && written.len() == whole.len() - 400_008 && written[12..] == whole[12..written.len()]);
+        assert_eq!((join(&paths, 20).0, join(&paths, 20).1.len()), (None, 12));
+
+        // What breaks off, and what is not like the first one.
+        let whole = webp(&head, &pictures[..2]);
+        for (name, file) in [("short", whole[..whole.len() - 1].to_vec()), ("other", webp(&[2, 0, 0, 0, 8, 0, 0, 9, 0, 0], &pictures[..2])), ("empty", webp(&head, &[])), ("still", [&b"RIFF\x0C\0\0\0WEBPVP8 "[..], &[0; 4]].concat()), ("none", Vec::new())] {
+            let path = folder.write(name, file);
+            assert!(join(&[paths[0].clone(), path], MOST_OF_WEBP).0.is_none(), "{name}");
+        }
+        crate::gifjoin::tests::waits_and_ends(&|target, control| join_webps(&paths, target, MOST_OF_WEBP, control));
+    }
+
+    #[test]
+    fn whoever_cancels_while_pieces_are_joined_does_not_wait_for_another_try() {
+        let Some(tool) = ffmpeg::find(None) else { return };
+        let folder = Folder::new("encode-join-stop");
+        let film = make(&tool, &folder, "a.mp4", "-f lavfi -i testsrc2=s=160x120:r=30:d=4 -c:v libx264 -preset ultrafast -pix_fmt yuv420p").unwrap();
+        for preset in [Preset::Gif, Preset::AnimWebp] {
+            JOINED.set(0);
+            GAVE_UP.set(false);
+            CANCELS.set(true);
+            let result = convert(&tool, &film, &EncodeOptions::new(preset));
+            // A computer with very little to spare makes it in one go.
+            if CANCELS.take() {
+                return;
+            }
+            assert!(result == Err(Error::Cancelled) && JOINED.get() > 1 && !GAVE_UP.get(), "{preset:?}: {result:?}");
+            assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1);
         }
     }
 
@@ -2853,11 +2988,11 @@ pub mod tests {
         other[6] = 2;
         let paths = [("a", gif(3)), ("b", gif(2)), ("other", other), ("short", gif(2)[..40].to_vec()), ("text", b"x".to_vec())].map(|(name, data)| folder.write(name, data));
         let target = folder.0.join("new");
-        let join = |files: &[usize]| join_gifs(&files.iter().map(|at| paths[*at].clone()).collect::<Vec<_>>(), &mut File::create(&target).unwrap()).ok();
+        let join = |files: &[usize]| join_gifs(&files.iter().map(|at| paths[*at].clone()).collect::<Vec<_>>(), &mut File::create(&target).unwrap(), &Control::default()).ok();
         assert_eq!(join(&[0, 1]), Some(5));
         assert!(std::fs::read(&target).unwrap() == gif(5));
         assert_eq!([join(&[0, 2]), join(&[0, 3]), join(&[4])], [None; 3]);
-        assert!(join_webps(&paths[..1], &mut File::create(&target).unwrap()).is_err());
+        assert!(join_webps(&paths[..1], &mut File::create(&target).unwrap(), MOST_OF_WEBP, &Control::default()).is_err());
     }
 
     #[test]
@@ -4137,6 +4272,7 @@ pub mod tests {
         let folder = Folder::new("encode-steady");
         let film = |name: &str, how: &str| make(&tool, &folder, name, &format!("-f lavfi -i testsrc2=s=160x120:d=3:r={how} -pix_fmt yuv420p")).unwrap();
         for (name, how, is_steady) in [
+            // Steady films that say how long each picture is there are the only ones that can be made in pieces.
             ("slow.mp4", "10 -c:v libx264", true),
             ("ntsc.mov", "30000/1001 -c:v libx264 -bf 3", true),
             // 33 and 34 milliseconds in turn.
@@ -4145,7 +4281,8 @@ pub mod tests {
             ("pieces.mp4", "30 -c:v libx264 -movflags +frag_keyframe+empty_moov", false),
             ("a.mkv", "30 -c:v libx264", false),
         ] {
-            assert_eq!(info(&tool, &film(name, how)).is_steady, is_steady, "{name}");
+            let about = info(&tool, &film(name, how));
+            assert_eq!((about.is_steady, about.has_no_holds), (is_steady, is_steady && name != "old.avi"), "{name}");
         }
         for (name, max_fps, was_copied) in [("slow.mp4", MaxFps::F24, true), ("rounded.mp4", MaxFps::F30, true), ("rounded.mp4", MaxFps::F24, false), ("a.mkv", MaxFps::Original, true)] {
             let done = convert(&tool, &folder.0.join(name), &EncodeOptions { max_fps, ..EncodeOptions::new(Preset::Mp4Compat) }).unwrap();

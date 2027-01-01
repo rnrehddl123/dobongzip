@@ -688,7 +688,7 @@ impl<'a> Frames<'a> {
         }
         let frame = self.decoder.GetFrame(self.next)?;
         self.next += 1;
-        if self.is_gif { self.next_of_gif(&frame) } else { self.next_of_webp(&frame, room) }.map(Some)
+        if self.is_gif { self.next_of_gif(&frame, room) } else { self.next_of_webp(&frame, room) }.map(Some)
     }
 
     unsafe fn next_of_webp(&self, frame: &IWICBitmapFrameDecode, room: usize) -> Result<(Pixels, f32)> {
@@ -702,7 +702,11 @@ impl<'a> Frames<'a> {
         Ok((scaled(self.wic, frame, 1.0, UPRIGHT)?, seconds))
     }
 
-    unsafe fn next_of_gif(&mut self, frame: &IWICBitmapFrameDecode) -> Result<(Pixels, f32)> {
+    /// A frame may say that it is far larger than the picture. All of it is unpacked before what lies outside is cut off.
+    unsafe fn next_of_gif(&mut self, frame: &IWICBitmapFrameDecode, room: usize) -> Result<(Pixels, f32)> {
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        add_frame(&mut 0, (width as usize).saturating_mul(height as usize).saturating_mul(4), room)?;
         let (width, height) = (self.width, self.height);
         let row = width as usize * 4;
         if self.screen.is_empty() {
@@ -779,6 +783,17 @@ const AHEAD: usize = 3;
 pub struct Reel(Arc<Vec<u8>>);
 
 impl Reel {
+    /// How large the file is, which stays in memory as long as this does.
+    pub fn bytes(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether a thread still unpacks it, or waits until somebody takes what it has unpacked.
+    #[cfg(test)]
+    pub fn is_playing(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     /// Begins with the first frame, and again after the last one. It waits as long as nobody takes them, and ends with the receiver.
     pub fn play(&self) -> Receiver<(Pixels, f32)> {
         let (sender, receiver) = sync_channel(AHEAD);
@@ -805,6 +820,8 @@ unsafe fn play_once(data: &[u8], sender: &Sender<(Pixels, f32)>) -> Option<u32> 
     let Ok(mut frames) = Frames::of(&wic, &decoder) else { return Some(0) };
     // Nobody has looked at the others before, and each of them may say that it is larger.
     let room = frames.width as usize * frames.height as usize * 4;
+    // What comes out of a GIF is never larger than that, only what is cut off before. There is room for as many as wait, see [`animation`].
+    let room = if frames.is_gif { room * (AHEAD + 2) } else { room };
     let mut count = 0;
     while let Ok(Some(frame)) = frames.next(room) {
         sender.send(frame).ok()?;
@@ -924,6 +941,33 @@ pub(crate) mod tests {
 
         // What is damaged goes on as far as it is good, and never turns in circles without showing anything.
         assert_eq!(Reel(Arc::new(b"GIF89a".to_vec())).play().recv().err().map(|_| ()), Some(()));
+    }
+
+    #[test]
+    fn frames_that_are_far_too_large_are_not_even_unpacked() {
+        setup();
+        const FRAME: usize = 4 * 2 * 4;
+        // The second frame of several says that it has so many pixels.
+        let sized = |width: u16, height: u16| {
+            let mut file = long_gif(9);
+            let second = GIF.len() - 1 - 15;
+            assert_eq!(file[second], 0x2C);
+            file[second + 5..second + 7].copy_from_slice(&width.to_le_bytes());
+            file[second + 7..second + 9].copy_from_slice(&height.to_le_bytes());
+            file
+        };
+        let large = sized(3000, 2000);
+        // With room for it, it is cut off as ever.
+        let whole = decode_animation(&large, 3000 * 2000 * 4 + FRAME * 9).unwrap();
+        assert!(whole.frames.len() == 9 && whole.frames.iter().all(|(pixels, _)| pixels.data.len() == FRAME));
+        assert!(decode_animation(&large, 3000 * 2000 * 4).is_none());
+        // While it is shown, only what comes before that can be seen, again and again. A little too large does no harm.
+        for (file, count) in [(large, 1), (sized(8, 4), 9)] {
+            let coming = decode_animation(&file, FRAME * 8).unwrap().reel.unwrap().play();
+            let seen: Vec<_> = (0..count * 2).map(|_| coming.recv().unwrap()).collect();
+            assert!(seen[..count].iter().zip(&seen[count..]).all(|(a, b)| a.0.data == b.0.data && a.1 == b.1));
+            assert!(seen[..count].iter().zip(&whole.frames).all(|(a, b)| a.1 == b.1) && seen[0].0.data == whole.frames[0].0.data);
+        }
     }
 
     #[test]

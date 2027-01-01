@@ -202,7 +202,10 @@ pub struct Picture {
     frames: Vec<Frame>,
     /// Shows the rest of an animation that is too large, of which `frames` only has the first.
     show: Option<RefCell<Show>>,
+    /// All that it takes up as long as it stands still.
     bytes: usize,
+    /// So many of these are no pixels, but the file that `show` unpacks.
+    packed: usize,
     used: u64,
     /// The number of the look that it has, see [`Loader::improve`].
     look: u32,
@@ -284,7 +287,7 @@ impl Show {
 }
 
 fn bytes_of(decoded: &Decoded) -> usize {
-    decoded.frames.iter().map(|(p, _)| p.data.len()).sum()
+    decoded.frames.iter().map(|(p, _)| p.data.len()).sum::<usize>() + decoded.reel.as_ref().map_or(0, Reel::bytes)
 }
 
 impl Picture {
@@ -293,16 +296,23 @@ impl Picture {
         for (pixels, seconds) in &decoded.frames {
             frames.push(Frame::upload(c, pixels, *seconds)?);
         }
-        let bytes = bytes_of(decoded);
+        let (bytes, packed) = (bytes_of(decoded), decoded.reel.as_ref().map_or(0, Reel::bytes));
         let reduced = decoded.frames.first().is_some_and(|(p, _)| p.width < decoded.width || p.height < decoded.height);
         let Decoded { width, height, content, is_ink, is_short, is_drawing, .. } = *decoded;
         let show = decoded.reel.clone().map(|reel| RefCell::new(Show::new(reel)));
-        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, is_drawing, is_short, frames, show, bytes, used: 0, look: 0 })
+        Some(Picture { width, height, reduced, content, is_ink, is_stopped: false, is_drawing, is_short, frames, show, bytes, packed, used: 0, look: 0 })
     }
 
     /// How many there really are, whatever was asked for.
     fn pixels(&self) -> usize {
-        self.bytes / 4 / self.frames.len().max(1)
+        (self.bytes - self.packed) / 4 / self.frames.len().max(1)
+    }
+
+    /// Only the first frame stays. The thread that makes the others ends, and with it goes everything that it has made so far.
+    fn stop(&self) {
+        if let Some(mut show) = self.show.as_ref().map(RefCell::borrow_mut).filter(|show| show.coming.is_some()) {
+            *show = Show::new(show.reel.clone());
+        }
     }
 
     /// Frame to show after some time, and how long it stays.
@@ -464,6 +474,8 @@ pub struct Loader {
     details: HashMap<u32, Vec<Detail>>,
     /// How large still pictures have turned out to be, also those that are gone.
     sizes: HashMap<Key, usize>,
+    /// Those with a [`Show`], of which there are only a few.
+    reels: Vec<Key>,
     /// Some of them may be smaller than they should be.
     has_short: bool,
     bytes: usize,
@@ -507,6 +519,7 @@ impl Loader {
             pictures: HashMap::new(),
             details: HashMap::new(),
             sizes: HashMap::new(),
+            reels: Vec::new(),
             has_short: false,
             bytes: 0,
             budget,
@@ -539,7 +552,10 @@ impl Loader {
             self.has_short |= picture.is_short;
             // What moves would be much smaller if it did not.
             if picture.frames.len() == 1 {
-                self.sizes.insert(key, picture.bytes);
+                self.sizes.insert(key, picture.bytes - picture.packed);
+            }
+            if picture.show.is_some() {
+                self.reels.push(key);
             }
         }
         self.details.entry(key.0).or_default().push(key.1);
@@ -549,6 +565,7 @@ impl Loader {
     fn take(&mut self, key: &Key) -> Option<Option<Picture>> {
         let picture = self.pictures.remove(key)?;
         self.bytes -= picture.as_ref().map_or(0, |p| p.bytes);
+        self.reels.retain(|reel| reel != key);
         if let Some(details) = self.details.get_mut(&key.0) {
             details.retain(|detail| *detail != key.1);
             if details.is_empty() {
@@ -556,6 +573,12 @@ impl Loader {
             }
         }
         Some(picture)
+    }
+
+    /// Those animations stand still from now on, and begin anew for whoever comes back to them.
+    fn stop(&self, is_over: impl Fn(&Key, &Picture) -> bool) {
+        let shown = self.reels.iter().filter_map(|key| Some((key, self.pictures.get(key)?.as_ref()?)));
+        shown.filter(|(key, picture)| is_over(key, picture)).for_each(|(_, picture)| picture.stop());
     }
 
     /// Lets go of everything that `keep` does not want.
@@ -575,6 +598,8 @@ impl Loader {
     /// Takes over finished pictures. Call once per frame before anything is drawn, if possible after [`Loader::want`].
     pub fn update(&mut self, c: &Canvas) {
         self.frame += 1;
+        // Also if the same picture is there in another size by now.
+        self.stop(|_, picture| picture.used + 2 <= self.frame);
         let mut has_changed = false;
         if std::mem::replace(&mut self.helpers, stills::helpers()) != self.helpers {
             self.forget_broken();
@@ -721,6 +746,7 @@ impl Loader {
     /// Nobody can see any of it for a while. Goes on with the next [`Loader::want`].
     pub fn pause(&mut self, budget: usize) {
         self.want(std::iter::empty());
+        self.stop(|_, _| true);
         let results = {
             let mut shelf = lock(&self.shared.shelf);
             let results = std::mem::take(&mut shelf.results);
@@ -827,6 +853,8 @@ impl Loader {
     fn wish(&self, urgent: Vec<Key>, ahead: Vec<Key>, moving: Option<Vec<u32>>) {
         let mut wish = self.wish.borrow_mut();
         if (&wish.urgent, &wish.ahead, &wish.moving) != (&urgent, &ahead, &moving) {
+            // There may not be another frame for a long time, so they end right here.
+            self.stop(|key, _| moving.as_ref().is_some_and(|moving| !moving.contains(&key.0)));
             *wish = Wish { urgent, ahead, moving, refused: HashSet::new() };
         }
         drop(wish);
@@ -1054,6 +1082,8 @@ mod tests {
         let listed: usize = loader.details.values().map(Vec::len).sum();
         assert_eq!((loader.bytes, listed), (there, loader.pictures.len()));
         assert!(loader.pictures.keys().all(|(id, detail)| loader.details[id].contains(detail)));
+        let reels: HashSet<Key> = loader.pictures.iter().filter(|(_, p)| p.as_ref().is_some_and(|p| p.show.is_some())).map(|(key, _)| *key).collect();
+        assert!(reels.len() == loader.reels.len() && loader.reels.iter().all(|key| reels.contains(key)));
     }
 
     const SMALL: usize = 100 * 100 * 4;
@@ -1129,7 +1159,9 @@ mod tests {
         let file = crate::decode::tests::long_gif(9);
         let picture = |most| Picture::upload(&c, &crate::decode::tests::decode_animation(&file, most).unwrap()).unwrap();
         let (whole, part) = (picture(1 << 20), picture(4 * 2 * 4 * 8));
-        assert!(whole.show.is_none() && part.show.is_some() && part.bytes == 32 && !part.reduced);
+        assert!(whole.show.is_none() && part.show.is_some() && !part.reduced);
+        // The file counts as well, but it does not make the picture any sharper.
+        assert_eq!((part.bytes, part.pixels(), whole.pixels()), (32 + file.len(), 8, 8));
         let look = |picture: &Picture, time: f64| {
             c.begin(Color::BLACK);
             let left = picture.draw(&c, Rect::new(0.0, 0.0, 40.0, 20.0), time, 1.0);
@@ -1155,6 +1187,83 @@ mod tests {
         // Its beginning can be had at any time.
         assert!(look(&part, 0.0).0 == look(&whole, 0.0).0 && settle(0.26) == look(&whole, 0.26).0);
         drop((whole, part, c));
+        gfx::shutdown();
+    }
+
+    /// Animations that are all too large to be unpacked at once.
+    struct Reels(Vec<u8>);
+
+    impl Source for Reels {
+        fn load(&self, _: u32, _: Detail, _: Reach, _: &Control) -> Option<Decoded> {
+            crate::decode::tests::decode_animation(&self.0, 4 * 2 * 4 * 8)
+        }
+    }
+
+    #[test]
+    fn animations_that_nobody_looks_at_any_more_end() {
+        let c = Canvas::offscreen(40.0, 20.0, 1.0).unwrap();
+        let file = crate::decode::tests::long_gif(200);
+        let size = 32 + file.len();
+        let mut loader = Loader::new(Arc::new(Reels(file)), 2, 64 << 20, Waker::none());
+        let mut time = 1.0;
+        // What the window does for each frame: it draws some of them, and then says what it wants.
+        let mut frame = |loader: &mut Loader, drawn: &[Key], moving: &[u32]| {
+            time += 0.02;
+            loader.update(&c);
+            c.begin(Color::BLACK);
+            for key in drawn {
+                if let Ok(Some(picture)) = loader.get(*key) {
+                    picture.draw(&c, Rect::new(0.0, 0.0, 40.0, 20.0), if moving.is_empty() { 0.0 } else { time }, 1.0);
+                }
+            }
+            c.end(false).unwrap();
+            loader.want_near(drawn.to_vec(), (0..3).map(|id| (id, FIT)).filter(|key| !drawn.contains(key)).collect(), moving.to_vec());
+            check(loader);
+        };
+        fn show<T>(loader: &Loader, key: Key, look: impl FnOnce(&Show) -> T) -> T {
+            look(&loader.peek(key).unwrap().unwrap().show.as_ref().unwrap().borrow())
+        }
+        let is_shown = |loader: &Loader, key: Key| matches!(loader.peek(key), Ok(Some(p)) if p.show.as_ref().is_some_and(|show| show.borrow().frame.is_some()));
+        let wait = |what: &mut dyn FnMut() -> bool| assert!((0..2000).any(|_| what() || { std::thread::sleep(Duration::from_millis(2)); false }));
+        // Nothing but the first frame is left, and the thread has gone as well.
+        let has_ended = |loader: &Loader, key: Key| {
+            assert!(show(loader, key, |show| show.coming.is_none() && show.frame.is_none()) && loader.peek(key).unwrap().unwrap().frames.len() == 1);
+            wait(&mut || show(loader, key, |show| !show.reel.is_playing()));
+        };
+        let [a, b] = [(0, FIT), (1, FIT)];
+
+        wait(&mut || { frame(&mut loader, &[a], &[0]); is_shown(&loader, a) });
+        // By now there are as many as may wait, and the next one.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(show(&loader, a, |show| show.reel.is_playing()));
+        // Somebody turns the page, and there need not be another frame after that.
+        frame(&mut loader, &[b], &[1]);
+        has_ended(&loader, a);
+        // It can still be seen at once.
+        wait(&mut || { frame(&mut loader, &[b], &[1]); is_shown(&loader, b) });
+        assert!(loader.has(a));
+        // Nothing moves any more.
+        frame(&mut loader, &[b], &[]);
+        has_ended(&loader, b);
+
+        // Two pages next to each other, of which only one goes away.
+        wait(&mut || { frame(&mut loader, &[a, b], &[0, 1]); is_shown(&loader, a) && is_shown(&loader, b) });
+        assert!([a, b].iter().all(|key| show(&loader, *key, |show| show.reel.is_playing())));
+        frame(&mut loader, &[b], &[1]);
+        has_ended(&loader, a);
+        assert!(is_shown(&loader, b) && show(&loader, b, |show| show.reel.is_playing()));
+
+        // The window has another size, so it is the same picture in another version that moves.
+        let other = (1, Detail::Fit(50, 50));
+        wait(&mut || { frame(&mut loader, &[other], &[1]); is_shown(&loader, other) });
+        frame(&mut loader, &[other], &[1]);
+        has_ended(&loader, b);
+        assert!(show(&loader, other, |show| show.reel.is_playing()));
+        // All of them were looked at, so each has its file. The third one is only a picture.
+        assert_eq!(loader.bytes, size * 3 + 32);
+        loader.pause(64 << 20);
+        has_ended(&loader, other);
+        drop((loader, c));
         gfx::shutdown();
     }
 

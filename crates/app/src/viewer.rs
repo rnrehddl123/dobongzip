@@ -1622,8 +1622,9 @@ impl Show {
         let sharp = if self.needs_full(&current, fit) { ids.as_slice() } else { &[] };
         let urgent = sharp.iter().map(|id| (*id, Detail::Full)).chain(ids.iter().map(|id| (*id, fit))).collect();
         let near = near.into_iter().map(|p| self.id(p)).filter(|id| !self.album.store.is_in_cloud(*id)).map(|id| (id, fit)).collect();
-        // Of all others the first moment is enough until somebody gets there.
-        self.pictures.want_near(urgent, near, if self.config.animate { ids } else { Vec::new() });
+        // Of all others the first moment is enough until somebody gets there. The old ones go on as long as they can still be seen.
+        let moving = if self.config.animate { shown.iter().chain(&current).map(|p| self.id(*p)).collect() } else { Vec::new() };
+        self.pictures.want_near(urgent, near, moving);
 
         self.page_input(ui, view);
     }
