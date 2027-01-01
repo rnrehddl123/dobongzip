@@ -282,7 +282,7 @@ fn samples_in(table: &[u8]) -> Option<u64> {
 /// they are unpacked. Nothing comes after the last one, so its time says nothing. `track` is where it stands, and `clock` how many ticks the
 /// film has per second. `None` if the track is made up of several parts, if it has too many pictures, or if anything is missing in its tables.
 pub fn unevenness(source: &dyn Source, track: Place, clock: u32) -> Option<f64> {
-    let track = Timed::read(source, track, clock).filter(|track| track.is_whole && !track.is_cut)?;
+    let track = Timed::read(source, track, clock).filter(|track| track.is_whole && !track.is_cut && track.delay == 0)?;
     let times = || track.ticks.windows(2).map(|pair| pair[1].saturating_sub(pair[0]));
     Some((times().max()? - times().min()?) as f64 / track.scale)
 }

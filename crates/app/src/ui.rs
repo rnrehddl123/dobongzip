@@ -1546,8 +1546,6 @@ impl Menu {
 
     #[inline(never)]
     fn heed_keys(&mut self, ui: &mut Ui) -> Option<MenuResult> {
-        // From here on the keyboard decides, and not what goes by under the mouse.
-        self.is_turned &= ui.s.input.keys.is_empty();
         if ui.key(VK_ESCAPE) && !self.close_sub(ui) {
             return Some(MenuResult::Closed);
         }
@@ -1562,11 +1560,12 @@ impl Menu {
                 Menu::reveal(ui, self.sub_key(of), &self.items[of].children, 0.0, self.sub.as_ref().and_then(|sub| sub.current));
             } else {
                 self.close_sub(ui);
-                self.current = step(&self.items, self.current, forward);
+                (self.current, self.is_turned) = (step(&self.items, self.current, forward), false);
                 Menu::reveal(ui, self.key, &self.items, self.least, self.current);
             }
         }
         if ui.key(VK_LEFT) {
+            self.is_turned = false;
             self.close_sub(ui);
         }
         let (goes_in, chooses) = (ui.key(VK_RIGHT), ui.key_once(VK_RETURN) || ui.key_once(VK_SPACE));
@@ -1578,6 +1577,7 @@ impl Menu {
         }
         let at = self.current?;
         if self.items[at].leads_on() {
+            self.is_turned = false;
             self.open(ui, at, true);
             return None;
         }
@@ -1705,7 +1705,8 @@ impl Menu {
             // It lies still, and is not on its way to a submenu.
             self.left_at = None;
         }
-        if (is_turned || is_main_pulled) && self.sub.is_none() {
+        if is_turned || is_main_pulled {
+            self.close_sub(ui);
             self.current = None;
         }
         let before = self.sub.as_ref().map(|sub| sub.of);
@@ -2508,15 +2509,32 @@ mod tests {
                 desk.wait(0.0);
                 assert_eq!(desk.press(VK_RETURN), None);
 
-                // Neither does the menu itself choose what has gone.
-                let items = (0..20).map(|id| MenuItem::new(id, None, "항목").enabled(id == 1)).collect();
+                // Neither does the menu itself choose what has gone, even when an unrelated key is pressed mid-glide.
+                let items: Vec<MenuItem> = (0..20).map(|id| MenuItem::new(id, None, "항목")).collect();
                 let mut desk = Desk::with((480.0, 156.0), at, style, items);
                 let second = desk.spot(1);
                 desk.move_to(second);
                 assert_eq!(desk.now().0, Some(1));
                 desk.state.input.wheel = 50.0;
+                desk.wait(0.0);
+                assert_eq!(desk.press(VK_A), None);
                 settle(&mut desk);
-                assert_eq!((desk.now().0, desk.press(VK_RETURN)), (None, None));
+                let main_end = desk.cards().0.item_at(&desk.menu.items, desk.state.input.mouse).unwrap();
+                assert!(main_end > 5 && desk.now().0 == Some(main_end));
+                assert_eq!(desk.press(VK_RETURN), Some(main_end as u32));
+
+                // Scrolling the main menu onto a disabled row while a submenu is open clears both.
+                let mut items: Vec<MenuItem> = (0..20).map(|id| MenuItem::new(id, None, "항목")).collect();
+                items[1] = MenuItem::submenu(1, None, "항목", vec![MenuItem::new(100, None, "하위")]);
+                items[main_end].enabled = false;
+                let mut desk = Desk::with((480.0, 156.0), at, style, items);
+                let second = desk.spot(1);
+                desk.move_to(second);
+                desk.wait(0.2);
+                assert_eq!(desk.now().1, Some(1));
+                desk.state.input.wheel = 50.0;
+                settle(&mut desk);
+                assert_eq!((desk.now(), desk.press(VK_RETURN)), ((None, None, None), None));
             }
 
             // A mouse that comes to a line, or to something that cannot be used, means neither that nor what it was on before.

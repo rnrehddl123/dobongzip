@@ -2363,8 +2363,11 @@ impl Work<'_> {
             return Err(Error::Other(tr("원본 파일을 끝까지 읽지 못해서 변환을 그만두었습니다.", "The conversion was stopped because the original file could not be read to its end.").into()).into());
         }
         result?;
-        if plan.options.preset == Preset::AnimWebp && is_too_large(&self.partial.path, most_of_webp()).unwrap_or(false) {
-            return Err(webp_too_large().into());
+        if plan.options.preset == Preset::AnimWebp {
+            let failed = |e: io::Error| Error::Other(trf!("결과 파일을 읽지 못했습니다: {}", "Could not read the output file: {}", os_message(&e)));
+            if is_too_large(&self.partial.path, most_of_webp()).map_err(failed)? {
+                return Err(webp_too_large().into());
+            }
         }
         let made = Made::of(&self.partial.path, plan.options.preset, self.control);
         // What has not been read to its end is not empty.
@@ -3143,10 +3146,14 @@ pub mod tests {
         let is_steady = |film: &Vec<u8>| has_steady_pictures(film);
         // The second one waits for the two after it, and so on.
         let ordinary = [1, 4, 1, 12, 2, 0].repeat(30);
-        for list in [None, edit(&[0, 4, ONE]), edit(&[2000, 4, ONE]), edit(&[500, -1, ONE, 0, 4, ONE])] {
+        for list in [None, edit(&[0, 4, ONE]), edit(&[2000, 4, ONE])] {
             assert_eq!(is_steady(&film(list, &ordinary)), Some(true));
         }
+        // A leading empty edit delays the first picture, so piece timing can differ from a single pass.
+        assert_eq!(is_steady(&film(edit(&[500, -1, ONE, 0, 4, ONE]), &ordinary)), None);
         assert_eq!(is_steady(&film(edit(&[0, 0, ONE]), &[])), Some(true));
+        // Failed size probe propagates an I/O error instead of silently passing.
+        assert!(is_too_large(Path::new("nonexistent-webp-size-probe.webp"), MOST_OF_WEBP).is_err());
         // One of them stays for nearly a second, and those after it make up for that little by little.
         let held: Vec<i32> = [55, 0, 25, 80].into_iter().chain((0..40).rev().flat_map(|left| [1, left * 2])).collect();
         assert_eq!(is_steady(&film(None, &held)), Some(false));

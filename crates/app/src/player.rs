@@ -2242,9 +2242,9 @@ impl Player {
         if let Some(chord) = self.pressed_key(ui, Do::GoToTime) {
             self.ask_time(ui);
             if let Some(jump) = &mut self.jump {
-                jump.opener = writes(chord).then_some(chord.vk);
+                jump.opener = Some(chord.vk);
                 // If it is here already, it goes away below with everything else.
-                jump.skips_letter = jump.opener.is_some() && ui.s.input.text.is_empty();
+                jump.skips_letter = writes(chord) && ui.s.input.text.is_empty();
             }
         }
         if self.pressed(ui, Do::FileList) {
@@ -4303,6 +4303,25 @@ mod tests {
         stage.frame();
         stage.write("5");
         assert_eq!(written(&stage), "5");
+        stage.press(VK_ESCAPE);
+
+        // Ctrl+1 held while Ctrl is released before a repeat: the repeated plain 1 writes nothing, and a fresh 2 appears.
+        stage.player.adopt(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state), &chosen("Ctrl+1"));
+        stage.press_ctrl(VK_1);
+        send(&mut stage, VK_1, false, true);
+        stage.write("1");
+        assert_eq!(written(&stage), "");
+        send(&mut stage, VK_2, false, false);
+        stage.write("2");
+        assert_eq!(written(&stage), "2");
+        stage.press(VK_ESCAPE);
+
+        // Ctrl+V held into a repeat: the repeated Ctrl+V is swallowed and does not paste into the field.
+        stage.player.adopt(&mut Ui::begin(&stage.canvas, DARK, &mut stage.state), &chosen("Ctrl+V"));
+        stage.press_ctrl(VK_V);
+        stage.state.input.keys.push(Key { code: VK_V.0, ctrl: true, shift: false, alt: false, again: true });
+        stage.frame();
+        assert_eq!(written(&stage), "");
         drop(stage);
         end();
     }
