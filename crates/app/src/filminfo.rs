@@ -83,6 +83,8 @@ pub struct Movie {
 const LONGEST: usize = 8 << 20;
 /// Nor so many of them, and all of them together do not get much longer.
 const MOST: usize = 300;
+/// Long recordings (such as DobongCam's) may hold up to ten thousand chapter markers.
+const MOST_CHAPTERS: usize = 10_000;
 const ALL: usize = 4 * LONGEST;
 /// Names of tracks and the like are short.
 const LONGEST_NAME: usize = 1000;
@@ -749,16 +751,16 @@ fn in_chapter_track(source: &dyn Source, track: Place, clocks: (usize, usize), r
     }
     let table = inner(source, track, &[b"mdia", b"minf", b"stbl"])?;
     // Nobody needs more than the beginning of each list.
-    let list = |name: &[u8; 4], front: usize, entry: usize| block(source, inner(source, table, &[name])?, front + entry * MOST);
+    let list = |name: &[u8; 4], front: usize, entry: usize| block(source, inner(source, table, &[name])?, front + entry * MOST_CHAPTERS);
     let numbers = |data: &[u8], width: usize| data.get(8..).unwrap_or_default().chunks_exact(width).filter_map(|n| large(n, 0, width)).collect::<Vec<_>>();
 
     let lengths = list(b"stts", 8, 8)?;
-    let runs = lengths.get(8..)?.as_chunks::<8>().0.iter().flat_map(|run| std::iter::repeat_n(large(run, 4, 4).unwrap_or(0), large(run, 0, 4).unwrap_or(0).min(MOST)));
+    let runs = lengths.get(8..)?.as_chunks::<8>().0.iter().flat_map(|run| std::iter::repeat_n(large(run, 4, 4).unwrap_or(0), large(run, 0, 4).unwrap_or(0).min(MOST_CHAPTERS)));
     let late = delay(source, track, clocks).unwrap_or(0.0);
     let starts = runs.scan(0u64, |ticks, each| Some(std::mem::replace(ticks, *ticks + each as u64) as f64 / clocks.0 as f64 + late));
 
     let sizes = list(b"stsz", 12, 4)?;
-    let count = large(&sizes, 8, 4)?.min(MOST);
+    let count = large(&sizes, 8, 4)?.min(MOST_CHAPTERS);
     let size = |at: usize| large(&sizes, 4, 4).filter(|each| *each > 0).or_else(|| large(&sizes, 12 + at * 4, 4));
 
     let chunks = list(b"stco", 8, 4).map(|data| numbers(&data, 4)).or_else(|| list(b"co64", 8, 8).map(|data| numbers(&data, 8)))?;
@@ -776,7 +778,10 @@ fn in_chapter_track(source: &dyn Source, track: Place, clocks: (usize, usize), r
         }
     }
     let name = |place: Place| {
-        let data = block(source, place, 2 + LONGEST_NAME).filter(|_| place.1 <= reach)?;
+        if place.1 > reach {
+            return None;
+        }
+        let data = block(source, place, 2 + LONGEST_NAME)?;
         let text = data.get(2..)?;
         let text = &text[..large(&data, 0, 2)?.min(text.len())];
         Some(match text {
@@ -2002,10 +2007,20 @@ pub mod tests {
             let (film, begin) = with_titles(&all, &[(1500, -1), (7500, 0)], is_new, &[]);
             let movie = Movie::read(&film, u64::MAX).unwrap();
             assert_eq!((listed(&movie), movie.chapters, movie.tracks.len()), (vec![(1.5, "하이라이트 1"), (4.0, "둘"), (6.5, "셋")], 3, 1));
-            // What has not come out of the archive yet is not waited for.
+            // What has not come out of the archive yet is not read at all, let alone waited for.
+            struct Guarded<'a>(&'a Vec<u8>, u64);
+            impl Source for Guarded<'_> {
+                fn size(&self) -> Option<u64> {
+                    Some(self.0.len() as u64)
+                }
+                fn read_at(&self, buffer: &mut [u8], at: u64, stop: &std::sync::atomic::AtomicBool) -> std::io::Result<usize> {
+                    assert!(at + buffer.len() as u64 <= self.1, "read past reach: {at}..{} > {}", at + buffer.len() as u64, self.1);
+                    self.0.read_at(buffer, at, stop)
+                }
+            }
             let second = begin + 8 + 2 + "하이라이트 1".len() as u64;
             for (reach, count) in [(begin, 0), (second - 1, 0), (second, 1), (film.len() as u64, 3)] {
-                let movie = Movie::read(&film, reach).unwrap();
+                let movie = Movie::read(&Guarded(&film, reach), reach).unwrap();
                 assert_eq!((movie.chapter_list.len(), movie.chapters), (count, 3), "{reach}");
             }
             // Or what is missing.
@@ -2016,13 +2031,13 @@ pub mod tests {
         let movie = Movie::read(&with_titles(&[(5000, Vec::new()), (5000, wide), (5000, b"three".to_vec())], &[], false, &[]).0, u64::MAX).unwrap();
         assert_eq!(listed(&movie), [(0.5, "둘"), (1.0, "three")]);
 
-        // The other list comes first, unless it was full.
+        // The other list comes first, unless it was full. Over 300 markers (up to MOST_CHAPTERS) are preserved from the track.
         let nero = |count: usize| atom(b"udta", &[&chpl(&(0..count).map(|at| (at as f64, "nero")).collect::<Vec<_>>())]);
         let movie = Movie::read(&with_titles(&all, &[], true, &[nero(2)]).0, u64::MAX).unwrap();
         assert_eq!((listed(&movie), movie.chapters), (vec![(0.0, "nero"), (1.0, "nero")], 3));
-        let many = titles(&["track"; 280]);
+        let many = titles(&["track"; 500]);
         let movie = Movie::read(&with_titles(&many, &[], true, &[nero(FULL)]).0, u64::MAX).unwrap();
-        assert!(movie.chapter_list.len() == 280 && movie.chapter_list[279] == Chapter { start: 697.5, title: "track".into() });
+        assert!(movie.chapter_list.len() == 500 && movie.chapter_list[499] == Chapter { start: 1247.5, title: "track".into() });
     }
 
     /// Several titles may lie next to each other.

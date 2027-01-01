@@ -2039,8 +2039,8 @@ enum Trouble {
     Nothing,
     /// Everything is fine, except that there is nothing on these tracks with sound in this piece of the film. As in [`Made::early`].
     NoSound(u64),
-    /// ffmpeg has no decoder for one of the tracks. Keeps the real error in case it is not an extra audio track.
-    BadSound(Error),
+    /// ffmpeg has no decoder for one of the tracks. Keeps the real error and any input stream indices ffmpeg named.
+    BadSound(Error, Vec<usize>),
     Failed(Error),
 }
 
@@ -2088,11 +2088,8 @@ impl Work<'_> {
                     let sounds = self.plan.sounds(way).into_iter().enumerate();
                     bits(sounds.filter(|(to, _)| *to < u64::BITS as usize && empty >> to & 1 == 1).map(|(_, at)| at))
                 }
-                Trouble::BadSound(_) if self.plan.keeps_all() => {
-                    let sounds = self.plan.sounds(way);
-                    // First drop non-copyable extra tracks (such as spatial audio APAC/AC-4), keeping the default track and all AAC/MP3 tracks.
-                    let extra = bits(sounds.iter().copied().filter(|&at| at != self.plan.info.audio_at && !is_heard(&self.plan.info.audio_tracks[at])));
-                    let dropped = if extra != 0 { extra } else { bits(sounds.into_iter().filter(|&at| at != self.plan.info.audio_at)) };
+                Trouble::BadSound(_, bad_streams) if self.plan.keeps_all() => {
+                    let dropped = self.undecodable_tracks(bad_streams, way);
                     if dropped != 0 {
                         self.dropped_sound.store(true, Ordering::Relaxed);
                     }
@@ -2106,9 +2103,46 @@ impl Work<'_> {
             way.left_out |= more;
         };
         made.map(|made| (made, way)).map_err(|trouble| match trouble {
-            Trouble::Failed(e) | Trouble::BadSound(e) => e,
+            Trouble::Failed(e) | Trouble::BadSound(e, _) => e,
             Trouble::Nothing | Trouble::NoSound(_) => Error::Other(tr("고른 구간에 변환할 내용이 없습니다.", "There is nothing to convert in this piece.").into()),
         })
+    }
+
+    /// Finds which non-default audio track(s) ffmpeg cannot decode, leaving every decodable track (including AC-3, DTS, FLAC, Opus) intact.
+    fn undecodable_tracks(&self, bad_streams: &[usize], way: Way) -> u64 {
+        let sounds = self.plan.sounds(way);
+        let default = self.plan.info.audio_at;
+        // First map any input stream index ffmpeg explicitly named (e.g. `[aist#0:3/apple_apac ...]`) to its audio track index.
+        if !bad_streams.is_empty() {
+            if let Some(about) = answer(self.tool, &Input::Served(self.server.clone()), self.control) {
+                let mut found = Vec::new();
+                for (at, (line, _)) in about.tracks.iter().filter(|(line, _)| line.contains(": Audio: ")).enumerate() {
+                    let idx = line.split(|c: char| !c.is_ascii_digit()).next().and_then(|digits| digits.parse::<usize>().ok());
+                    if idx.is_some_and(|idx| bad_streams.contains(&idx)) && at != default && sounds.contains(&at) {
+                        found.push(at);
+                    }
+                }
+                let mask = bits(found.into_iter());
+                if mask != 0 {
+                    return mask;
+                }
+            }
+        }
+        // Fallback when ffmpeg did not name a stream index: probe each remaining extra audio track individually so valid tracks are never dropped.
+        let mut undecodable = Vec::new();
+        for at in sounds {
+            if at == default {
+                continue;
+            }
+            let mut command = self.command(&[]);
+            command.args(["-t", "0.05", "-map", &format!("0:a:{at}"), "-vn", "-c:a", "pcm_s16le", "-f", "null", "NUL"]);
+            if let Ok(ended) = run(command, None, self.control, &self.original.source.is_paused, |_| {}) {
+                if !ended.is_good && has_no_decoder(&ended.said) {
+                    undecodable.push(at);
+                }
+            }
+        }
+        bits(undecodable.into_iter())
     }
 
     fn once(&self, way: Way, on_progress: &mut dyn FnMut(EncodeProgress)) -> std::result::Result<Made, Trouble> {
@@ -2218,12 +2252,30 @@ impl Work<'_> {
             return Ok(());
         }
         let failed = || Error::Other(reason(&ended.said.replace(&self.server.address(), &self.original.name)));
-        Err(what_is_empty(&ended.said).unwrap_or_else(|| if has_no_decoder(&ended.said) { Trouble::BadSound(failed()) } else { Trouble::Failed(failed()) }))
+        Err(what_is_empty(&ended.said).unwrap_or_else(|| if has_no_decoder(&ended.said) { Trouble::BadSound(failed(), bad_input_streams(&ended.said)) } else { Trouble::Failed(failed()) }))
     }
 }
 
 fn has_no_decoder(said: &str) -> bool {
     said.contains("no decoder found") || said.contains("Decoder (codec") && said.contains("not found")
+}
+
+/// Extracts input stream indices from ffmpeg diagnostics such as `[aist#0:3/apple_apac @ ...] Decoding requested, but no decoder found`
+/// or `Decoder (codec ...) not found for input stream #0:3`.
+fn bad_input_streams(said: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    for line in said.lines().filter(|line| has_no_decoder(line)) {
+        for prefix in ["aist#0:", "input stream #0:"] {
+            if let Some(rest) = line.split_once(prefix).map(|(_, rest)| rest) {
+                if let Some(idx) = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|digits| digits.parse::<usize>().ok()) {
+                    if !found.contains(&idx) {
+                        found.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Otherwise ffmpeg is content with a file that has nothing but a header, and with a film that has lost its pictures.
@@ -4571,17 +4623,22 @@ pub mod tests {
 
     #[test]
     fn undecodable_extra_audio_track_is_skipped() {
+        assert_eq!(bad_input_streams("[aist#0:3/apple_apac @ 0x1] Decoding requested, but no decoder found for: apple_apac"), [3]);
+        assert_eq!(bad_input_streams("Decoder (codec none) not found for input stream #0:2"), [2]);
         let Some(tool) = ffmpeg::find(None) else { return };
         let folder = Folder::new("encode-undecodable-audio");
+        // Three tracks: AAC (default, "Mix"), AC-3 (decodable, "Commentary"), and a third track we relabel as APAC (undecodable, "Spatial").
         let base = make(
             &tool,
             &folder,
             "base.mp4",
-            "-f lavfi -i testsrc2=s=160x120:r=10:d=2 -f lavfi -i sine=frequency=440:duration=2 -f lavfi -i sine=frequency=880:duration=2 \
-             -map 0:v -map 1:a -map 2:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -ar 48000 -disposition:a 0 -disposition:a:0 default",
+            "-f lavfi -i testsrc2=s=160x120:r=10:d=2 -f lavfi -i sine=frequency=440:duration=2 -f lavfi -i sine=frequency=660:duration=2 -f lavfi -i sine=frequency=880:duration=2 \
+             -map 0:v -map 1:a -map 2:a -map 3:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a:0 aac -c:a:1 ac3 -c:a:2 aac -ar 48000 \
+             -metadata:s:a:0 title=Mix -metadata:s:a:0 handler_name=Mix -metadata:s:a:1 title=Commentary -metadata:s:a:1 handler_name=Commentary -metadata:s:a:2 title=Spatial -metadata:s:a:2 handler_name=Spatial \
+             -disposition:a 0 -disposition:a:0 default",
         )
         .unwrap();
-        // Relabel the second audio track's sample entry from `mp4a`+`esds` to `apac`+`apvs` (like iPhone Spatial Audio), which ffmpeg cannot decode.
+        // Relabel the second `mp4a` sample entry (track 2) to `apac`+`apvs` (like iPhone Spatial Audio), which ffmpeg cannot decode.
         let mut bytes = std::fs::read(&base).unwrap();
         let places: Vec<usize> = bytes.windows(4).enumerate().filter_map(|(i, w)| (w == b"mp4a").then_some(i)).collect();
         assert_eq!(places.len(), 2, "expected two mp4a sample entries");
@@ -4590,9 +4647,16 @@ pub mod tests {
         bytes[places[1] + esds..places[1] + esds + 4].copy_from_slice(b"apvs");
         let spatial = folder.write("spatial.mp4", &bytes);
 
-        for (options, was_copied) in [(EncodeOptions::new(Preset::Mp4Compat), true), (EncodeOptions::new(Preset::Mp4Small), false)] {
+        let wanted_tracks = vec![("Mix".to_string(), 1, true), ("Commentary".to_string(), 1, false)];
+        for (options, was_copied) in [
+            // Whole-file copy keeps video, transcodes AC-3 to AAC, and skips ONLY the undecodable APAC track.
+            (EncodeOptions::new(Preset::Mp4Compat), false),
+            (EncodeOptions::new(Preset::Mp4Small), false),
+            (EncodeOptions { target_mb: Some(1), ..EncodeOptions::new(Preset::Mp4Compat) }, false),
+        ] {
             let done = convert(&tool, &spatial, &options).unwrap();
-            assert_eq!((done.was_copied, sounds(&tool, &done.path)), (was_copied, 1), "{options:?}");
+            assert_eq!((done.was_copied, sounds(&tool, &done.path)), (was_copied, 2), "{options:?}");
+            assert_eq!(tracks_of(&done.path).0, wanted_tracks, "{options:?}");
             assert!(done.note.as_deref().is_some_and(|n| n.contains("오디오 트랙") || n.contains("audio tracks")), "{done:?}");
             lasts(&tool, &done.path, 2.0, 0.2);
         }

@@ -1222,13 +1222,28 @@ impl Player {
     fn draw_chapters(&self, ui: &Ui, area: Rect, whole: f64, pin: Option<usize>) {
         let (c, t) = (ui.c, ui.t);
         let round = if ui.style.hairlines { 0.0 } else { 1.0 };
-        for (at, chapter) in self.chapters().iter().enumerate() {
-            let is_meant = pin == Some(at);
+        let draw = |chapter: &Chapter, is_meant: bool| {
             let high = 7.0 + if is_meant { ui.style.grow(2.0) } else { 0.0 };
             let x = area.x + area.w * (chapter.start / whole) as f32;
             let line = c.snapped(Rect::new(x - 1.0, area.cy() - high / 2.0, 2.0, high));
             c.fill(line.inset(-1.0), round * 2.0, Color::BLACK.alpha(0.55));
             c.fill(line, round, if is_meant { t.accent } else { t.text.alpha(0.9) });
+            x
+        };
+        let mut last = f32::NEG_INFINITY;
+        for (at, chapter) in self.chapters().iter().enumerate() {
+            if pin == Some(at) {
+                continue;
+            }
+            let x = area.x + area.w * (chapter.start / whole) as f32;
+            // Skip overlapping sub-pixel pins so even thousands of markers stay fast.
+            if x - last < 2.0 {
+                continue;
+            }
+            last = draw(chapter, false);
+        }
+        if let Some(chapter) = pin.and_then(|at| self.chapters().get(at)) {
+            draw(chapter, true);
         }
     }
 
